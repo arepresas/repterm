@@ -118,7 +118,7 @@ jobs:
               fail_issue "$ISSUE_NUMBER" "branch setup failed"
             fi
 
-            export OPENCODE_CONFIG_CONTENT="$(jq -nc --arg sid "ses_agent_issue_${ISSUE_NUMBER}" '{
+            OPENCODE_CONFIG_CONTENT="$(jq -nc --arg sid "ses_agent_issue_${ISSUE_NUMBER}" '{
               "$schema": "https://opencode.ai/config.json",
               "model": "opencode-go/deepseek-v4.1-flash",
               "providers": {
@@ -162,6 +162,7 @@ jobs:
                 }
               }
             }')"
+            export OPENCODE_CONFIG_CONTENT
 
             jq -nr \
               --arg repo "$GITHUB_REPOSITORY" \
@@ -170,7 +171,7 @@ jobs:
               '"Repo: \($repo) (Rust, Cargo). Issue #\($number): \($issue.title)\n\n\($issue.body // "")\n\nStrict rules:\n- Make only the minimal changes needed to close this issue.\n- Leave changes in the working tree. Do not commit, push, merge, or create a PR.\n- Do not modify .env* or .github/workflows/*.\n- Do not use gh, curl, wget, npm, npx, pnpm, yarn, bun, sudo, rm, dd, mkfs, shutdown, reboot, poweroff, or halt.\n- Do not expose secrets or credentials in the diff.\n- Follow CONTRIBUTING.md and Conventional Commits for any commit message you propose.\n- If the issue is ambiguous, choose the simplest solution and document the assumption in code."' \
               > /tmp/prompt.md
 
-            if ! opencode --standalone run \
+            if ! env -u GH_TOKEN opencode --standalone run \
               --model "$MODEL_SELECTOR" \
               --auto \
               --session "ses_agent_issue_${ISSUE_NUMBER}" \
@@ -190,8 +191,11 @@ jobs:
             fi
 
             git add -A
-            if git diff --cached --name-only | grep -Eq '^\.env|^\.github/workflows/'; then
+            if git diff --cached --name-only | grep -Eq '(^|/)\.env|^\.github/|^AGENTS\.md$|^commitlint\.config\.js$'; then
               fail_issue "$ISSUE_NUMBER" "agent modified protected paths"
+            fi
+            if git diff --cached | grep -Eq 'gh[pousr]_[A-Za-z0-9]{20,}|github_pat_'; then
+              fail_issue "$ISSUE_NUMBER" "agent staged a credential-like string"
             fi
             if git diff --cached --quiet; then
               gh_api "repos/$GITHUB_REPOSITORY/issues/$ISSUE_NUMBER/comments" \
@@ -200,24 +204,26 @@ jobs:
               continue
             fi
 
-            if ! git commit -m "fix(issue-${ISSUE_NUMBER}): ${TITLE}"; then
+            COMMIT_TITLE="fix: resolve issue ${ISSUE_NUMBER}"
+            if ! git commit -m "$COMMIT_TITLE"; then
               fail_issue "$ISSUE_NUMBER" "git commit failed"
             fi
 
             jq -nc \
               --arg number "$ISSUE_NUMBER" \
               --arg branch "$BRANCH" \
-              --arg title "$TITLE" \
-              '{number: $number, branch: $branch, title: $title}' \
+              '{number: $number, branch: $branch}' \
               >> /tmp/agent-publish/queue.jsonl
             echo "Queued #$ISSUE_NUMBER on $BRANCH for publish"
           done < /tmp/todo.tsv
 
       - name: Publish agent PRs
+        if: always()
         env:
           GH_TOKEN: ${{ secrets.AGENT_PAT || secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
+          FAILED=0
 
           gh_api() {
             gh api -H "X-GitHub-Api-Version: 2026-03-10" "$@"
@@ -237,7 +243,16 @@ jobs:
             gh_api "repos/$GITHUB_REPOSITORY/issues/$issue/comments" \
               -f body="OpenCode Go agent failed: $reason. Status returned to Todo." >/dev/null
             set_status "$issue" "Todo"
-            exit 1
+            FAILED=1
+          }
+
+          fail_publish() {
+            local issue="$1"
+            local reason="$2"
+            echo "::error::Issue #$issue: $reason"
+            gh_api "repos/$GITHUB_REPOSITORY/issues/$issue/comments" \
+              -f body="OpenCode Go agent failed to publish: $reason. Status kept In progress for manual review." >/dev/null
+            FAILED=1
           }
 
           if [ ! -s /tmp/agent-publish/queue.jsonl ]; then
@@ -245,12 +260,14 @@ jobs:
             exit 0
           fi
 
-          while IFS=$'\t' read -r ISSUE_NUMBER BRANCH TITLE; do
+          gh auth setup-git
+
+          while IFS=$'\t' read -r ISSUE_NUMBER BRANCH _; do
             echo "=== Publishing #$ISSUE_NUMBER from $BRANCH ==="
 
-            if ! git -c http.extraheader="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)" \
-              push -u origin "$BRANCH"; then
+            if ! git push -u origin "$BRANCH"; then
               fail_issue "$ISSUE_NUMBER" "git push failed"
+              continue
             fi
 
             jq -nr \
@@ -261,15 +278,18 @@ jobs:
               > /tmp/pr-body.md
 
             if ! gh pr create \
-              --title "fix(issue-${ISSUE_NUMBER}): ${TITLE}" \
+              --title "fix: resolve issue ${ISSUE_NUMBER}" \
               --body-file /tmp/pr-body.md \
               --base main \
               --head "$BRANCH"; then
-              fail_issue "$ISSUE_NUMBER" "gh pr create failed"
+              fail_publish "$ISSUE_NUMBER" "gh pr create failed"
+              continue
             fi
 
             set_status "$ISSUE_NUMBER" "In review"
             gh_api "repos/$GITHUB_REPOSITORY/issues/$ISSUE_NUMBER/comments" \
               -f body="Opened PR from \`$BRANCH\` with OpenCode Go. Status In review. Human review required; no auto-merge." >/dev/null
             echo "=== Completed #$ISSUE_NUMBER ==="
-          done < <(jq -r '[.number, .branch, .title] | @tsv' /tmp/agent-publish/queue.jsonl)
+          done < <(jq -r '[.number, .branch] | @tsv' /tmp/agent-publish/queue.jsonl)
+
+          exit "$FAILED"

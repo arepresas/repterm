@@ -37,7 +37,7 @@ The toolchain is pinned in `rust-toolchain.toml` (1.99.1 with rustfmt and clippy
 
 ## Pull requests
 
-Use the repository PR template. `main` requires all five checks (`ci / fmt`, `ci / clippy`, `ci / test`, `ci / build`, `commitlint / lint`). No approval is required. Direct pushes to `main` are blocked for non-admins; admins can bypass protection and force a merge with failing checks via `gh pr merge --admin`.
+Use the repository PR template. `main` requires all six checks (`ci / fmt`, `ci / clippy`, `ci / test`, `ci / build`, `ci / actionlint`, `commitlint / lint`). No approval is required. Direct pushes to `main` are blocked for non-admins; admins can bypass protection and force a merge with failing checks via `gh pr merge --admin`.
 
 Dependabot opens weekly grouped updates for Cargo and GitHub Actions. It does not auto-merge.
 
@@ -45,7 +45,7 @@ A weekly `cargo audit` job runs outside the PR gate and opens a `security` issue
 
 ## Agent workflow token
 
-The `agent-todo` workflow uses `GITHUB_TOKEN` for checkout, CLI setup, the agent run, and issue bookkeeping. Publishing agent PRs uses `AGENT_PAT` only in the publish step, so the agent process never receives it.
+The `agent-todo` workflow uses `GITHUB_TOKEN` for checkout, CLI setup, and issue bookkeeping during resolve; the agent process runs with `GH_TOKEN` unset. Publishing agent PRs uses `AGENT_PAT` (or its fallback) only in the publish step, covering push, PR creation, and close-out bookkeeping.
 
 Configure `AGENT_PAT` as a fine-grained personal access token scoped to `arepresas/repterm` with:
 

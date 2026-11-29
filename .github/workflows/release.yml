@@ -158,8 +158,8 @@ jobs:
         run: |
           set -euo pipefail
           cd dist
-          cat *.sha256 > SHA256SUMS
-          rm -f *.sha256
+          cat ./*.sha256 > SHA256SUMS
+          rm -f ./*.sha256
       - name: Upload release assets
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
