@@ -20,6 +20,26 @@ Respond in the user's language.";
 
 const HISTORY_LIMIT: usize = 20;
 
+/// Header carrying the opt-in per-session identifier.
+pub const SESSION_ID_HEADER: &str = "X-Repterm-Session-Id";
+
+/// Generates a random, opaque identifier for the current repterm session.
+///
+/// It contains no user, repository, path, or API-key data. It is not persisted
+/// and must never be logged.
+pub fn new_session_id() -> String {
+    use std::hash::{BuildHasher, Hasher};
+
+    let state = std::collections::hash_map::RandomState::new();
+    let mut id = String::with_capacity(32);
+    for input in [0u64, 1u64] {
+        let mut hasher = state.build_hasher();
+        hasher.write_u64(input);
+        id.push_str(&format!("{:016x}", hasher.finish()));
+    }
+    id
+}
+
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum Role {
@@ -156,6 +176,8 @@ pub struct ToolCallFragment {
 pub struct LlmClient {
     pub base_url: String,
     pub api_key: String,
+    /// Random per-session identifier sent only when the user opts in.
+    pub session_id: Option<String>,
     pub cancel: Arc<AtomicBool>,
 }
 
@@ -164,6 +186,7 @@ impl std::fmt::Debug for LlmClient {
         f.debug_struct("LlmClient")
             .field("base_url", &self.base_url)
             .field("api_key", &"<redacted>")
+            .field("session_id_set", &self.session_id.is_some())
             .field("cancel", &self.cancel)
             .finish()
     }
@@ -233,9 +256,13 @@ impl LlmClient {
             .timeout_per_read(Some(std::time::Duration::from_secs(30)))
             .build()
             .into();
-        let mut response = agent
+        let mut request = agent
             .post(&url)
-            .header("Authorization", &self.auth_header())
+            .header("Authorization", &self.auth_header());
+        if let Some(session_id) = self.session_id.as_deref() {
+            request = request.header(SESSION_ID_HEADER, session_id);
+        }
+        let mut response = request
             .send_json(payload)
             .map_err(|err| format!("POST {url} failed: {err}"))?;
         if !response.status().is_success() {
@@ -548,6 +575,7 @@ mod tests {
         let client = LlmClient {
             base_url: format!("http://{addr}/v1"),
             api_key: "test".into(),
+            session_id: None,
             cancel: Arc::new(AtomicBool::new(false)),
         };
         let (tx, rx) = mpsc::channel();
@@ -576,11 +604,83 @@ mod tests {
         let client = LlmClient {
             base_url: "http://localhost:4000/v1".into(),
             api_key: "sk-secret".into(),
+            session_id: Some("session-secret".into()),
             cancel: Arc::new(AtomicBool::new(false)),
         };
         let text = format!("{client:?}");
         assert!(text.contains("<redacted>"));
+        assert!(text.contains("session_id_set"));
         assert!(!text.contains("sk-secret"));
+        assert!(!text.contains("session-secret"));
+    }
+
+    #[test]
+    fn session_id_is_opaque_hex_and_random() {
+        let first = new_session_id();
+        let second = new_session_id();
+        assert_eq!(first.len(), 32);
+        assert!(first.chars().all(|c| c.is_ascii_hexdigit()));
+        assert_ne!(first, second);
+    }
+
+    #[test]
+    fn session_id_header_is_opt_in() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::mpsc;
+
+        fn request_with(session_id: Option<&str>) -> String {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server = std::thread::spawn(move || {
+                let (mut conn, _) = listener.accept().unwrap();
+                let mut request = Vec::new();
+                let mut buffer = [0u8; 1024];
+                while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+                    let read = conn.read(&mut buffer).unwrap();
+                    if read == 0 {
+                        break;
+                    }
+                    request.extend_from_slice(&buffer[..read]);
+                }
+                let response = concat!(
+                    "HTTP/1.1 200 OK\r\n",
+                    "Content-Type: text/event-stream\r\n",
+                    "Connection: close\r\n\r\n",
+                    "data: [DONE]\n\n"
+                );
+                conn.write_all(response.as_bytes()).unwrap();
+                String::from_utf8_lossy(&request).into_owned()
+            });
+
+            let client = LlmClient {
+                base_url: format!("http://{addr}/v1"),
+                api_key: "test".into(),
+                session_id: session_id.map(str::to_owned),
+                cancel: Arc::new(AtomicBool::new(false)),
+            };
+            let (tx, _rx) = mpsc::channel();
+            client
+                .stream("model", &[ChatMessage::user("hello")], &tx, &[])
+                .unwrap();
+            server.join().unwrap()
+        }
+
+        let with_id = request_with(Some("abc123"));
+        assert!(
+            with_id
+                .to_ascii_lowercase()
+                .contains("x-repterm-session-id: abc123"),
+            "request: {with_id}"
+        );
+
+        let without_id = request_with(None);
+        assert!(
+            !without_id
+                .to_ascii_lowercase()
+                .contains("x-repterm-session-id"),
+            "request: {without_id}"
+        );
     }
 
     #[test]
