@@ -54,9 +54,16 @@ returns to the normal shell. Press `Ctrl+Shift+Enter` for the full chat.
 
 Each request includes the active tab's path, branch and changed files. Terminal
 output and the current selection are also included only when "Include terminal
-context" is enabled. Answers may contain fenced code blocks; in full chat,
-use "Insert into terminal" to copy one into the active terminal, or type
-`!command` in the composer to write and run it there.
+context" is enabled. By default no session identifier is sent. Enable
+"Include session ID in chat requests" to add a random identifier to the
+`X-Repterm-Session-Id` header of every chat completion request, which lets a
+provider correlate turns from the same repterm session. The identifier is
+generated locally for the current run, is not persisted across restarts,
+contains no user, repository, path, or API-key data, and is never logged. With
+the toggle off, the header is omitted entirely. The setting is stored as
+`send_session_id` in the settings file. Answers may contain fenced code
+blocks; in full chat, use "Insert into terminal" to copy one into the active
+terminal, or type `!command` in the composer to write and run it there.
 
 The assistant can list directories and read, write and edit files inside the
 active tab's directory. For any path outside it, a permission dialog asks whether

@@ -4,7 +4,7 @@ use crate::gitinfo::{
     branches, change_totals, checkout_command, diff_for, expand_home, format_git_label, open_url,
     probe, BranchInfo, ChangedFile, RepoStatus,
 };
-use crate::llm::{build_messages, ChatMessage, LlmClient, Role, StreamUpdate};
+use crate::llm::{build_messages, new_session_id, ChatMessage, LlmClient, Role, StreamUpdate};
 use crate::settings::{self, Settings};
 use crate::shell::history_entry_text;
 use crate::tabs::Tabs;
@@ -270,6 +270,7 @@ impl SettingsForm {
             api_key: self.api_key.clone(),
             model: self.model.trim().to_owned(),
             include_terminal_context: true,
+            send_session_id: false,
             selection_requires_shift: false,
         }
     }
@@ -311,8 +312,10 @@ pub struct App {
     settings_open: bool,
     settings_form: SettingsForm,
     settings_include_terminal: bool,
+    settings_send_session_id: bool,
     settings_selection_shift: bool,
     settings_save_error: Option<String>,
+    session_id: String,
     inline_agent_open: bool,
     agent_conversation: bool,
     agent_tab: Option<u64>,
@@ -358,8 +361,10 @@ impl App {
             settings_open: false,
             settings_form: SettingsForm::from_settings(&settings),
             settings_include_terminal: settings.include_terminal_context,
+            settings_send_session_id: settings.send_session_id,
             settings_selection_shift: settings.selection_requires_shift,
             settings_save_error: None,
+            session_id: new_session_id(),
             inline_agent_open: false,
             agent_conversation: false,
             agent_tab: None,
@@ -379,6 +384,7 @@ impl App {
         self.picker = None;
         self.settings_form = SettingsForm::from_settings(&self.settings);
         self.settings_include_terminal = self.settings.include_terminal_context;
+        self.settings_send_session_id = self.settings.send_session_id;
         self.settings_selection_shift = self.settings.selection_requires_shift;
         self.settings_save_error = None;
         self.settings_open = true;
@@ -389,6 +395,7 @@ impl App {
         let client = LlmClient {
             base_url: self.settings_form.base_url.clone(),
             api_key: self.settings_form.api_key.clone(),
+            session_id: None,
             cancel: Arc::new(AtomicBool::new(false)),
         };
         let (tx, rx) = std::sync::mpsc::channel();
@@ -439,6 +446,7 @@ impl App {
 
         let mut form = self.settings_form.clone();
         let mut include = self.settings_include_terminal;
+        let mut send_session_id = self.settings_send_session_id;
         let mut selection_shift = self.settings_selection_shift;
         let mut action = SettingsAction::None;
         let save_error = self.settings_save_error.clone().unwrap_or_default();
@@ -515,6 +523,13 @@ impl App {
 
                 ui.checkbox(&mut include, "Include terminal context");
                 ui.weak("Includes the selection and latest lines. May contain secrets.");
+                ui.checkbox(
+                    &mut send_session_id,
+                    "Include session ID in chat requests",
+                );
+                ui.weak(
+                    "Sends a random per-session identifier. No user data, and never logged.",
+                );
                 ui.checkbox(&mut selection_shift, "Selection requires Shift")
                     .on_hover_text(
                         "Drag with Shift to select. Plain drag goes to apps that capture the mouse (opencode, Herdr).",
@@ -534,6 +549,7 @@ impl App {
 
         self.settings_form = form;
         self.settings_include_terminal = include;
+        self.settings_send_session_id = send_session_id;
         self.settings_selection_shift = selection_shift;
         self.settings_save_error = if save_error.is_empty() {
             None
@@ -549,6 +565,7 @@ impl App {
                 Ok(()) => {
                     let mut settings = self.settings_form.to_settings();
                     settings.include_terminal_context = self.settings_include_terminal;
+                    settings.send_session_id = self.settings_send_session_id;
                     settings.selection_requires_shift = self.settings_selection_shift;
                     match settings.save() {
                         Ok(()) => {
@@ -680,6 +697,10 @@ impl App {
         let client = LlmClient {
             base_url: self.settings.base_url.clone(),
             api_key: self.settings.api_key.clone(),
+            session_id: self
+                .settings
+                .send_session_id
+                .then(|| self.session_id.clone()),
             cancel: Arc::new(AtomicBool::new(false)),
         };
         self.chat.cancel = client.cancel.clone();
