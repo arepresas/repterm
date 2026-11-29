@@ -3,24 +3,18 @@ name: agent-todo
 on:
   issues:
     types: [labeled]
-  workflow_dispatch:
-    inputs:
-      issue_number:
-        description: Issue number para prueba sin merge
-        required: true
-        type: string
 
 permissions:
   contents: read
   issues: read
 
 concurrency:
-  group: agent-todo-${{ github.event.issue.number || inputs.issue_number }}
+  group: agent-todo-${{ github.event.issue.number }}
   cancel-in-progress: false
 
 jobs:
   resolve:
-    if: github.event.label.name == 'todo' || github.event_name == 'workflow_dispatch'
+    if: github.event.label.name == 'todo'
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -29,7 +23,7 @@ jobs:
     env:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
-      ISSUE_NUMBER: ${{ github.event.issue.number || inputs.issue_number }}
+      ISSUE_NUMBER: ${{ github.event.issue.number }}
       MODEL_SELECTOR: opencode-go/deepseek-v4.1-flash
       MODEL_ID: deepseek-v4.1-flash
       GO_API: https://opencode.ai/inference/go/openai/v1/chat/completions
