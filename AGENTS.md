@@ -10,7 +10,7 @@
 
 ## Pull Requests and Issues
 
-- Templates are mandatory. Never open a blank PR or blank issue when a template exists.
+- Agents must use templates: never open a blank PR or blank issue when a template exists.
 - PRs must use `.github/PULL_REQUEST_TEMPLATE.md`: fill Summary, Evidence with Before/After plus verification commands, Merge Danger with Door and Blast Radius, Developer Checklist.
 - Issues must use `.github/ISSUE_TEMPLATE/`: `bug_report.yml` for bugs, `feature_request.yml` for features. Fill all required fields.
 - Do not skip checklist items. Mark done only when verified locally.

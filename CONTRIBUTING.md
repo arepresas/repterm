@@ -43,6 +43,19 @@ Dependabot opens weekly grouped updates for Cargo and GitHub Actions. It does no
 
 A weekly `cargo audit` job runs outside the PR gate and opens a `security` issue on failure.
 
+## Agent workflow token
+
+The `agent-todo` workflow uses `GITHUB_TOKEN` for checkout, CLI setup, the agent run, and issue bookkeeping. Publishing agent PRs uses `AGENT_PAT` only in the publish step, so the agent process never receives it.
+
+Configure `AGENT_PAT` as a fine-grained personal access token scoped to `arepresas/repterm` with:
+
+- Contents: Read and write
+- Pull requests: Read and write
+- Issues: Read and write
+- No Workflows, admin, or organization-wide access
+
+Use a short expiry and rotate before it expires. When the secret is unset, the workflow warns and falls back to `GITHUB_TOKEN`; PRs created with that token do not trigger downstream workflows and need manual approval.
+
 ## Releases
 
 Releases come from `main`. Do not create tags by hand.
