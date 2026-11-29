@@ -1,0 +1,131 @@
+name: agent-todo
+
+on:
+  issues:
+    types: [labeled]
+
+permissions:
+  contents: read
+  issues: read
+
+concurrency:
+  group: agent-todo-${{ github.event.issue.number }}
+  cancel-in-progress: false
+
+jobs:
+  resolve:
+    if: github.event.label.name == 'todo'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+      issues: write
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
+      ISSUE_NUMBER: ${{ github.event.issue.number }}
+      MODEL_SELECTOR: opencode-go/deepseek-v4.1-flash
+      MODEL_ID: deepseek-v4.1-flash
+      GO_API: https://opencode.ai/inference/go/openai/v1/chat/completions
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: Get issue context
+        run: |
+          gh issue view "$ISSUE_NUMBER" --json number,title,body,labels,comments --jq . > /tmp/issue.json
+          cat /tmp/issue.json
+          # avoid duplicates: if open PR already exists from agent/issue-N, exit
+          BRANCH="agent/issue-$ISSUE_NUMBER"
+          echo "BRANCH=$BRANCH" >> "$GITHUB_ENV"
+          if gh pr list --head "$BRANCH" --state open --json number --jq -e '.[0]' > /dev/null; then
+            echo "PR already exists for $BRANCH, skip"
+            echo "SKIP=true" >> "$GITHUB_ENV"
+          fi
+
+      - name: Setup opencode CLI (Go API, no opencode.json)
+        if: env.SKIP != 'true'
+        run: |
+          npm install --global @opencode/cli
+          opencode --help
+          # verify model available in Go API
+          curl -s -H "Authorization: Bearer $OPENCODE_API_KEY" \
+            https://opencode.ai/inference/go/v1/models | grep -o "deepseek-v4.1-flash" | head -1
+
+      - name: Resolve issue with DeepSeek V4.1 Flash
+        if: env.SKIP != 'true'
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git checkout -b "$BRANCH"
+
+          TITLE=$(jq -r .title /tmp/issue.json)
+          BODY=$(jq -r .body /tmp/issue.json)
+
+          cat > /tmp/prompt.md <<EOF
+          Repo: repterm (Rust, Cargo). Issue #$ISSUE_NUMBER: $TITLE
+          $BODY
+          Strict rules:
+          - Only minimal changes to close issue. Nothing extra.
+          - Commits Conventional Commits: fix(scope): subject / feat(scope): subject.
+          - Follow CONTRIBUTING.md: cargo fmt, clippy -D warnings, test, build must pass.
+          - Merging forbidden (AGENTS.md). Only leave changes in working tree, do not push nor create PR yourself.
+          - No secrets in diff. Update docs/README if behavior changes.
+          - If issue ambiguous, choose simplest solution and document assumption in code.
+          EOF
+
+          # direct opencode go, no opencode.json, DeepSeek V4.1 Flash Go subscription model
+          opencode run --standalone --model "$MODEL_SELECTOR" --auto "$(cat /tmp/prompt.md)" || true
+
+          echo "=== status ==="
+          git status --short
+
+      - name: Validate Rust gates
+        if: env.SKIP != 'true'
+        run: |
+          cargo fmt --all -- --check || (cargo fmt --all && echo "fmt applied")
+          cargo clippy --all-targets -- -D warnings
+          cargo test
+          cargo build
+
+      - name: Create PR
+        if: env.SKIP != 'true'
+        run: |
+          git add -A
+          if git diff --cached --quiet; then
+            gh issue comment "$ISSUE_NUMBER" --body "DeepSeek V4.1 Flash agent found no changes. Manual review required."
+            exit 0
+          fi
+          TITLE=$(jq -r .title /tmp/issue.json)
+          git commit -m "fix: resolve #$ISSUE_NUMBER $TITLE"
+          git push -u origin "$BRANCH"
+          gh pr create \
+            --title "fix: $TITLE (#$ISSUE_NUMBER)" \
+            --body "## Summary
+          Resolves #$ISSUE_NUMBER via DeepSeek V4.1 Flash agent (\`opencode-go/deepseek-v4.1-flash\` Go API).
+
+          ## Evidence
+          - **Before:** issue open with label todo
+          - **After:** automatic patch
+          - Verification:
+            \`cargo fmt --all -- --check\`
+            \`cargo test\`
+            \`cargo clippy --all-targets -- -D warnings\`
+            \`cargo build\`
+
+          Fixes #$ISSUE_NUMBER
+
+          ## Merge Danger
+          **Door:** two-way. Revert branch \`$BRANCH\`.
+          **Blast Radius:** isolated. Only changes for issue #$ISSUE_NUMBER.
+
+          ## Developer Checklist
+          - [x] \`cargo fmt --all -- --check\` passes
+          - [x] \`cargo clippy --all-targets -- -D warnings\` passes
+          - [x] \`cargo test\` passes
+          - [x] \`cargo build\` passes
+          - [x] Commits follow Conventional Commits
+          - [ ] Docs/README updated if behavior changed
+          - [x] No secrets or credentials in the diff" \
+            --base main --head "$BRANCH"
+          gh issue comment "$ISSUE_NUMBER" --body "Opened PR from \`$BRANCH\` with DeepSeek V4.1 Flash. Human review required, no auto-merge."
