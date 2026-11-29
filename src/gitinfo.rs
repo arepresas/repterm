@@ -59,6 +59,25 @@ pub fn expand_home(path: &str, home: Option<&str>) -> Option<String> {
     path.starts_with('/').then(|| path.to_owned())
 }
 
+/// Shortens a path below `$HOME` to `~/...` for display. Paths outside the
+/// home directory are returned unchanged.
+pub fn abbreviate_home(path: &str, home: Option<&str>) -> String {
+    let path = path.trim();
+    let Some(home) = home.map(str::trim).filter(|home| !home.is_empty()) else {
+        return path.to_owned();
+    };
+    if path == home {
+        return "~".to_owned();
+    }
+    match path
+        .strip_prefix(home)
+        .and_then(|rest| rest.strip_prefix('/'))
+    {
+        Some(rest) => format!("~/{rest}"),
+        None => path.to_owned(),
+    }
+}
+
 pub fn parse_git_status(output: &str) -> Option<GitStatus> {
     let mut branch = None;
     let mut ahead = 0;
@@ -515,6 +534,20 @@ mod tests {
         assert_eq!(expand_home("vim", Some("/home/overlag")), None);
         assert_eq!(expand_home("  ", Some("/home/overlag")), None);
         assert_eq!(expand_home("~/x", None), None);
+    }
+
+    #[test]
+    fn abbreviates_paths_below_home_only() {
+        assert_eq!(
+            abbreviate_home("/home/overlag/Dev/repterm", Some("/home/overlag")),
+            "~/Dev/repterm"
+        );
+        assert_eq!(abbreviate_home("/home/overlag", Some("/home/overlag")), "~");
+        assert_eq!(
+            abbreviate_home("/home/overlag-other/x", Some("/home/overlag")),
+            "/home/overlag-other/x"
+        );
+        assert_eq!(abbreviate_home("/tmp/x", None), "/tmp/x");
     }
 
     #[test]

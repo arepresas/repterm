@@ -13,7 +13,7 @@ pub fn resolve_shell(shell: Option<&str>) -> String {
     }
 }
 
-fn shell_name(shell: &str) -> &str {
+pub fn shell_name(shell: &str) -> &str {
     shell.rsplit('/').next().unwrap_or(shell)
 }
 

@@ -1,10 +1,11 @@
 use crate::chat_view::{self, CHAT_ACCENT};
 use crate::events::{classify, Action};
 use crate::gitinfo::{
-    branches, change_totals, checkout_command, diff_for, expand_home, format_git_label, open_url,
-    probe, BranchInfo, ChangedFile, RepoStatus,
+    abbreviate_home, branches, change_totals, checkout_command, diff_for, expand_home,
+    format_git_label, open_url, probe, BranchInfo, ChangedFile, RepoStatus,
 };
 use crate::llm::{build_messages, new_session_id, ChatMessage, LlmClient, Role, StreamUpdate};
+use crate::session::SessionStats;
 use crate::settings::{self, Settings};
 use crate::shell::history_entry_text;
 use crate::tabs::Tabs;
@@ -26,6 +27,9 @@ use std::sync::Arc;
 
 const TAB_TITLE_CHARS: usize = 32;
 const PROBE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(2);
+const FOOTER_HEIGHT: f32 = 24.0;
+/// The footer is hidden below this width so its labels do not crowd the PTY.
+const FOOTER_MIN_WIDTH: f32 = 700.0;
 
 const MAX_DIFF_LINES: usize = 5000;
 const ADD_COLOR: egui::Color32 = egui::Color32::from_rgb(0x5f, 0xb8, 0x6a);
@@ -272,6 +276,7 @@ impl SettingsForm {
             include_terminal_context: true,
             send_session_id: false,
             selection_requires_shift: false,
+            show_footer: true,
         }
     }
 }
@@ -314,6 +319,7 @@ pub struct App {
     settings_include_terminal: bool,
     settings_send_session_id: bool,
     settings_selection_shift: bool,
+    settings_show_footer: bool,
     settings_save_error: Option<String>,
     session_id: String,
     inline_agent_open: bool,
@@ -328,6 +334,7 @@ pub struct App {
     models_loading: bool,
     allowed_tools: HashSet<PermissionKey>,
     copy_toast: Option<std::time::Instant>,
+    stats: SessionStats,
 }
 
 impl App {
@@ -363,6 +370,7 @@ impl App {
             settings_include_terminal: settings.include_terminal_context,
             settings_send_session_id: settings.send_session_id,
             settings_selection_shift: settings.selection_requires_shift,
+            settings_show_footer: settings.show_footer,
             settings_save_error: None,
             session_id: new_session_id(),
             inline_agent_open: false,
@@ -377,6 +385,7 @@ impl App {
             models_loading: false,
             allowed_tools: HashSet::new(),
             copy_toast: None,
+            stats: SessionStats::new(),
         })
     }
 
@@ -386,6 +395,7 @@ impl App {
         self.settings_include_terminal = self.settings.include_terminal_context;
         self.settings_send_session_id = self.settings.send_session_id;
         self.settings_selection_shift = self.settings.selection_requires_shift;
+        self.settings_show_footer = self.settings.show_footer;
         self.settings_save_error = None;
         self.settings_open = true;
         self.load_models(ctx);
@@ -448,6 +458,7 @@ impl App {
         let mut include = self.settings_include_terminal;
         let mut send_session_id = self.settings_send_session_id;
         let mut selection_shift = self.settings_selection_shift;
+        let mut show_footer = self.settings_show_footer;
         let mut action = SettingsAction::None;
         let save_error = self.settings_save_error.clone().unwrap_or_default();
         let models = self.model_list.clone();
@@ -534,6 +545,8 @@ impl App {
                     .on_hover_text(
                         "Drag with Shift to select. Plain drag goes to apps that capture the mouse (opencode, Herdr).",
                     );
+                ui.checkbox(&mut show_footer, "Show session footer")
+                    .on_hover_text("Shows directory, shell, tab, CPU/RAM, model and clock at the bottom.");
                 if !save_error.is_empty() {
                     ui.colored_label(DEL_COLOR, &save_error);
                 }
@@ -551,6 +564,7 @@ impl App {
         self.settings_include_terminal = include;
         self.settings_send_session_id = send_session_id;
         self.settings_selection_shift = selection_shift;
+        self.settings_show_footer = show_footer;
         self.settings_save_error = if save_error.is_empty() {
             None
         } else {
@@ -567,6 +581,7 @@ impl App {
                     settings.include_terminal_context = self.settings_include_terminal;
                     settings.send_session_id = self.settings_send_session_id;
                     settings.selection_requires_shift = self.settings_selection_shift;
+                    settings.show_footer = self.settings_show_footer;
                     match settings.save() {
                         Ok(()) => {
                             self.settings = settings;
@@ -1381,6 +1396,66 @@ impl App {
         expand_home(title, std::env::var("HOME").ok().as_deref())
     }
 
+    /// Compact, non-interactive session summary. It only reads state and uses
+    /// labels, so it never takes focus away from the PTY.
+    fn show_footer(&self, ui: &mut egui::Ui) {
+        let home = std::env::var("HOME").ok();
+        let cwd = self
+            .active_cwd()
+            .map(|path| abbreviate_home(&path, home.as_deref()))
+            .unwrap_or_else(|| "no directory".to_owned());
+        let shell = crate::shell::resolve_shell(std::env::var("SHELL").ok().as_deref());
+        let shell = crate::shell::shell_name(&shell);
+        let ids = self.tabs.ids();
+        let tab = self
+            .tabs
+            .active()
+            .and_then(|id| {
+                let index = ids.iter().position(|candidate| *candidate == id)?;
+                let title = self.tabs.title(id).unwrap_or("shell");
+                Some(format!(
+                    "tab {}/{} {}",
+                    index + 1,
+                    ids.len(),
+                    clip_title(title, 16)
+                ))
+            })
+            .unwrap_or_else(|| "no tab".to_owned());
+        let model = self.chat_open.then(|| {
+            if self.settings.model.trim().is_empty() {
+                "AI no model".to_owned()
+            } else {
+                format!("AI {}", self.settings.model)
+            }
+        });
+        let cpu = self.stats.cpu_label();
+        let ram = self.stats.ram_label();
+        let clock = self.stats.clock.clone();
+        let cwd = clip_title(&cwd, 28);
+
+        egui::Panel::bottom("session_footer")
+            .exact_size(FOOTER_HEIGHT)
+            .show(ui, |ui| {
+                ui.horizontal_centered(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    footer_text(ui, &cwd);
+                    footer_text(ui, shell);
+                    footer_text(ui, &tab);
+                    footer_text(ui, &cpu);
+                    footer_text(ui, &ram);
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        footer_text(ui, "Ctrl+T new  Ctrl+W close");
+                        footer_text(ui, &clock);
+                        if let Some(model) = &model {
+                            footer_text(ui, model);
+                        }
+                    });
+                });
+            });
+        ui.ctx()
+            .request_repaint_after(crate::session::SAMPLE_INTERVAL);
+    }
+
     fn open_picker(&mut self, ctx: &egui::Context) {
         let Some(path) = self.repo_path.clone() else {
             return;
@@ -1666,6 +1741,13 @@ fn clip_title(title: &str, max_chars: usize) -> String {
     let keep = max_chars.saturating_sub(1);
     let tail: String = title.chars().skip(count - keep).collect();
     format!("…{tail}")
+}
+
+fn footer_text(ui: &mut egui::Ui, text: &str) {
+    ui.add(
+        egui::Label::new(egui::RichText::new(text).small().weak())
+            .wrap_mode(egui::TextWrapMode::Truncate),
+    );
 }
 
 fn close_tab(ctx: &egui::Context, tabs: &mut Tabs, id: u64) -> bool {
@@ -2324,6 +2406,10 @@ impl eframe::App for App {
                     state.open = !state.open;
                 }
             }
+        }
+        if self.settings.show_footer && ui.available_width() >= FOOTER_MIN_WIDTH {
+            self.stats.refresh_if_due();
+            self.show_footer(ui);
         }
         if self
             .tabs
