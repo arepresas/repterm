@@ -1,131 +1,268 @@
 name: agent-todo
 
 on:
-  issues:
-    types: [labeled]
+  schedule:
+    - cron: '*/15 * * * *'
+  workflow_dispatch:
+    inputs:
+      issue_number:
+        description: Optional single issue number to force resolve
+        required: false
+        type: string
 
-permissions:
-  contents: read
-  issues: read
+permissions: {}
 
 concurrency:
-  group: agent-todo-${{ github.event.issue.number }}
+  group: agent-todo-schedule
   cancel-in-progress: false
 
 jobs:
   resolve:
-    if: github.event.label.name == 'todo'
     runs-on: ubuntu-latest
+    timeout-minutes: 60
     permissions:
       contents: write
       pull-requests: write
       issues: write
+    defaults:
+      run:
+        shell: bash
     env:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
-      ISSUE_NUMBER: ${{ github.event.issue.number }}
       MODEL_SELECTOR: opencode-go/deepseek-v4.1-flash
-      MODEL_ID: deepseek-v4.1-flash
-      GO_API: https://opencode.ai/inference/go/openai/v1/chat/completions
+      HOME: /tmp
+      XDG_CONFIG_HOME: /tmp/opencode-config
+      OPENCODE_DISABLE_PROJECT_CONFIG: "1"
+      OPENCODE_DISABLE_EXTERNAL_SKILLS: "1"
+      OPENCODE_DISABLE_CLAUDE_CODE_SKILLS: "1"
 
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
-      - name: Get issue context
+      - name: Setup OpenCode CLI
         run: |
-          gh issue view "$ISSUE_NUMBER" --json number,title,body,labels,comments --jq . > /tmp/issue.json
-          cat /tmp/issue.json
-          # avoid duplicates: if open PR already exists from agent/issue-N, exit
-          BRANCH="agent/issue-$ISSUE_NUMBER"
-          echo "BRANCH=$BRANCH" >> "$GITHUB_ENV"
-          if gh pr list --head "$BRANCH" --state open --json number --jq -e '.[0]' > /dev/null; then
-            echo "PR already exists for $BRANCH, skip"
-            echo "SKIP=true" >> "$GITHUB_ENV"
+          set -euo pipefail
+          npm install --global @opencode/cli@2.4.2
+          opencode --version
+          opencode --standalone models | grep -Fq "$MODEL_SELECTOR"
+
+      - name: Poll Todo issues and resolve
+        run: |
+          set -euo pipefail
+
+          gh_api() {
+            gh api -H "X-GitHub-Api-Version: 2026-03-10" "$@"
+          }
+
+          set_status() {
+            local issue="$1"
+            local status="$2"
+            gh_api -X PATCH "repos/$GITHUB_REPOSITORY/issues/$issue" \
+              -f status="$status" --jq '.status.name' >/dev/null
+          }
+
+          fail_issue() {
+            local issue="$1"
+            local reason="$2"
+            echo "::error::Issue #$issue: $reason"
+            gh_api "repos/$GITHUB_REPOSITORY/issues/$issue/comments" \
+              -f body="OpenCode Go agent failed: $reason. Status returned to Todo." >/dev/null || true
+            set_status "$issue" "Todo" || true
+          }
+
+          poll_todo_issues() {
+            gh_api "repos/$GITHUB_REPOSITORY/issues" --paginate \
+              -q '.[] | select(.pull_request == null) | select(.state == "open") | select(.status.name == "Todo") | "\(.number)\t\(.title)"'
+          }
+
+          FORCE_NUMBER="${{ inputs.issue_number }}"
+          if [ -n "$FORCE_NUMBER" ]; then
+            echo "Manual dispatch for issue #$FORCE_NUMBER"
+            poll_todo_issues > /tmp/all.tsv || true
+            if ! grep -P "^${FORCE_NUMBER}\t" /tmp/all.tsv > /tmp/todo.tsv; then
+              echo "Issue #$FORCE_NUMBER not found or not Todo"
+              exit 1
+            fi
+          else
+            poll_todo_issues > /tmp/todo.tsv
           fi
-
-      - name: Setup opencode CLI (Go API, no opencode.json)
-        if: env.SKIP != 'true'
-        run: |
-          npm install --global @opencode/cli
-          opencode --help
-          # verify model available in Go API
-          curl -s -H "Authorization: Bearer $OPENCODE_API_KEY" \
-            https://opencode.ai/inference/go/v1/models | grep -o "deepseek-v4.1-flash" | head -1
-
-      - name: Resolve issue with DeepSeek V4.1 Flash
-        if: env.SKIP != 'true'
-        run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
-          git checkout -b "$BRANCH"
-
-          TITLE=$(jq -r .title /tmp/issue.json)
-          BODY=$(jq -r .body /tmp/issue.json)
-
-          cat > /tmp/prompt.md <<EOF
-          Repo: repterm (Rust, Cargo). Issue #$ISSUE_NUMBER: $TITLE
-          $BODY
-          Strict rules:
-          - Only minimal changes to close issue. Nothing extra.
-          - Commits Conventional Commits: fix(scope): subject / feat(scope): subject.
-          - Follow CONTRIBUTING.md: cargo fmt, clippy -D warnings, test, build must pass.
-          - Merging forbidden (AGENTS.md). Only leave changes in working tree, do not push nor create PR yourself.
-          - No secrets in diff. Update docs/README if behavior changes.
-          - If issue ambiguous, choose simplest solution and document assumption in code.
-          EOF
-
-          # direct opencode go, no opencode.json, DeepSeek V4.1 Flash Go subscription model
-          opencode run --standalone --model "$MODEL_SELECTOR" --auto "$(cat /tmp/prompt.md)" || true
-
-          echo "=== status ==="
-          git status --short
-
-      - name: Validate Rust gates
-        if: env.SKIP != 'true'
-        run: |
-          cargo fmt --all -- --check || (cargo fmt --all && echo "fmt applied")
-          cargo clippy --all-targets -- -D warnings
-          cargo test
-          cargo build
-
-      - name: Create PR
-        if: env.SKIP != 'true'
-        run: |
-          git add -A
-          if git diff --cached --quiet; then
-            gh issue comment "$ISSUE_NUMBER" --body "DeepSeek V4.1 Flash agent found no changes. Manual review required."
+          echo "Todo issues: $(wc -l < /tmp/todo.tsv)"
+          if [ ! -s /tmp/todo.tsv ]; then
             exit 0
           fi
-          TITLE=$(jq -r .title /tmp/issue.json)
-          git commit -m "fix: resolve #$ISSUE_NUMBER $TITLE"
-          git push -u origin "$BRANCH"
-          gh pr create \
-            --title "fix: $TITLE (#$ISSUE_NUMBER)" \
-            --body "## Summary
-          Resolves #$ISSUE_NUMBER via DeepSeek V4.1 Flash agent (\`opencode-go/deepseek-v4.1-flash\` Go API).
 
-          ## Evidence
-          - **Before:** issue open with label todo
-          - **After:** automatic patch
-          - Verification:
-            \`cargo fmt --all -- --check\`
-            \`cargo test\`
-            \`cargo clippy --all-targets -- -D warnings\`
-            \`cargo build\`
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
 
-          Fixes #$ISSUE_NUMBER
+          FAILED=0
+          while IFS=$'\t' read -r ISSUE_NUMBER TITLE; do
+            ISSUE_NUMBER="${ISSUE_NUMBER%$'\r'}"
+            TITLE="${TITLE%$'\r'}"
+            echo "=== Processing #$ISSUE_NUMBER: $TITLE ==="
+            BRANCH="agent/issue-$ISSUE_NUMBER"
 
-          ## Merge Danger
-          **Door:** two-way. Revert branch \`$BRANCH\`.
-          **Blast Radius:** isolated. Only changes for issue #$ISSUE_NUMBER.
+            EXISTING_PR="$(gh pr list --head "$BRANCH" --state open --json number --jq '.[0].number // empty')"
+            if [ -n "$EXISTING_PR" ]; then
+              echo "Open PR #$EXISTING_PR already exists for $BRANCH; skip"
+              continue
+            fi
 
-          ## Developer Checklist
-          - [x] \`cargo fmt --all -- --check\` passes
-          - [x] \`cargo clippy --all-targets -- -D warnings\` passes
-          - [x] \`cargo test\` passes
-          - [x] \`cargo build\` passes
-          - [x] Commits follow Conventional Commits
-          - [ ] Docs/README updated if behavior changed
-          - [x] No secrets or credentials in the diff" \
-            --base main --head "$BRANCH"
-          gh issue comment "$ISSUE_NUMBER" --body "Opened PR from \`$BRANCH\` with DeepSeek V4.1 Flash. Human review required, no auto-merge."
+            ISSUE_JSON="$(gh_api "repos/$GITHUB_REPOSITORY/issues/$ISSUE_NUMBER" --jq .)"
+            STATUS="$(jq -r '.status.name // ""' <<<"$ISSUE_JSON")"
+            if [ "$STATUS" != "Todo" ]; then
+              echo "Issue #$ISSUE_NUMBER status is '$STATUS'; skip"
+              continue
+            fi
+            TITLE="$(jq -r '.title' <<<"$ISSUE_JSON")"
+
+            set_status "$ISSUE_NUMBER" "In progress" || {
+              echo "::error::Issue #$ISSUE_NUMBER cannot set In progress"
+              FAILED=1
+              continue
+            }
+
+            git checkout main --quiet || true
+            if ! git fetch origin main --depth=1; then
+              fail_issue "$ISSUE_NUMBER" "git fetch failed"
+              FAILED=1
+              continue
+            fi
+            if ! git checkout -B "$BRANCH" origin/main; then
+              fail_issue "$ISSUE_NUMBER" "branch setup failed"
+              FAILED=1
+              continue
+            fi
+
+            export OPENCODE_CONFIG_CONTENT="$(jq -nc --arg sid "ses_agent_issue_${ISSUE_NUMBER}" '{
+              "$schema": "https://opencode.ai/config.json",
+              "model": "opencode-go/deepseek-v4.1-flash",
+              "providers": {
+                "opencode-go": {
+                  "headers": {
+                    "x-opencode-session": $sid
+                  }
+                }
+              },
+              "permissions": {
+                "edit": {
+                  ".env*": "deny",
+                  ".github/workflows/*": "deny"
+                },
+                "external_directory": "deny",
+                "webfetch": "deny",
+                "websearch": "deny",
+                "subagent": "deny",
+                "shell": {
+                  "git push": "deny",
+                  "git commit": "deny",
+                  "git merge": "deny",
+                  "git pull": "deny",
+                  "gh": "deny",
+                  "curl": "deny",
+                  "wget": "deny",
+                  "npm": "deny",
+                  "npx": "deny",
+                  "pnpm": "deny",
+                  "yarn": "deny",
+                  "bun": "deny",
+                  "sudo": "deny",
+                  "rm": "deny",
+                  "dd": "deny",
+                  "mkfs": "deny",
+                  "shutdown": "deny",
+                  "reboot": "deny",
+                  "poweroff": "deny",
+                  "halt": "deny",
+                  "> /dev/": "deny"
+                }
+              }
+            }')"
+
+            jq -nr \
+              --arg repo "$GITHUB_REPOSITORY" \
+              --arg number "$ISSUE_NUMBER" \
+              --argjson issue "$ISSUE_JSON" \
+              '"Repo: \($repo) (Rust, Cargo). Issue #\($number): \($issue.title)\n\n\($issue.body // "")\n\nStrict rules:\n- Make only the minimal changes needed to close this issue.\n- Leave changes in the working tree. Do not commit, push, merge, or create a PR.\n- Do not modify .env* or .github/workflows/*.\n- Do not use gh, curl, wget, npm, npx, pnpm, yarn, bun, sudo, rm, dd, mkfs, shutdown, reboot, poweroff, or halt.\n- Do not expose secrets or credentials in the diff.\n- Follow CONTRIBUTING.md and Conventional Commits for any commit message you propose.\n- If the issue is ambiguous, choose the simplest solution and document the assumption in code."' \
+              > /tmp/prompt.md
+
+            if ! opencode --standalone run \
+              --model "$MODEL_SELECTOR" \
+              --auto \
+              --session "ses_agent_issue_${ISSUE_NUMBER}" \
+              --archived \
+              "$(cat /tmp/prompt.md)"; then
+              fail_issue "$ISSUE_NUMBER" "opencode run failed"
+              FAILED=1
+              continue
+            fi
+
+            if ! cargo fmt --all -- --check; then
+              fail_issue "$ISSUE_NUMBER" "cargo fmt check failed"
+              FAILED=1
+              continue
+            fi
+            if ! cargo clippy --all-targets -- -D warnings; then
+              fail_issue "$ISSUE_NUMBER" "cargo clippy failed"
+              FAILED=1
+              continue
+            fi
+            if ! cargo test; then
+              fail_issue "$ISSUE_NUMBER" "cargo test failed"
+              FAILED=1
+              continue
+            fi
+            if ! cargo build; then
+              fail_issue "$ISSUE_NUMBER" "cargo build failed"
+              FAILED=1
+              continue
+            fi
+
+            git add -A
+            if git diff --cached --quiet; then
+              gh_api "repos/$GITHUB_REPOSITORY/issues/$ISSUE_NUMBER/comments" \
+                -f body="OpenCode Go agent produced no changes. Manual review required. Status returned to Todo." >/dev/null || true
+              set_status "$ISSUE_NUMBER" "Todo" || true
+              continue
+            fi
+
+            if ! git commit -m "fix(issue-${ISSUE_NUMBER}): ${TITLE}"; then
+              fail_issue "$ISSUE_NUMBER" "git commit failed"
+              FAILED=1
+              continue
+            fi
+            if ! git push -u origin "$BRANCH"; then
+              fail_issue "$ISSUE_NUMBER" "git push failed"
+              FAILED=1
+              continue
+            fi
+
+            jq -nr \
+              --arg number "$ISSUE_NUMBER" \
+              --arg branch "$BRANCH" \
+              --arg model "$MODEL_SELECTOR" \
+              '"## Summary\nResolves #\($number) via OpenCode Go (`\($model)`). No LiteLLM gateway involved.\n\n## Evidence\n- Before: issue status Todo\n- After: patch pushed to `\($branch)`\n- Verification:\n  - `cargo fmt --all -- --check`\n  - `cargo clippy --all-targets -- -D warnings`\n  - `cargo test`\n  - `cargo build`\n\nFixes #\($number)\n\n## Merge Danger\nDoor: two-way. Revert branch `\($branch)`.\nBlast radius: isolated to issue #\($number).\n\n## Developer Checklist\n- [x] `cargo fmt --all -- --check` passes\n- [x] `cargo clippy --all-targets -- -D warnings` passes\n- [x] `cargo test` passes\n- [x] `cargo build` passes\n- [x] Commit follows Conventional Commits\n- [ ] Docs/README updated if behavior changed\n- [x] No secrets or credentials in diff"' \
+              > /tmp/pr-body.md
+
+            if ! gh pr create \
+              --title "fix(issue-${ISSUE_NUMBER}): ${TITLE}" \
+              --body-file /tmp/pr-body.md \
+              --base main \
+              --head "$BRANCH"; then
+              fail_issue "$ISSUE_NUMBER" "gh pr create failed"
+              FAILED=1
+              continue
+            fi
+
+            set_status "$ISSUE_NUMBER" "In review" || {
+              echo "::warning::Issue #$ISSUE_NUMBER PR created but status update failed"
+            }
+            gh_api "repos/$GITHUB_REPOSITORY/issues/$ISSUE_NUMBER/comments" \
+              -f body="Opened PR from \`$BRANCH\` with OpenCode Go. Status In review. Human review required; no auto-merge." >/dev/null || true
+            echo "=== Completed #$ISSUE_NUMBER ==="
+          done < /tmp/todo.tsv
+
+          if [ "$FAILED" -ne 0 ]; then
+            echo "One or more issues failed"
+            exit 1
+          fi
