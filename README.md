@@ -8,6 +8,7 @@ A fast, simple terminal emulator built with Rust, egui, and egui_term.
 ## Features
 
 - Multiple tabs with keyboard and mouse controls
+- A compact bottom footer with the active directory, shell, tab, CPU/RAM, model, clock and shortcut hints
 - Git and GitHub status in a bar below the tabs
 - Clickable branch chip with a searchable local/remote branch picker
 - Clickable changes chip with a staged/unstaged file list and unified diffs
@@ -38,6 +39,12 @@ A fast, simple terminal emulator built with Rust, egui, and egui_term.
 `Ctrl+C`, `Ctrl+V` and `Ctrl+X` are sent to the running program, so shortcuts inside TUIs such as nano keep working.
 
 Click the branch chip to switch branches (writes `git checkout <branch>` into the active terminal), or the changes chip to open the diff panel. In the branch picker, type to filter, use `↑`/`↓` to navigate, `Enter` to select and `Esc` to cancel.
+
+## Session footer
+
+A thin footer at the bottom of the window shows the active tab's directory (`$HOME` abbreviated to `~`), shell name, tab index and title, CPU and RAM usage, the AI model while chat is open, the local clock, and the `Ctrl+T` / `Ctrl+W` hints. It is visible by default, never takes focus from the terminal, and hides automatically when the window is narrower than 700 px. Disable it with **Show session footer** in Settings; the choice is stored as `show_footer` in the settings file.
+
+CPU and resident memory are sampled once per second from `/proc/self` on Linux. Other platforms show placeholders; the clock is also a placeholder on non-Unix targets.
 
 ## AI agent mode
 

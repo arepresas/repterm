@@ -13,6 +13,7 @@ pub struct Settings {
     pub include_terminal_context: bool,
     pub send_session_id: bool,
     pub selection_requires_shift: bool,
+    pub show_footer: bool,
 }
 
 impl std::fmt::Debug for Settings {
@@ -24,6 +25,7 @@ impl std::fmt::Debug for Settings {
             .field("include_terminal_context", &self.include_terminal_context)
             .field("send_session_id", &self.send_session_id)
             .field("selection_requires_shift", &self.selection_requires_shift)
+            .field("show_footer", &self.show_footer)
             .finish()
     }
 }
@@ -37,6 +39,7 @@ impl Default for Settings {
             include_terminal_context: false,
             send_session_id: false,
             selection_requires_shift: false,
+            show_footer: true,
         }
     }
 }
@@ -111,6 +114,7 @@ mod tests {
         assert!(s.model.is_empty());
         assert!(!s.include_terminal_context);
         assert!(!s.send_session_id);
+        assert!(s.show_footer);
     }
 
     #[test]
@@ -137,12 +141,14 @@ mod tests {
             include_terminal_context: false,
             send_session_id: true,
             selection_requires_shift: true,
+            show_footer: false,
         };
         s.save_to(&path).unwrap();
         assert_eq!(load_from(&path).api_key, "secret");
         assert!(!load_from(&path).include_terminal_context);
         assert!(load_from(&path).send_session_id);
         assert!(load_from(&path).selection_requires_shift);
+        assert!(!load_from(&path).show_footer);
         std::fs::remove_dir_all(&dir).ok();
     }
 
