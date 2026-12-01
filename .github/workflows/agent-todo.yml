@@ -7,10 +7,6 @@ on:
 
 permissions: {}
 
-concurrency:
-  group: agent-todo-schedule
-  cancel-in-progress: false
-
 jobs:
   resolve:
     runs-on: ubuntu-latest
