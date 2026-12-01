@@ -111,7 +111,7 @@ jobs:
           elif [ "${{ github.event_name }}" = "issue_comment" ]; then
             PR_NUMBER="${{ github.event.issue.number }}"
           elif [ "${{ github.event_name }}" = "workflow_run" ]; then
-            PR_NUMBER="$(jq -r '.pull_requests[0].number // empty' "$GITHUB_EVENT_PATH")"
+            PR_NUMBER="$(jq -r '.workflow_run.pull_requests[0].number // empty' "$GITHUB_EVENT_PATH")"
           fi
           if ! [[ "$PR_NUMBER" =~ ^[0-9]+$ ]]; then
             echo "No numeric PR number resolved, exit 0"
@@ -154,8 +154,8 @@ jobs:
 
           fetch_review
 
-          # Exact first-line marker from agent-review. Do not match free text.
-          if grep -q '^VERDICT: APPROVE$' /tmp/review.md && [ "${{ github.event_name }}" = "workflow_run" ]; then
+          # Verdict template emits "## Verdict" + "Approve" / "Request changes". Match exact marker line.
+          if grep -q '^Approve$' /tmp/review.md && [ "${{ github.event_name }}" = "workflow_run" ]; then
             echo "Review approves, checking CI status"
             if [ -z "$(gh pr view "$PR_NUMBER" --json statusCheckRollup --jq '.statusCheckRollup[] | select(.conclusion != "SUCCESS" and .conclusion != "SKIPPED" and .conclusion != "NEUTRAL") | .name')" ]; then
               echo "Checks pass, nothing to fix"
@@ -228,7 +228,7 @@ jobs:
             --rawfile diff /tmp/diff-cut.txt \
             --rawfile checks /tmp/checks.json \
             --rawfile prevlog /tmp/validate.log \
-            '"Repo: \($repo) (Rust, Cargo). Fix PR #\($number), attempt \($attempt)/\($max).\n\nLatest review:\n\($review)\n\nFailing checks:\n\($checks)\n\nPrevious validation log:\n\($prevlog)\n\nStrict rules:\n- Fix only important errors: VERDICT: REQUEST_CHANGES, high/major severity findings, failing cargo fmt/clippy/test/build, secrets leak, wrong Conventional Commits scope.\n- Ignore minor style suggestions.\n- Make minimal diff, no unrelated changes.\n- Leave changes in working tree. Do not commit, push, merge, or create PR.\n- Do not modify .env* or .github/workflows/*.\n- Do not use gh, curl, wget, npm, npx, pnpm, yarn, bun, sudo, rm.\n- English only.\n- Follow CONTRIBUTING.md gates: cargo fmt --check, clippy -D warnings, test, build." + "\n\nDIFF:\n" + $diff' \
+            '"Repo: \($repo) (Rust, Cargo). Fix PR #\($number), attempt \($attempt)/\($max).\n\nLatest review:\n\($review)\n\nFailing checks:\n\($checks)\n\nPrevious validation log:\n\($prevlog)\n\nStrict rules:\n- Fix only important errors: ## Verdict Request changes, high/major severity findings, failing cargo fmt/clippy/test/build, secrets leak, wrong Conventional Commits scope.\n- Ignore minor style suggestions.\n- Make minimal diff, no unrelated changes.\n- Leave changes in working tree. Do not commit, push, merge, or create PR.\n- Do not modify .env* or .github/workflows/*.\n- Do not use gh, curl, wget, npm, npx, pnpm, yarn, bun, sudo, rm.\n- English only.\n- Follow CONTRIBUTING.md gates: cargo fmt --check, clippy -D warnings, test, build." + "\n\nDIFF:\n" + $diff' \
             > /tmp/prompt.md
 
           if ! env -u GH_TOKEN opencode --standalone run \
