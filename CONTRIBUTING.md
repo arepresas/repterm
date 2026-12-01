@@ -70,6 +70,15 @@ Dependabot PRs skip the job (`github.actor != 'dependabot[bot]'`) because Depend
 runs never receive Actions secrets.
 Do not commit the key.
 
+## Agent fix-review loop
+
+`agent-fix-review` auto-fixes important review findings on same-repo PRs only. Fork PRs are a no-op.
+
+- Trigger: successful `agent-review` run, `workflow_dispatch`, or an exact `/fix-review` comment from `OWNER`, `MEMBER`, or `COLLABORATOR`.
+- Cap: global max 3 commits matching `fix(ci): code-review pr-N attempt-N`. One push per run; the next review owns the next attempt.
+- Push uses `AGENT_PAT` so downstream CI runs. `GITHUB_TOKEN` fallback does not trigger workflows.
+- Human review required. No auto-merge.
+
 ## Releases
 
 Releases come from `main`. Do not create tags by hand.
