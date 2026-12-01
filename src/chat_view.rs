@@ -1,9 +1,6 @@
 use egui::text::LayoutJob;
-use egui::{Color32, FontId, TextFormat, Visuals};
+use egui::{FontId, TextFormat, Visuals};
 use pulldown_cmark::{Event, Parser, Tag, TagEnd};
-
-/// Accent used for user bubbles and chat highlights.
-pub const CHAT_ACCENT: Color32 = Color32::from_rgb(116, 93, 215);
 
 fn normal_format(visuals: &Visuals) -> TextFormat {
     TextFormat {
@@ -13,9 +10,9 @@ fn normal_format(visuals: &Visuals) -> TextFormat {
     }
 }
 
-fn code_format(visuals: &Visuals) -> TextFormat {
+fn code_format(visuals: &Visuals, font_id: &FontId) -> TextFormat {
     TextFormat {
-        font_id: FontId::monospace(12.0),
+        font_id: font_id.clone(),
         color: visuals.text_color(),
         background: visuals.widgets.noninteractive.weak_bg_fill,
         ..Default::default()
@@ -37,9 +34,15 @@ fn end_block(job: &mut LayoutJob, format: &TextFormat) {
 /// Converts the small markdown subset the assistant is asked to produce into a
 /// single [`LayoutJob`]: prose keeps the visuals' text color, while inline and
 /// fenced code use a monospace font on the weak background fill.
+#[cfg(test)]
 pub fn markdown_layout(text: &str, visuals: &Visuals) -> LayoutJob {
+    markdown_layout_with_font(text, visuals, &FontId::monospace(12.0))
+}
+
+/// Like [`markdown_layout`], but uses `code_font` for inline and fenced code.
+pub fn markdown_layout_with_font(text: &str, visuals: &Visuals, code_font: &FontId) -> LayoutJob {
     let normal = normal_format(visuals);
-    let code = code_format(visuals);
+    let code = code_format(visuals, code_font);
     let mut job = LayoutJob::default();
     let mut in_code_block = false;
 

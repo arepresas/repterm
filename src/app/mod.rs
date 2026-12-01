@@ -12,14 +12,16 @@ pub use chat::ChatState;
 pub use tools_turn::{PermissionDecision, PermissionRequest, ToolTurn};
 
 use crate::events::{classify, Action};
+use crate::fonts::FontCatalog;
 use crate::gitinfo::{expand_home, BranchInfo, RepoStatus};
 use crate::llm::new_session_id;
 use crate::notifications::{self, TaskBadge};
 use crate::session::SessionStats;
-use crate::settings::Settings;
+use crate::settings::{CursorStyle, Settings};
 use crate::tabs::{SplitAxis, Tabs};
+use crate::theme::{self, Theme};
 use crate::tools::PermissionKey;
-use egui_term::TerminalView;
+use egui_term::{CursorStyle as TerminalCursorStyle, FontSettings, TerminalFont, TerminalView};
 use std::collections::{HashMap, HashSet};
 use std::sync::mpsc::Receiver;
 
@@ -33,10 +35,6 @@ use settings::SettingsForm;
 use tools_turn::permission_pending;
 
 const TAB_TITLE_CHARS: usize = 32;
-
-pub(super) const ADD_COLOR: egui::Color32 = egui::Color32::from_rgb(0x5f, 0xb8, 0x6a);
-pub(super) const DEL_COLOR: egui::Color32 = egui::Color32::from_rgb(0xe0, 0x6c, 0x6c);
-pub(super) const WARN_COLOR: egui::Color32 = egui::Color32::from_rgb(0xd9, 0xa4, 0x41);
 
 pub struct App {
     tabs: Tabs,
@@ -56,8 +54,13 @@ pub struct App {
     chat: ChatState,
     chat_focus: bool,
     settings: Settings,
+    themes: Vec<Theme>,
+    theme: Theme,
+    fonts: FontCatalog,
+    applied_font: Option<String>,
     settings_open: bool,
     settings_form: SettingsForm,
+    settings_snapshot: Option<Settings>,
     settings_include_terminal: bool,
     settings_send_session_id: bool,
     settings_selection_shift: bool,
@@ -98,7 +101,9 @@ impl App {
         let (branch_tx, branch_rx) = std::sync::mpsc::channel();
         let (diff_tx, diff_rx) = std::sync::mpsc::channel();
         let (notification_focus_tx, notification_focus_rx) = std::sync::mpsc::channel();
-        Ok(Self {
+        let themes = theme::load_all();
+        let theme = theme::find(&themes, &settings.theme);
+        let mut app = Self {
             tabs,
             repo: None,
             repo_path: None,
@@ -116,8 +121,13 @@ impl App {
             chat: ChatState::new(),
             chat_focus: false,
             settings: settings.clone(),
+            themes,
+            theme,
+            fonts: FontCatalog::load(),
+            applied_font: None,
             settings_open: false,
             settings_form: SettingsForm::from_settings(&settings),
+            settings_snapshot: None,
             settings_include_terminal: settings.include_terminal_context,
             settings_send_session_id: settings.send_session_id,
             settings_selection_shift: settings.selection_requires_shift,
@@ -143,7 +153,43 @@ impl App {
             stats: SessionStats::new(),
             pane_prefix: false,
             pending_close_pane: None,
+        };
+        app.apply_appearance(&cc.egui_ctx);
+        Ok(app)
+    }
+
+    fn apply_appearance(&mut self, ctx: &egui::Context) {
+        self.theme = theme::find(&self.themes, &self.settings.theme);
+        let visuals = self.theme.visuals();
+        let font = egui::FontId::monospace(self.settings.font_size);
+        ctx.all_styles_mut(|style| {
+            style.visuals = visuals.clone();
+            style
+                .text_styles
+                .insert(egui::TextStyle::Monospace, font.clone());
+        });
+
+        if self.applied_font.as_deref() != Some(self.settings.font_family.as_str()) {
+            self.fonts.apply(ctx, &self.settings.font_family);
+            self.applied_font = Some(self.settings.font_family.clone());
+        }
+    }
+
+    fn terminal_font(&self) -> TerminalFont {
+        TerminalFont::new(FontSettings {
+            font_type: egui::FontId::monospace(self.settings.font_size),
+            line_height: self.settings.line_height,
+            ligatures: self.settings.ligatures,
         })
+    }
+
+    fn terminal_cursor(&self) -> (TerminalCursorStyle, bool) {
+        let style = match self.settings.cursor_style {
+            CursorStyle::Block => TerminalCursorStyle::Block,
+            CursorStyle::Beam => TerminalCursorStyle::Beam,
+            CursorStyle::Underline => TerminalCursorStyle::Underline,
+        };
+        (style, self.settings.cursor_blink)
     }
     fn add_tab(&mut self, ctx: &egui::Context) {
         let notifications_enabled =
@@ -295,13 +341,18 @@ impl App {
     }
 }
 
-fn tab_row(ui: &egui::Ui, title: &str, badge: Option<TaskBadge>) -> egui::text::LayoutJob {
+fn tab_row(
+    ui: &egui::Ui,
+    title: &str,
+    badge: Option<TaskBadge>,
+    theme: &Theme,
+) -> egui::text::LayoutJob {
     let mut job = egui::text::LayoutJob::default();
     if let Some(badge) = badge {
         let color = if badge.is_failure() {
-            DEL_COLOR
+            theme.del()
         } else {
-            ADD_COLOR
+            theme.add()
         };
         job.append("● ", 0.0, text_format(ui, color));
     }
@@ -346,6 +397,7 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         let ctx = &ctx;
+        self.apply_appearance(ctx);
         if ctx.input(|i| i.viewport().close_requested()) {
             self.tabs.clear();
         }
@@ -470,6 +522,7 @@ impl eframe::App for App {
         self.poll_notifications(ctx);
 
         let events: Vec<_> = self.tabs.try_iter().take(256).collect();
+        let theme = self.theme.clone();
         for (id, event) in events {
             match classify(&event) {
                 // A shell can disappear while a long command is running; use its
@@ -491,7 +544,7 @@ impl eframe::App for App {
                     }
                 }
                 action => {
-                    if apply_action(action, ctx, id, &mut self.tabs) {
+                    if apply_action(action, ctx, id, &mut self.tabs, &theme) {
                         self.take_copy_commands(ctx);
                         return;
                     }
@@ -506,7 +559,7 @@ impl eframe::App for App {
                     let title = clip_title(self.tabs.title(id).unwrap_or("shell"), TAB_TITLE_CHARS);
                     let tab = ui.selectable_label(
                         self.tabs.active() == Some(id),
-                        tab_row(ui, &title, self.tabs.badge(id)),
+                        tab_row(ui, &title, self.tabs.badge(id), &self.theme),
                     );
                     if tab.clicked() {
                         self.tabs.set_active(id);
@@ -523,13 +576,13 @@ impl eframe::App for App {
                     self.add_tab(ctx);
                 }
                 if self.tabs.broadcast_active() {
-                    ui.label(egui::RichText::new("BROADCAST").small().color(WARN_COLOR));
+                    ui.label(egui::RichText::new("BROADCAST").small().color(theme.warn()));
                 }
             });
         });
 
         if let Some(repo) = self.repo.clone().filter(|repo| repo.git.is_some()) {
-            let (branch, changes) = show_repo_bar(ui, &repo);
+            let (branch, changes) = show_repo_bar(ui, &repo, &self.theme);
             if branch {
                 self.open_picker(ctx);
             }
@@ -577,6 +630,9 @@ impl eframe::App for App {
             let agent_conversation = self.agent_conversation;
             let agent_output_committed = self.agent_output_committed;
             let selection_requires_shift = self.settings.selection_requires_shift;
+            let terminal_font = self.terminal_font();
+            let terminal_theme = self.theme.terminal_theme();
+            let (cursor_style, cursor_blink) = self.terminal_cursor();
             let chat_open = self.chat_open;
             let settings_open = self.settings_open;
             let picker_open = self.picker.is_some();
@@ -622,6 +678,10 @@ impl eframe::App for App {
                                     && !pending_close,
                             )
                             .set_size(rect.size())
+                            .set_theme(terminal_theme.clone())
+                            .set_font(terminal_font.clone())
+                            .set_opacity(self.settings.opacity)
+                            .set_cursor_style(cursor_style, cursor_blink)
                             .set_selection_requires_shift(selection_requires_shift)
                             .add_bindings(ctrl_backspace_bindings());
                         if focused {

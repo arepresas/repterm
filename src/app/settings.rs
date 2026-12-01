@@ -1,7 +1,8 @@
-use super::{App, DEL_COLOR, WARN_COLOR};
+use super::App;
 use crate::llm::LlmClient;
 use crate::notifications;
-use crate::settings::Settings;
+use crate::settings::{CursorStyle, Settings};
+use crate::theme;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
@@ -11,6 +12,14 @@ pub(super) struct SettingsForm {
     pub api_key: String,
     pub model: String,
     pub reveal_key: bool,
+    pub theme: String,
+    pub font_family: String,
+    pub font_size: f32,
+    pub ligatures: bool,
+    pub line_height: f32,
+    pub opacity: f32,
+    pub cursor_style: CursorStyle,
+    pub cursor_blink: bool,
 }
 
 impl SettingsForm {
@@ -20,6 +29,14 @@ impl SettingsForm {
             api_key: settings.api_key.clone(),
             model: settings.model.clone(),
             reveal_key: false,
+            theme: settings.theme.clone(),
+            font_family: settings.font_family.clone(),
+            font_size: settings.font_size,
+            ligatures: settings.ligatures,
+            line_height: settings.line_height,
+            opacity: settings.opacity,
+            cursor_style: settings.cursor_style,
+            cursor_blink: settings.cursor_blink,
         }
     }
 
@@ -42,6 +59,14 @@ impl SettingsForm {
             show_footer: true,
             notify_threshold_secs: Some(notifications::DEFAULT_THRESHOLD_SECS),
             focus_on_notification_click: true,
+            theme: self.theme.clone(),
+            font_family: self.font_family.clone(),
+            font_size: self.font_size,
+            ligatures: self.ligatures,
+            line_height: self.line_height,
+            opacity: self.opacity,
+            cursor_style: self.cursor_style,
+            cursor_blink: self.cursor_blink,
         }
     }
 }
@@ -57,6 +82,10 @@ enum SettingsAction {
 impl App {
     pub(super) fn open_settings(&mut self, ctx: &egui::Context) {
         self.picker = None;
+        if self.settings_snapshot.is_none() {
+            self.settings_snapshot = Some(self.settings.clone());
+        }
+        self.themes = theme::load_all();
         self.settings_form = SettingsForm::from_settings(&self.settings);
         self.settings_include_terminal = self.settings.include_terminal_context;
         self.settings_send_session_id = self.settings.send_session_id;
@@ -115,9 +144,22 @@ impl App {
         }
     }
 
+    fn cancel_settings(&mut self) {
+        if let Some(saved) = self.settings_snapshot.take() {
+            self.settings = saved.clone();
+            self.settings_form = SettingsForm::from_settings(&saved);
+            self.settings_include_terminal = saved.include_terminal_context;
+            self.settings_send_session_id = saved.send_session_id;
+            self.settings_selection_shift = saved.selection_requires_shift;
+            self.settings_show_footer = saved.show_footer;
+            self.settings_save_error = None;
+        }
+        self.settings_open = false;
+    }
+
     pub(super) fn show_settings(&mut self, ctx: &egui::Context) {
         if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
-            self.settings_open = false;
+            self.cancel_settings();
             return;
         }
         self.poll_models(ctx);
@@ -134,10 +176,14 @@ impl App {
         let models = self.model_list.clone();
         let loading = self.models_loading;
         let model_error = self.model_error.clone();
+        let themes = self.themes.clone();
+        let font_families = self.fonts.families().to_vec();
+        let warn = self.theme.warn();
+        let del = self.theme.del();
 
         egui::Window::new("Settings")
-            .resizable(false)
-            .default_size(egui::vec2(460.0, 340.0))
+            .resizable(true)
+            .default_size(egui::vec2(560.0, 680.0))
             .open(&mut self.settings_open)
             .show(ctx, |ui| {
                 ui.label("Base URL");
@@ -195,8 +241,7 @@ impl App {
                     ui.weak("Loading models…");
                 }
                 if let Some(err) = &model_error {
-                    ui.colored_label(WARN_COLOR, "No models available")
-                        .on_hover_text(err);
+                    ui.colored_label(warn, "No models available").on_hover_text(err);
                     if ui.small_button("Retry").clicked() {
                         action = SettingsAction::Refresh;
                     }
@@ -233,10 +278,120 @@ impl App {
                             }
                         });
                 });
+
+                ui.separator();
+                ui.label("Appearance");
+                ui.horizontal(|ui| {
+                    ui.label("Theme");
+                    egui::ComboBox::from_id_salt("theme")
+                        .selected_text(&form.theme)
+                        .show_ui(ui, |ui| {
+                            for theme in &themes {
+                                if ui
+                                    .selectable_label(form.theme == theme.name, &theme.name)
+                                    .clicked()
+                                {
+                                    form.theme = theme.name.clone();
+                                }
+                            }
+                        });
+                });
                 ui.weak("Desktop notifications and tab badges for commands that finish in the background.");
                 ui.checkbox(&mut focus_on_click, "Focus terminal on notification click");
+                ui.horizontal(|ui| {
+                    ui.label("Font");
+                    let selected = if form.font_family.is_empty() {
+                        "System monospace"
+                    } else {
+                        form.font_family.as_str()
+                    };
+                    egui::ComboBox::from_id_salt("font-family")
+                        .selected_text(selected)
+                        .show_ui(ui, |ui| {
+                            if ui
+                                .selectable_label(form.font_family.is_empty(), "System monospace")
+                                .clicked()
+                            {
+                                form.font_family.clear();
+                            }
+                            for family in &font_families {
+                                if ui
+                                    .selectable_label(form.font_family == *family, family)
+                                    .clicked()
+                                {
+                                    form.font_family = family.clone();
+                                }
+                            }
+                        });
+                });
+                ui.add(
+                    egui::Slider::new(&mut form.font_size, 8.0..=32.0)
+                        .step_by(0.5)
+                        .text("Font size"),
+                );
+                ui.add(
+                    egui::Slider::new(&mut form.line_height, 0.8..=2.0)
+                        .step_by(0.05)
+                        .text("Line height"),
+                );
+                ui.add(
+                    egui::Slider::new(&mut form.opacity, 0.2..=1.0)
+                        .step_by(0.05)
+                        .text("Opacity"),
+                );
+                ui.checkbox(&mut form.ligatures, "Enable ligatures");
+                ui.horizontal(|ui| {
+                    ui.label("Cursor");
+                    egui::ComboBox::from_id_salt("cursor-style")
+                        .selected_text(form.cursor_style.label())
+                        .show_ui(ui, |ui| {
+                            for style in CursorStyle::all() {
+                                if ui
+                                    .selectable_label(form.cursor_style == style, style.label())
+                                    .clicked()
+                                {
+                                    form.cursor_style = style;
+                                }
+                            }
+                        });
+                    ui.checkbox(&mut form.cursor_blink, "Blink");
+                });
+
+                ui.separator();
+                ui.label("Preview");
+                let preview = theme::find(&themes, &form.theme);
+                let code_font = egui::FontId::monospace(form.font_size);
+                egui::Frame::NONE
+                    .fill(theme::with_alpha(preview.background(), form.opacity))
+                    .corner_radius(6.0)
+                    .inner_margin(egui::Margin::symmetric(10, 8))
+                    .show(ui, |ui| {
+                        ui.label(
+                            egui::RichText::new("$ echo \"theme preview\"")
+                                .font(code_font)
+                                .color(preview.foreground()),
+                        );
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                egui::RichText::new(" +12 ")
+                                    .monospace()
+                                    .color(preview.add()),
+                            );
+                            ui.label(
+                                egui::RichText::new(" -3 ")
+                                    .monospace()
+                                    .color(preview.del()),
+                            );
+                            ui.label(
+                                egui::RichText::new(" warning ")
+                                    .monospace()
+                                    .color(preview.warn()),
+                            );
+                        });
+                    });
+
                 if !save_error.is_empty() {
-                    ui.colored_label(DEL_COLOR, &save_error);
+                    ui.colored_label(del, &save_error);
                 }
                 ui.horizontal(|ui| {
                     if ui.button("Save").clicked() {
@@ -261,30 +416,36 @@ impl App {
             Some(save_error)
         };
 
+        let mut preview = self.settings_form.to_settings();
+        preview.include_terminal_context = self.settings_include_terminal;
+        preview.send_session_id = self.settings_send_session_id;
+        preview.selection_requires_shift = self.settings_selection_shift;
+        preview.show_footer = self.settings_show_footer;
+        preview.notify_threshold_secs = self.settings_notify_threshold;
+        preview.focus_on_notification_click = self.settings_focus_on_click;
+        self.settings = preview;
+
         match action {
             SettingsAction::Refresh => self.load_models(ctx),
-            SettingsAction::Cancel => self.settings_open = false,
+            SettingsAction::Cancel => self.cancel_settings(),
             SettingsAction::Save => match self.settings_form.validate() {
                 Err(message) => self.settings_save_error = Some(message.to_owned()),
-                Ok(()) => {
-                    let mut settings = self.settings_form.to_settings();
-                    settings.include_terminal_context = self.settings_include_terminal;
-                    settings.send_session_id = self.settings_send_session_id;
-                    settings.selection_requires_shift = self.settings_selection_shift;
-                    settings.show_footer = self.settings_show_footer;
-                    settings.notify_threshold_secs = self.settings_notify_threshold;
-                    settings.focus_on_notification_click = self.settings_focus_on_click;
-                    match settings.save() {
-                        Ok(()) => {
-                            self.settings = settings;
-                            self.settings_open = false;
-                            self.settings_save_error = None;
-                        }
-                        Err(err) => self.settings_save_error = Some(err.to_string()),
+                Ok(()) => match self.settings.save() {
+                    Ok(()) => {
+                        self.settings_snapshot = None;
+                        self.settings_open = false;
+                        self.settings_save_error = None;
+                        self.settings_notify_threshold = self.settings.notify_threshold_secs;
+                        self.settings_focus_on_click = self.settings.focus_on_notification_click;
                     }
-                }
+                    Err(err) => self.settings_save_error = Some(err.to_string()),
+                },
             },
             SettingsAction::None => {}
+        }
+
+        if !self.settings_open && action != SettingsAction::Save {
+            self.cancel_settings();
         }
     }
 }
@@ -292,6 +453,7 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::SettingsForm;
+    use crate::settings::CursorStyle;
     #[test]
     fn settings_form_requires_base_url_and_keeps_other_fields() {
         let mut form = SettingsForm {
@@ -299,6 +461,14 @@ mod tests {
             api_key: "k".into(),
             model: "m".into(),
             reveal_key: false,
+            theme: "Dark".into(),
+            font_family: String::new(),
+            font_size: 14.0,
+            ligatures: false,
+            line_height: 1.0,
+            opacity: 1.0,
+            cursor_style: CursorStyle::Block,
+            cursor_blink: true,
         };
         assert_eq!(form.validate(), Err("base_url required"));
         form.base_url = "http://localhost:4000/v1".into();

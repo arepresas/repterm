@@ -1,6 +1,7 @@
 use super::tab_label;
 use crate::events::Action;
 use crate::tabs::Tabs;
+use crate::theme::Theme;
 use alacritty_terminal::event::WindowSize;
 use alacritty_terminal::term::ClipboardType;
 use alacritty_terminal::vte::ansi::{self, NamedColor, Rgb};
@@ -33,6 +34,7 @@ pub(super) fn apply_action(
     ctx: &egui::Context,
     tab_id: u64,
     tabs: &mut Tabs,
+    theme: &Theme,
 ) -> bool {
     match action {
         Action::Close => {
@@ -70,8 +72,9 @@ pub(super) fn apply_action(
         }
         Action::RespondColor(index, formatter) => {
             log::debug!("color request for index {index}");
+            let theme = theme.terminal_theme();
             if let Some(pane) = tabs.pane_mut(tab_id) {
-                write_response(&mut pane.backend, formatter(terminal_color(index)));
+                write_response(&mut pane.backend, formatter(terminal_color(index, &theme)));
             }
         }
         Action::RespondSize(formatter) => {
@@ -98,8 +101,7 @@ pub(super) fn read_clipboard() -> Result<String, arboard::Error> {
     arboard::Clipboard::new()?.get_text()
 }
 
-fn terminal_color(index: usize) -> Rgb {
-    let theme = TerminalTheme::default();
+fn terminal_color(index: usize, theme: &TerminalTheme) -> Rgb {
     let color = match index {
         i if i == NamedColor::Foreground as usize => {
             theme.get_color(ansi::Color::Named(NamedColor::Foreground))
@@ -219,24 +221,25 @@ pub(super) fn ctrl_backspace_bindings() -> Vec<(Binding<InputKind>, BindingActio
 #[cfg(test)]
 mod tests {
     use super::{clipboard_shortcut_events, ctrl_backspace_bindings};
-    use egui_term::{BindingAction, InputKind};
+    use egui_term::{BindingAction, InputKind, TerminalTheme};
     #[test]
     fn color_requests_use_terminal_palette() {
         use alacritty_terminal::vte::ansi::NamedColor;
 
-        let background = super::terminal_color(NamedColor::Background as usize);
+        let theme = TerminalTheme::default();
+        let background = super::terminal_color(NamedColor::Background as usize, &theme);
         assert_eq!(
             (background.r, background.g, background.b),
             (0x18, 0x18, 0x18)
         );
 
-        let foreground = super::terminal_color(NamedColor::Foreground as usize);
+        let foreground = super::terminal_color(NamedColor::Foreground as usize, &theme);
         assert_eq!(
             (foreground.r, foreground.g, foreground.b),
             (0xd8, 0xd8, 0xd8)
         );
 
-        let red = super::terminal_color(1);
+        let red = super::terminal_color(1, &theme);
         assert_eq!((red.r, red.g, red.b), (0xac, 0x42, 0x42));
     }
     fn ctrl_event(key: egui::Key) -> egui::Event {

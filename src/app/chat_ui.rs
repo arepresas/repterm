@@ -1,8 +1,9 @@
 use super::chat::chat_composer_id;
 use super::tools_turn::{permission_rows, PermissionDecision};
-use super::{App, ADD_COLOR, DEL_COLOR, WARN_COLOR};
-use crate::chat_view::{self, CHAT_ACCENT};
+use super::App;
+use crate::chat_view;
 use crate::llm::{ChatMessage, Role};
+use crate::theme::Theme;
 
 impl App {
     /// Selectable labels emit `TextSelectionSettled` when the user finishes a
@@ -104,6 +105,8 @@ impl App {
         let streaming = self.chat.rx.is_some();
         let turn_round = self.chat.turn.as_ref().map(|turn| turn.round);
         let busy = streaming || turn_round.is_some();
+        let theme = self.theme.clone();
+        let code_font = egui::FontId::monospace(self.settings.font_size);
         let mut close = false;
         let mut open_settings = false;
         let mut submit = false;
@@ -120,15 +123,15 @@ impl App {
                     ui.spacing_mut().item_spacing.x = 8.0;
                     ui.strong("AI chat");
                     let (color, hint): (egui::Color32, String) = if self.chat.error.is_some() {
-                        (DEL_COLOR, "error".to_owned())
+                        (theme.del(), "error".to_owned())
                     } else if let Some(round) = turn_round {
-                        (WARN_COLOR, format!("round {round}/8"))
+                        (theme.warn(), format!("round {round}/8"))
                     } else if streaming {
-                        (WARN_COLOR, "streaming".to_owned())
+                        (theme.warn(), "streaming".to_owned())
                     } else if self.settings.api_key.trim().is_empty() {
-                        (WARN_COLOR, "no API key configured".to_owned())
+                        (theme.warn(), "no API key configured".to_owned())
                     } else {
-                        (ADD_COLOR, "ready".to_owned())
+                        (theme.add(), "ready".to_owned())
                     };
                     ui.colored_label(color, format!("● {hint}"));
                     let model = if self.settings.model.trim().is_empty() {
@@ -163,7 +166,7 @@ impl App {
             }
             if let Some(error) = &self.chat.error {
                 ui.horizontal(|ui| {
-                    ui.colored_label(DEL_COLOR, "Error:");
+                    ui.colored_label(theme.del(), "Error:");
                     ui.label(error);
                 });
             }
@@ -235,7 +238,7 @@ impl App {
                                 ui.monospace(message.content.as_str());
                             }
                         } else {
-                            chat_bubble(ui, message, max_width, &visuals);
+                            chat_bubble(ui, message, max_width, &visuals, &theme, &code_font);
                             if message.role == Role::Assistant {
                                 for block in chat_view::code_blocks(&message.content) {
                                     ui.horizontal(|ui| {
@@ -256,7 +259,7 @@ impl App {
                     if !self.chat.partial.is_empty() {
                         let cursor = if blink(ui) { "▌" } else { "" };
                         let text = format!("{}{cursor}", self.chat.partial);
-                        bubble_text(ui, &text, max_width, &visuals);
+                        bubble_text(ui, &text, max_width, &visuals, &theme, &code_font);
                         ui.add_space(6.0);
                     }
                     if self.chat.cancelled {
@@ -332,14 +335,18 @@ fn consume_plain_enter(ctx: &egui::Context) -> bool {
     });
     consumed
 }
-fn user_layout(text: &str) -> egui::text::LayoutJob {
+fn user_layout(
+    text: &str,
+    code_font: &egui::FontId,
+    color: egui::Color32,
+) -> egui::text::LayoutJob {
     let mut job = egui::text::LayoutJob::default();
     job.append(
         text,
         0.0,
         egui::TextFormat {
-            font_id: egui::FontId::monospace(12.0),
-            color: egui::Color32::WHITE,
+            font_id: code_font.clone(),
+            color,
             ..Default::default()
         },
     );
@@ -362,18 +369,25 @@ fn bubble_frame(
         });
 }
 
-fn chat_bubble(ui: &mut egui::Ui, message: &ChatMessage, max_width: f32, visuals: &egui::Visuals) {
+fn chat_bubble(
+    ui: &mut egui::Ui,
+    message: &ChatMessage,
+    max_width: f32,
+    visuals: &egui::Visuals,
+    theme: &Theme,
+    code_font: &egui::FontId,
+) {
     let wrap_width = (max_width - 24.0).max(80.0);
     if message.role == Role::User {
-        let mut job = user_layout(&message.content);
+        let mut job = user_layout(&message.content, code_font, theme.on_accent());
         job.wrap.max_width = wrap_width;
         ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
-            bubble_frame(ui, CHAT_ACCENT, max_width, |ui| {
+            bubble_frame(ui, theme.accent(), max_width, |ui| {
                 ui.add(egui::Label::new(job).selectable(true));
             });
         });
     } else {
-        let mut job = chat_view::markdown_layout(&message.content, visuals);
+        let mut job = chat_view::markdown_layout_with_font(&message.content, visuals, code_font);
         job.wrap.max_width = wrap_width;
         bubble_frame(
             ui,
@@ -386,8 +400,15 @@ fn chat_bubble(ui: &mut egui::Ui, message: &ChatMessage, max_width: f32, visuals
     }
 }
 
-fn bubble_text(ui: &mut egui::Ui, text: &str, max_width: f32, visuals: &egui::Visuals) {
-    let mut job = chat_view::markdown_layout(text, visuals);
+fn bubble_text(
+    ui: &mut egui::Ui,
+    text: &str,
+    max_width: f32,
+    visuals: &egui::Visuals,
+    _theme: &Theme,
+    code_font: &egui::FontId,
+) {
+    let mut job = chat_view::markdown_layout_with_font(text, visuals, code_font);
     job.wrap.max_width = (max_width - 24.0).max(80.0);
     bubble_frame(
         ui,
