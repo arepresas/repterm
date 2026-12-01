@@ -64,10 +64,11 @@ jobs:
           opencode --version
 
       - name: Verify model selector
+        env:
+          OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
         run: |
           set -euo pipefail
-          OPENCODE_API_KEY="${{ secrets.OPENCODE_API_KEY }}" \
-            opencode --standalone models | grep -Fq "$MODEL_SELECTOR"
+          opencode --standalone models | grep -Fq "$MODEL_SELECTOR"
 
       - name: Review PR with DeepSeek V4.1 Flash
         id: review
@@ -147,12 +148,18 @@ jobs:
             cat /tmp/mcp-init.json
             exit 1
           fi
-          SESSION_ID="$(grep -i '^mcp-session-id:' /tmp/mcp-headers.txt | tr -d '\r' | awk '{print $2}')"
+          SESSION_ID="$(grep -i '^mcp-session-id:' /tmp/mcp-headers.txt | tr -d '\r' | awk '{print $2}' || true)"
           if [ -n "${SESSION_ID:-}" ]; then
             SESSION_ARG=(-H "Mcp-Session-Id: $SESSION_ID")
           else
             SESSION_ARG=()
           fi
+          curl -fsS --connect-timeout 2 --max-time 10 -X POST http://127.0.0.1:3711/mcp \
+            -H 'Content-Type: application/json' \
+            -H 'Accept: application/json, text/event-stream' \
+            "${SESSION_ARG[@]}" \
+            -d '{"jsonrpc":"2.0","method":"notifications/initialized","params":{}}' \
+            -o /dev/null
           if ! curl -fsS --connect-timeout 2 --max-time 10 -X POST http://127.0.0.1:3711/mcp \
             -H 'Content-Type: application/json' \
             -H 'Accept: application/json, text/event-stream' \
@@ -163,7 +170,7 @@ jobs:
             cat /tmp/mcp-tools.json /tmp/tinyfish-mcp.log
             exit 1
           fi
-          if ! grep -q '"name":"search"' /tmp/mcp-tools.json; then
+          if ! grep -Eq '"name"[[:space:]]*:[[:space:]]*"search"' /tmp/mcp-tools.json; then
             echo "::error::tinyfish-mcp tools/list has no search tool"
             cat /tmp/mcp-tools.json
             exit 1
