@@ -157,7 +157,7 @@ jobs:
           # Exact first-line marker from agent-review. Do not match free text.
           if grep -q '^VERDICT: APPROVE$' /tmp/review.md && [ "${{ github.event_name }}" = "workflow_run" ]; then
             echo "Review approves, checking CI status"
-            if gh pr checks "$PR_NUMBER" >/dev/null 2>&1; then
+            if [ -z "$(gh pr view "$PR_NUMBER" --json statusCheckRollup --jq '.statusCheckRollup[] | select(.conclusion != "SUCCESS" and .conclusion != "SKIPPED" and .conclusion != "NEUTRAL") | .name')" ]; then
               echo "Checks pass, nothing to fix"
               exit 0
             fi
@@ -215,8 +215,8 @@ jobs:
           echo "=== Attempt $NEXT_ATTEMPT/$MAX_ATTEMPTS ==="
           gh pr diff "$PR_NUMBER" > /tmp/diff.txt || true
           head -4000 /tmp/diff.txt > /tmp/diff-cut.txt
-          # Keep failing-check JSON even when gh exits 1 or 8.
-          gh pr checks "$PR_NUMBER" --json name,state,link --jq . > /tmp/checks.json || true
+          # statusCheckRollup works on all gh versions; pr checks --json does not.
+          gh pr view "$PR_NUMBER" --json statusCheckRollup --jq '.statusCheckRollup | map({name: .name, state: (.conclusion // .status), link: .detailsUrl})' > /tmp/checks.json || true
           [ -s /tmp/checks.json ] || echo "[]" > /tmp/checks.json
 
           jq -nr \
@@ -231,7 +231,7 @@ jobs:
             '"Repo: \($repo) (Rust, Cargo). Fix PR #\($number), attempt \($attempt)/\($max).\n\nLatest review:\n\($review)\n\nFailing checks:\n\($checks)\n\nPrevious validation log:\n\($prevlog)\n\nStrict rules:\n- Fix only important errors: VERDICT: REQUEST_CHANGES, high/major severity findings, failing cargo fmt/clippy/test/build, secrets leak, wrong Conventional Commits scope.\n- Ignore minor style suggestions.\n- Make minimal diff, no unrelated changes.\n- Leave changes in working tree. Do not commit, push, merge, or create PR.\n- Do not modify .env* or .github/workflows/*.\n- Do not use gh, curl, wget, npm, npx, pnpm, yarn, bun, sudo, rm.\n- English only.\n- Follow CONTRIBUTING.md gates: cargo fmt --check, clippy -D warnings, test, build." + "\n\nDIFF:\n" + $diff' \
             > /tmp/prompt.md
 
-          if ! env -u GH_TOKEN -u OPENCODE_API_KEY opencode --standalone run \
+          if ! env -u GH_TOKEN opencode --standalone run \
             --model "$MODEL_SELECTOR" \
             --auto \
             --session "ses_agent_fix_${PR_NUMBER}_${NEXT_ATTEMPT}" \
