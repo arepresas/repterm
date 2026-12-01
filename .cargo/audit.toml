@@ -2,19 +2,15 @@
 
 [advisories]
 ignore = [
-  # zbus_names is unmaintained, and the advisory has no patched version:
-  # it was merged into zbus 6 as the `names` module. zbus_names 4 arrives
-  # transitively through eframe -> egui-winit -> accesskit_winit ->
-  # accesskit_unix -> atspi -> zbus 5, and the latest accesskit_unix
-  # release still requires atspi-common 0.13/zbus 5. Revisit once those
-  # crates support zbus 6.
-  "RUSTSEC-2026-0371",
-  # zvariant_derive is unmaintained, and the advisory has no patched
-  # version: its derive macros moved into zbus 6, which the accessibility
-  # stack has not adopted yet. zvariant 5 arrives transitively through
+  # zvariant, zvariant_derive, and zbus_names are unmaintained, and their
+  # advisories have no patched versions: they were merged into zbus 6 as its
+  # wire module, which the accessibility stack has not adopted yet. zvariant 5
+  # and zbus_names 4 arrive transitively through
   # eframe -> egui-winit -> accesskit_winit -> accesskit_unix -> atspi ->
   # zbus 5, and the latest atspi/accesskit releases still require zbus 5.
   # Revisit once those crates support zbus 6.
+  "RUSTSEC-2026-0370",
+  "RUSTSEC-2026-0371",
   "RUSTSEC-2026-0372",
   # ttf-parser is unmaintained, and the advisory has no patched version:
   # 0.25.1 is the latest release. It arrives transitively through
