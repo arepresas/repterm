@@ -30,7 +30,6 @@ jobs:
     env:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
-      TINYFISH_API_KEY: ${{ secrets.TINYFISH_API_KEY }}
       MODEL_SELECTOR: opencode-go/deepseek-v4.1-flash
       HOME: /tmp
       XDG_CONFIG_HOME: /tmp/opencode-config
@@ -39,11 +38,10 @@ jobs:
       OPENCODE_DISABLE_CLAUDE_CODE_SKILLS: "1"
 
     steps:
-      - name: Checkout PR head safely
+      - name: Checkout base repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: ${{ github.event.pull_request.head.sha || github.sha }}
-          repository: ${{ github.event.pull_request.head.repo.full_name || github.repository }}
+          ref: ${{ github.event.pull_request.base.sha || github.sha }}
 
       - name: Setup OpenCode CLI
         run: |
@@ -53,6 +51,8 @@ jobs:
           opencode --standalone models | grep -Fq "$MODEL_SELECTOR"
 
       - name: Review PR with DeepSeek V4.1 Flash
+        env:
+          TINYFISH_API_KEY: ${{ secrets.TINYFISH_API_KEY }}
         run: |
           set -euo pipefail
 
@@ -80,17 +80,13 @@ jobs:
           OPENCODE_CONFIG_CONTENT="$(jq -nc --arg sid "ses_agent_review_${PR_NUMBER}" '{
             "$schema": "https://opencode.ai/config.json",
             "model": "opencode-go/deepseek-v4.1-flash",
-            "websearch": false,
             "mcp": {
-              "servers": {
-                "tinyfish": {
-                  "type": "remote",
-                  "url": "https://agent.tinyfish.ai/mcp",
-                  "oauth": false,
-                  "codemode": false,
-                  "headers": {
-                    "X-API-Key": "{env:TINYFISH_API_KEY}"
-                  }
+              "tinyfish": {
+                "type": "remote",
+                "url": "https://agent.tinyfish.ai/mcp",
+                "oauth": false,
+                "headers": {
+                  "Authorization": "Bearer {env:TINYFISH_API_KEY}"
                 }
               }
             },
@@ -101,37 +97,26 @@ jobs:
                 }
               }
             },
-            "permissions": {
-              "edit": {
-                ".env*": "deny",
-                ".github/workflows/*": "deny"
-              },
+            "permission": {
+              "edit": "deny",
               "external_directory": "deny",
               "webfetch": "deny",
               "websearch": "deny",
-              "subagent": "deny",
-              "shell": {
-                "git push": "deny",
-                "git commit": "deny",
-                "git merge": "deny",
-                "git pull": "deny",
-                "gh": "deny",
-                "curl": "deny",
-                "wget": "deny",
-                "npm": "deny",
-                "npx": "deny",
-                "pnpm": "deny",
-                "yarn": "deny",
-                "bun": "deny",
-                "sudo": "deny",
-                "rm": "deny",
-                "dd": "deny",
-                "mkfs": "deny",
-                "shutdown": "deny",
-                "reboot": "deny",
-                "poweroff": "deny",
-                "halt": "deny",
-                "> /dev/": "deny"
+              "bash": {
+                "*": "deny",
+                "cat *": "allow",
+                "head *": "allow",
+                "tail *": "allow",
+                "wc *": "allow",
+                "jq *": "allow",
+                "rg *": "allow",
+                "grep *": "allow",
+                "ls *": "allow",
+                "pwd": "allow",
+                "git diff *": "allow",
+                "git log *": "allow",
+                "git show *": "allow",
+                "git status *": "allow"
               }
             }
           }')"
@@ -140,7 +125,7 @@ jobs:
           jq -nr \
             --arg number "$PR_NUMBER" \
             --argjson pr "$(cat /tmp/pr.json)" \
-            '"Repo: repterm (Rust, Cargo). Review PR #\($number): \($pr.title)\n\nPR body:\n\($pr.body // "")\n\nStrict review rules:\n- Read-only review. Do not propose commits, do not push, do not merge.\n- Check minimal diff, no unrelated changes.\n- Check Conventional Commits, valid scope app/chat/tools/llm/shell/tabs/git/ci/deps/docs/test/release, header max 100 chars, no emoji.\n- Check PR template filled: Summary, Evidence, Merge Danger, Developer Checklist.\n- Check cargo fmt, clippy -D warnings, test, build risks from diff.\n- Check secrets leak, .env exposure, workflow changes.\n- English only.\n- For external docs, use the tinyfish MCP search tool. Do not call the built-in Web Search tool.\n- Output markdown with: Verdict Approve/Request changes, Findings list file:line severity, Suggestions minimal patch." + "\n\nDIFF:\n" + $diff' \
+            '"Repo: repterm (Rust, Cargo). Review PR #\($number): \($pr.title)\n\nPR body:\n\($pr.body // "")\n\nStrict review rules:\n- Read-only review. Do not propose commits, do not push, do not merge.\n- Check minimal diff, no unrelated changes.\n- Check Conventional Commits, valid scope app/chat/tools/llm/shell/tabs/git/ci/deps/docs/test/release, header max 100 chars, no emoji.\n- Check PR template filled: Summary, Evidence, Merge Danger, Developer Checklist.\n- Check cargo fmt, clippy -D warnings, test, build risks from diff.\n- Check secrets leak, .env exposure, workflow changes.\n- English only.\n- Output markdown with: Verdict Approve/Request changes, Findings list file:line severity, Suggestions minimal patch." + "\n\nDIFF:\n" + $diff' \
             --rawfile diff /tmp/diff-cut.txt > /tmp/prompt.md
 
           if ! opencode --standalone run \
