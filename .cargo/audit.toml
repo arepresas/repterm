@@ -9,4 +9,12 @@ ignore = [
   # zbus 5, and the latest atspi/accesskit releases still require zbus 5.
   # Revisit once those crates support zbus 6.
   "RUSTSEC-2026-0372",
+  # ttf-parser is unmaintained, and the advisory has no patched version:
+  # 0.25.1 is the latest release. It arrives transitively through
+  # eframe -> winit 0.30 -> sctk-adwaita 0.10 -> ab_glyph ->
+  # owned_ttf_parser, where winit enables sctk-adwaita's ab_glyph feature
+  # for Wayland client-side decorations. The skrifa alternative is only
+  # wired into sctk-adwaita 0.11+/winit 0.31, which eframe does not use
+  # yet. Revisit once eframe moves to a winit release that drops ab_glyph.
+  "RUSTSEC-2026-0192",
 ]
