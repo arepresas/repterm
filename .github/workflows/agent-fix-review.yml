@@ -106,6 +106,7 @@ jobs:
 
           # Inputs via env, never interpolated into the script source.
           PR_NUMBER=""
+          REVIEWED_SHA=""
           if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
             PR_NUMBER="${DISPATCH_PR:-}"
           elif [ "${{ github.event_name }}" = "issue_comment" ]; then
@@ -113,14 +114,16 @@ jobs:
           elif [ "${{ github.event_name }}" = "workflow_run" ]; then
             # The workflow_run payload nests everything under .workflow_run.
             # pull_requests can still be empty (e.g. pull_request_target runs),
-            # so fall back to resolving the PR from the head commit.
+            # so fall back to resolving the PR from the reviewed commit.
+            REVIEWED_SHA="$(jq -r '.workflow_run.head_sha // empty' "$GITHUB_EVENT_PATH")"
             PR_NUMBER="$(jq -r '.workflow_run.pull_requests[0].number // empty' "$GITHUB_EVENT_PATH")"
-            if ! [[ "$PR_NUMBER" =~ ^[0-9]+$ ]]; then
-              HEAD_SHA="$(jq -r '.workflow_run.head_sha // empty' "$GITHUB_EVENT_PATH")"
-              if [ -n "$HEAD_SHA" ]; then
-                PR_NUMBER="$(gh_api "repos/$GITHUB_REPOSITORY/commits/$HEAD_SHA/pulls" \
-                  --jq '.[0].number // empty' || true)"
-              fi
+            if ! [[ "$PR_NUMBER" =~ ^[0-9]+$ ]] && [ -n "$REVIEWED_SHA" ]; then
+              # commits/{sha}/pulls also returns merged/closed PRs: keep only an
+              # open PR whose head is the exact commit that was reviewed.
+              PR_NUMBER="$(gh_api "repos/$GITHUB_REPOSITORY/commits/$REVIEWED_SHA/pulls" \
+                | jq -r --arg sha "$REVIEWED_SHA" \
+                    '[.[] | select(.state == "open" and .head.sha == $sha)][0].number // empty' \
+                || true)"
             fi
           fi
           if ! [[ "$PR_NUMBER" =~ ^[0-9]+$ ]]; then
@@ -138,7 +141,21 @@ jobs:
           PR_JSON="$(gh_api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER" --jq .)"
           HEAD_REPO="$(jq -r '.head.repo.full_name' <<<"$PR_JSON")"
           HEAD_REF="$(jq -r '.head.ref' <<<"$PR_JSON")"
-          echo "Head: $HEAD_REPO $HEAD_REF"
+          PR_STATE="$(jq -r '.state' <<<"$PR_JSON")"
+          PR_SHA="$(jq -r '.head.sha' <<<"$PR_JSON")"
+          echo "Head: $HEAD_REPO $HEAD_REF ($PR_STATE, $PR_SHA)"
+
+          if [ "$PR_STATE" != "open" ]; then
+            echo "PR #$PR_NUMBER is $PR_STATE: auto-fix skipped"
+            exit 0
+          fi
+
+          # Never fix a PR whose head moved past the reviewed commit.
+          if [ -n "$REVIEWED_SHA" ] && [ "$PR_SHA" != "$REVIEWED_SHA" ]; then
+            echo "Reviewed commit $REVIEWED_SHA is not the head of PR #$PR_NUMBER ($PR_SHA): exit"
+            exit 0
+          fi
+
 
           # Exclude forks before any checkout or agent run.
           if [ "$HEAD_REPO" != "$GITHUB_REPOSITORY" ]; then
