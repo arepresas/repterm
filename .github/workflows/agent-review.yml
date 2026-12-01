@@ -43,22 +43,32 @@ jobs:
       - name: Checkout base repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: ${{ github.event.pull_request.base.sha || github.sha }}
+          # pull_request_target sets github.sha to the default-branch tip that
+          # shipped this workflow. pull_request.base.sha stays at the tip from
+          # PR open and would miss .github/agent-review after this lands.
+          ref: ${{ github.sha }}
           persist-credentials: false
-
-      - name: Setup OpenCode CLI
-        env:
-          OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
-        run: |
-          set -euo pipefail
-          npm install --global @opencode/cli@2.4.2
-          opencode --version
-          opencode --standalone models | grep -Fq "$MODEL_SELECTOR"
 
       - name: Setup Node.js for TinyFish proxy
         uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
         with:
           node-version: 22
+
+      - name: Install TinyFish proxy
+        run: npm install --global @tiny-fish/mcp@0.1.0
+
+      - name: Setup OpenCode CLI
+        run: |
+          set -euo pipefail
+          npm install --global @opencode/cli@2.4.2
+          opencode --version
+
+      - name: Verify model selector
+        env:
+          OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
+        run: |
+          set -euo pipefail
+          opencode --standalone models | grep -Fq "$MODEL_SELECTOR"
 
       - name: Review PR with DeepSeek V4.1 Flash
         id: review
@@ -91,13 +101,13 @@ jobs:
           # cap diff to avoid prompt overflow (first 4000 lines)
           head -4000 /tmp/diff.txt > /tmp/diff-cut.txt
 
-          # Start the TinyFish local MCP proxy (documented headless path:
-          # key via env, proxy sends it upstream as X-API-Key). No OAuth
-          # browser flow, no key in opencode config or diff. Pinned version,
-          # allowlist env: the proxy sees only PATH, HOME, and its key.
+          # Start the pre-installed TinyFish local MCP proxy (documented
+          # headless path: key via env, proxy sends it upstream as X-API-Key).
+          # No OAuth browser flow, no key in opencode config or diff. Pinned
+          # version, allowlist env: the proxy sees only PATH, HOME, and its key.
           env -i PATH="$PATH" HOME="$HOME" \
             TINYFISH_API_KEY="$TINYFISH_API_KEY" \
-            npx -y @tiny-fish/mcp@0.1.0 > /tmp/tinyfish-mcp.log 2>&1 &
+            tinyfish-mcp > /tmp/tinyfish-mcp.log 2>&1 &
           PROXY_PID=$!
           trap 'kill "$PROXY_PID" 2>/dev/null || true' EXIT
           for i in $(seq 1 30); do
@@ -113,14 +123,21 @@ jobs:
             sleep 2
           done
           # Smoke test: initialize through the proxy. A bad key answers 401
-          # here instead of failing the agent run later.
+          # here instead of failing the agent run later. Response goes to a
+          # file first: grep -q can close the pipe early (SIGPIPE) on a large
+          # initialize payload, which pipefail would report as a curl failure.
           if ! curl -fsS -X POST http://127.0.0.1:3711/mcp \
             -H 'Content-Type: application/json' \
             -H 'Accept: application/json, text/event-stream' \
             -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"ci-smoke","version":"1"}}}' \
-            | grep -q '"result"'; then
+            -o /tmp/mcp-init.json; then
             echo "::error::tinyfish-mcp proxy reachable but MCP initialize failed (bad key?)"
             cat /tmp/tinyfish-mcp.log
+            exit 1
+          fi
+          if ! grep -q '"result"' /tmp/mcp-init.json; then
+            echo "::error::tinyfish-mcp initialize returned no result"
+            cat /tmp/mcp-init.json
             exit 1
           fi
           echo "tinyfish-mcp MCP smoke test passed"
@@ -134,10 +151,12 @@ jobs:
             "model": "opencode-go/deepseek-v4.1-flash",
             "websearch": false,
             "mcp": {
-              "tinyfish": {
-                "type": "remote",
-                "url": "http://127.0.0.1:3711/mcp",
-                "oauth": false
+              "servers": {
+                "tinyfish": {
+                  "type": "remote",
+                  "url": "http://127.0.0.1:3711/mcp",
+                  "oauth": false
+                }
               }
             },
             "providers": {
@@ -147,29 +166,52 @@ jobs:
                 }
               }
             },
-            "permission": {
-              "*": "deny",
-              "read": "allow",
-              "glob": "allow",
-              "grep": "allow",
-              "edit": "deny",
-              "subagent": "deny",
-              "external_directory": "deny",
-              "webfetch": "deny",
-              "websearch": "deny",
-              "tinyfish_*": "deny",
-              "tinyfish_search": "allow",
-              "tinyfish_fetch_content": "allow",
-              "bash": "deny"
-            }
+            "permissions": [
+              {"action": "*", "resource": "*", "effect": "deny"},
+              {"action": "read", "resource": "*", "effect": "allow"},
+              {"action": "read", "resource": ".env*", "effect": "deny"},
+              {"action": "glob", "resource": "*", "effect": "allow"},
+              {"action": "grep", "resource": "*", "effect": "allow"},
+              {"action": "edit", "resource": "*", "effect": "deny"},
+              {"action": "subagent", "resource": "*", "effect": "deny"},
+              {"action": "external_directory", "resource": "*", "effect": "deny"},
+              {"action": "webfetch", "resource": "*", "effect": "deny"},
+              {"action": "websearch", "resource": "*", "effect": "deny"},
+              {"action": "tinyfish_*", "resource": "*", "effect": "deny"},
+              {"action": "tinyfish_search", "resource": "*", "effect": "allow"},
+              {"action": "tinyfish_fetch_content", "resource": "*", "effect": "allow"},
+              {"action": "bash", "resource": "*", "effect": "deny"}
+            ]
           }')"
           export OPENCODE_CONFIG_CONTENT
 
-          jq -nr \
-            --arg number "$PR_NUMBER" \
-            --argjson pr "$(cat /tmp/pr.json)" \
-            '"Repo: repterm (Rust, Cargo). Review PR #\($number): \($pr.title)\n\nPR body:\n\($pr.body // "")\n\nStrict review rules:\n- Read-only review. Do not propose commits, do not push, do not merge.\n- Check minimal diff, no unrelated changes.\n- Check Conventional Commits, valid scope app/chat/tools/llm/shell/tabs/git/ci/deps/docs/test/release, header max 100 chars, no emoji.\n- Check PR template filled: Summary, Evidence, Merge Danger, Developer Checklist.\n- Check cargo fmt, clippy -D warnings, test, build risks from diff.\n- Check secrets leak, .env exposure, workflow changes.\n- English only.\n- The working tree is the base revision, not the PR head: review the DIFF provided, not working-tree file contents.\n- For external docs, use the tinyfish MCP search tool. Do not call the built-in Web Search tool.\n- Output markdown with: Verdict Approve/Request changes, Findings list file:line severity, Suggestions minimal patch." + "\n\nDIFF:\n" + $diff' \
-            --rawfile diff /tmp/diff-cut.txt > /tmp/prompt.md
+          REVIEW_DIR=".github/agent-review"
+          for f in "$REVIEW_DIR/review-prompt.md" \
+                   "$REVIEW_DIR/verdict-approve.md" \
+                   "$REVIEW_DIR/verdict-request-changes.md"; do
+            if [ ! -s "$f" ]; then
+              echo "::error::missing or empty $f"
+              exit 1
+            fi
+          done
+          if ! jq -nr \
+            --rawfile base "$REVIEW_DIR/review-prompt.md" \
+            --rawfile approve "$REVIEW_DIR/verdict-approve.md" \
+            --rawfile changes "$REVIEW_DIR/verdict-request-changes.md" \
+            '$base + "\n\n" + $approve + "\n\n" + $changes' > /tmp/prompt-parts.md; then
+            echo "::error::jq prompt assembly dry-run failed"
+            exit 1
+          fi
+          if [ ! -s /tmp/prompt-parts.md ]; then
+            echo "::error::jq prompt assembly dry-run produced empty output"
+            exit 1
+          fi
+
+          jq -nr --arg number "$PR_NUMBER" --argjson pr "$(cat /tmp/pr.json)" --rawfile base "$REVIEW_DIR/review-prompt.md" --rawfile approve "$REVIEW_DIR/verdict-approve.md" --rawfile changes "$REVIEW_DIR/verdict-request-changes.md" --rawfile diff /tmp/diff-cut.txt '"Repo: repterm (Rust, Cargo). Review PR #\($number): \($pr.title)\n\nPR body:\n\($pr.body // "")\n\n" + $base + "\n\n" + $approve + "\n\n" + $changes + "\n\nDIFF:\n" + $diff' > /tmp/prompt.md
+          if [ ! -s /tmp/prompt.md ]; then
+            echo "::error::jq prompt assembly produced empty output"
+            exit 1
+          fi
 
           if ! opencode --standalone run \
             --model "$MODEL_SELECTOR" \
