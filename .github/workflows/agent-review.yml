@@ -64,11 +64,10 @@ jobs:
           opencode --version
 
       - name: Verify model selector
-        env:
-          OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
         run: |
           set -euo pipefail
-          opencode --standalone models | grep -Fq "$MODEL_SELECTOR"
+          OPENCODE_API_KEY="${{ secrets.OPENCODE_API_KEY }}" \
+            opencode --standalone models | grep -Fq "$MODEL_SELECTOR"
 
       - name: Review PR with DeepSeek V4.1 Flash
         id: review
@@ -105,13 +104,16 @@ jobs:
           # headless path: key via env, proxy sends it upstream as X-API-Key).
           # No OAuth browser flow, no key in opencode config or diff. Pinned
           # version, allowlist env: the proxy sees only PATH, HOME, and its key.
+          # setsid detaches the proxy into its own process group so the EXIT
+          # trap kills the whole group (a bare PID kill can orphan the node child).
           env -i PATH="$PATH" HOME="$HOME" \
             TINYFISH_API_KEY="$TINYFISH_API_KEY" \
-            tinyfish-mcp > /tmp/tinyfish-mcp.log 2>&1 &
+            setsid tinyfish-mcp > /tmp/tinyfish-mcp.log 2>&1 &
           PROXY_PID=$!
-          trap 'kill "$PROXY_PID" 2>/dev/null || true' EXIT
+          trap 'kill -- -"$PROXY_PID" 2>/dev/null || true' EXIT
           for i in $(seq 1 30); do
-            if curl -fsS http://127.0.0.1:3711/healthz > /dev/null; then
+            if curl -fsS --connect-timeout 2 --max-time 5 \
+              http://127.0.0.1:3711/healthz > /dev/null; then
               echo "tinyfish-mcp proxy ready"
               break
             fi
@@ -122,22 +124,48 @@ jobs:
             fi
             sleep 2
           done
-          # Smoke test: initialize through the proxy. A bad key answers 401
-          # here instead of failing the agent run later. Response goes to a
-          # file first: grep -q can close the pipe early (SIGPIPE) on a large
-          # initialize payload, which pipefail would report as a curl failure.
-          if ! curl -fsS -X POST http://127.0.0.1:3711/mcp \
+          # Smoke test: initialize through the proxy, then list tools. A bad
+          # key answers 401 here instead of failing the agent run later.
+          # Responses go to files first: grep -q can close the pipe early
+          # (SIGPIPE) on a large SSE payload, which pipefail would report as
+          # a curl failure. Hard timeouts keep a stuck proxy from hanging the
+          # step until the job timeout. tools/list proves the key is valid for
+          # real tool calls, not just initialize; the session header is reused
+          # when the server issues one.
+          if ! curl -fsS --connect-timeout 2 --max-time 10 -X POST http://127.0.0.1:3711/mcp \
             -H 'Content-Type: application/json' \
             -H 'Accept: application/json, text/event-stream' \
+            -D /tmp/mcp-headers.txt \
             -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"ci-smoke","version":"1"}}}' \
             -o /tmp/mcp-init.json; then
             echo "::error::tinyfish-mcp proxy reachable but MCP initialize failed (bad key?)"
-            cat /tmp/tinyfish-mcp.log
+            cat /tmp/mcp-init.json /tmp/tinyfish-mcp.log
             exit 1
           fi
           if ! grep -q '"result"' /tmp/mcp-init.json; then
             echo "::error::tinyfish-mcp initialize returned no result"
             cat /tmp/mcp-init.json
+            exit 1
+          fi
+          SESSION_ID="$(grep -i '^mcp-session-id:' /tmp/mcp-headers.txt | tr -d '\r' | awk '{print $2}')"
+          if [ -n "${SESSION_ID:-}" ]; then
+            SESSION_ARG=(-H "Mcp-Session-Id: $SESSION_ID")
+          else
+            SESSION_ARG=()
+          fi
+          if ! curl -fsS --connect-timeout 2 --max-time 10 -X POST http://127.0.0.1:3711/mcp \
+            -H 'Content-Type: application/json' \
+            -H 'Accept: application/json, text/event-stream' \
+            "${SESSION_ARG[@]}" \
+            -d '{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}' \
+            -o /tmp/mcp-tools.json; then
+            echo "::error::tinyfish-mcp tools/list failed"
+            cat /tmp/mcp-tools.json /tmp/tinyfish-mcp.log
+            exit 1
+          fi
+          if ! grep -q '"name":"search"' /tmp/mcp-tools.json; then
+            echo "::error::tinyfish-mcp tools/list has no search tool"
+            cat /tmp/mcp-tools.json
             exit 1
           fi
           echo "tinyfish-mcp MCP smoke test passed"
