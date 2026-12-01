@@ -18,6 +18,10 @@ concurrency:
 
 jobs:
   review:
+    # Dependabot-triggered pull_request_target runs only receive Dependabot
+    # secrets, never Actions secrets, so the TinyFish key check below would
+    # always fail for them. Skip the job there instead of failing the PR.
+    if: github.actor != 'dependabot[bot]'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
@@ -28,8 +32,6 @@ jobs:
       run:
         shell: bash
     env:
-      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-      OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
       MODEL_SELECTOR: opencode-go/deepseek-v4.1-flash
       HOME: /tmp
       XDG_CONFIG_HOME: /tmp/opencode-config
@@ -45,6 +47,8 @@ jobs:
           persist-credentials: false
 
       - name: Setup OpenCode CLI
+        env:
+          OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
         run: |
           set -euo pipefail
           npm install --global @opencode/cli@2.4.2
@@ -57,7 +61,10 @@ jobs:
           node-version: 22
 
       - name: Review PR with DeepSeek V4.1 Flash
+        id: review
         env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
           TINYFISH_API_KEY: ${{ secrets.TINYFISH_API_KEY }}
         run: |
           set -euo pipefail
@@ -74,10 +81,11 @@ jobs:
           fi
 
           gh pr view "$PR_NUMBER" --json number,title,body,baseRefName,headRefName,commits --jq . > /tmp/pr.json
-          gh pr diff "$PR_NUMBER" > /tmp/diff.txt || true
+          gh pr diff "$PR_NUMBER" > /tmp/diff.txt
           wc -l /tmp/pr.json /tmp/diff.txt
           if [ ! -s /tmp/diff.txt ]; then
             echo "Empty diff, nothing to review"
+            echo "reviewed=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
           # cap diff to avoid prompt overflow (first 4000 lines)
@@ -128,7 +136,8 @@ jobs:
             "mcp": {
               "tinyfish": {
                 "type": "remote",
-                "url": "http://127.0.0.1:3711/mcp"
+                "url": "http://127.0.0.1:3711/mcp",
+                "oauth": false
               }
             },
             "providers": {
@@ -151,18 +160,7 @@ jobs:
               "tinyfish_*": "deny",
               "tinyfish_search": "allow",
               "tinyfish_fetch_content": "allow",
-              "bash": {
-                "*": "deny",
-                "cat /tmp/*": "allow",
-                "head /tmp/*": "allow",
-                "tail /tmp/*": "allow",
-                "wc /tmp/*": "allow",
-                "pwd": "allow",
-                "git diff *": "allow",
-                "git log *": "allow",
-                "git show *": "allow",
-                "git status *": "allow"
-              }
+              "bash": "deny"
             }
           }')"
           export OPENCODE_CONFIG_CONTENT
@@ -186,8 +184,15 @@ jobs:
           kill "$PROXY_PID" 2>/dev/null || true
 
           head -c 60000 /tmp/review.md > /tmp/review-cut.md
+          if [ ! -s /tmp/review-cut.md ]; then
+            echo "::error::opencode produced no review output"
+            kill "$PROXY_PID" 2>/dev/null || true
+            exit 1
+          fi
+          echo "reviewed=true" >> "$GITHUB_OUTPUT"
 
       - name: Post review comment
+        if: steps.review.outputs.reviewed == 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
