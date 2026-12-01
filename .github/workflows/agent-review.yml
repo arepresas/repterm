@@ -43,7 +43,10 @@ jobs:
       - name: Checkout base repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: ${{ github.event.pull_request.base.sha || github.sha }}
+          # pull_request_target sets github.sha to the default-branch tip that
+          # shipped this workflow. pull_request.base.sha stays at the tip from
+          # PR open and would miss .github/agent-review after this lands.
+          ref: ${{ github.sha }}
           persist-credentials: false
 
       - name: Setup Node.js for TinyFish proxy
@@ -182,7 +185,33 @@ jobs:
           }')"
           export OPENCODE_CONFIG_CONTENT
 
-          jq -nr --arg number "$PR_NUMBER" --argjson pr "$(cat /tmp/pr.json)" --rawfile base .github/agent-review/review-prompt.md --rawfile approve .github/agent-review/verdict-approve.md --rawfile changes .github/agent-review/verdict-request-changes.md --rawfile diff /tmp/diff-cut.txt '"Repo: repterm (Rust, Cargo). Review PR #\($number): \($pr.title)\n\nPR body:\n\($pr.body // "")\n\n" + $base + "\n\n" + $approve + "\n\n" + $changes + "\n\nDIFF:\n" + $diff' > /tmp/prompt.md
+          REVIEW_DIR=".github/agent-review"
+          for f in "$REVIEW_DIR/review-prompt.md" \
+                   "$REVIEW_DIR/verdict-approve.md" \
+                   "$REVIEW_DIR/verdict-request-changes.md"; do
+            if [ ! -s "$f" ]; then
+              echo "::error::missing or empty $f"
+              exit 1
+            fi
+          done
+          if ! jq -nr \
+            --rawfile base "$REVIEW_DIR/review-prompt.md" \
+            --rawfile approve "$REVIEW_DIR/verdict-approve.md" \
+            --rawfile changes "$REVIEW_DIR/verdict-request-changes.md" \
+            '$base + "\n\n" + $approve + "\n\n" + $changes' > /tmp/prompt-parts.md; then
+            echo "::error::jq prompt assembly dry-run failed"
+            exit 1
+          fi
+          if [ ! -s /tmp/prompt-parts.md ]; then
+            echo "::error::jq prompt assembly dry-run produced empty output"
+            exit 1
+          fi
+
+          jq -nr --arg number "$PR_NUMBER" --argjson pr "$(cat /tmp/pr.json)" --rawfile base "$REVIEW_DIR/review-prompt.md" --rawfile approve "$REVIEW_DIR/verdict-approve.md" --rawfile changes "$REVIEW_DIR/verdict-request-changes.md" --rawfile diff /tmp/diff-cut.txt '"Repo: repterm (Rust, Cargo). Review PR #\($number): \($pr.title)\n\nPR body:\n\($pr.body // "")\n\n" + $base + "\n\n" + $approve + "\n\n" + $changes + "\n\nDIFF:\n" + $diff' > /tmp/prompt.md
+          if [ ! -s /tmp/prompt.md ]; then
+            echo "::error::jq prompt assembly produced empty output"
+            exit 1
+          fi
 
           if ! opencode --standalone run \
             --model "$MODEL_SELECTOR" \
