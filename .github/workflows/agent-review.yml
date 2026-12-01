@@ -18,6 +18,10 @@ concurrency:
 
 jobs:
   review:
+    # Dependabot-triggered pull_request_target runs only receive Dependabot
+    # secrets, never Actions secrets, so the TinyFish key check below would
+    # always fail for them. Skip the job there instead of failing the PR.
+    if: github.actor != 'dependabot[bot]'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
@@ -28,8 +32,6 @@ jobs:
       run:
         shell: bash
     env:
-      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-      OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
       MODEL_SELECTOR: opencode-go/deepseek-v4.1-flash
       HOME: /tmp
       XDG_CONFIG_HOME: /tmp/opencode-config
@@ -38,43 +40,106 @@ jobs:
       OPENCODE_DISABLE_CLAUDE_CODE_SKILLS: "1"
 
     steps:
-      - name: Checkout PR head safely
+      - name: Checkout base repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: ${{ github.event.pull_request.head.sha || github.sha }}
-          repository: ${{ github.event.pull_request.head.repo.full_name || github.repository }}
+          ref: ${{ github.event.pull_request.base.sha || github.sha }}
+          persist-credentials: false
 
       - name: Setup OpenCode CLI
+        env:
+          OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
         run: |
           set -euo pipefail
           npm install --global @opencode/cli@2.4.2
           opencode --version
           opencode --standalone models | grep -Fq "$MODEL_SELECTOR"
 
+      - name: Setup Node.js for TinyFish proxy
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version: 22
+
       - name: Review PR with DeepSeek V4.1 Flash
+        id: review
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
+          TINYFISH_API_KEY: ${{ secrets.TINYFISH_API_KEY }}
+          PR_NUMBER: ${{ github.event.pull_request.number || inputs.pr_number }}
         run: |
           set -euo pipefail
 
-          PR_NUMBER="${{ github.event.pull_request.number || inputs.pr_number }}"
-          if [ -z "$PR_NUMBER" ]; then
+          if [ -z "${PR_NUMBER:-}" ]; then
             echo "No PR number, exit"
             exit 1
           fi
           echo "Reviewing PR #$PR_NUMBER"
+          if [ -z "${TINYFISH_API_KEY:-}" ]; then
+            echo "::error::TINYFISH_API_KEY secret is unset"
+            exit 1
+          fi
 
           gh pr view "$PR_NUMBER" --json number,title,body,baseRefName,headRefName,commits --jq . > /tmp/pr.json
-          gh pr diff "$PR_NUMBER" > /tmp/diff.txt || true
+          gh pr diff "$PR_NUMBER" > /tmp/diff.txt
           wc -l /tmp/pr.json /tmp/diff.txt
           if [ ! -s /tmp/diff.txt ]; then
             echo "Empty diff, nothing to review"
+            echo "reviewed=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
           # cap diff to avoid prompt overflow (first 4000 lines)
           head -4000 /tmp/diff.txt > /tmp/diff-cut.txt
 
+          # Start the TinyFish local MCP proxy (documented headless path:
+          # key via env, proxy sends it upstream as X-API-Key). No OAuth
+          # browser flow, no key in opencode config or diff. Pinned version,
+          # allowlist env: the proxy sees only PATH, HOME, and its key.
+          env -i PATH="$PATH" HOME="$HOME" \
+            TINYFISH_API_KEY="$TINYFISH_API_KEY" \
+            npx -y @tiny-fish/mcp@0.1.0 > /tmp/tinyfish-mcp.log 2>&1 &
+          PROXY_PID=$!
+          trap 'kill "$PROXY_PID" 2>/dev/null || true' EXIT
+          for i in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:3711/healthz > /dev/null; then
+              echo "tinyfish-mcp proxy ready"
+              break
+            fi
+            if [ "$i" -eq 30 ]; then
+              echo "::error::tinyfish-mcp proxy failed to start"
+              cat /tmp/tinyfish-mcp.log
+              exit 1
+            fi
+            sleep 2
+          done
+          # Smoke test: initialize through the proxy. A bad key answers 401
+          # here instead of failing the agent run later.
+          if ! curl -fsS -X POST http://127.0.0.1:3711/mcp \
+            -H 'Content-Type: application/json' \
+            -H 'Accept: application/json, text/event-stream' \
+            -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"ci-smoke","version":"1"}}}' \
+            | grep -q '"result"'; then
+            echo "::error::tinyfish-mcp proxy reachable but MCP initialize failed (bad key?)"
+            cat /tmp/tinyfish-mcp.log
+            exit 1
+          fi
+          echo "tinyfish-mcp MCP smoke test passed"
+          # Drop secrets from this shell before the agent runs: the proxy
+          # keeps its own copy, the model key stays for opencode itself.
+          unset TINYFISH_API_KEY
+          unset GH_TOKEN
+
           OPENCODE_CONFIG_CONTENT="$(jq -nc --arg sid "ses_agent_review_${PR_NUMBER}" '{
             "$schema": "https://opencode.ai/config.json",
             "model": "opencode-go/deepseek-v4.1-flash",
+            "websearch": false,
+            "mcp": {
+              "tinyfish": {
+                "type": "remote",
+                "url": "http://127.0.0.1:3711/mcp",
+                "oauth": false
+              }
+            },
             "providers": {
               "opencode-go": {
                 "headers": {
@@ -82,38 +147,20 @@ jobs:
                 }
               }
             },
-            "permissions": {
-              "edit": {
-                ".env*": "deny",
-                ".github/workflows/*": "deny"
-              },
+            "permission": {
+              "*": "deny",
+              "read": "allow",
+              "glob": "allow",
+              "grep": "allow",
+              "edit": "deny",
+              "subagent": "deny",
               "external_directory": "deny",
               "webfetch": "deny",
               "websearch": "deny",
-              "subagent": "deny",
-              "shell": {
-                "git push": "deny",
-                "git commit": "deny",
-                "git merge": "deny",
-                "git pull": "deny",
-                "gh": "deny",
-                "curl": "deny",
-                "wget": "deny",
-                "npm": "deny",
-                "npx": "deny",
-                "pnpm": "deny",
-                "yarn": "deny",
-                "bun": "deny",
-                "sudo": "deny",
-                "rm": "deny",
-                "dd": "deny",
-                "mkfs": "deny",
-                "shutdown": "deny",
-                "reboot": "deny",
-                "poweroff": "deny",
-                "halt": "deny",
-                "> /dev/": "deny"
-              }
+              "tinyfish_*": "deny",
+              "tinyfish_search": "allow",
+              "tinyfish_fetch_content": "allow",
+              "bash": "deny"
             }
           }')"
           export OPENCODE_CONFIG_CONTENT
@@ -121,7 +168,7 @@ jobs:
           jq -nr \
             --arg number "$PR_NUMBER" \
             --argjson pr "$(cat /tmp/pr.json)" \
-            '"Repo: repterm (Rust, Cargo). Review PR #\($number): \($pr.title)\n\nPR body:\n\($pr.body // "")\n\nStrict review rules:\n- Read-only review. Do not propose commits, do not push, do not merge.\n- Check minimal diff, no unrelated changes.\n- Check Conventional Commits, valid scope app/chat/tools/llm/shell/tabs/git/ci/deps/docs/test/release, header max 100 chars, no emoji.\n- Check PR template filled: Summary, Evidence, Merge Danger, Developer Checklist.\n- Check cargo fmt, clippy -D warnings, test, build risks from diff.\n- Check secrets leak, .env exposure, workflow changes.\n- English only.\n- Output markdown with: Verdict Approve/Request changes, Findings list file:line severity, Suggestions minimal patch." + "\n\nDIFF:\n" + $diff' \
+            '"Repo: repterm (Rust, Cargo). Review PR #\($number): \($pr.title)\n\nPR body:\n\($pr.body // "")\n\nStrict review rules:\n- Read-only review. Do not propose commits, do not push, do not merge.\n- Check minimal diff, no unrelated changes.\n- Check Conventional Commits, valid scope app/chat/tools/llm/shell/tabs/git/ci/deps/docs/test/release, header max 100 chars, no emoji.\n- Check PR template filled: Summary, Evidence, Merge Danger, Developer Checklist.\n- Check cargo fmt, clippy -D warnings, test, build risks from diff.\n- Check secrets leak, .env exposure, workflow changes.\n- English only.\n- The working tree is the base revision, not the PR head: review the DIFF provided, not working-tree file contents.\n- For external docs, use the tinyfish MCP search tool. Do not call the built-in Web Search tool.\n- Output markdown with: Verdict Approve/Request changes, Findings list file:line severity, Suggestions minimal patch." + "\n\nDIFF:\n" + $diff' \
             --rawfile diff /tmp/diff-cut.txt > /tmp/prompt.md
 
           if ! opencode --standalone run \
@@ -135,9 +182,30 @@ jobs:
           fi
 
           head -c 60000 /tmp/review.md > /tmp/review-cut.md
+          if [ ! -s /tmp/review-cut.md ]; then
+            echo "::error::opencode produced no review output"
+            exit 1
+          fi
+          echo "reviewed=true" >> "$GITHUB_OUTPUT"
+
+      - name: Post review comment
+        if: steps.review.outputs.reviewed == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_NUMBER: ${{ github.event.pull_request.number || inputs.pr_number }}
+        run: |
+          set -euo pipefail
+
+          if [ -z "${PR_NUMBER:-}" ]; then
+            echo "No PR number, exit"
+            exit 1
+          fi
+          if [ ! -s /tmp/review-cut.md ]; then
+            echo "No review output, exit"
+            exit 1
+          fi
 
           jq -nr \
-            --arg number "$PR_NUMBER" \
             --arg model "$MODEL_SELECTOR" \
             --rawfile review /tmp/review-cut.md \
             '"## Automated Code Review\nModel `\($model)`.\n\n\($review)\n\n---\nHuman review required, no auto-merge."' \
