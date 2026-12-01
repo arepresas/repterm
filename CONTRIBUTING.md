@@ -56,6 +56,8 @@ Configure `AGENT_PAT` as a fine-grained personal access token scoped to `arepres
 
 Use a short expiry and rotate before it expires. When the secret is unset, the workflow warns and falls back to `GITHUB_TOKEN`; PRs created with that token do not trigger downstream workflows and need manual approval.
 
+`agent-review` uses `TINYFISH_API_KEY` for the TinyFish MCP server. The built-in Web Search picker is disabled, so a missing secret fails the review job instead of hanging on a browser form. Store the key as a repository secret. Do not commit it.
+
 ## Releases
 
 Releases come from `main`. Do not create tags by hand.

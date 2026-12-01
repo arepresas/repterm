@@ -30,6 +30,7 @@ jobs:
     env:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
+      TINYFISH_API_KEY: ${{ secrets.TINYFISH_API_KEY }}
       MODEL_SELECTOR: opencode-go/deepseek-v4.1-flash
       HOME: /tmp
       XDG_CONFIG_HOME: /tmp/opencode-config
@@ -61,6 +62,10 @@ jobs:
             exit 1
           fi
           echo "Reviewing PR #$PR_NUMBER"
+          if [ -z "${TINYFISH_API_KEY:-}" ]; then
+            echo "::error::TINYFISH_API_KEY secret is unset"
+            exit 1
+          fi
 
           gh pr view "$PR_NUMBER" --json number,title,body,baseRefName,headRefName,commits --jq . > /tmp/pr.json
           gh pr diff "$PR_NUMBER" > /tmp/diff.txt || true
@@ -75,6 +80,20 @@ jobs:
           OPENCODE_CONFIG_CONTENT="$(jq -nc --arg sid "ses_agent_review_${PR_NUMBER}" '{
             "$schema": "https://opencode.ai/config.json",
             "model": "opencode-go/deepseek-v4.1-flash",
+            "websearch": false,
+            "mcp": {
+              "servers": {
+                "tinyfish": {
+                  "type": "remote",
+                  "url": "https://agent.tinyfish.ai/mcp",
+                  "oauth": false,
+                  "codemode": false,
+                  "headers": {
+                    "X-API-Key": "{env:TINYFISH_API_KEY}"
+                  }
+                }
+              }
+            },
             "providers": {
               "opencode-go": {
                 "headers": {
@@ -121,7 +140,7 @@ jobs:
           jq -nr \
             --arg number "$PR_NUMBER" \
             --argjson pr "$(cat /tmp/pr.json)" \
-            '"Repo: repterm (Rust, Cargo). Review PR #\($number): \($pr.title)\n\nPR body:\n\($pr.body // "")\n\nStrict review rules:\n- Read-only review. Do not propose commits, do not push, do not merge.\n- Check minimal diff, no unrelated changes.\n- Check Conventional Commits, valid scope app/chat/tools/llm/shell/tabs/git/ci/deps/docs/test/release, header max 100 chars, no emoji.\n- Check PR template filled: Summary, Evidence, Merge Danger, Developer Checklist.\n- Check cargo fmt, clippy -D warnings, test, build risks from diff.\n- Check secrets leak, .env exposure, workflow changes.\n- English only.\n- Output markdown with: Verdict Approve/Request changes, Findings list file:line severity, Suggestions minimal patch." + "\n\nDIFF:\n" + $diff' \
+            '"Repo: repterm (Rust, Cargo). Review PR #\($number): \($pr.title)\n\nPR body:\n\($pr.body // "")\n\nStrict review rules:\n- Read-only review. Do not propose commits, do not push, do not merge.\n- Check minimal diff, no unrelated changes.\n- Check Conventional Commits, valid scope app/chat/tools/llm/shell/tabs/git/ci/deps/docs/test/release, header max 100 chars, no emoji.\n- Check PR template filled: Summary, Evidence, Merge Danger, Developer Checklist.\n- Check cargo fmt, clippy -D warnings, test, build risks from diff.\n- Check secrets leak, .env exposure, workflow changes.\n- English only.\n- For external docs, use the tinyfish MCP search tool. Do not call the built-in Web Search tool.\n- Output markdown with: Verdict Approve/Request changes, Findings list file:line severity, Suggestions minimal patch." + "\n\nDIFF:\n" + $diff' \
             --rawfile diff /tmp/diff-cut.txt > /tmp/prompt.md
 
           if ! opencode --standalone run \
