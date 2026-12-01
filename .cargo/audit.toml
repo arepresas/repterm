@@ -1,0 +1,12 @@
+# cargo-audit configuration.
+
+[advisories]
+ignore = [
+  # zvariant_derive is unmaintained, and the advisory has no patched
+  # version: its derive macros moved into zbus 6, which the accessibility
+  # stack has not adopted yet. zvariant 5 arrives transitively through
+  # eframe -> egui-winit -> accesskit_winit -> accesskit_unix -> atspi ->
+  # zbus 5, and the latest atspi/accesskit releases still require zbus 5.
+  # Revisit once those crates support zbus 6.
+  "RUSTSEC-2026-0372",
+]
