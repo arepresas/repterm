@@ -2,6 +2,25 @@
 
 All notable changes to this project are documented here.
 
+## [0.4.0](https://github.com/arepresas/repterm/compare/v0.3.3...v0.4.0) (2026-12-01)
+
+
+### Features
+
+* **app:** add session info footer ([9d9bdaf](https://github.com/arepresas/repterm/commit/9d9bdaf4e830039a5c3c9345d14e4609108f6b58))
+* **ci:** add agent fix-review loop ([#52](https://github.com/arepresas/repterm/issues/52)) ([f120bd9](https://github.com/arepresas/repterm/commit/f120bd9984feed2339a6a31211fc7e16646151e0))
+* **ci:** polling Todo every 15m with In progress to In review ([5612e2e](https://github.com/arepresas/repterm/commit/5612e2e889e287d9bfa7c46b893efbac54b8784c))
+* **ci:** pr review with deepseek v4.1 flash ([82dc985](https://github.com/arepresas/repterm/commit/82dc985d641aba3b0561b2dc4f4d402827b05105))
+* **github:** add todo label agent with DeepSeek V4.1 Flash ([#38](https://github.com/arepresas/repterm/issues/38)) ([fae8c93](https://github.com/arepresas/repterm/commit/fae8c9399087f129c89ac76ba72f7c34ef6b4823))
+
+
+### Bug Fixes
+
+* **ci:** drop concurrency queue in agent-todo schedule ([#54](https://github.com/arepresas/repterm/issues/54)) ([36a6fa7](https://github.com/arepresas/repterm/commit/36a6fa75524b44fe7bdc2101275dc7ee16ce4b63))
+* **ci:** harden agent token handling and document agent rules ([#44](https://github.com/arepresas/repterm/issues/44)) ([c53c56f](https://github.com/arepresas/repterm/commit/c53c56f6f34ceaae8791f2bb2a3b4b12d3a46ad5))
+* **ci:** use literal temp path in workflow env ([111cc34](https://github.com/arepresas/repterm/commit/111cc34d5b8c1367daedcde19cf49e761e0ddae7))
+* resolve issue 45 ([53ac72c](https://github.com/arepresas/repterm/commit/53ac72cbcdbf1e9c774bc5830d4385371347055e))
+
 ## [0.3.3](https://github.com/arepresas/repterm/compare/v0.3.2...v0.3.3) (2026-11-27)
 
 
