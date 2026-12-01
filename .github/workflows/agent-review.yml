@@ -66,11 +66,11 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
           TINYFISH_API_KEY: ${{ secrets.TINYFISH_API_KEY }}
+          PR_NUMBER: ${{ github.event.pull_request.number || inputs.pr_number }}
         run: |
           set -euo pipefail
 
-          PR_NUMBER="${{ github.event.pull_request.number || inputs.pr_number }}"
-          if [ -z "$PR_NUMBER" ]; then
+          if [ -z "${PR_NUMBER:-}" ]; then
             echo "No PR number, exit"
             exit 1
           fi
@@ -94,11 +94,12 @@ jobs:
           # Start the TinyFish local MCP proxy (documented headless path:
           # key via env, proxy sends it upstream as X-API-Key). No OAuth
           # browser flow, no key in opencode config or diff. Pinned version,
-          # minimal env: the proxy never sees GH_TOKEN or OPENCODE_API_KEY.
-          env -u GH_TOKEN -u OPENCODE_API_KEY \
+          # allowlist env: the proxy sees only PATH, HOME, and its key.
+          env -i PATH="$PATH" HOME="$HOME" \
             TINYFISH_API_KEY="$TINYFISH_API_KEY" \
             npx -y @tiny-fish/mcp@0.1.0 > /tmp/tinyfish-mcp.log 2>&1 &
           PROXY_PID=$!
+          trap 'kill "$PROXY_PID" 2>/dev/null || true' EXIT
           for i in $(seq 1 30); do
             if curl -fsS http://127.0.0.1:3711/healthz > /dev/null; then
               echo "tinyfish-mcp proxy ready"
@@ -120,7 +121,6 @@ jobs:
             | grep -q '"result"'; then
             echo "::error::tinyfish-mcp proxy reachable but MCP initialize failed (bad key?)"
             cat /tmp/tinyfish-mcp.log
-            kill "$PROXY_PID" 2>/dev/null || true
             exit 1
           fi
           echo "tinyfish-mcp MCP smoke test passed"
@@ -178,15 +178,12 @@ jobs:
             --archived \
             "$(cat /tmp/prompt.md)" > /tmp/review.md; then
             echo "::error::opencode run failed for PR #$PR_NUMBER"
-            kill "$PROXY_PID" 2>/dev/null || true
             exit 1
           fi
-          kill "$PROXY_PID" 2>/dev/null || true
 
           head -c 60000 /tmp/review.md > /tmp/review-cut.md
           if [ ! -s /tmp/review-cut.md ]; then
             echo "::error::opencode produced no review output"
-            kill "$PROXY_PID" 2>/dev/null || true
             exit 1
           fi
           echo "reviewed=true" >> "$GITHUB_OUTPUT"
@@ -195,11 +192,11 @@ jobs:
         if: steps.review.outputs.reviewed == 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_NUMBER: ${{ github.event.pull_request.number || inputs.pr_number }}
         run: |
           set -euo pipefail
 
-          PR_NUMBER="${{ github.event.pull_request.number || inputs.pr_number }}"
-          if [ -z "$PR_NUMBER" ]; then
+          if [ -z "${PR_NUMBER:-}" ]; then
             echo "No PR number, exit"
             exit 1
           fi

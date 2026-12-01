@@ -56,7 +56,19 @@ Configure `AGENT_PAT` as a fine-grained personal access token scoped to `arepres
 
 Use a short expiry and rotate before it expires. When the secret is unset, the workflow warns and falls back to `GITHUB_TOKEN`; PRs created with that token do not trigger downstream workflows and need manual approval.
 
-`agent-review` uses `TINYFISH_API_KEY` as a repository secret for the TinyFish MCP server. The key is loaded only in the review step environment: it starts a pinned local `tinyfish-mcp` proxy (documented headless path, key via env, never in config or diff) with `GH_TOKEN`/`OPENCODE_API_KEY` removed from the proxy environment, then the step shell unsets `TINYFISH_API_KEY` and `GH_TOKEN` before the agent runs. The proxy process necessarily retains the key in its own environment while it runs, so treat the job's process table as key-bearing and rotate the key if it leaks. Checkout uses `persist-credentials: false`, secrets are scoped per step, the agent itself gets no shell access, and the review comment posts from a separate step without the key. Dependabot PRs skip the job (`github.actor != 'dependabot[bot]'`) because Dependabot runs never receive Actions secrets. Do not commit the key.
+`agent-review` uses `TINYFISH_API_KEY` as a repository secret for the TinyFish MCP server.
+The key is loaded only in the review step environment: it starts a pinned local
+`tinyfish-mcp` proxy (documented headless path, key via env, never in config or diff)
+with an allowlist environment (`PATH`, `HOME`, key only), then the step shell unsets
+`TINYFISH_API_KEY` and `GH_TOKEN` before the agent runs.
+The proxy process necessarily retains the key in its own environment while it runs,
+so treat the job's process table as key-bearing and rotate the key if it leaks.
+Checkout uses `persist-credentials: false`, secrets are scoped per step, the agent
+itself gets no shell access, and the review comment posts from a separate step
+without the key.
+Dependabot PRs skip the job (`github.actor != 'dependabot[bot]'`) because Dependabot
+runs never receive Actions secrets.
+Do not commit the key.
 
 ## Releases
 
