@@ -168,7 +168,7 @@ impl App {
             };
             if !b.is_current {
                 if let Some(tab) = self.tabs.active_tab_mut() {
-                    tab.backend
+                    tab.backend_mut()
                         .process_command(BackendCommand::Write(checkout_command(b).into_bytes()));
                 }
                 self.last_probe = None;

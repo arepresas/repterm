@@ -345,7 +345,7 @@ impl eframe::App for App {
             egui::CentralPanel::default().show(ui, |ui| {
                 if let Some(tab) = self.tabs.active_tab_mut() {
                     let size = ui.available_size();
-                    let terminal = TerminalView::new(ui, &mut tab.backend)
+                    let terminal = TerminalView::new(ui, tab.backend_mut())
                         .set_focus(
                             !self.chat_open
                                 && !self.settings_open

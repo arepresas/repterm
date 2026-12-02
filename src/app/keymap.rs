@@ -44,7 +44,8 @@ pub(super) fn apply_action(
         }
         Action::WriteToPty(bytes) => {
             if let Some(tab) = tabs.tab_mut(tab_id) {
-                tab.backend.process_command(BackendCommand::Write(bytes));
+                tab.backend_mut()
+                    .process_command(BackendCommand::Write(bytes));
             }
         }
         Action::StoreClipboard(text) => ctx.copy_text(text),
@@ -57,18 +58,18 @@ pub(super) fn apply_action(
                 String::new()
             });
             if let Some(tab) = tabs.tab_mut(tab_id) {
-                write_response(&mut tab.backend, formatter(&text));
+                write_response(tab.backend_mut(), formatter(&text));
             }
         }
         Action::RespondColor(index, formatter) => {
             log::debug!("color request for index {index}");
             if let Some(tab) = tabs.tab_mut(tab_id) {
-                write_response(&mut tab.backend, formatter(terminal_color(index)));
+                write_response(tab.backend_mut(), formatter(terminal_color(index)));
             }
         }
         Action::RespondSize(formatter) => {
             if let Some(tab) = tabs.tab_mut(tab_id) {
-                write_response(&mut tab.backend, formatter(default_window_size()));
+                write_response(tab.backend_mut(), formatter(default_window_size()));
             }
         }
         Action::ChildExited(code) => {

@@ -66,6 +66,7 @@ pub struct TerminalView<'a> {
     has_focus: bool,
     size: Vec2,
     backend: &'a mut TerminalBackend,
+    broadcast_targets: Vec<&'a mut TerminalBackend>,
     font: TerminalFont,
     theme: TerminalTheme,
     bindings_layout: BindingsLayout,
@@ -113,6 +114,7 @@ impl<'a> TerminalView<'a> {
             has_focus: false,
             size: ui.available_size(),
             backend,
+            broadcast_targets: Vec::new(),
             font: TerminalFont::default(),
             theme: TerminalTheme::default(),
             bindings_layout: BindingsLayout::new(),
@@ -203,6 +205,17 @@ impl<'a> TerminalView<'a> {
         self
     }
 
+    /// Keyboard input goes to this terminal and to every target. repterm uses
+    /// it for broadcast mode; mouse, scroll and selection stay per pane.
+    #[inline]
+    pub fn set_broadcast_targets(
+        mut self,
+        targets: Vec<&'a mut TerminalBackend>,
+    ) -> Self {
+        self.broadcast_targets = targets;
+        self
+    }
+
     #[inline]
     pub fn add_bindings(
         mut self,
@@ -282,6 +295,13 @@ impl<'a> TerminalView<'a> {
                 BangAction::PassThrough => {}
             }
 
+            let keyboard_event = matches!(
+                &event,
+                egui::Event::Text(_)
+                    | egui::Event::Key { .. }
+                    | egui::Event::Copy
+                    | egui::Event::Paste(_)
+            );
             let mut input_actions = vec![];
 
             match event {
@@ -342,7 +362,12 @@ impl<'a> TerminalView<'a> {
             for action in input_actions {
                 match action {
                     InputAction::BackendCall(cmd) => {
-                        self.backend.process_command(cmd);
+                        self.backend.process_command(cmd.clone());
+                        if keyboard_event {
+                            for target in &mut self.broadcast_targets {
+                                target.process_command(cmd.clone());
+                            }
+                        }
                     },
                     InputAction::WriteToClipboard(data) => {
                         if !data.trim().is_empty() {
