@@ -7,13 +7,9 @@ use std::sync::mpsc::{self, Receiver, Sender};
 /// v1 keeps one split direction per tab and divides it into equal panes.
 /// Mixed vertical/horizontal trees and drag-resizing are deferred. Layouts are
 /// process-local until the separate workspace/session-restore work lands.
-// TODO(#69): v1 pane-model scaffolding; wire split-pane UI, then drop the allow.
-#[allow(dead_code)]
 pub const MAX_PANES: usize = 4;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-// TODO(#69): v1 pane-model scaffolding; wire split-pane UI, then drop the allow.
-#[allow(dead_code)]
 pub enum SplitAxis {
     /// Panes side by side, with a vertical divider.
     Vertical,
@@ -23,15 +19,10 @@ pub enum SplitAxis {
 
 pub struct Pane {
     pub backend: TerminalBackend,
-    // TODO(#69): v1 pane-model scaffolding; wire split-pane UI, then drop the allow.
-    #[allow(dead_code)]
     pub title: String,
-    pub running: bool,
 }
 
 pub struct Tab {
-    // TODO(#69): v1 pane-model scaffolding; wire split-pane UI, then drop the allow.
-    #[allow(dead_code)]
     pub panes: Vec<Pane>,
     pub active_pane: usize,
     pub split: SplitAxis,
@@ -86,7 +77,6 @@ impl Tabs {
         let mut pane = Pane {
             backend,
             title: format!("shell {id}"),
-            running: true,
         };
         if let Some(setup) = history_setup_command(&shell) {
             pane.backend
@@ -116,8 +106,6 @@ impl Tabs {
 
     /// Adds a pane to the active tab. The new pane starts in the active pane's
     /// directory and inherits its title until the shell reports an OSC title.
-    // TODO(#69): v1 pane-model scaffolding; wire split-pane UI, then drop the allow.
-    #[allow(dead_code)]
     pub fn split(
         &mut self,
         ctx: &egui::Context,
@@ -157,8 +145,6 @@ impl Tabs {
     }
 
     /// Removes one pane. The tab is removed when its last pane closes.
-    // TODO(#69): v1 pane-model scaffolding; wire split-pane UI, then drop the allow.
-    #[allow(dead_code)]
     pub fn close_pane(&mut self, pane_id: u64) {
         let Some(tab_id) = self.tab_for_pane(pane_id) else {
             return;
@@ -174,12 +160,8 @@ impl Tabs {
                 true
             } else {
                 tab.panes.remove(index);
-                if index < tab.active_pane {
-                    tab.active_pane -= 1;
-                }
-                if tab.active_pane >= tab.panes.len() {
-                    tab.active_pane = tab.panes.len() - 1;
-                }
+                tab.active_pane =
+                    active_pane_after_removal(tab.active_pane, index, tab.panes.len());
                 false
             }
         };
@@ -212,8 +194,6 @@ impl Tabs {
         self.active = select_relative(&self.ids(), self.active, delta);
     }
 
-    // TODO(#69): v1 pane-model scaffolding; wire split-pane UI, then drop the allow.
-    #[allow(dead_code)]
     pub fn select_pane_relative(&mut self, delta: isize) {
         let Some(tab) = self.active.and_then(|id| self.entries.get_mut(&id)) else {
             return;
@@ -241,21 +221,7 @@ impl Tabs {
             return false;
         };
         tab.panes[index].title = title;
-        active_tab && tab.active_pane == index
-    }
-
-    // TODO(#69): v1 pane-model scaffolding; wire split-pane UI, then drop the allow.
-    #[allow(dead_code)]
-    pub fn mark_pane_exited(&mut self, pane_id: u64) {
-        if let Some(pane) = self.pane_mut(pane_id) {
-            pane.running = false;
-        }
-    }
-
-    // TODO(#69): v1 pane-model scaffolding; wire split-pane UI, then drop the allow.
-    #[allow(dead_code)]
-    pub fn pane_running(&self, pane_id: u64) -> Option<bool> {
-        self.pane(pane_id).map(|pane| pane.running)
+        pane_title_visible(active_tab, tab.active_pane, index)
     }
 
     pub fn tab_for_pane(&self, pane_id: u64) -> Option<u64> {
@@ -267,17 +233,6 @@ impl Tabs {
         })
     }
 
-    // TODO(#69): v1 pane-model scaffolding; wire split-pane UI, then drop the allow.
-    #[allow(dead_code)]
-    pub fn pane(&self, pane_id: u64) -> Option<&Pane> {
-        self.entries
-            .values()
-            .flat_map(|tab| tab.panes.iter())
-            .find(|pane| pane.backend.id == pane_id)
-    }
-
-    // TODO(#69): v1 pane-model scaffolding; wire split-pane UI, then drop the allow.
-    #[allow(dead_code)]
     pub fn pane_mut(&mut self, pane_id: u64) -> Option<&mut Pane> {
         self.entries
             .values_mut()
@@ -285,22 +240,16 @@ impl Tabs {
             .find(|pane| pane.backend.id == pane_id)
     }
 
-    // TODO(#69): v1 pane-model scaffolding; wire split-pane UI, then drop the allow.
-    #[allow(dead_code)]
     pub fn active_pane_id(&self) -> Option<u64> {
-        self.active_tab()
-            .map(|tab| tab.panes[tab.active_pane].backend.id)
+        let tab = self.active_tab()?;
+        tab.panes.get(tab.active_pane).map(|pane| pane.backend.id)
     }
 
-    // TODO(#69): v1 pane-model scaffolding; wire split-pane UI, then drop the allow.
-    #[allow(dead_code)]
     pub fn pane_position(&self) -> Option<(usize, usize)> {
         let tab = self.active_tab()?;
         Some((tab.active_pane + 1, tab.panes.len()))
     }
 
-    // TODO(#69): v1 pane-model scaffolding; wire split-pane UI, then drop the allow.
-    #[allow(dead_code)]
     pub fn toggle_broadcast(&mut self) -> bool {
         let Some(tab) = self.active.and_then(|id| self.entries.get_mut(&id)) else {
             return false;
@@ -309,22 +258,10 @@ impl Tabs {
         tab.broadcast
     }
 
-    // TODO(#69): v1 pane-model scaffolding; wire split-pane UI, then drop the allow.
-    #[allow(dead_code)]
-    pub fn set_broadcast(&mut self, enabled: bool) {
-        if let Some(tab) = self.active.and_then(|id| self.entries.get_mut(&id)) {
-            tab.broadcast = enabled;
-        }
-    }
-
-    // TODO(#69): v1 pane-model scaffolding; wire split-pane UI, then drop the allow.
-    #[allow(dead_code)]
     pub fn broadcast_active(&self) -> bool {
         self.active_tab().is_some_and(|tab| tab.broadcast)
     }
 
-    // TODO(#69): v1 pane-model scaffolding; wire split-pane UI, then drop the allow.
-    #[allow(dead_code)]
     pub fn active_tab(&self) -> Option<&Tab> {
         self.active.and_then(|id| self.entries.get(&id))
     }
@@ -342,26 +279,6 @@ impl Tabs {
         }
         let tab_id = self.tab_for_pane(id)?;
         self.entries.get_mut(&tab_id)
-    }
-
-    /// Compat: sets visible title (active pane) for tab ids,
-    /// exact pane title for pane ids.
-    pub fn set_title(&mut self, id: u64, title: String) {
-        if let Some(tab) = self.entries.get_mut(&id) {
-            let active = tab.active_pane;
-            if let Some(pane) = tab.panes.get_mut(active) {
-                pane.title = title;
-            }
-            return;
-        }
-        self.set_pane_title(id, title);
-    }
-
-    // TODO(#69): v1 pane-model scaffolding; wire split-pane UI, then drop the allow.
-    #[allow(dead_code)]
-    pub fn active_pane_mut(&mut self) -> Option<&mut Pane> {
-        let tab = self.active.and_then(|id| self.entries.get_mut(&id))?;
-        tab.panes.get_mut(tab.active_pane)
     }
 
     pub fn is_empty(&self) -> bool {
@@ -416,14 +333,24 @@ pub fn select_relative(ids: &[u64], current: Option<u64>, delta: isize) -> Optio
     ids.get(next).copied()
 }
 
-// TODO(#69): v1 pane-model scaffolding; wire split-pane UI, then drop the allow.
-#[allow(dead_code)]
 pub fn select_pane_index(count: usize, current: usize, delta: isize) -> Option<usize> {
     if count == 0 {
         return None;
     }
     let current = current.min(count - 1);
     Some((current as isize + delta).rem_euclid(count as isize) as usize)
+}
+
+fn active_pane_after_removal(active: usize, removed: usize, remaining: usize) -> usize {
+    if remaining == 0 {
+        return 0;
+    }
+    let active = if removed < active { active - 1 } else { active };
+    active.min(remaining - 1)
+}
+
+fn pane_title_visible(active_tab: bool, active_pane: usize, pane_index: usize) -> bool {
+    active_tab && active_pane == pane_index
 }
 
 #[cfg(test)]
@@ -492,5 +419,41 @@ mod tests {
         assert_eq!(select_pane_index(3, 2, 1), Some(0));
         assert_eq!(select_pane_index(1, 0, 1), Some(0));
         assert_eq!(select_pane_index(0, 0, 1), None);
+    }
+
+    #[test]
+    fn closing_a_pane_keeps_the_surviving_pane_active() {
+        assert_eq!(active_pane_after_removal(2, 0, 2), 1);
+        assert_eq!(active_pane_after_removal(1, 1, 2), 1);
+        assert_eq!(active_pane_after_removal(0, 2, 2), 0);
+        assert_eq!(active_pane_after_removal(2, 2, 2), 1);
+        assert_eq!(active_pane_after_removal(0, 0, 0), 0);
+    }
+
+    #[test]
+    fn broadcast_toggles_only_the_active_tab() {
+        let mut tabs = Tabs::new();
+        tabs.entries.insert(
+            7,
+            Tab {
+                panes: Vec::new(),
+                active_pane: 0,
+                split: SplitAxis::Vertical,
+                broadcast: false,
+            },
+        );
+        tabs.active = Some(7);
+
+        assert!(!tabs.broadcast_active());
+        assert!(tabs.toggle_broadcast());
+        assert!(tabs.broadcast_active());
+        assert!(!tabs.toggle_broadcast());
+    }
+
+    #[test]
+    fn only_the_title_of_the_visible_pane_is_visible() {
+        assert!(pane_title_visible(true, 1, 1));
+        assert!(!pane_title_visible(true, 0, 1));
+        assert!(!pane_title_visible(false, 1, 1));
     }
 }

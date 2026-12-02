@@ -16,7 +16,7 @@ use crate::gitinfo::{expand_home, BranchInfo, RepoStatus};
 use crate::llm::new_session_id;
 use crate::session::SessionStats;
 use crate::settings::Settings;
-use crate::tabs::Tabs;
+use crate::tabs::{SplitAxis, Tabs};
 use crate::tools::PermissionKey;
 use egui_term::TerminalView;
 use std::collections::{HashMap, HashSet};
@@ -25,7 +25,7 @@ use std::sync::mpsc::Receiver;
 use footer::FOOTER_MIN_WIDTH;
 use git_panel::{show_repo_bar, ChangesState, DiffKey, Picker};
 use keymap::{
-    apply_action, clipboard_shortcut_events, close_tab, ctrl_backspace_bindings,
+    apply_action, clipboard_shortcut_events, close_pane, close_tab, ctrl_backspace_bindings,
     is_clipboard_paste_shortcut, read_clipboard,
 };
 use settings::SettingsForm;
@@ -76,6 +76,7 @@ pub struct App {
     allowed_tools: HashSet<PermissionKey>,
     copy_toast: Option<std::time::Instant>,
     stats: SessionStats,
+    pane_prefix: bool,
 }
 impl App {
     pub fn new(
@@ -126,6 +127,7 @@ impl App {
             allowed_tools: HashSet::new(),
             copy_toast: None,
             stats: SessionStats::new(),
+            pane_prefix: false,
         })
     }
     fn add_tab(&mut self, ctx: &egui::Context) {
@@ -137,6 +139,69 @@ impl App {
         let id = self.tabs.active()?;
         let title = self.tabs.title(id)?;
         expand_home(title, std::env::var("HOME").ok().as_deref())
+    }
+
+    fn split_pane(&mut self, ctx: &egui::Context, axis: SplitAxis) {
+        let cwd = self
+            .active_cwd()
+            .map(std::path::PathBuf::from)
+            .filter(|path| path.is_dir());
+        if let Err(err) = self.tabs.split(ctx, axis, cwd) {
+            log::error!("failed to split pane: {err}");
+        }
+    }
+
+    fn close_active_pane(&mut self, ctx: &egui::Context) {
+        if let Some(id) = self.tabs.active_pane_id() {
+            close_pane(ctx, &mut self.tabs, id);
+        }
+    }
+
+    fn handle_pane_prefix(&mut self, ctx: &egui::Context) {
+        let none = egui::Modifiers::NONE;
+        let key = ctx.input_mut(|input| {
+            let key = [
+                egui::Key::V,
+                egui::Key::H,
+                egui::Key::X,
+                egui::Key::B,
+                egui::Key::ArrowLeft,
+                egui::Key::ArrowUp,
+                egui::Key::ArrowRight,
+                egui::Key::ArrowDown,
+                egui::Key::Escape,
+            ]
+            .into_iter()
+            .find(|key| input.consume_key(none, *key))?;
+            let text = match key {
+                egui::Key::V => Some("v"),
+                egui::Key::H => Some("h"),
+                egui::Key::X => Some("x"),
+                egui::Key::B => Some("b"),
+                _ => None,
+            };
+            if let Some(text) = text {
+                input.events.retain(|event| {
+                    !matches!(event, egui::Event::Text(value) if value.eq_ignore_ascii_case(text))
+                });
+            }
+            Some(key)
+        });
+        match key {
+            Some(egui::Key::V) => self.split_pane(ctx, SplitAxis::Vertical),
+            Some(egui::Key::H) => self.split_pane(ctx, SplitAxis::Horizontal),
+            Some(egui::Key::X) => self.close_active_pane(ctx),
+            Some(egui::Key::B) => {
+                self.tabs.toggle_broadcast();
+            }
+            Some(egui::Key::ArrowLeft | egui::Key::ArrowUp) => {
+                self.tabs.select_pane_relative(-1);
+            }
+            Some(egui::Key::ArrowRight | egui::Key::ArrowDown) => {
+                self.tabs.select_pane_relative(1);
+            }
+            _ => {}
+        }
     }
 }
 
@@ -208,6 +273,19 @@ impl eframe::App for App {
                 clipboard_text,
             );
         });
+
+        if !terminal_focused {
+            self.pane_prefix = false;
+        }
+        if terminal_focused
+            && !self.pane_prefix
+            && ctx.input_mut(|input| input.consume_key(egui::Modifiers::COMMAND, egui::Key::D))
+        {
+            self.pane_prefix = true;
+        } else if self.pane_prefix {
+            self.pane_prefix = false;
+            self.handle_pane_prefix(ctx);
+        }
 
         let mut exit_agent = false;
         if (self.inline_agent_open || self.agent_conversation)
@@ -296,6 +374,9 @@ impl eframe::App for App {
                 if ui.button("[+]").clicked() {
                     self.add_tab(ctx);
                 }
+                if self.tabs.broadcast_active() {
+                    ui.label(egui::RichText::new("BROADCAST").small().color(WARN_COLOR));
+                }
             });
         });
 
@@ -342,31 +423,74 @@ impl eframe::App for App {
             } else {
                 Vec::new()
             };
+            let agent_history = &self.agent_history;
+            let agent_conversation = self.agent_conversation;
+            let agent_output_committed = self.agent_output_committed;
+            let selection_requires_shift = self.settings.selection_requires_shift;
+            let chat_open = self.chat_open;
+            let settings_open = self.settings_open;
+            let picker_open = self.picker.is_some();
             egui::CentralPanel::default().show(ui, |ui| {
-                if let Some(tab) = self.tabs.active_tab_mut() {
-                    let size = ui.available_size();
-                    let terminal = TerminalView::new(ui, tab.backend_mut())
-                        .set_focus(
-                            !self.chat_open
-                                && !self.settings_open
-                                && self.picker.is_none()
-                                && !permission_pending,
-                        )
-                        .set_size(size)
-                        .set_bang_submit(&mut inline_question)
-                        .set_bang_draft(&mut bang_draft)
-                        .set_agent_history(&self.agent_history)
-                        .set_inline_lines(&inline_lines)
-                        .set_agent_conversation(agent_tab_active && self.agent_conversation)
-                        .set_release_overlay(agent_tab_active && self.agent_output_committed)
-                        .set_clear_draft(exit_agent)
-                        .set_selection_requires_shift(self.settings.selection_requires_shift)
-                        .add_bindings(ctrl_backspace_bindings());
-                    ui.add(terminal);
-                } else {
+                let Some(tab) = self.tabs.active_tab_mut() else {
                     ui.centered_and_justified(|ui| {
                         ui.label("No tabs. Press Ctrl+T to open one.");
                     });
+                    return;
+                };
+                let area = ui.available_rect_before_wrap();
+                let count = tab.panes.len();
+                if count == 0 {
+                    return;
+                }
+                let active = tab.active_pane.min(count - 1);
+                let split = tab.split;
+                let broadcast = tab.broadcast;
+                let mut clicked_pane = None;
+                for index in 0..count {
+                    let rect = pane_rect(area, split, index, count);
+                    let focused = index == active;
+                    let (before, rest) = tab.panes.split_at_mut(index);
+                    let (pane, after) = rest.split_at_mut(1);
+                    let pane = &mut pane[0];
+                    let targets = if focused && broadcast {
+                        before
+                            .iter_mut()
+                            .chain(after.iter_mut())
+                            .map(|pane| &mut pane.backend)
+                            .collect()
+                    } else {
+                        Vec::new()
+                    };
+                    ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
+                        let mut terminal = TerminalView::new(ui, &mut pane.backend)
+                            .set_focus(
+                                focused
+                                    && !chat_open
+                                    && !settings_open
+                                    && !picker_open
+                                    && !permission_pending,
+                            )
+                            .set_size(rect.size())
+                            .set_selection_requires_shift(selection_requires_shift)
+                            .add_bindings(ctrl_backspace_bindings());
+                        if focused {
+                            terminal = terminal
+                                .set_bang_submit(&mut inline_question)
+                                .set_bang_draft(&mut bang_draft)
+                                .set_agent_history(agent_history)
+                                .set_inline_lines(&inline_lines)
+                                .set_agent_conversation(agent_tab_active && agent_conversation)
+                                .set_release_overlay(agent_tab_active && agent_output_committed)
+                                .set_clear_draft(exit_agent)
+                                .set_broadcast_targets(targets);
+                        }
+                        if ui.add(terminal).clicked() {
+                            clicked_pane = Some(index);
+                        }
+                    });
+                }
+                if let Some(index) = clicked_pane {
+                    tab.active_pane = index;
                 }
             });
 
@@ -380,6 +504,32 @@ impl eframe::App for App {
 }
 fn agent_tab_is_active(active: Option<u64>, agent_tab: Option<u64>) -> bool {
     active.is_some() && active == agent_tab
+}
+
+fn pane_rect(area: egui::Rect, split: SplitAxis, index: usize, count: usize) -> egui::Rect {
+    if count <= 1 {
+        return area;
+    }
+    let gap = 2.0;
+    let total_gap = gap * (count - 1) as f32;
+    match split {
+        SplitAxis::Vertical => {
+            let width = ((area.width() - total_gap) / count as f32).max(1.0);
+            let left = area.left() + index as f32 * (width + gap);
+            egui::Rect::from_min_size(
+                egui::pos2(left, area.top()),
+                egui::vec2(width, area.height()),
+            )
+        }
+        SplitAxis::Horizontal => {
+            let height = ((area.height() - total_gap) / count as f32).max(1.0);
+            let top = area.top() + index as f32 * (height + gap);
+            egui::Rect::from_min_size(
+                egui::pos2(area.left(), top),
+                egui::vec2(area.width(), height),
+            )
+        }
+    }
 }
 
 #[cfg(test)]
