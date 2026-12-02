@@ -258,12 +258,16 @@ jobs:
             '"Repo: \($repo) (Rust, Cargo). Fix PR #\($number), attempt \($attempt)/\($max).\n\nLatest review:\n\($review)\n\nFailing checks:\n\($checks)\n\nPrevious validation log:\n\($prevlog)\n\nStrict rules:\n- Fix only important errors: VERDICT: REQUEST_CHANGES, high/major severity findings, failing cargo fmt/clippy/test/build, secrets leak, wrong Conventional Commits scope.\n- Ignore minor style suggestions.\n- Make minimal diff, no unrelated changes.\n- Leave changes in working tree. Do not commit, push, merge, or create PR.\n- Do not modify .env* or .github/workflows/*.\n- Do not use gh, curl, wget, npm, npx, pnpm, yarn, bun, sudo, rm.\n- English only.\n- Follow CONTRIBUTING.md gates: cargo fmt --check, clippy -D warnings, test, build." + "\n\nDIFF:\n" + $diff' \
             > /tmp/prompt.md
 
+          PROMPT_BYTES=$(wc -c < /tmp/prompt.md || echo 0)
+          echo "Fix prompt size: ${PROMPT_BYTES} bytes"
+
           if ! env -u GH_TOKEN opencode --standalone run \
             --model "$MODEL_SELECTOR" \
             --auto \
             --session "ses_agent_fix_${PR_NUMBER}_${NEXT_ATTEMPT}" \
             --archived \
-            "$(cat /tmp/prompt.md)"; then
+            -f /tmp/prompt.md \
+            "Fix PR #$PR_NUMBER attempt $NEXT_ATTEMPT following the attached prompt file /tmp/prompt.md."; then
             echo "::warning::opencode run failed on attempt $NEXT_ATTEMPT"
             echo "opencode run failed on attempt $NEXT_ATTEMPT" > /tmp/validate.log
           else

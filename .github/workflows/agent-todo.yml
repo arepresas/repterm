@@ -221,12 +221,16 @@ jobs:
               '"Repo: \($repo) (Rust, Cargo). Issue #\($number): \($issue.title)\n\n\($issue.body // "")\n\nStrict rules:\n- Make only the minimal changes needed to close this issue.\n- Leave changes in the working tree. Do not commit, push, merge, or create a PR.\n- Do not modify .env* or .github/workflows/*.\n- Do not use gh, curl, wget, npm, npx, pnpm, yarn, bun, sudo, rm, dd, mkfs, shutdown, reboot, poweroff, or halt.\n- Do not expose secrets or credentials in the diff.\n- Follow CONTRIBUTING.md and Conventional Commits for any commit message you propose.\n- If the issue is ambiguous, choose the simplest solution and document the assumption in code."' \
               > /tmp/prompt.md
 
+            PROMPT_BYTES=$(wc -c < /tmp/prompt.md || echo 0)
+            echo "Todo prompt size for #$ISSUE_NUMBER: ${PROMPT_BYTES} bytes"
+
             if ! env -u GH_TOKEN opencode --standalone run \
               --model "$MODEL_SELECTOR" \
               --auto \
               --session "ses_agent_issue_${ISSUE_NUMBER}" \
               --archived \
-              "$(cat /tmp/prompt.md)"; then
+              -f /tmp/prompt.md \
+              "Resolve issue #$ISSUE_NUMBER following the attached prompt file /tmp/prompt.md."; then
               fail_issue "$ISSUE_NUMBER" "opencode run failed"
             fi
 
