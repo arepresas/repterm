@@ -246,6 +246,8 @@ jobs:
           gh pr view "$PR_NUMBER" --json statusCheckRollup --jq '.statusCheckRollup | map({name: .name, state: (.conclusion // .status), link: .detailsUrl})' > /tmp/checks.json || true
           [ -s /tmp/checks.json ] || echo "[]" > /tmp/checks.json
 
+          # Prompt must live inside workspace: agent denies external_directory (/tmp unreadable).
+          PROMPT_FILE="./.agent-prompt.md"
           jq -nr \
             --arg repo "$GITHUB_REPOSITORY" \
             --arg number "$PR_NUMBER" \
@@ -256,9 +258,9 @@ jobs:
             --rawfile checks /tmp/checks.json \
             --rawfile prevlog /tmp/validate.log \
             '"Repo: \($repo) (Rust, Cargo). Fix PR #\($number), attempt \($attempt)/\($max).\n\nLatest review:\n\($review)\n\nFailing checks:\n\($checks)\n\nPrevious validation log:\n\($prevlog)\n\nStrict rules:\n- Fix only important errors: VERDICT: REQUEST_CHANGES, high/major severity findings, failing cargo fmt/clippy/test/build, secrets leak, wrong Conventional Commits scope.\n- Ignore minor style suggestions.\n- Make minimal diff, no unrelated changes.\n- Leave changes in working tree. Do not commit, push, merge, or create PR.\n- Do not modify .env* or .github/workflows/*.\n- Do not use gh, curl, wget, npm, npx, pnpm, yarn, bun, sudo, rm.\n- English only.\n- Follow CONTRIBUTING.md gates: cargo fmt --check, clippy -D warnings, test, build." + "\n\nDIFF:\n" + $diff' \
-            > /tmp/prompt.md
+            > "$PROMPT_FILE"
 
-          PROMPT_BYTES=$(wc -c < /tmp/prompt.md || echo 0)
+          PROMPT_BYTES=$(wc -c < "$PROMPT_FILE" || echo 0)
           echo "Fix prompt size: ${PROMPT_BYTES} bytes"
 
           if ! env -u GH_TOKEN opencode --standalone run \
@@ -266,11 +268,13 @@ jobs:
             --auto \
             --session "ses_agent_fix_${PR_NUMBER}_${NEXT_ATTEMPT}" \
             --archived \
-            -f /tmp/prompt.md \
-            "Fix PR #$PR_NUMBER attempt $NEXT_ATTEMPT following the attached prompt file /tmp/prompt.md."; then
+            -f "$PROMPT_FILE" \
+            "Fix PR #$PR_NUMBER attempt $NEXT_ATTEMPT following the attached prompt file ./.agent-prompt.md."; then
             echo "::warning::opencode run failed on attempt $NEXT_ATTEMPT"
             echo "opencode run failed on attempt $NEXT_ATTEMPT" > /tmp/validate.log
           else
+            # Prompt helper lives in workspace for agent read; never stage it.
+            rm -f ./.agent-prompt.md ./agent-prompt.md
             # Check protected paths and credentials before any cargo execution.
             git add -A
             if git diff --cached --name-only | grep -Eq '(^|/)\.env|^\.github/|^AGENTS\.md$|^commitlint\.config\.js$'; then
