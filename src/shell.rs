@@ -1,3 +1,5 @@
+use std::path::Path;
+
 pub fn resolve_shell(shell: Option<&str>) -> String {
     #[cfg(windows)]
     {
@@ -31,6 +33,29 @@ pub fn history_setup_command(shell: &str) -> Option<String> {
         "bash" => Some("HISTCONTROL=\"${HISTCONTROL:+$HISTCONTROL:}ignorespace\"\n".to_owned()),
         _ => None,
     }
+}
+
+/// alacritty_terminal does not expose OSC 133/633 callbacks, so repterm mirrors
+/// those command markers into a per-tab file with lightweight shell hooks. The
+/// hooks are plain prompt functions and do not wrap or replace the user's shell.
+pub fn notification_setup_command(shell: &str, events: &Path) -> Option<String> {
+    let path = shell_single_quote(&events.to_string_lossy());
+    match shell_name(shell) {
+        "bash" => Some(format!(
+            " REPTERM_EVENTS={path}; __repterm_in_command=0; __repterm_preexec() {{ if [ \"$__repterm_in_command\" = 0 ]; then __repterm_in_command=1; printf '\\033]633;C;%s\\007' \"$BASH_COMMAND\" >> \"$REPTERM_EVENTS\"; fi; }}; __repterm_precmd() {{ local __repterm_status=$?; if [ \"$__repterm_in_command\" = 1 ]; then __repterm_in_command=0; printf '\\033]633;D;%s\\007' \"$__repterm_status\" >> \"$REPTERM_EVENTS\"; fi; }}; PROMPT_COMMAND=\"__repterm_precmd${{PROMPT_COMMAND:+;$PROMPT_COMMAND}}\"; __repterm_in_command=1; trap '__repterm_preexec' DEBUG\n"
+        )),
+        "zsh" => Some(format!(
+            " REPTERM_EVENTS={path}; __repterm_preexec() {{ printf '\\033]633;C;%s\\007' \"$1\" >> \"$REPTERM_EVENTS\"; }}; __repterm_precmd() {{ local __repterm_status=$?; printf '\\033]633;D;%s\\007' \"$__repterm_status\" >> \"$REPTERM_EVENTS\"; }}; preexec_functions+=(__repterm_preexec); precmd_functions+=(__repterm_precmd)\n"
+        )),
+        "fish" => Some(format!(
+            " set -g REPTERM_EVENTS {path}; function __repterm_preexec --on-event fish_preexec; printf '\\033]633;C;%s\\007' $argv[1] >> $REPTERM_EVENTS; end; function __repterm_postexec --on-event fish_postexec; set -l __repterm_status $status; printf '\\033]633;D;%s\\007' $__repterm_status >> $REPTERM_EVENTS; end\n"
+        )),
+        _ => None,
+    }
+}
+
+fn shell_single_quote(text: &str) -> String {
+    format!("'{}'", text.replace('\'', "'\\''"))
 }
 
 /// Agent prompts are shown with `!` in the terminal, so their history entries
@@ -94,6 +119,25 @@ mod tests {
             Some("HISTCONTROL=\"${HISTCONTROL:+$HISTCONTROL:}ignorespace\"\n")
         );
         assert_eq!(history_setup_command("/usr/bin/zsh"), None);
+    }
+
+    #[test]
+    fn notification_hooks_emit_osc_633_for_supported_shells() {
+        let path = std::path::Path::new("/tmp/repterm-events");
+        let bash = notification_setup_command("/bin/bash", path).unwrap();
+        assert!(bash.contains("633;D;"));
+        assert!(bash.contains("PROMPT_COMMAND"));
+        assert!(bash.contains("'/tmp/repterm-events'"));
+
+        let zsh = notification_setup_command("/usr/bin/zsh", path).unwrap();
+        assert!(zsh.contains("633;D;"));
+        assert!(zsh.contains("precmd_functions"));
+
+        let fish = notification_setup_command("/usr/bin/fish", path).unwrap();
+        assert!(fish.contains("633;D;"));
+        assert!(fish.contains("fish_postexec"));
+
+        assert!(notification_setup_command("/bin/sh", path).is_none());
     }
 
     #[test]

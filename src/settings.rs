@@ -14,6 +14,8 @@ pub struct Settings {
     pub send_session_id: bool,
     pub selection_requires_shift: bool,
     pub show_footer: bool,
+    pub notify_threshold_secs: Option<u64>,
+    pub focus_on_notification_click: bool,
 }
 
 impl std::fmt::Debug for Settings {
@@ -26,6 +28,11 @@ impl std::fmt::Debug for Settings {
             .field("send_session_id", &self.send_session_id)
             .field("selection_requires_shift", &self.selection_requires_shift)
             .field("show_footer", &self.show_footer)
+            .field("notify_threshold_secs", &self.notify_threshold_secs)
+            .field(
+                "focus_on_notification_click",
+                &self.focus_on_notification_click,
+            )
             .finish()
     }
 }
@@ -40,6 +47,8 @@ impl Default for Settings {
             send_session_id: false,
             selection_requires_shift: false,
             show_footer: true,
+            notify_threshold_secs: Some(crate::notifications::DEFAULT_THRESHOLD_SECS),
+            focus_on_notification_click: true,
         }
     }
 }
@@ -115,6 +124,11 @@ mod tests {
         assert!(!s.include_terminal_context);
         assert!(!s.send_session_id);
         assert!(s.show_footer);
+        assert_eq!(
+            s.notify_threshold_secs,
+            Some(crate::notifications::DEFAULT_THRESHOLD_SECS)
+        );
+        assert!(s.focus_on_notification_click);
     }
 
     #[test]
@@ -142,6 +156,8 @@ mod tests {
             send_session_id: true,
             selection_requires_shift: true,
             show_footer: false,
+            notify_threshold_secs: None,
+            focus_on_notification_click: false,
         };
         s.save_to(&path).unwrap();
         assert_eq!(load_from(&path).api_key, "secret");
@@ -149,6 +165,8 @@ mod tests {
         assert!(load_from(&path).send_session_id);
         assert!(load_from(&path).selection_requires_shift);
         assert!(!load_from(&path).show_footer);
+        assert_eq!(load_from(&path).notify_threshold_secs, None);
+        assert!(!load_from(&path).focus_on_notification_click);
         std::fs::remove_dir_all(&dir).ok();
     }
 

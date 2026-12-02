@@ -20,5 +20,8 @@ ureq = { version = "3.5", features = ["json"] }
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
+[target.'cfg(target_os = "linux")'.dependencies]
+notify-rust = "4.19"
+
 [patch.crates-io]
 egui_term = { path = "vendor/egui_term" }
