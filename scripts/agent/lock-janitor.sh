@@ -121,6 +121,10 @@ while IFS=$'\t' read -r REF SHA; do
   fi
 
   RELEASED=$((RELEASED + 1))
+  if ! gh_api -X PATCH "repos/${REPO}/issues/${ISSUE}" -f status="Todo" --jq .status.name >/dev/null; then
+    echo "::warning::Released #${ISSUE} but could not return status to Todo" >&2
+    ERRORS=$((ERRORS + 1))
+  fi
   COMMENT="Agent lock for #${ISSUE} was ${AGE_MIN} minutes old (TTL $((TTL_SECONDS / 60)) minutes) and has been released by the lock janitor. Reset the issue status to Todo before the next run can claim it."
   if ! gh_api "repos/${REPO}/issues/${ISSUE}/comments" -f body="$COMMENT" >/dev/null; then
     echo "::warning::Released #${ISSUE} but could not post the janitor comment" >&2
