@@ -42,7 +42,7 @@ pub fn notification_setup_command(shell: &str, events: &Path) -> Option<String> 
     let path = shell_single_quote(&events.to_string_lossy());
     match shell_name(shell) {
         "bash" => Some(format!(
-            " REPTERM_EVENTS={path}; __repterm_in_command=0; __repterm_preexec() {{ if [ \"$__repterm_in_command\" = 0 ]; then __repterm_in_command=1; printf '\\033]633;C;%s\\007' \"$BASH_COMMAND\" >> \"$REPTERM_EVENTS\"; fi; }}; __repterm_precmd() {{ local __repterm_status=$?; if [ \"$__repterm_in_command\" = 1 ]; then __repterm_in_command=0; printf '\\033]633;D;%s\\007' \"$__repterm_status\" >> \"$REPTERM_EVENTS\"; fi; }}; PROMPT_COMMAND=\"__repterm_precmd${{PROMPT_COMMAND:+;$PROMPT_COMMAND}}\"; __repterm_in_command=1; trap '__repterm_preexec' DEBUG\n"
+            " REPTERM_EVENTS={path}; __repterm_in_command=0; __repterm_in_prompt=0; __repterm_last_status=0; __repterm_prev_debug=$(trap -p DEBUG); __repterm_prev_debug=${{__repterm_prev_debug#trap -- }}; __repterm_prev_debug=${{__repterm_prev_debug% DEBUG}}; __repterm_prev_debug=${{__repterm_prev_debug#\\'}}; __repterm_prev_debug=${{__repterm_prev_debug%\\'}}; __repterm_preexec() {{ if [ \"$__repterm_in_prompt\" = 1 ]; then return; fi; if [ \"$__repterm_in_command\" = 0 ]; then __repterm_in_command=1; if [ -n \"$__repterm_prev_debug\" ]; then eval \"$__repterm_prev_debug\"; fi; printf '\\033]633;C;%s\\007' \"$BASH_COMMAND\" >> \"$REPTERM_EVENTS\"; fi; }}; __repterm_precmd() {{ __repterm_last_status=$?; __repterm_in_prompt=1; if [ \"$__repterm_in_command\" = 1 ]; then __repterm_in_command=0; printf '\\033]633;D;%s\\007' \"$__repterm_last_status\" >> \"$REPTERM_EVENTS\"; fi; return \"$__repterm_last_status\"; }}; __repterm_prompt_done() {{ __repterm_in_prompt=0; return \"$__repterm_last_status\"; }}; if [[ \"$(declare -p PROMPT_COMMAND 2>/dev/null)\" == \"declare -a\"* ]]; then PROMPT_COMMAND=(__repterm_precmd \"${{PROMPT_COMMAND[@]}}\" __repterm_prompt_done); else PROMPT_COMMAND=\"__repterm_precmd;${{PROMPT_COMMAND:+$PROMPT_COMMAND;}}__repterm_prompt_done\"; fi; __repterm_in_command=1; trap '__repterm_preexec' DEBUG\n"
         )),
         "zsh" => Some(format!(
             " REPTERM_EVENTS={path}; __repterm_preexec() {{ printf '\\033]633;C;%s\\007' \"$1\" >> \"$REPTERM_EVENTS\"; }}; __repterm_precmd() {{ local __repterm_status=$?; printf '\\033]633;D;%s\\007' \"$__repterm_status\" >> \"$REPTERM_EVENTS\"; }}; preexec_functions+=(__repterm_preexec); precmd_functions+=(__repterm_precmd)\n"
@@ -127,6 +127,10 @@ mod tests {
         let bash = notification_setup_command("/bin/bash", path).unwrap();
         assert!(bash.contains("633;D;"));
         assert!(bash.contains("PROMPT_COMMAND"));
+        assert!(bash.contains("trap -p DEBUG"));
+        assert!(bash.contains("__repterm_prev_debug"));
+        assert!(bash.contains("__repterm_prompt_done"));
+        assert!(bash.contains("declare -a"));
         assert!(bash.contains("'/tmp/repterm-events'"));
 
         let zsh = notification_setup_command("/usr/bin/zsh", path).unwrap();

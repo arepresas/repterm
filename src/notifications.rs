@@ -68,12 +68,21 @@ impl TaskFinished {
             .code
             .map(|code| code.to_string())
             .unwrap_or_else(|| "signal".to_owned());
-        let mut body = format!("Exit code {code}");
+        let mut body = format!("Exit code {code} after {}", format_elapsed(self.elapsed));
         if let Some(detail) = detail.map(str::trim).filter(|text| !text.is_empty()) {
             body.push_str(": ");
             body.push_str(detail);
         }
         body
+    }
+}
+
+fn format_elapsed(elapsed: Duration) -> String {
+    let seconds = elapsed.as_secs();
+    if seconds >= 60 {
+        format!("{}m {}s", seconds / 60, seconds % 60)
+    } else {
+        format!("{seconds}s")
     }
 }
 
@@ -314,7 +323,7 @@ mod tests {
         assert_eq!(task.title(), "repterm: cargo test failed (tab 2)");
         assert_eq!(
             task.body(Some("error[E0308]: mismatched types")),
-            "Exit code 1: error[E0308]: mismatched types"
+            "Exit code 1 after 45s: error[E0308]: mismatched types"
         );
     }
 
