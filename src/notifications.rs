@@ -11,6 +11,13 @@ pub const THRESHOLD_CHOICES: &[(Option<u64>, &str)] = &[
     (None, "Never"),
 ];
 
+/// Desktop notifications are only implemented on Linux so far; other
+/// platforms log a placeholder instead, so there is no reason to install the
+/// shell hooks there.
+pub fn supported() -> bool {
+    cfg!(target_os = "linux")
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TaskBadge {
     Success,

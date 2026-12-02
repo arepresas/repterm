@@ -34,6 +34,7 @@ pub struct Pane {
     pub backend: TerminalBackend,
     pub title: String,
     pub running: bool,
+    notification_hooks: bool,
     task: Option<RunningTask>,
     badge: Option<TaskBadge>,
     event_path: Option<PathBuf>,
@@ -74,6 +75,7 @@ impl Tabs {
         &mut self,
         ctx: &egui::Context,
         working_directory: Option<PathBuf>,
+        notifications_enabled: bool,
     ) -> Result<Pane, Box<dyn std::error::Error + Send + Sync>> {
         let id = self.next_id;
         let shell = resolve_shell(std::env::var("SHELL").ok().as_deref());
@@ -95,13 +97,18 @@ impl Tabs {
         })?;
 
         self.next_id += 1;
-        let event_path = prepare_event_file(id);
+        let event_path = if notifications_enabled {
+            prepare_event_file(id)
+        } else {
+            None
+        };
         let mut pane = Pane {
             backend,
             title: format!("shell {id}"),
             running: true,
             task: None,
             badge: None,
+            notification_hooks: false,
             event_path: event_path.clone(),
             event_offset: 0,
             event_buffer: MarkerBuffer::default(),
@@ -112,6 +119,7 @@ impl Tabs {
         }
         if let Some(path) = event_path.as_deref() {
             if let Some(setup) = notification_setup_command(&shell, path) {
+                pane.notification_hooks = true;
                 pane.backend
                     .process_command(BackendCommand::Write(setup.into_bytes()));
             }
@@ -122,8 +130,9 @@ impl Tabs {
     pub fn add(
         &mut self,
         ctx: &egui::Context,
+        notifications_enabled: bool,
     ) -> Result<u64, Box<dyn std::error::Error + Send + Sync>> {
-        let pane = self.spawn_pane(ctx, None)?;
+        let pane = self.spawn_pane(ctx, None, notifications_enabled)?;
         let id = pane.backend.id;
         self.entries.insert(
             id,
@@ -145,6 +154,7 @@ impl Tabs {
         ctx: &egui::Context,
         axis: SplitAxis,
         working_directory: Option<PathBuf>,
+        notifications_enabled: bool,
     ) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
         let Some(tab_id) = self.active else {
             return Ok(false);
@@ -161,7 +171,7 @@ impl Tabs {
             .map(|pane| pane.title.clone())
             .unwrap_or_else(|| format!("shell {}", self.next_id));
 
-        let mut pane = self.spawn_pane(ctx, working_directory)?;
+        let mut pane = self.spawn_pane(ctx, working_directory, notifications_enabled)?;
         pane.title = title;
         let Some(tab) = self.entries.get_mut(&tab_id) else {
             return Ok(false);
@@ -310,6 +320,18 @@ impl Tabs {
         seen_success.then_some(TaskBadge::Success)
     }
 
+    fn resolve_pane(&self, id: u64) -> Option<&Pane> {
+        if let Some(tab_id) = self.tab_for_pane(id) {
+            return self
+                .entries
+                .get(&tab_id)
+                .and_then(|tab| tab.panes.iter().find(|pane| pane.backend.id == id));
+        }
+        let tab = self.entries.get(&id)?;
+        let active = tab.active_pane.min(tab.panes.len().saturating_sub(1));
+        tab.panes.get(active)
+    }
+
     fn resolve_pane_mut(&mut self, id: u64) -> Option<&mut Pane> {
         if let Some(tab_id) = self.tab_for_pane(id) {
             return self
@@ -336,7 +358,12 @@ impl Tabs {
     /// then finish it with the real exit code, or replace it when the shell
     /// expands the command differently.
     pub fn start_chat_task(&mut self, id: u64, command: impl Into<String>) {
-        self.start_task(id, command, true);
+        let hooks = self
+            .resolve_pane(id)
+            .is_some_and(|pane| pane.notification_hooks);
+        if hooks {
+            self.start_task(id, command, true);
+        }
     }
 
     pub fn finish_task(

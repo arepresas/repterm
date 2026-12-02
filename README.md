@@ -61,7 +61,7 @@ CPU and resident memory are sampled once per second from `/proc/self` on Linux. 
 
 When a command takes longer than the configured threshold and finishes in a background tab, repterm sends a desktop notification and marks the tab with a red (failure) or green (success) dot until you focus it. A focused tab only notifies for failures. Choose 10, 30 or 60 seconds, or **Never** to disable notifications and badges, under **Notify on long tasks** in Settings; the value is stored as `notify_threshold_secs` (`null` means never). **Focus terminal on notification click** is stored as `focus_on_notification_click`.
 
-Command start and finish markers come from lightweight bash, zsh and fish prompt hooks stored as OSC 633 sequences in a per-tab runtime file; the user's shell and prompt are not replaced. Linux uses `notify-rust`/libnotify. macOS and Windows currently log a placeholder, like the non-Linux CPU/RAM placeholders.
+Command start and finish markers come from lightweight bash, zsh and fish prompt hooks stored as OSC 633 sequences in a per-tab runtime file; the user's shell and prompt are not replaced. Linux uses `notify-rust` over the XDG/zbus notification backend. macOS and Windows currently log a placeholder, like the non-Linux CPU/RAM placeholders.
 
 ## AI agent mode
 

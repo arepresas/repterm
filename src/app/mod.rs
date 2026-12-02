@@ -88,13 +88,16 @@ impl App {
     pub fn new(
         cc: &eframe::CreationContext<'_>,
     ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
+        let settings = crate::settings::load();
         let mut tabs = Tabs::new();
-        tabs.add(&cc.egui_ctx)?;
+        tabs.add(
+            &cc.egui_ctx,
+            settings.notify_threshold_secs.is_some() && notifications::supported(),
+        )?;
         let (probe_tx, probe_rx) = std::sync::mpsc::channel();
         let (branch_tx, branch_rx) = std::sync::mpsc::channel();
         let (diff_tx, diff_rx) = std::sync::mpsc::channel();
         let (notification_focus_tx, notification_focus_rx) = std::sync::mpsc::channel();
-        let settings = crate::settings::load();
         Ok(Self {
             tabs,
             repo: None,
@@ -143,7 +146,9 @@ impl App {
         })
     }
     fn add_tab(&mut self, ctx: &egui::Context) {
-        if let Err(err) = self.tabs.add(ctx) {
+        let notifications_enabled =
+            self.settings.notify_threshold_secs.is_some() && notifications::supported();
+        if let Err(err) = self.tabs.add(ctx, notifications_enabled) {
             log::error!("failed to add tab: {err}");
         }
     }
@@ -158,7 +163,12 @@ impl App {
             .active_cwd()
             .map(std::path::PathBuf::from)
             .filter(|path| path.is_dir());
-        if let Err(err) = self.tabs.split(ctx, axis, cwd) {
+        if let Err(err) = self.tabs.split(
+            ctx,
+            axis,
+            cwd,
+            self.settings.notify_threshold_secs.is_some() && notifications::supported(),
+        ) {
             log::error!("failed to split pane: {err}");
         }
     }
