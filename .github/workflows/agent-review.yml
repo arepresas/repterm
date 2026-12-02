@@ -242,20 +242,22 @@ jobs:
             exit 1
           fi
 
-          jq -nr --arg number "$PR_NUMBER" --argjson pr "$(cat /tmp/pr.json)" --rawfile base "$REVIEW_DIR/review-prompt.md" --rawfile approve "$REVIEW_DIR/verdict-approve.md" --rawfile changes "$REVIEW_DIR/verdict-request-changes.md" --rawfile diff /tmp/diff-cut.txt '"Repo: repterm (Rust, Cargo). Review PR #\($number): \($pr.title)\n\nPR body:\n\($pr.body // "")\n\n" + $base + "\n\n" + $approve + "\n\n" + $changes + "\n\nDIFF:\n" + $diff' > /tmp/prompt.md
-          if [ ! -s /tmp/prompt.md ]; then
+          # Prompt must live inside workspace: agent denies external_directory (/tmp unreadable).
+          PROMPT_FILE="./.agent-prompt.md"
+          jq -nr --arg number "$PR_NUMBER" --argjson pr "$(cat /tmp/pr.json)" --rawfile base "$REVIEW_DIR/review-prompt.md" --rawfile approve "$REVIEW_DIR/verdict-approve.md" --rawfile changes "$REVIEW_DIR/verdict-request-changes.md" --rawfile diff /tmp/diff-cut.txt '"Repo: repterm (Rust, Cargo). Review PR #\($number): \($pr.title)\n\nPR body:\n\($pr.body // "")\n\n" + $base + "\n\n" + $approve + "\n\n" + $changes + "\n\nDIFF:\n" + $diff' > "$PROMPT_FILE"
+          if [ ! -s "$PROMPT_FILE" ]; then
             echo "::error::jq prompt assembly produced empty output"
             exit 1
           fi
           # Guard against ARG_MAX / E2BIG: never pass prompt as shell argv.
           # opencode run supports -f/--file to attach prompt as file.
-          PROMPT_BYTES=$(wc -c < /tmp/prompt.md)
+          PROMPT_BYTES=$(wc -c < "$PROMPT_FILE")
           echo "Prompt size: ${PROMPT_BYTES} bytes"
           if [ "$PROMPT_BYTES" -gt 100000 ]; then
             echo "::warning::prompt ${PROMPT_BYTES}B exceeds 100KB, truncating diff to 1500 lines"
             head -1500 /tmp/diff.txt > /tmp/diff-cut.txt
-            jq -nr --arg number "$PR_NUMBER" --argjson pr "$(cat /tmp/pr.json)" --rawfile base "$REVIEW_DIR/review-prompt.md" --rawfile approve "$REVIEW_DIR/verdict-approve.md" --rawfile changes "$REVIEW_DIR/verdict-request-changes.md" --rawfile diff /tmp/diff-cut.txt '"Repo: repterm (Rust, Cargo). Review PR #\($number): \($pr.title)\n\nPR body:\n\($pr.body // "")\n\n" + $base + "\n\n" + $approve + "\n\n" + $changes + "\n\nDIFF:\n" + $diff' > /tmp/prompt.md
-            echo "Truncated prompt size: $(wc -c < /tmp/prompt.md) bytes"
+            jq -nr --arg number "$PR_NUMBER" --argjson pr "$(cat /tmp/pr.json)" --rawfile base "$REVIEW_DIR/review-prompt.md" --rawfile approve "$REVIEW_DIR/verdict-approve.md" --rawfile changes "$REVIEW_DIR/verdict-request-changes.md" --rawfile diff /tmp/diff-cut.txt '"Repo: repterm (Rust, Cargo). Review PR #\($number): \($pr.title)\n\nPR body:\n\($pr.body // "")\n\n" + $base + "\n\n" + $approve + "\n\n" + $changes + "\n\nDIFF:\n" + $diff' > "$PROMPT_FILE"
+            echo "Truncated prompt size: $(wc -c < "$PROMPT_FILE") bytes"
           fi
 
           if ! opencode --standalone run \
@@ -263,8 +265,8 @@ jobs:
             --auto \
             --session "ses_agent_review_${PR_NUMBER}" \
             --archived \
-            -f /tmp/prompt.md \
-            "Review PR #$PR_NUMBER following the attached prompt file /tmp/prompt.md. Write review to stdout." > /tmp/review.md; then
+            -f "$PROMPT_FILE" \
+            "Review PR #$PR_NUMBER following the attached prompt file ./.agent-prompt.md. Write review to stdout." > /tmp/review.md; then
             echo "::error::opencode run failed for PR #$PR_NUMBER"
             exit 1
           fi

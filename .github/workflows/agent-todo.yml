@@ -214,14 +214,15 @@ jobs:
             }')"
             export OPENCODE_CONFIG_CONTENT
 
+            # Prompt must live inside workspace: agent denies external_directory (/tmp unreadable).
             jq -nr \
               --arg repo "$GITHUB_REPOSITORY" \
               --arg number "$ISSUE_NUMBER" \
               --argjson issue "$ISSUE_JSON" \
               '"Repo: \($repo) (Rust, Cargo). Issue #\($number): \($issue.title)\n\n\($issue.body // "")\n\nStrict rules:\n- Make only the minimal changes needed to close this issue.\n- Leave changes in the working tree. Do not commit, push, merge, or create a PR.\n- Do not modify .env* or .github/workflows/*.\n- Do not use gh, curl, wget, npm, npx, pnpm, yarn, bun, sudo, rm, dd, mkfs, shutdown, reboot, poweroff, or halt.\n- Do not expose secrets or credentials in the diff.\n- Follow CONTRIBUTING.md and Conventional Commits for any commit message you propose.\n- If the issue is ambiguous, choose the simplest solution and document the assumption in code."' \
-              > /tmp/prompt.md
+              > ./.agent-prompt.md
 
-            PROMPT_BYTES=$(wc -c < /tmp/prompt.md || echo 0)
+            PROMPT_BYTES=$(wc -c < ./.agent-prompt.md || echo 0)
             echo "Todo prompt size for #$ISSUE_NUMBER: ${PROMPT_BYTES} bytes"
 
             if ! env -u GH_TOKEN opencode --standalone run \
@@ -229,8 +230,8 @@ jobs:
               --auto \
               --session "ses_agent_issue_${ISSUE_NUMBER}" \
               --archived \
-              -f /tmp/prompt.md \
-              "Resolve issue #$ISSUE_NUMBER following the attached prompt file /tmp/prompt.md."; then
+              -f ./.agent-prompt.md \
+              "Resolve issue #$ISSUE_NUMBER following the attached prompt file ./.agent-prompt.md."; then
               fail_issue "$ISSUE_NUMBER" "opencode run failed"
             fi
 
@@ -244,6 +245,8 @@ jobs:
               fail_issue "$ISSUE_NUMBER" "validation failed"
             fi
 
+            # Prompt helper lives in workspace for agent read; never stage it.
+            rm -f ./.agent-prompt.md
             git add -A
             if git diff --cached --name-only | grep -Eq '(^|/)\.env|^\.github/|^AGENTS\.md$|^commitlint\.config\.js$'; then
               fail_issue "$ISSUE_NUMBER" "agent modified protected paths"
