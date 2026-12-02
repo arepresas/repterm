@@ -80,7 +80,10 @@ pub(super) fn apply_action(
             }
         }
         Action::ChildExited(code) => {
-            log::debug!("tab {tab_id} shell exited with code {code:?}");
+            log::debug!("pane {tab_id} shell exited with code {code:?}");
+            if let Some(pane) = tabs.pane_mut(tab_id) {
+                pane.running = false;
+            }
         }
         Action::Ignore => {}
     }

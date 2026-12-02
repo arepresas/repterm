@@ -20,6 +20,7 @@ pub enum SplitAxis {
 pub struct Pane {
     pub backend: TerminalBackend,
     pub title: String,
+    pub running: bool,
 }
 
 pub struct Tab {
@@ -77,6 +78,7 @@ impl Tabs {
         let mut pane = Pane {
             backend,
             title: format!("shell {id}"),
+            running: true,
         };
         if let Some(setup) = history_setup_command(&shell) {
             pane.backend
@@ -118,7 +120,7 @@ impl Tabs {
         let Some(tab) = self.entries.get(&tab_id) else {
             return Ok(false);
         };
-        if tab.panes.len() >= MAX_PANES {
+        if !can_add_pane(tab.panes.len()) {
             return Ok(false);
         }
         let title = tab
@@ -129,10 +131,9 @@ impl Tabs {
 
         let mut pane = self.spawn_pane(ctx, working_directory)?;
         pane.title = title;
-        let tab = self
-            .entries
-            .get_mut(&tab_id)
-            .expect("active tab disappeared");
+        let Some(tab) = self.entries.get_mut(&tab_id) else {
+            return Ok(false);
+        };
         tab.panes.push(pane);
         tab.active_pane = tab.panes.len() - 1;
         tab.split = axis;
@@ -156,7 +157,7 @@ impl Tabs {
             let Some(index) = tab.panes.iter().position(|pane| pane.backend.id == pane_id) else {
                 return;
             };
-            if tab.panes.len() == 1 {
+            if pane_close_removes_tab(tab.panes.len()) {
                 true
             } else {
                 tab.panes.remove(index);
@@ -240,6 +241,21 @@ impl Tabs {
             .find(|pane| pane.backend.id == pane_id)
     }
 
+    pub fn pane_running(&self, pane_id: u64) -> bool {
+        self.entries
+            .values()
+            .flat_map(|tab| tab.panes.iter())
+            .any(|pane| pane.backend.id == pane_id && pane.running)
+    }
+
+    pub fn pane_title(&self, pane_id: u64) -> Option<&str> {
+        self.entries
+            .values()
+            .flat_map(|tab| tab.panes.iter())
+            .find(|pane| pane.backend.id == pane_id)
+            .map(|pane| pane.title.as_str())
+    }
+
     pub fn active_pane_id(&self) -> Option<u64> {
         let tab = self.active_tab()?;
         tab.panes.get(tab.active_pane).map(|pane| pane.backend.id)
@@ -255,6 +271,14 @@ impl Tabs {
             return false;
         };
         tab.broadcast = !tab.broadcast;
+        tab.broadcast
+    }
+
+    pub fn set_broadcast(&mut self, enabled: bool) -> bool {
+        let Some(tab) = self.active.and_then(|id| self.entries.get_mut(&id)) else {
+            return false;
+        };
+        tab.broadcast = enabled;
         tab.broadcast
     }
 
@@ -349,6 +373,14 @@ fn active_pane_after_removal(active: usize, removed: usize, remaining: usize) ->
     active.min(remaining - 1)
 }
 
+fn can_add_pane(count: usize) -> bool {
+    count < MAX_PANES
+}
+
+fn pane_close_removes_tab(count: usize) -> bool {
+    count <= 1
+}
+
 fn pane_title_visible(active_tab: bool, active_pane: usize, pane_index: usize) -> bool {
     active_tab && active_pane == pane_index
 }
@@ -428,6 +460,19 @@ mod tests {
         assert_eq!(active_pane_after_removal(0, 2, 2), 0);
         assert_eq!(active_pane_after_removal(2, 2, 2), 1);
         assert_eq!(active_pane_after_removal(0, 0, 0), 0);
+    }
+
+    #[test]
+    fn split_stops_at_the_pane_limit() {
+        assert!(can_add_pane(0));
+        assert!(can_add_pane(MAX_PANES - 1));
+        assert!(!can_add_pane(MAX_PANES));
+    }
+
+    #[test]
+    fn closing_the_last_pane_removes_the_tab() {
+        assert!(pane_close_removes_tab(1));
+        assert!(!pane_close_removes_tab(2));
     }
 
     #[test]
