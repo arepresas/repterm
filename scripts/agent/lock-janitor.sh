@@ -96,6 +96,18 @@ while IFS=$'\t' read -r REF SHA; do
     continue
   fi
 
+  # The lock may have been stolen and replaced after the listing. Never delete
+  # a ref whose SHA differs from the stale one we inspected.
+  CURRENT_SHA="$(gh_api "repos/${REPO}/git/ref/agent-locks/issue-${ISSUE}" --jq '.object.sha' 2>/dev/null || true)"
+  if [ -z "$CURRENT_SHA" ]; then
+    echo "Lock #${ISSUE} disappeared while checking; skip"
+    continue
+  fi
+  if [ "$CURRENT_SHA" != "$SHA" ]; then
+    echo "Lock #${ISSUE} changed while checking; skip"
+    continue
+  fi
+
   if ((MARK_STUCK)); then
     gh_api -X POST "repos/${REPO}/issues/${ISSUE}/labels" \
       -f 'labels[]=agent:stuck' >/dev/null \
