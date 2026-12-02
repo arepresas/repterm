@@ -1,0 +1,331 @@
+use super::{
+    apply_permission, clear_tool_turn, new_tool_turn, next_tool_action, permission_pending,
+    permission_rows, push_tool_results, PermissionDecision, PermissionRequest, ToolAction,
+    ToolTurn,
+};
+use crate::app::ChatState;
+use crate::llm::{ChatMessage, Role};
+use crate::tools::{PermissionKey, ToolCall, ToolName, ToolOutcome};
+use std::collections::HashSet;
+use std::path::PathBuf;
+#[test]
+fn permission_pending_only_matches_a_turn_waiting_for_a_decision() {
+    let mut turn = ToolTurn {
+        tab_id: 1,
+        cwd: PathBuf::from("/tmp"),
+        round: 1,
+        calls: Vec::new(),
+        outcomes: Vec::new(),
+        next: 0,
+        permission: None,
+        once_allowed: HashSet::new(),
+        stopped: false,
+    };
+    assert!(!permission_pending(Some(&turn)));
+    turn.permission = Some(PermissionRequest {
+        call: ToolCall {
+            id: "c1".into(),
+            name: "read_file".into(),
+            arguments: "{}".into(),
+        },
+        key: PermissionKey {
+            tool: ToolName::ReadFile,
+            path: PathBuf::from("/etc/hosts"),
+        },
+        reason: "diagnosis".into(),
+        index: 1,
+        total: 1,
+    });
+    assert!(permission_pending(Some(&turn)));
+    assert!(!permission_pending(None));
+}
+#[test]
+fn permission_rows_show_tool_path_cwd_and_reason() {
+    let req = PermissionRequest {
+        call: ToolCall {
+            id: "c1".into(),
+            name: "read_file".into(),
+            arguments: "{}".into(),
+        },
+        key: PermissionKey {
+            tool: ToolName::ReadFile,
+            path: PathBuf::from("/etc/hosts"),
+        },
+        reason: "diagnosis".into(),
+        index: 1,
+        total: 2,
+    };
+    let rows = permission_rows(&req);
+    assert_eq!(rows[0].0, "Tool");
+    assert_eq!(rows[0].1, "read_file");
+    assert_eq!(rows[1].1, "/etc/hosts");
+    assert_eq!(rows[3].1, "diagnosis");
+}
+#[test]
+fn new_tool_turn_requires_active_cwd() {
+    assert!(new_tool_turn(None, None).is_err());
+    assert!(new_tool_turn(Some(1), None).is_err());
+}
+
+#[test]
+fn new_tool_turn_snapshots_tab_and_cwd() {
+    let root = std::env::temp_dir().join(format!("repterm-turn-{}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    let turn = new_tool_turn(Some(7), root.to_str()).unwrap();
+    assert_eq!(turn.tab_id, 7);
+    assert_eq!(turn.cwd, std::fs::canonicalize(&root).unwrap());
+    assert_eq!(turn.round, 1);
+    std::fs::remove_dir_all(&root).ok();
+}
+
+#[test]
+fn next_tool_action_asks_outside_and_executes_allowed() {
+    let root = std::env::temp_dir().join(format!("repterm-policy-{}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    let cwd = std::fs::canonicalize(&root).unwrap();
+    let turn = ToolTurn {
+        tab_id: 1,
+        cwd: cwd.clone(),
+        round: 1,
+        calls: vec![ToolCall {
+            id: "c1".into(),
+            name: "read_file".into(),
+            arguments: r#"{"path":"/etc/hosts","reason":"diagnosis"}"#.into(),
+        }],
+        outcomes: vec![],
+        next: 0,
+        permission: None,
+        once_allowed: HashSet::new(),
+        stopped: false,
+    };
+    let mut allowed = HashSet::new();
+    assert!(matches!(
+        next_tool_action(&turn, &allowed),
+        ToolAction::Ask(_)
+    ));
+    let tool = ToolName::from_str("read_file").unwrap();
+    allowed.insert(PermissionKey {
+        tool,
+        path: PathBuf::from("/etc/hosts"),
+    });
+    assert!(matches!(
+        next_tool_action(&turn, &allowed),
+        ToolAction::Execute(_)
+    ));
+    std::fs::remove_dir_all(&root).ok();
+}
+
+#[test]
+fn allow_once_executes_without_joining_the_session_list() {
+    let root = std::env::temp_dir().join(format!("repterm-once-{}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    let cwd = std::fs::canonicalize(&root).unwrap();
+    let call = ToolCall {
+        id: "c1".into(),
+        name: "read_file".into(),
+        arguments: r#"{"path":"/etc/hosts","reason":"diagnosis"}"#.into(),
+    };
+    let mut turn = ToolTurn {
+        tab_id: 1,
+        cwd,
+        round: 1,
+        calls: vec![call.clone(), call.clone()],
+        outcomes: vec![],
+        next: 0,
+        permission: Some(PermissionRequest {
+            call: call.clone(),
+            key: PermissionKey {
+                tool: ToolName::ReadFile,
+                path: PathBuf::from("/etc/hosts"),
+            },
+            reason: "diagnosis".into(),
+            index: 1,
+            total: 2,
+        }),
+        once_allowed: HashSet::new(),
+        stopped: false,
+    };
+    let mut allowed = HashSet::new();
+    apply_permission(&mut turn, &mut allowed, PermissionDecision::AllowOnce);
+    assert!(allowed.is_empty());
+    assert!(matches!(
+        next_tool_action(&turn, &allowed),
+        ToolAction::Execute(_)
+    ));
+    turn.consume_once(&call);
+    assert!(matches!(
+        next_tool_action(&turn, &allowed),
+        ToolAction::Ask(_)
+    ));
+    std::fs::remove_dir_all(&root).ok();
+}
+
+#[test]
+fn denial_stops_remaining_calls() {
+    let root = std::env::temp_dir().join(format!("repterm-deny-{}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    let cwd = std::fs::canonicalize(&root).unwrap();
+    let call = |id: &str| ToolCall {
+        id: id.into(),
+        name: "read_file".into(),
+        arguments: r#"{"path":"/etc/hosts","reason":" diagnosis"}"#.into(),
+    };
+    let mut turn = ToolTurn {
+        tab_id: 1,
+        cwd,
+        round: 1,
+        calls: vec![call("a"), call("b"), call("c")],
+        outcomes: vec![],
+        next: 0,
+        permission: Some(PermissionRequest {
+            call: call("a"),
+            key: PermissionKey {
+                tool: ToolName::ReadFile,
+                path: PathBuf::from("/etc/hosts"),
+            },
+            reason: "diagnosis".into(),
+            index: 1,
+            total: 3,
+        }),
+        once_allowed: HashSet::new(),
+        stopped: false,
+    };
+    let mut allowed = HashSet::new();
+    apply_permission(&mut turn, &mut allowed, PermissionDecision::Deny);
+    turn.stopped = true;
+    assert!(turn.permission.is_none());
+    assert!(allowed.is_empty());
+    assert!(matches!(
+        next_tool_action(&turn, &allowed),
+        ToolAction::Finish
+    ));
+    std::fs::remove_dir_all(&root).ok();
+}
+
+#[test]
+fn cancel_turn_clears_permission() {
+    let mut chat = ChatState::new();
+    let root = std::env::temp_dir().join(format!("repterm-cancel-{}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    let cwd = std::fs::canonicalize(&root).unwrap();
+    chat.turn = Some(ToolTurn {
+        tab_id: 1,
+        cwd,
+        round: 1,
+        calls: vec![],
+        outcomes: vec![],
+        next: 0,
+        permission: Some(PermissionRequest {
+            call: ToolCall {
+                id: "x".into(),
+                name: "read_file".into(),
+                arguments: "{}".into(),
+            },
+            key: PermissionKey {
+                tool: ToolName::ReadFile,
+                path: PathBuf::from("/etc/hosts"),
+            },
+            reason: "r".into(),
+            index: 1,
+            total: 1,
+        }),
+        once_allowed: HashSet::new(),
+        stopped: false,
+    });
+    clear_tool_turn(&mut chat);
+    assert!(chat.turn.is_none());
+    std::fs::remove_dir_all(&root).ok();
+}
+
+fn sample_turn() -> (ToolTurn, Vec<ToolCall>) {
+    let calls = (1..=3)
+        .map(|n| ToolCall {
+            id: format!("c{n}"),
+            name: "read_file".into(),
+            arguments: "{}".into(),
+        })
+        .collect::<Vec<_>>();
+    let turn = ToolTurn {
+        tab_id: 1,
+        cwd: PathBuf::from("/tmp"),
+        round: 1,
+        calls: calls.clone(),
+        outcomes: vec![ToolOutcome {
+            call_id: "c1".into(),
+            content: "contenido".into(),
+            changed_path: None,
+        }],
+        next: 1,
+        permission: None,
+        once_allowed: HashSet::new(),
+        stopped: true,
+    };
+    (turn, calls)
+}
+
+#[test]
+fn settling_turn_answers_announced_calls() {
+    let (turn, calls) = sample_turn();
+    let mut chat = ChatState::new();
+    chat.messages.push(ChatMessage::assistant_tool_calls(calls));
+    chat.turn = Some(turn);
+    super::settle_tool_turn(&mut chat, "cancelado");
+    assert!(chat.turn.is_none());
+    assert_eq!(
+        chat.messages
+            .iter()
+            .filter(|message| message.role == Role::Tool)
+            .count(),
+        3
+    );
+}
+
+#[test]
+fn tool_results_are_contiguous_with_no_assistant_notes() {
+    let (turn, calls) = sample_turn();
+    let mut chat = ChatState::new();
+    chat.messages.push(ChatMessage::assistant_tool_calls(calls));
+    push_tool_results(&mut chat, &turn, "denegado");
+    let roles = chat
+        .messages
+        .iter()
+        .map(|message| message.role)
+        .collect::<Vec<_>>();
+    assert_eq!(
+        roles,
+        vec![Role::Assistant, Role::Tool, Role::Tool, Role::Tool]
+    );
+}
+
+#[test]
+fn denial_answers_every_remaining_call() {
+    let (turn, _) = sample_turn();
+    let mut chat = ChatState::new();
+    push_tool_results(&mut chat, &turn, "denegado");
+    let ids = chat
+        .messages
+        .iter()
+        .filter(|message| message.role == Role::Tool)
+        .map(|message| message.tool_call_id.clone().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(ids, vec!["c1", "c2", "c3"]);
+    assert!(chat
+        .messages
+        .iter()
+        .all(|message| message.role == Role::Tool));
+}
+
+#[test]
+fn build_messages_keeps_contiguous_results_as_one_unit() {
+    let (turn, calls) = sample_turn();
+    let mut chat = ChatState::new();
+    chat.messages.push(ChatMessage::assistant_tool_calls(calls));
+    push_tool_results(&mut chat, &turn, "denegado");
+    chat.messages
+        .push(ChatMessage::assistant("texto posterior"));
+    let built = crate::llm::build_messages("ctx", &chat.messages);
+    assert_eq!(built[1].role, Role::Assistant);
+    assert!(built[1].tool_calls.is_some());
+    assert!(built[2..5].iter().all(|message| message.role == Role::Tool));
+    assert_eq!(built[5].role, Role::Assistant);
+}
