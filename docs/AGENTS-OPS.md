@@ -25,7 +25,9 @@ These labels mirror the issue status and make queue depth visible:
 | `agent:failed` | A run cannot resolve the issue | A later run claims it again |
 | `agent:stuck` | A stale lock or blocked run needs attention | The issue is claimed or closed |
 
-`Todo` and `closed` clear all `agent:*` labels. The issue status remains the
+`agent:in-progress` is cleared when a run fails or reaches review, and a
+skipped run clears all `agent:*` labels. `agent:failed` and `agent:stuck` stay
+until the issue is claimed again or closed. The issue status remains the
 source of truth; labels are for dashboards and on-call triage.
 
 Create the labels once, then apply or replace them by state:
@@ -121,8 +123,9 @@ scripts/agent/commit-title.sh \
 The type is inferred from the issue title (`[Feature]` becomes `feat`, `[Bug]`
 becomes `fix`) and can be overridden with `--type`. The subject is lower-cased,
 stripped of punctuation and emoji, and truncated on a word boundary so the
-whole header stays within the 100-character commitlint limit. Use the same
-title for the PR title and the commit message.
+whole header stays within the 100-character commitlint limit. The workflow
+uses this generated title for the commit; the publish step still uses the
+legacy `fix: resolve issue N` PR title.
 
 ## Lock hygiene
 
@@ -266,5 +269,5 @@ Use the same update-then-revoke sequence. The agent model runs through
 | Review skipped entirely | `TINYFISH_API_KEY` unset or Dependabot actor | Set the secret; Dependabot runs intentionally skip review |
 
 When in doubt, prefer leaving the lock in place and asking a human over
-stealing active work. A released lock lets the next scheduled run claim the
-issue immediately.
+stealing active work. A released lock only removes the compare-and-swap guard;
+set the issue status back to `Todo` before the next scheduled run can claim it.
