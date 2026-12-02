@@ -1,0 +1,400 @@
+use super::chat::chat_composer_id;
+use super::tools_turn::{permission_rows, PermissionDecision};
+use super::{App, ADD_COLOR, DEL_COLOR, WARN_COLOR};
+use crate::chat_view::{self, CHAT_ACCENT};
+use crate::llm::{ChatMessage, Role};
+
+impl App {
+    /// Selectable labels emit `TextSelectionSettled` when the user finishes a
+    /// drag; the vendored terminal reuses the same command. Copy its text once
+    /// here and show a short confirmation.
+    pub(super) fn take_copy_commands(&mut self, ctx: &egui::Context) {
+        let commands = ctx.output_mut(|output| std::mem::take(&mut output.commands));
+        for command in commands {
+            if let egui::OutputCommand::TextSelectionSettled(text) = command {
+                if text.trim().is_empty() {
+                    continue;
+                }
+                ctx.copy_text(text);
+                self.copy_toast = Some(std::time::Instant::now());
+                ctx.request_repaint();
+            }
+        }
+    }
+
+    pub(super) fn show_copy_toast(&mut self, ctx: &egui::Context) {
+        const TOAST_SECONDS: f64 = 2.0;
+        let Some(at) = self.copy_toast else {
+            return;
+        };
+        if at.elapsed().as_secs_f64() >= TOAST_SECONDS {
+            self.copy_toast = None;
+            ctx.request_repaint();
+            return;
+        }
+        ctx.request_repaint_after(std::time::Duration::from_millis(250));
+        egui::Area::new(egui::Id::unique("repterm-copy-toast"))
+            .anchor(egui::Align2::RIGHT_BOTTOM, egui::vec2(-14.0, -14.0))
+            .interactable(false)
+            .show(ctx, |ui| {
+                egui::Frame::new()
+                    .fill(ui.visuals().widgets.noninteractive.bg_fill)
+                    .stroke(ui.visuals().widgets.noninteractive.bg_stroke)
+                    .corner_radius(6.0)
+                    .inner_margin(egui::Margin::symmetric(12, 8))
+                    .show(ui, |ui| {
+                        ui.label("Copied to clipboard");
+                    });
+            });
+    }
+
+    pub(super) fn show_permission(&mut self, ctx: &egui::Context) {
+        let Some(turn) = self.chat.turn.as_ref() else {
+            return;
+        };
+        let Some(request) = turn.permission.clone() else {
+            return;
+        };
+        let cwd = turn.cwd.display().to_string();
+        let mut rows = permission_rows(&request);
+        rows[2].1 = cwd;
+        let mut decision = None;
+
+        let modal = egui::Modal::new(egui::Id::unique("repterm-tool-permission")).show(ctx, |ui| {
+            ui.set_width(420.0);
+            ui.strong(format!(
+                "Permission requested: {} (tab {}, {} of {})",
+                request.key.tool.as_str(),
+                turn.tab_id,
+                request.index,
+                request.total
+            ));
+            ui.add_space(6.0);
+            for (label, value) in &rows {
+                ui.horizontal(|ui| {
+                    ui.strong(*label);
+                    ui.monospace(value);
+                });
+            }
+            ui.separator();
+            ui.horizontal(|ui| {
+                if ui.button("Allow once").clicked() {
+                    decision = Some(PermissionDecision::AllowOnce);
+                }
+                if ui.button("Always allow this path").clicked() {
+                    decision = Some(PermissionDecision::AllowAlways);
+                }
+                if ui.button("Reject").clicked() {
+                    decision = Some(PermissionDecision::Deny);
+                }
+            });
+        });
+
+        if modal.backdrop_response.clicked() {
+            decision = Some(PermissionDecision::Deny);
+        }
+        if let Some(decision) = decision {
+            self.resolve_permission(decision, ctx);
+        }
+    }
+
+    pub(super) fn show_chat(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
+        let ctx = &ctx;
+        let streaming = self.chat.rx.is_some();
+        let turn_round = self.chat.turn.as_ref().map(|turn| turn.round);
+        let busy = streaming || turn_round.is_some();
+        let mut close = false;
+        let mut open_settings = false;
+        let mut submit = false;
+        let mut cancel = false;
+        let mut retry = false;
+        let mut insert: Option<String> = None;
+        let mut run: Option<String> = None;
+        let composer_id = chat_composer_id();
+
+        egui::Panel::top("chat_header")
+            .exact_size(34.0)
+            .show(ui, |ui| {
+                ui.horizontal_centered(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    ui.strong("AI chat");
+                    let (color, hint): (egui::Color32, String) = if self.chat.error.is_some() {
+                        (DEL_COLOR, "error".to_owned())
+                    } else if let Some(round) = turn_round {
+                        (WARN_COLOR, format!("round {round}/8"))
+                    } else if streaming {
+                        (WARN_COLOR, "streaming".to_owned())
+                    } else if self.settings.api_key.trim().is_empty() {
+                        (WARN_COLOR, "no API key configured".to_owned())
+                    } else {
+                        (ADD_COLOR, "ready".to_owned())
+                    };
+                    ui.colored_label(color, format!("● {hint}"));
+                    let model = if self.settings.model.trim().is_empty() {
+                        "no model configured"
+                    } else {
+                        self.settings.model.as_str()
+                    };
+                    ui.weak(model);
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.small_button("×").on_hover_text("Close chat").clicked() {
+                            close = true;
+                        }
+                        if ui.small_button("Settings").clicked() {
+                            open_settings = true;
+                        }
+                        ui.weak(if self.settings.include_terminal_context {
+                            "Terminal included"
+                        } else {
+                            "Terminal excluded"
+                        });
+                    });
+                });
+            });
+
+        egui::Panel::bottom("chat_composer").show(ui, |ui| {
+            ui.add_space(4.0);
+            if streaming {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.weak("Generating…");
+                });
+            }
+            if let Some(error) = &self.chat.error {
+                ui.horizontal(|ui| {
+                    ui.colored_label(DEL_COLOR, "Error:");
+                    ui.label(error);
+                });
+            }
+            if ctx.memory(|m| m.has_focus(composer_id)) && consume_plain_enter(ctx) && !busy {
+                submit = true;
+            }
+            let composer = ui.add(
+                egui::TextEdit::multiline(&mut self.chat.input)
+                    .id(composer_id)
+                    .font(egui::TextStyle::Monospace)
+                    .desired_rows(3)
+                    .desired_width(f32::INFINITY)
+                    .hint_text("Ask the agent or type !command"),
+            );
+            if self.chat_focus {
+                composer.request_focus();
+                self.chat_focus = false;
+            }
+            ui.horizontal(|ui| {
+                let can_send = !self.chat.input.trim().is_empty() && !busy;
+                if ui
+                    .add_enabled(can_send, egui::Button::new("Send"))
+                    .clicked()
+                {
+                    submit = true;
+                }
+                if busy {
+                    if ui.button("Cancel").clicked() {
+                        cancel = true;
+                    }
+                } else if self.chat.error.is_some() && ui.button("Retry").clicked() {
+                    retry = true;
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.weak("Enter sends · Shift+Enter newline");
+                });
+            });
+            ui.add_space(4.0);
+        });
+
+        egui::CentralPanel::default().show(ui, |ui| {
+            let visuals = ui.visuals().clone();
+            egui::ScrollArea::vertical()
+                .auto_shrink([false, false])
+                .stick_to_bottom(true)
+                .show(ui, |ui| {
+                    ui.add_space(8.0);
+                    let max_width = (ui.available_width() * 0.7).max(160.0);
+                    for (index, message) in self.chat.messages.iter().enumerate() {
+                        if message.role == Role::Tool {
+                            let id = egui::Id::unique(("tool-result", index));
+                            let expanded =
+                                ui.memory(|m| m.data.get_temp::<bool>(id).unwrap_or(false));
+                            ui.horizontal(|ui| {
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(chat_view::tool_result_summary(
+                                            &message.content,
+                                        ))
+                                        .monospace(),
+                                    )
+                                    .selectable(true),
+                                );
+                                if ui.button(if expanded { "Hide" } else { "View" }).clicked() {
+                                    ui.memory_mut(|m| m.data.insert_temp(id, !expanded));
+                                }
+                            });
+                            if expanded {
+                                ui.monospace(message.content.as_str());
+                            }
+                        } else {
+                            chat_bubble(ui, message, max_width, &visuals);
+                            if message.role == Role::Assistant {
+                                for block in chat_view::code_blocks(&message.content) {
+                                    ui.horizontal(|ui| {
+                                        if chat_view::is_single_line_command(&block)
+                                            && ui.small_button("Execute").clicked()
+                                        {
+                                            run = Some(block.clone());
+                                        }
+                                        if ui.small_button("Insert into terminal").clicked() {
+                                            insert = Some(block);
+                                        }
+                                    });
+                                }
+                            }
+                        }
+                        ui.add_space(6.0);
+                    }
+                    if !self.chat.partial.is_empty() {
+                        let cursor = if blink(ui) { "▌" } else { "" };
+                        let text = format!("{}{cursor}", self.chat.partial);
+                        bubble_text(ui, &text, max_width, &visuals);
+                        ui.add_space(6.0);
+                    }
+                    if self.chat.cancelled {
+                        ui.weak("(cancelled)");
+                        ui.add_space(6.0);
+                    }
+                    if self.chat.messages.is_empty()
+                        && self.chat.partial.is_empty()
+                        && self.chat.error.is_none()
+                    {
+                        ui.add_space(24.0);
+                        ui.vertical_centered(|ui| {
+                            ui.weak(
+                                "Ask about the repo or type !command to run it in the terminal.",
+                            );
+                        });
+                    }
+                });
+        });
+
+        let had_insert = insert.is_some() || run.is_some();
+        if let Some(block) = run {
+            self.run_bang(&block, ctx);
+        } else if let Some(block) = insert {
+            self.insert_command(&block, ctx);
+        }
+        if cancel {
+            self.cancel_chat(ctx);
+        }
+        if retry {
+            self.retry_chat(ctx);
+        }
+        if submit {
+            self.submit_chat(ctx);
+        }
+        if close {
+            self.close_chat(ctx);
+        }
+        if open_settings {
+            self.open_settings(ctx);
+        } else if self.chat_open
+            && !had_insert
+            && !close
+            && !ctx.memory(|m| m.has_focus(composer_id))
+        {
+            self.chat_focus = true;
+        }
+    }
+}
+
+fn blink(ui: &egui::Ui) -> bool {
+    (ui.input(|input| input.time) * 2.0).fract() < 0.5
+}
+
+fn consume_plain_enter(ctx: &egui::Context) -> bool {
+    let mut consumed = false;
+    ctx.input_mut(|input| {
+        let position = input.events.iter().position(|event| {
+            matches!(
+                event,
+                egui::Event::Key {
+                    key: egui::Key::Enter,
+                    pressed: true,
+                    modifiers,
+                    ..
+                } if !modifiers.shift && !modifiers.ctrl && !modifiers.command && !modifiers.alt
+            )
+        });
+        if let Some(position) = position {
+            input.events.remove(position);
+            consumed = true;
+        }
+    });
+    consumed
+}
+fn user_layout(text: &str) -> egui::text::LayoutJob {
+    let mut job = egui::text::LayoutJob::default();
+    job.append(
+        text,
+        0.0,
+        egui::TextFormat {
+            font_id: egui::FontId::monospace(12.0),
+            color: egui::Color32::WHITE,
+            ..Default::default()
+        },
+    );
+    job
+}
+
+fn bubble_frame(
+    ui: &mut egui::Ui,
+    fill: egui::Color32,
+    max_width: f32,
+    add: impl FnOnce(&mut egui::Ui),
+) {
+    egui::Frame::NONE
+        .fill(fill)
+        .corner_radius(10.0)
+        .inner_margin(egui::Margin::symmetric(12, 10))
+        .show(ui, |ui| {
+            ui.set_max_width(max_width);
+            add(ui);
+        });
+}
+
+fn chat_bubble(ui: &mut egui::Ui, message: &ChatMessage, max_width: f32, visuals: &egui::Visuals) {
+    let wrap_width = (max_width - 24.0).max(80.0);
+    if message.role == Role::User {
+        let mut job = user_layout(&message.content);
+        job.wrap.max_width = wrap_width;
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
+            bubble_frame(ui, CHAT_ACCENT, max_width, |ui| {
+                ui.add(egui::Label::new(job).selectable(true));
+            });
+        });
+    } else {
+        let mut job = chat_view::markdown_layout(&message.content, visuals);
+        job.wrap.max_width = wrap_width;
+        bubble_frame(
+            ui,
+            visuals.widgets.noninteractive.weak_bg_fill,
+            max_width,
+            |ui| {
+                ui.add(egui::Label::new(job).selectable(true));
+            },
+        );
+    }
+}
+
+fn bubble_text(ui: &mut egui::Ui, text: &str, max_width: f32, visuals: &egui::Visuals) {
+    let mut job = chat_view::markdown_layout(text, visuals);
+    job.wrap.max_width = (max_width - 24.0).max(80.0);
+    bubble_frame(
+        ui,
+        visuals.widgets.noninteractive.weak_bg_fill,
+        max_width,
+        |ui| {
+            ui.add(egui::Label::new(job).selectable(true));
+        },
+    );
+}

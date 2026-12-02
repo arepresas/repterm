@@ -1,0 +1,477 @@
+use super::{clip_title, App, ADD_COLOR, DEL_COLOR, WARN_COLOR};
+use crate::gitinfo::{
+    branches, change_totals, checkout_command, diff_for, format_git_label, open_url, probe,
+    BranchInfo, ChangedFile, RepoStatus,
+};
+use egui_term::BackendCommand;
+
+const PROBE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(2);
+const MAX_DIFF_LINES: usize = 5000;
+
+#[derive(Default)]
+pub(super) struct ChangesState {
+    pub(super) open: bool,
+    selected_file: Option<(String, bool)>,
+    diff_key: Option<DiffKey>,
+    diff_lines: Option<Vec<String>>,
+}
+
+pub(super) type DiffKey = (String, String, bool, u32, u32);
+
+pub(super) struct Picker {
+    query: String,
+    branches: Option<Vec<BranchInfo>>,
+    selected: usize,
+    focus: bool,
+}
+
+impl App {
+    pub(super) fn poll_repo(&mut self, ctx: &egui::Context) {
+        let ids = self.tabs.ids();
+        self.changes.retain(|id, _| ids.contains(id));
+
+        while let Ok((path, list)) = self.branch_rx.try_recv() {
+            if let Some(picker) = self.picker.as_mut() {
+                if self.repo_path.as_deref() == Some(path.as_str()) {
+                    picker.branches = Some(list);
+                }
+            }
+        }
+        while let Ok((id, key, lines)) = self.diff_rx.try_recv() {
+            if let Some(state) = self.changes.get_mut(&id) {
+                if state.diff_key.as_ref() == Some(&key) {
+                    state.diff_lines = Some(lines);
+                }
+            }
+        }
+        while let Ok((path, status)) = self.probe_rx.try_recv() {
+            self.probing = false;
+            if self.repo_path.as_deref() == Some(path.as_str()) {
+                self.repo = Some(status);
+            }
+        }
+        let cwd = self.active_cwd();
+        if cwd != self.repo_path {
+            self.repo_path = cwd.clone();
+            self.repo = None;
+            self.last_probe = None;
+        }
+        let due = self
+            .last_probe
+            .map(|instant| instant.elapsed() >= PROBE_INTERVAL)
+            .unwrap_or(true);
+        if due {
+            if let Some(path) = cwd {
+                self.spawn_probe(ctx, path);
+            }
+        }
+        ctx.request_repaint_after(PROBE_INTERVAL);
+    }
+    pub(super) fn open_picker(&mut self, ctx: &egui::Context) {
+        let Some(path) = self.repo_path.clone() else {
+            return;
+        };
+        self.picker = Some(Picker {
+            query: String::new(),
+            branches: None,
+            selected: 0,
+            focus: true,
+        });
+        let tx = self.branch_tx.clone();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let list = branches(&path);
+            let _ = tx.send((path, list));
+            ctx.request_repaint();
+        });
+    }
+
+    pub(super) fn show_picker(&mut self, ctx: &egui::Context) {
+        let Some(picker) = self.picker.as_mut() else {
+            return;
+        };
+        let (esc, enter, up, down) = ctx.input_mut(|i| {
+            (
+                i.consume_key(egui::Modifiers::NONE, egui::Key::Escape),
+                i.consume_key(egui::Modifiers::NONE, egui::Key::Enter),
+                i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp),
+                i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown),
+            )
+        });
+        if esc {
+            self.picker = None;
+            return;
+        }
+        let mut chosen = None;
+        egui::Window::new("Switch branch")
+            .title_bar(false)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_TOP, [0.0, 56.0])
+            .fixed_size([360.0, 320.0])
+            .show(ctx, |ui| {
+                let edit = ui.add(
+                    egui::TextEdit::singleline(&mut picker.query)
+                        .hint_text("Search branches…")
+                        .desired_width(f32::INFINITY),
+                );
+                if picker.focus {
+                    edit.request_focus();
+                    picker.focus = false;
+                }
+                if edit.changed() {
+                    picker.selected = 0;
+                }
+                ui.separator();
+                let Some(list) = picker.branches.as_ref() else {
+                    ui.weak("Loading branches…");
+                    return;
+                };
+                let matches: Vec<usize> = (0..list.len())
+                    .filter(|&i| matches_query(&list[i].name, &picker.query))
+                    .collect();
+                if matches.is_empty() {
+                    ui.weak("No matching branches");
+                    return;
+                }
+                let moved = up || down;
+                if up {
+                    picker.selected = picker.selected.saturating_sub(1);
+                }
+                if down {
+                    picker.selected += 1;
+                }
+                picker.selected = picker.selected.min(matches.len() - 1);
+                if enter {
+                    chosen = Some(matches[picker.selected]);
+                }
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        for (row, &i) in matches.iter().enumerate() {
+                            let b = &list[i];
+                            let resp =
+                                ui.selectable_label(row == picker.selected, branch_row(ui, b));
+                            if moved && row == picker.selected {
+                                resp.scroll_to_me(None);
+                            }
+                            if resp.clicked() {
+                                chosen = Some(i);
+                            }
+                        }
+                    });
+            });
+        if let Some(i) = chosen {
+            let picker = self.picker.take();
+            let Some(b) = picker.as_ref().and_then(|p| p.branches.as_ref()?.get(i)) else {
+                return;
+            };
+            if !b.is_current {
+                if let Some(tab) = self.tabs.active_tab_mut() {
+                    tab.backend
+                        .process_command(BackendCommand::Write(checkout_command(b).into_bytes()));
+                }
+                self.last_probe = None;
+            }
+            ctx.request_repaint();
+        }
+    }
+
+    pub(super) fn show_changes(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
+        let ctx = &ctx;
+        let Some(id) = self.tabs.active() else {
+            return;
+        };
+        let state = self.changes.entry(id).or_default();
+        let files: Vec<ChangedFile> = self
+            .repo
+            .as_ref()
+            .map(|r| r.changes.clone())
+            .unwrap_or_default();
+        let (count, added, removed) = change_totals(&files);
+        let valid =
+            |sel: &(String, bool)| files.iter().any(|f| f.path == sel.0 && f.staged == sel.1);
+        if !state.selected_file.as_ref().is_some_and(valid) {
+            state.selected_file = files.first().map(|f| (f.path.clone(), f.staged));
+        }
+        let selected = state
+            .selected_file
+            .as_ref()
+            .and_then(|(p, s)| files.iter().find(|f| &f.path == p && f.staged == *s));
+        let wanted = selected
+            .zip(self.repo_path.as_ref())
+            .map(|(f, repo)| (repo.clone(), f.path.clone(), f.staged, f.added, f.removed));
+        if wanted != state.diff_key {
+            state.diff_key = wanted.clone();
+            state.diff_lines = None;
+            if let (Some(key), Some(file)) = (wanted, selected.cloned()) {
+                let tx = self.diff_tx.clone();
+                let ctx = ctx.clone();
+                std::thread::spawn(move || {
+                    let text = diff_for(&key.0, &file);
+                    let lines = text
+                        .lines()
+                        .take(MAX_DIFF_LINES)
+                        .map(str::to_owned)
+                        .collect();
+                    let _ = tx.send((id, key, lines));
+                    ctx.request_repaint();
+                });
+            }
+        }
+
+        let mut close = false;
+        let mut pick = None;
+        egui::Panel::right("changes")
+            .default_size(360.0)
+            .size_range(280.0..=560.0)
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.strong("Uncommitted changes");
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.small_button("×").on_hover_text("Close").clicked() {
+                            close = true;
+                        }
+                    });
+                });
+                if count > 0 {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        ui.weak(format!("{count} {}", files_noun(count)));
+                        ui.colored_label(ADD_COLOR, format!("+{added}"));
+                        ui.colored_label(DEL_COLOR, format!("−{removed}"));
+                    });
+                }
+                ui.separator();
+                if files.is_empty() {
+                    ui.weak("Working tree clean");
+                    return;
+                }
+                egui::ScrollArea::vertical()
+                    .id_salt("files")
+                    .max_height(ui.available_height() * 0.4)
+                    .show(ui, |ui| {
+                        for staged in [true, false] {
+                            let group: Vec<&ChangedFile> =
+                                files.iter().filter(|f| f.staged == staged).collect();
+                            if group.is_empty() {
+                                continue;
+                            }
+                            ui.weak(if staged { "Staged" } else { "Unstaged" });
+                            for f in group {
+                                let is_sel = state.selected_file.as_ref()
+                                    == Some(&(f.path.clone(), f.staged));
+                                if ui.selectable_label(is_sel, file_row(f)).clicked() {
+                                    pick = Some((f.path.clone(), f.staged));
+                                }
+                            }
+                        }
+                    });
+                ui.separator();
+                match (&state.diff_lines, selected) {
+                    (None, _) => {
+                        ui.weak("Loading diff…");
+                    }
+                    (Some(lines), Some(f)) if lines.is_empty() => {
+                        ui.weak(if f.status == '?' {
+                            "Untracked file — no diff"
+                        } else {
+                            "No diff available"
+                        });
+                    }
+                    (Some(lines), _) => {
+                        let height = ui.text_style_height(&egui::TextStyle::Monospace);
+                        egui::ScrollArea::both()
+                            .id_salt("diff")
+                            .auto_shrink([false, false])
+                            .show_rows(ui, height, lines.len(), |ui, range| {
+                                for line in &lines[range] {
+                                    let color = match classify_diff_line(line) {
+                                        DiffLine::Add => ADD_COLOR,
+                                        DiffLine::Del => DEL_COLOR,
+                                        DiffLine::Meta => ui.visuals().weak_text_color(),
+                                        DiffLine::Context => ui.visuals().text_color(),
+                                    };
+                                    ui.add(
+                                        egui::Label::new(
+                                            egui::RichText::new(line).monospace().color(color),
+                                        )
+                                        .wrap_mode(egui::TextWrapMode::Extend),
+                                    );
+                                }
+                            });
+                    }
+                }
+            });
+        if pick.is_some() {
+            state.selected_file = pick;
+        }
+        if close {
+            state.open = false;
+        }
+    }
+
+    fn spawn_probe(&mut self, ctx: &egui::Context, path: String) {
+        if self.probing {
+            return;
+        }
+        self.probing = true;
+        self.last_probe = Some(std::time::Instant::now());
+        let tx = self.probe_tx.clone();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let status = probe(&path);
+            let _ = tx.send((path, status));
+            ctx.request_repaint();
+        });
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum DiffLine {
+    Add,
+    Del,
+    Meta,
+    Context,
+}
+
+fn classify_diff_line(line: &str) -> DiffLine {
+    const META: [&str; 8] = [
+        "@@",
+        "+++",
+        "---",
+        "diff ",
+        "index ",
+        "new file",
+        "deleted file",
+        "similarity",
+    ];
+    if META.iter().any(|p| line.starts_with(p)) {
+        DiffLine::Meta
+    } else if line.starts_with('+') {
+        DiffLine::Add
+    } else if line.starts_with('-') {
+        DiffLine::Del
+    } else {
+        DiffLine::Context
+    }
+}
+
+fn matches_query(name: &str, query: &str) -> bool {
+    let query = query.trim();
+    query.is_empty() || name.to_lowercase().contains(&query.to_lowercase())
+}
+
+fn files_noun(count: usize) -> &'static str {
+    if count == 1 {
+        "file"
+    } else {
+        "files"
+    }
+}
+fn text_format(ui: &egui::Ui, color: egui::Color32) -> egui::TextFormat {
+    egui::TextFormat {
+        font_id: egui::TextStyle::Body.resolve(ui.style()),
+        color,
+        ..Default::default()
+    }
+}
+
+fn branch_row(ui: &egui::Ui, b: &BranchInfo) -> egui::text::LayoutJob {
+    let normal = ui.visuals().text_color();
+    let dim = ui.visuals().weak_text_color();
+    let mut job = egui::text::LayoutJob::default();
+    if b.is_current {
+        job.append("● ", 0.0, text_format(ui, ADD_COLOR));
+    } else {
+        job.append("   ", 0.0, text_format(ui, dim));
+    }
+    match b.name.split_once('/').filter(|_| b.is_remote) {
+        Some((remote, rest)) => {
+            job.append(&format!("{remote}/"), 0.0, text_format(ui, dim));
+            job.append(rest, 0.0, text_format(ui, normal));
+        }
+        None => job.append(&b.name, 0.0, text_format(ui, normal)),
+    }
+    job
+}
+
+fn file_row(f: &ChangedFile) -> egui::text::LayoutJob {
+    let mut job = egui::text::LayoutJob::default();
+    let font = egui::FontId::monospace(12.0);
+    let mut part = |text: &str, color: egui::Color32| {
+        job.append(
+            text,
+            0.0,
+            egui::TextFormat {
+                font_id: font.clone(),
+                color,
+                ..Default::default()
+            },
+        );
+    };
+    let status_color = match f.status {
+        'A' | '?' => ADD_COLOR,
+        'D' => DEL_COLOR,
+        _ => WARN_COLOR,
+    };
+    part(&format!("{} ", f.status), status_color);
+    part(&clip_title(&f.path, 34), egui::Color32::GRAY);
+    if f.added > 0 || f.removed > 0 {
+        part(&format!("  +{}", f.added), ADD_COLOR);
+        part(&format!(" −{}", f.removed), DEL_COLOR);
+    }
+    job
+}
+
+fn chip(ui: &mut egui::Ui, job: egui::text::LayoutJob) -> egui::Response {
+    ui.add(
+        egui::Button::new(job)
+            .fill(ui.visuals().widgets.inactive.weak_bg_fill)
+            .stroke(ui.visuals().widgets.noninteractive.bg_stroke)
+            .corner_radius(10.0)
+            .min_size(egui::vec2(0.0, 20.0)),
+    )
+}
+
+/// Draws the git chip bar; returns (branch chip clicked, changes chip clicked).
+pub(super) fn show_repo_bar(ui: &mut egui::Ui, repo: &RepoStatus) -> (bool, bool) {
+    let mut clicks = (false, false);
+    egui::Panel::top("git").show(ui, |ui| {
+        ui.horizontal(|ui| {
+            let text = ui.visuals().text_color();
+            if let Some(git) = &repo.git {
+                let mut job = egui::text::LayoutJob::default();
+                job.append(
+                    &format!("{} ▾", format_git_label(git)),
+                    0.0,
+                    text_format(ui, text),
+                );
+                clicks.0 = chip(ui, job).on_hover_text("Switch branch").clicked();
+            }
+            let (count, added, removed) = change_totals(&repo.changes);
+            if count > 0 {
+                let mut job = egui::text::LayoutJob::default();
+                job.append(
+                    &format!("{count} {} · ", files_noun(count)),
+                    0.0,
+                    text_format(ui, WARN_COLOR),
+                );
+                job.append(&format!("+{added} "), 0.0, text_format(ui, ADD_COLOR));
+                job.append(&format!("−{removed}"), 0.0, text_format(ui, DEL_COLOR));
+                clicks.1 = chip(ui, job).on_hover_text("View changes").clicked();
+            }
+            if let Some(pr) = &repo.pr {
+                let label = format!("#{} {}", pr.number, pr.state.to_lowercase());
+                if ui.link(label).on_hover_text(&pr.title).clicked() && !open_url(&pr.url) {
+                    log::warn!("failed to open pull request");
+                }
+            }
+        });
+    });
+    clicks
+}
+
+#[cfg(test)]
+mod tests;

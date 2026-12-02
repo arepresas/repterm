@@ -1,0 +1,483 @@
+use super::tools_turn::{
+    apply_permission, clear_tool_turn, new_tool_turn, next_tool_action, push_tool_results,
+    settle_tool_turn, PermissionDecision, ToolAction, ToolTurn,
+};
+use super::App;
+use crate::llm::{build_messages, ChatMessage, LlmClient, Role, StreamUpdate};
+use crate::shell::history_entry_text;
+use crate::tools::{execute, tool_definitions, ToolCall, ToolOutcome};
+use egui_term::BackendCommand;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::Receiver;
+use std::sync::Arc;
+
+const MAX_TOOL_ROUNDS: usize = 8;
+
+pub struct ChatState {
+    pub messages: Vec<ChatMessage>,
+    pub input: String,
+    pub partial: String,
+    pub error: Option<String>,
+    pub cancelled: bool,
+    pub cancel: Arc<AtomicBool>,
+    pub rx: Option<Receiver<StreamUpdate>>,
+    pub turn: Option<ToolTurn>,
+}
+
+impl ChatState {
+    pub(super) fn new() -> Self {
+        Self {
+            messages: Vec::new(),
+            input: String::new(),
+            partial: String::new(),
+            error: None,
+            cancelled: false,
+            cancel: Arc::new(AtomicBool::new(false)),
+            rx: None,
+            turn: None,
+        }
+    }
+}
+
+impl App {
+    pub(super) fn open_chat(&mut self, ctx: &egui::Context) {
+        self.chat_open = true;
+        self.chat_focus = true;
+        self.inline_agent_open = false;
+        self.picker = None;
+        ctx.request_repaint();
+    }
+
+    pub(super) fn close_chat(&mut self, ctx: &egui::Context) {
+        if self.chat.turn.is_some() || self.chat.rx.is_some() {
+            self.cancel_chat(ctx);
+        }
+        self.chat_open = false;
+        self.chat_focus = false;
+        ctx.memory_mut(|m| m.surrender_focus(chat_composer_id()));
+        ctx.request_repaint();
+    }
+
+    pub(super) fn toggle_chat(&mut self, ctx: &egui::Context) {
+        if self.chat_open {
+            self.close_chat(ctx);
+        } else {
+            self.open_chat(ctx);
+        }
+    }
+
+    fn send_chat(&mut self, ctx: &egui::Context, focus_composer: bool) {
+        if self.chat.input.trim().is_empty() || self.chat.rx.is_some() {
+            return;
+        }
+        // A permission dialog can leave a turn pending with no receiver. Settle
+        // it before starting another question so no tool call is left unanswered.
+        settle_tool_turn(
+            &mut self.chat,
+            "The user started another question, so it was not run.",
+        );
+        if self.settings.base_url.trim().is_empty() {
+            self.chat.error = Some("Configure the base URL in Settings".to_owned());
+            return;
+        }
+        if self.settings.model.trim().is_empty() {
+            self.chat.error = Some("Configure a model in Settings".to_owned());
+            return;
+        }
+        let turn = match new_tool_turn(self.tabs.active(), self.active_cwd().as_deref()) {
+            Ok(turn) => turn,
+            Err(err) => {
+                self.chat.error = Some(err);
+                return;
+            }
+        };
+        let input = std::mem::take(&mut self.chat.input);
+        self.chat.messages.push(ChatMessage::user(input.trim()));
+        self.chat.partial.clear();
+        self.chat.error = None;
+        self.chat.cancelled = false;
+        self.chat.turn = Some(turn);
+        self.spawn_chat_request(ctx);
+        if focus_composer {
+            self.chat_focus = true;
+        }
+        ctx.request_repaint();
+    }
+
+    pub(super) fn spawn_chat_request(&mut self, ctx: &egui::Context) {
+        let context = self.chat_context();
+        let messages = build_messages(&context, &self.chat.messages);
+        let client = LlmClient {
+            base_url: self.settings.base_url.clone(),
+            api_key: self.settings.api_key.clone(),
+            session_id: self
+                .settings
+                .send_session_id
+                .then(|| self.session_id.clone()),
+            cancel: Arc::new(AtomicBool::new(false)),
+        };
+        self.chat.cancel = client.cancel.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.chat.rx = Some(rx);
+        let model = self.settings.model.clone();
+        let tools = tool_definitions();
+        std::thread::spawn(move || {
+            if let Err(err) = client.stream(&model, &messages, &tx, &tools) {
+                let _ = tx.send(StreamUpdate::Error(err));
+            }
+        });
+        ctx.request_repaint();
+    }
+
+    pub(super) fn poll_chat(&mut self, ctx: &egui::Context) {
+        let Some(rx) = self.chat.rx.take() else {
+            return;
+        };
+        let mut finished = false;
+        let mut disconnected = false;
+        let mut tool_calls: Option<Vec<ToolCall>> = None;
+        loop {
+            match rx.try_recv() {
+                Ok(StreamUpdate::Delta(delta)) => self.chat.partial.push_str(&delta),
+                Ok(StreamUpdate::ToolCalls(calls)) => tool_calls = Some(calls),
+                Ok(StreamUpdate::Done) => {
+                    finished = true;
+                    break;
+                }
+                Ok(StreamUpdate::Error(err)) => {
+                    self.chat.error = Some(err);
+                    finished = true;
+                    break;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    disconnected = true;
+                    break;
+                }
+            }
+        }
+        if let Some(calls) = tool_calls {
+            if let Some(turn) = self.chat.turn.as_mut() {
+                turn.calls = calls;
+            }
+        }
+        if finished || disconnected {
+            let has_calls = self
+                .chat
+                .turn
+                .as_ref()
+                .is_some_and(|turn| !turn.calls.is_empty());
+            if finished && has_calls {
+                let calls = self
+                    .chat
+                    .turn
+                    .as_ref()
+                    .map(|turn| turn.calls.clone())
+                    .unwrap_or_default();
+                self.chat
+                    .messages
+                    .push(ChatMessage::assistant_tool_calls(calls));
+                self.chat.partial.clear();
+                if disconnected && self.chat.error.is_none() {
+                    self.chat.error = Some("The connection ended unexpectedly".to_owned());
+                }
+                if disconnected {
+                    settle_tool_turn(&mut self.chat, "The connection ended before this tool ran.");
+                    self.chat.cancelled = false;
+                    return;
+                }
+                self.advance_tools(ctx);
+                return;
+            }
+            if !self.chat.partial.is_empty() {
+                let partial = std::mem::take(&mut self.chat.partial);
+                self.chat.messages.push(ChatMessage::assistant(partial));
+            }
+            if disconnected && self.chat.error.is_none() {
+                self.chat.error = Some("The connection ended unexpectedly".to_owned());
+            }
+            self.chat.cancelled = false;
+            clear_tool_turn(&mut self.chat);
+        } else {
+            self.chat.rx = Some(rx);
+            ctx.request_repaint();
+        }
+    }
+
+    pub(super) fn advance_tools(&mut self, ctx: &egui::Context) {
+        let Some(mut turn) = self.chat.turn.take() else {
+            return;
+        };
+        loop {
+            if turn.next >= turn.calls.len() {
+                break;
+            }
+            match next_tool_action(&turn, &self.allowed_tools) {
+                ToolAction::Execute(call) => {
+                    turn.consume_once(&call);
+                    let outcome = execute(&call, &turn.cwd, std::env::var("HOME").ok().as_deref())
+                        .unwrap_or_else(|err| ToolOutcome {
+                            call_id: call.id.clone(),
+                            content: format!("Error: {err}"),
+                            changed_path: None,
+                        });
+                    turn.outcomes.push(outcome);
+                    turn.next += 1;
+                }
+                ToolAction::Ask(request) => {
+                    turn.permission = Some(request);
+                    self.chat.turn = Some(turn);
+                    ctx.request_repaint();
+                    return;
+                }
+                ToolAction::Finish => break,
+            }
+        }
+        push_tool_results(
+            &mut self.chat,
+            &turn,
+            "The user denied this operation; the rest of the round was not run.",
+        );
+        if turn.round >= MAX_TOOL_ROUNDS {
+            self.chat.messages.push(ChatMessage::assistant(format!(
+                "Reached the limit of {MAX_TOOL_ROUNDS} tool rounds."
+            )));
+            return;
+        }
+        turn.round += 1;
+        turn.calls.clear();
+        turn.outcomes.clear();
+        turn.next = 0;
+        turn.permission = None;
+        turn.once_allowed.clear();
+        turn.stopped = false;
+        self.chat.turn = Some(turn);
+        self.spawn_chat_request(ctx);
+    }
+
+    pub(super) fn resolve_permission(&mut self, decision: PermissionDecision, ctx: &egui::Context) {
+        {
+            let Some(turn) = self.chat.turn.as_mut() else {
+                return;
+            };
+            apply_permission(turn, &mut self.allowed_tools, decision);
+        }
+        self.advance_tools(ctx);
+    }
+
+    pub(super) fn cancel_chat(&mut self, ctx: &egui::Context) {
+        settle_tool_turn(
+            &mut self.chat,
+            "The user cancelled this tool, so it was not run.",
+        );
+        let Some(rx) = self.chat.rx.take() else {
+            return;
+        };
+        self.chat.cancel.store(true, Ordering::Relaxed);
+        while let Ok(update) = rx.try_recv() {
+            if let StreamUpdate::Delta(delta) = update {
+                self.chat.partial.push_str(&delta);
+            }
+        }
+        if !self.chat.partial.is_empty() {
+            let partial = std::mem::take(&mut self.chat.partial);
+            self.chat.messages.push(ChatMessage::assistant(partial));
+        }
+        self.chat.cancelled = true;
+        ctx.request_repaint();
+    }
+
+    pub(super) fn retry_chat(&mut self, ctx: &egui::Context) {
+        self.chat.error = None;
+        self.chat.cancelled = false;
+        let Some(index) = self
+            .chat
+            .messages
+            .iter()
+            .rposition(|message| matches!(message.role, Role::User))
+        else {
+            return;
+        };
+        let content = self.chat.messages[index].content.clone();
+        self.chat.messages.truncate(index);
+        self.chat.input = content;
+        self.send_chat(ctx, true);
+    }
+
+    pub(super) fn submit_inline_question(&mut self, typed: &str, ctx: &egui::Context) {
+        let question = typed
+            .trim()
+            .strip_prefix('!')
+            .unwrap_or(typed.trim())
+            .trim();
+        if question.is_empty() {
+            return;
+        }
+        if self.chat.rx.is_some() {
+            self.chat.error = Some("Ya hay una respuesta del agente en curso".to_owned());
+            return;
+        }
+        self.inline_agent_open = true;
+        self.agent_tab = self.tabs.active();
+        self.agent_output_committed = false;
+        self.agent_typed = typed.trim().to_owned();
+        self.chat.input = question.to_owned();
+        let entry = history_entry_text(typed.trim());
+        if self.agent_history.last() != Some(&entry) {
+            self.agent_history.push(entry);
+        }
+        self.send_chat(ctx, false);
+    }
+
+    pub(super) fn commit_agent_output(&mut self) {
+        if !should_commit_agent_output(
+            self.agent_output_committed,
+            self.chat.rx.is_some(),
+            self.agent_typed.is_empty(),
+            self.chat.turn.is_some(),
+        ) {
+            return;
+        }
+        let answer = if let Some(error) = &self.chat.error {
+            error.clone()
+        } else if !self.chat.partial.is_empty() {
+            self.chat.partial.clone()
+        } else {
+            self.chat
+                .messages
+                .iter()
+                .rev()
+                .find(|message| message.role == Role::Assistant)
+                .map(|message| message.content.clone())
+                .unwrap_or_default()
+        };
+        let mut output = String::new();
+        output.push_str(&self.agent_typed);
+        output.push_str("\r\n");
+        for line in answer.lines() {
+            output.push_str(&visible_terminal_line(line));
+            output.push_str("\r\n");
+        }
+        if let Some(tab) = self.agent_tab.and_then(|id| self.tabs.tab_mut(id)) {
+            tab.backend
+                .inject_output_preserving_prompt(output.as_bytes());
+        }
+        self.agent_output_committed = true;
+        self.inline_agent_open = false;
+        self.agent_conversation = true;
+    }
+
+    pub(super) fn submit_chat(&mut self, ctx: &egui::Context) {
+        let text = self.chat.input.trim().to_owned();
+        if text.is_empty() {
+            return;
+        }
+        if is_bare_bang(&text) {
+            self.chat.input.clear();
+            self.close_chat(ctx);
+            return;
+        }
+        if text.starts_with('!') {
+            if text.contains(['\n', '\r']) {
+                self.chat.error = Some("! commands must fit on one line".to_owned());
+                return;
+            }
+            if let Some(command) = bang_command(&text) {
+                self.run_bang(command, ctx);
+                return;
+            }
+        }
+        self.send_chat(ctx, true);
+    }
+
+    pub(super) fn run_bang(&mut self, command: &str, ctx: &egui::Context) {
+        let Ok(id) = command_target(self.tabs.active()) else {
+            self.chat.error = Some("No active tab to run the command".to_owned());
+            return;
+        };
+        let Some(tab) = self.tabs.tab_mut(id) else {
+            self.chat.error = Some("No active tab to run the command".to_owned());
+            return;
+        };
+        tab.backend
+            .process_command(BackendCommand::Write(format!("{command}\n").into_bytes()));
+        self.chat.input.clear();
+        self.chat
+            .messages
+            .push(ChatMessage::user(format!("!{command}")));
+        self.chat.error = None;
+        self.close_chat(ctx);
+        ctx.request_repaint();
+    }
+
+    pub(super) fn insert_command(&mut self, text: &str, ctx: &egui::Context) {
+        let Ok(id) = command_target(self.tabs.active()) else {
+            self.chat.error = Some("No active tab to insert the command".to_owned());
+            return;
+        };
+        if let Some(tab) = self.tabs.tab_mut(id) {
+            tab.backend
+                .process_command(BackendCommand::Write(text.as_bytes().to_vec()));
+        }
+        self.close_chat(ctx);
+        ctx.request_repaint();
+    }
+    pub(super) fn inline_agent_lines(&self) -> Vec<String> {
+        if !self.inline_agent_open {
+            return Vec::new();
+        }
+        if self.chat.rx.is_some() && self.chat.partial.is_empty() {
+            return vec!["…".to_owned()];
+        }
+        if !self.chat.partial.is_empty() {
+            return self.chat.partial.lines().map(str::to_owned).collect();
+        }
+        if let Some(error) = &self.chat.error {
+            return vec![error.clone()];
+        }
+        self.chat
+            .messages
+            .iter()
+            .rev()
+            .find(|message| message.role == Role::Assistant)
+            .map(|message| message.content.lines().map(str::to_owned).collect())
+            .unwrap_or_default()
+    }
+}
+
+pub(super) fn chat_composer_id() -> egui::Id {
+    egui::Id::unique("chat_composer_input")
+}
+pub fn bang_command(input: &str) -> Option<&str> {
+    let command = input.strip_prefix('!')?.trim();
+    if command.is_empty() || command.contains(['\n', '\r']) {
+        None
+    } else {
+        Some(command)
+    }
+}
+
+fn visible_terminal_line(line: &str) -> String {
+    line.chars()
+        .filter(|ch| *ch == '\t' || !ch.is_control())
+        .collect()
+}
+
+fn is_bare_bang(input: &str) -> bool {
+    input.trim() == "!"
+}
+
+fn command_target(active: Option<u64>) -> Result<u64, ()> {
+    active.ok_or(())
+}
+fn should_commit_agent_output(
+    committed: bool,
+    streaming: bool,
+    typed_empty: bool,
+    turn_pending: bool,
+) -> bool {
+    !committed && !streaming && !typed_empty && !turn_pending
+}
+
+#[cfg(test)]
+mod tests;
