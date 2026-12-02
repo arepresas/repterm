@@ -7,9 +7,13 @@ use std::sync::mpsc::{self, Receiver, Sender};
 /// v1 keeps one split direction per tab and divides it into equal panes.
 /// Mixed vertical/horizontal trees and drag-resizing are deferred. Layouts are
 /// process-local until the separate workspace/session-restore work lands.
+// TODO(#69): v1 pane-model scaffolding; wire split-pane UI, then drop the allow.
+#[allow(dead_code)]
 pub const MAX_PANES: usize = 4;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+// TODO(#69): v1 pane-model scaffolding; wire split-pane UI, then drop the allow.
+#[allow(dead_code)]
 pub enum SplitAxis {
     /// Panes side by side, with a vertical divider.
     Vertical,
@@ -19,11 +23,15 @@ pub enum SplitAxis {
 
 pub struct Pane {
     pub backend: TerminalBackend,
+    // TODO(#69): v1 pane-model scaffolding; wire split-pane UI, then drop the allow.
+    #[allow(dead_code)]
     pub title: String,
     pub running: bool,
 }
 
 pub struct Tab {
+    // TODO(#69): v1 pane-model scaffolding; wire split-pane UI, then drop the allow.
+    #[allow(dead_code)]
     pub panes: Vec<Pane>,
     pub active_pane: usize,
     pub split: SplitAxis,
@@ -108,6 +116,8 @@ impl Tabs {
 
     /// Adds a pane to the active tab. The new pane starts in the active pane's
     /// directory and inherits its title until the shell reports an OSC title.
+    // TODO(#69): v1 pane-model scaffolding; wire split-pane UI, then drop the allow.
+    #[allow(dead_code)]
     pub fn split(
         &mut self,
         ctx: &egui::Context,
@@ -147,6 +157,8 @@ impl Tabs {
     }
 
     /// Removes one pane. The tab is removed when its last pane closes.
+    // TODO(#69): v1 pane-model scaffolding; wire split-pane UI, then drop the allow.
+    #[allow(dead_code)]
     pub fn close_pane(&mut self, pane_id: u64) {
         let Some(tab_id) = self.tab_for_pane(pane_id) else {
             return;
@@ -200,6 +212,8 @@ impl Tabs {
         self.active = select_relative(&self.ids(), self.active, delta);
     }
 
+    // TODO(#69): v1 pane-model scaffolding; wire split-pane UI, then drop the allow.
+    #[allow(dead_code)]
     pub fn select_pane_relative(&mut self, delta: isize) {
         let Some(tab) = self.active.and_then(|id| self.entries.get_mut(&id)) else {
             return;
@@ -230,12 +244,16 @@ impl Tabs {
         active_tab && tab.active_pane == index
     }
 
+    // TODO(#69): v1 pane-model scaffolding; wire split-pane UI, then drop the allow.
+    #[allow(dead_code)]
     pub fn mark_pane_exited(&mut self, pane_id: u64) {
         if let Some(pane) = self.pane_mut(pane_id) {
             pane.running = false;
         }
     }
 
+    // TODO(#69): v1 pane-model scaffolding; wire split-pane UI, then drop the allow.
+    #[allow(dead_code)]
     pub fn pane_running(&self, pane_id: u64) -> Option<bool> {
         self.pane(pane_id).map(|pane| pane.running)
     }
@@ -249,6 +267,8 @@ impl Tabs {
         })
     }
 
+    // TODO(#69): v1 pane-model scaffolding; wire split-pane UI, then drop the allow.
+    #[allow(dead_code)]
     pub fn pane(&self, pane_id: u64) -> Option<&Pane> {
         self.entries
             .values()
@@ -256,6 +276,8 @@ impl Tabs {
             .find(|pane| pane.backend.id == pane_id)
     }
 
+    // TODO(#69): v1 pane-model scaffolding; wire split-pane UI, then drop the allow.
+    #[allow(dead_code)]
     pub fn pane_mut(&mut self, pane_id: u64) -> Option<&mut Pane> {
         self.entries
             .values_mut()
@@ -263,16 +285,22 @@ impl Tabs {
             .find(|pane| pane.backend.id == pane_id)
     }
 
+    // TODO(#69): v1 pane-model scaffolding; wire split-pane UI, then drop the allow.
+    #[allow(dead_code)]
     pub fn active_pane_id(&self) -> Option<u64> {
         self.active_tab()
             .map(|tab| tab.panes[tab.active_pane].backend.id)
     }
 
+    // TODO(#69): v1 pane-model scaffolding; wire split-pane UI, then drop the allow.
+    #[allow(dead_code)]
     pub fn pane_position(&self) -> Option<(usize, usize)> {
         let tab = self.active_tab()?;
         Some((tab.active_pane + 1, tab.panes.len()))
     }
 
+    // TODO(#69): v1 pane-model scaffolding; wire split-pane UI, then drop the allow.
+    #[allow(dead_code)]
     pub fn toggle_broadcast(&mut self) -> bool {
         let Some(tab) = self.active.and_then(|id| self.entries.get_mut(&id)) else {
             return false;
@@ -281,16 +309,22 @@ impl Tabs {
         tab.broadcast
     }
 
+    // TODO(#69): v1 pane-model scaffolding; wire split-pane UI, then drop the allow.
+    #[allow(dead_code)]
     pub fn set_broadcast(&mut self, enabled: bool) {
         if let Some(tab) = self.active.and_then(|id| self.entries.get_mut(&id)) {
             tab.broadcast = enabled;
         }
     }
 
+    // TODO(#69): v1 pane-model scaffolding; wire split-pane UI, then drop the allow.
+    #[allow(dead_code)]
     pub fn broadcast_active(&self) -> bool {
         self.active_tab().is_some_and(|tab| tab.broadcast)
     }
 
+    // TODO(#69): v1 pane-model scaffolding; wire split-pane UI, then drop the allow.
+    #[allow(dead_code)]
     pub fn active_tab(&self) -> Option<&Tab> {
         self.active.and_then(|id| self.entries.get(&id))
     }
@@ -323,6 +357,8 @@ impl Tabs {
         self.set_pane_title(id, title);
     }
 
+    // TODO(#69): v1 pane-model scaffolding; wire split-pane UI, then drop the allow.
+    #[allow(dead_code)]
     pub fn active_pane_mut(&mut self) -> Option<&mut Pane> {
         let tab = self.active.and_then(|id| self.entries.get_mut(&id))?;
         tab.panes.get_mut(tab.active_pane)
@@ -338,10 +374,6 @@ impl Tabs {
 }
 
 impl Tab {
-    pub fn backend(&self) -> &TerminalBackend {
-        &self.panes[self.active_pane].backend
-    }
-
     pub fn backend_mut(&mut self) -> &mut TerminalBackend {
         &mut self.panes[self.active_pane].backend
     }
@@ -384,6 +416,8 @@ pub fn select_relative(ids: &[u64], current: Option<u64>, delta: isize) -> Optio
     ids.get(next).copied()
 }
 
+// TODO(#69): v1 pane-model scaffolding; wire split-pane UI, then drop the allow.
+#[allow(dead_code)]
 pub fn select_pane_index(count: usize, current: usize, delta: isize) -> Option<usize> {
     if count == 0 {
         return None;
