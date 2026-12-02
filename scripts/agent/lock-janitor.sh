@@ -97,10 +97,23 @@ while IFS=$'\t' read -r REF SHA; do
   fi
 
   # The lock may have been stolen and replaced after the listing. Never delete
-  # a ref whose SHA differs from the stale one we inspected.
-  CURRENT_SHA="$(gh_api "repos/${REPO}/git/ref/agent-locks/issue-${ISSUE}" --jq '.object.sha' 2>/dev/null || true)"
+  # a ref whose SHA differs from the stale one we inspected. A 404 means the
+  # lock vanished; any other read error must fail the run instead of hiding.
+  if ! CURRENT_SHA="$(gh_api "repos/${REPO}/git/ref/agent-locks/issue-${ISSUE}" --jq '.object.sha' 2>&1)"; then
+    case "$CURRENT_SHA" in
+      *"HTTP 404"*|*"Not Found"*)
+        echo "Lock #${ISSUE} disappeared while checking; skip"
+        ;;
+      *)
+        echo "::warning::Could not read lock #${ISSUE}: ${CURRENT_SHA}" >&2
+        ERRORS=$((ERRORS + 1))
+        ;;
+    esac
+    continue
+  fi
   if [ -z "$CURRENT_SHA" ]; then
-    echo "Lock #${ISSUE} disappeared while checking; skip"
+    echo "::warning::Empty SHA while reading lock #${ISSUE}" >&2
+    ERRORS=$((ERRORS + 1))
     continue
   fi
   if [ "$CURRENT_SHA" != "$SHA" ]; then
