@@ -3,9 +3,11 @@
 [advisories]
 ignore = [
   # zvariant, zvariant_derive, and zbus_names are unmaintained, and their
-  # advisories have no patched versions: they were merged into zbus 6 as its
-  # wire module, which the accessibility stack has not adopted yet. zvariant 5
-  # and zbus_names 4 arrive transitively through
+  # advisories have no patched versions: zvariant moved into zbus 6 as its
+  # `wire` module, zbus_names as its `names` module, and zvariant_derive's
+  # macros are provided by zbus. The accessibility stack has not adopted
+  # zbus 6 yet. zvariant 5, zvariant_derive 5, and zbus_names 4 arrive
+  # transitively through
   # eframe -> egui-winit -> accesskit_winit -> accesskit_unix -> atspi ->
   # zbus 5, and the latest atspi/accesskit releases still require zbus 5.
   # Revisit once those crates support zbus 6.
