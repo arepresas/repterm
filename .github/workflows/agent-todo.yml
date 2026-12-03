@@ -253,15 +253,13 @@ jobs:
             T0=$(date +%s); if ! cargo build; then VALID_STATUS=1; fi; BUILD_S=$(( $(date +%s) - T0 ))
             DURATION=$(( $(date +%s) - ISSUE_START ))
             if [ "$VALID_STATUS" -ne 0 ]; then
-              scripts/agent/metrics.sh record --file agent-metrics.json --issue "$ISSUE_NUMBER" --status failed --duration "$DURATION" --fmt "$FMT_S" --clippy "$CLIPPY_S" --test "$TEST_S" --build "$BUILD_S" || true
               fail_issue "$ISSUE_NUMBER" "validation failed"
             fi
-            scripts/agent/metrics.sh record --file agent-metrics.json --issue "$ISSUE_NUMBER" --status success --duration "$DURATION" --fmt "$FMT_S" --clippy "$CLIPPY_S" --test "$TEST_S" --build "$BUILD_S" || true
 
             # Prompt helper lives in workspace for agent read; never stage it.
             rm -f "$PROMPT_FILE"
             git add -A
-            if git diff --cached --name-only | grep -Eq '(^|/)\.env|^\.github/|^AGENTS\.md$|^commitlint\.config\.js$|^\.agent-prompt\.md$'; then
+            if git diff --cached --name-only | grep -Eq '(^|/)\.env|^\.github/|^AGENTS\.md$|^commitlint\.config\.js$|\.agent-prompt\.'; then
               fail_issue "$ISSUE_NUMBER" "agent modified protected paths"
             fi
             if git diff --cached | grep -Eq 'gh[pousr]_[A-Za-z0-9]{20,}|github_pat_'; then
@@ -282,6 +280,7 @@ jobs:
             if ! git commit -m "$COMMIT_TITLE"; then
               fail_issue "$ISSUE_NUMBER" "git commit failed"
             fi
+            scripts/agent/metrics.sh record --file agent-metrics.json --issue "$ISSUE_NUMBER" --status success --duration "$DURATION" --fmt "$FMT_S" --clippy "$CLIPPY_S" --test "$TEST_S" --build "$BUILD_S" || true
 
             jq -nc \
               --arg number "$ISSUE_NUMBER" \
@@ -296,7 +295,7 @@ jobs:
 
       - name: Upload agent metrics
         if: always()
-        uses: actions/upload-artifact@v4 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: agent-metrics
           path: agent-metrics.json
@@ -330,6 +329,8 @@ jobs:
             local issue="$1"
             local reason="$2"
             echo "::error::Issue #$issue: $reason"
+            scripts/agent/labels.sh apply "$issue" failed || true
+            scripts/agent/metrics.sh record --file agent-metrics.json --issue "$issue" --status failed || true
             release_lock "$issue"
             gh_api "repos/$GITHUB_REPOSITORY/issues/$issue/comments" \
               -f body="OpenCode Go agent failed: $reason. Status returned to Todo." >/dev/null
@@ -341,6 +342,8 @@ jobs:
             local issue="$1"
             local reason="$2"
             echo "::error::Issue #$issue: $reason"
+            scripts/agent/labels.sh apply "$issue" failed || true
+            scripts/agent/metrics.sh record --file agent-metrics.json --issue "$issue" --status failed || true
             release_lock "$issue"
             gh_api "repos/$GITHUB_REPOSITORY/issues/$issue/comments" \
               -f body="OpenCode Go agent failed to publish: $reason. Status kept In progress for manual review." >/dev/null
