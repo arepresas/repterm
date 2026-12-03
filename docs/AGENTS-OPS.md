@@ -1,0 +1,273 @@
+# Agent CI operations runbook
+
+This runbook covers the GitHub-native automation around `agent-todo`,
+`agent-review`, and `agent-fix-review`: status labels, timing metrics, commit
+titles, lock hygiene, retriggering, and secret rotation.
+
+Helper scripts live in [`scripts/agent/`](../scripts/agent/). They use the
+same `gh api` and `jq` tooling as the workflows and do not require a local
+checkout of any other service.
+
+> **Scope note:** `agent-todo` rejects agent changes under `.github/`,
+> `.env*`, `AGENTS.md`, and `commitlint.config.js`, so maintainers wire the
+> helpers from the protected workflow YAML. The lock janitor requires
+> `contents: write` because it deletes stale refs. Helper calls stay
+> best-effort and never block an agent run.
+
+## Labels
+
+These labels mirror the issue status and make queue depth visible:
+
+| Label | Applied when | Removed when |
+| --- | --- | --- |
+| `agent:in-progress` | A worker claims a Todo issue | The run fails, is skipped, or reaches review |
+| `agent:in-review` | An agent PR is open | The PR is closed or merged |
+| `agent:failed` | A run cannot resolve the issue | A later run claims it again |
+| `agent:stuck` | A stale lock or blocked run needs attention | The issue is claimed or closed |
+
+`agent:in-progress` is cleared when a run fails or reaches review, and a
+skipped run clears all `agent:*` labels. `agent:failed` and `agent:stuck` stay
+until the issue is claimed again or closed. The issue status remains the
+source of truth; labels are for dashboards and on-call triage.
+
+Create the labels once, then apply or replace them by state:
+
+```bash
+scripts/agent/labels.sh sync
+scripts/agent/labels.sh apply 65 "In progress"
+scripts/agent/labels.sh apply 65 "In review"
+scripts/agent/labels.sh apply 65 failed
+scripts/agent/labels.sh apply 65 stuck
+scripts/agent/labels.sh remove 65
+```
+
+The script accepts issues and pull requests. `apply` removes the other
+`agent:*` labels before adding the target, so an issue cannot be both
+in-progress and in-review.
+
+Wire it around the existing status transitions in the workflow bookkeeping
+step, for example after `set_status "$ISSUE_NUMBER" "In progress"` and before
+the branch is released.
+
+## Metrics
+
+Record one entry per issue run after validation:
+
+```bash
+scripts/agent/metrics.sh record \
+  --file agent-metrics.json \
+  --issue 65 \
+  --attempt 1 \
+  --duration 420 \
+  --fmt 12 --clippy 25 --test 90 --build 40
+```
+
+`agent-metrics.json` is a JSON array. Each entry contains the issue, model,
+attempt, status, total duration, per-gate timings (`fmt`, `clippy`, `test`,
+`build`), repository, workflow, run id, and run URL. Timestamps can be supplied
+with `--started-at` and `--finished-at`; the total is derived when
+`--duration` is omitted. The file is git-ignored so it is never committed with
+agent changes.
+
+Render the table into the job summary and keep the JSON as an artifact:
+
+```bash
+scripts/agent/metrics.sh summary --file agent-metrics.json >> "$GITHUB_STEP_SUMMARY"
+```
+
+```yaml
+- uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+  if: always()
+  with:
+    name: agent-metrics
+    path: agent-metrics.json
+    if-no-files-found: ignore
+```
+
+For a historical graph, feed the same JSON to `github-action-benchmark` or
+publish a small `gh-pages` badge. Keep the artifact as the source of truth;
+the graph is optional.
+
+Recommended fields for triage are already in the summary: issue, model,
+attempt, status, and the four gate timings. A long `test` time with a short
+`build` usually means the agent is blocked in the Rust test suite; a long total
+with empty gate timings usually means the model run itself is slow.
+
+## Commit titles
+
+`agent-todo` must not keep producing the generic `fix: resolve issue N`.
+`commitlint.config.js` only accepts the scopes listed in `CONTRIBUTING.md`,
+so the helper maps the issue **Area** dropdown to a valid scope instead of
+inventing an `issue-N` scope:
+
+| Issue area | Scope |
+| --- | --- |
+| Tabs / PTY | `tabs` |
+| Git and GitHub status bar | `git` |
+| AI chat / LiteLLM | `llm` |
+| Clipboard (OSC 52) | `app` |
+| Shell setup | `shell` |
+| Build / install | `ci` |
+| Other | `app` |
+
+Generate the title before committing:
+
+```bash
+scripts/agent/commit-title.sh \
+  --issue 65 \
+  --area "Build / install" \
+  --title "[Feature]: Agent CI observability - labels, metrics, lock janitor, commitlint-safe messages"
+# feat(ci): agent ci observability labels metrics lock janitor commitlint safe messages (#65)
+```
+
+The type is inferred from the issue title (`[Feature]` becomes `feat`, `[Bug]`
+becomes `fix`) and can be overridden with `--type`. The subject is lower-cased,
+stripped of punctuation and emoji, and truncated on a word boundary so the
+whole header stays within the 100-character commitlint limit. The workflow
+uses this generated title for the commit; the publish step still uses the
+legacy `fix: resolve issue N` PR title.
+
+## Lock hygiene
+
+`agent-todo` claims each issue with a compare-and-swap ref under
+`refs/agent-locks/issue-N` and steals it after the 60-minute job timeout. A run
+that dies before bookkeeping can still leave a ref behind. The janitor is a
+daily safety net with a 2-hour TTL:
+
+```bash
+# Inspect first; no writes.
+scripts/agent/lock-janitor.sh --dry-run
+
+# Release stale refs, comment on each issue, and optionally mark it stuck.
+scripts/agent/lock-janitor.sh --mark-stuck
+```
+
+The script only matches `refs/agent-locks/issue-<number>`, compares the lock
+commit date with the current time, deletes stale refs, and posts a comment with
+the lock age. It exits non-zero if a ref could not be read or released, so a
+red janitor job means manual inspection is needed.
+
+An owner-managed daily schedule can call it like this (the workflow file is
+protected from agent edits):
+
+```yaml
+name: agent-lock-janitor
+on:
+  schedule:
+    - cron: '17 3 * * *'
+  workflow_dispatch:
+permissions:
+  contents: write
+  issues: write
+jobs:
+  janitor:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - env:
+          GH_TOKEN: ${{ secrets.AGENT_PAT || secrets.GITHUB_TOKEN }}
+        run: scripts/agent/lock-janitor.sh --mark-stuck
+```
+
+To clear one lock manually after checking the run is really gone:
+
+```bash
+gh api -X DELETE repos/arepresas/repterm/git/refs/agent-locks/issue-65
+```
+
+## Parallel workers and worktrees
+
+Run at most two `agent-todo` workers. The CAS claim is what prevents two
+workers from taking the same issue; parallelism must not replace it. Each
+worker needs its own checkout so one agent cannot stage another agent's files:
+
+```bash
+git worktree add "/tmp/agent-worktrees/issue-65" origin/main
+cd "/tmp/agent-worktrees/issue-65"
+```
+
+Use the existing branch name `agent/issue-N`, keep publishing serial, and
+release the lock only after the PR exists or the run has failed. A second
+worker may pick another Todo issue while the first is still validating.
+
+## Review quality
+
+The 4000-line diff cap truncates large PRs and hides files at the end of the
+diff. Prefer per-file review: list changed files, review each file's hunk in
+bounded chunks, and keep one summary comment. For inline findings, pipe the
+review output through `reviewdog` with the PR diff as the filter, then post the
+summary comment as today.
+
+Do not lower the review quality bar for truncated input. If a file cannot fit
+in one prompt, split it by hunk and state in the summary that it was reviewed
+in parts. The verdict templates in `.github/agent-review/` remain the required
+output format.
+
+## Retriggering
+
+- `agent-todo`: use **Actions → agent-todo → Run workflow**
+  (`workflow_dispatch`). It also runs every 15 minutes. To retry one issue, set
+  its status back to `Todo`, remove any stale lock with the janitor, and clear
+  `agent:failed`/`agent:stuck`.
+- `agent-review`: use **Actions → agent-review → Run workflow** and pass the PR
+  number, or push a new commit to the PR.
+- `agent-fix-review`: use **Actions → agent-fix-review → Run workflow** with a
+  PR number and `max_attempts` (1-3), or comment exactly `/fix-review` on the
+  PR as an owner, member, or collaborator. The global cap is three commits
+  matching `fix(ci): code-review pr-N attempt-N`.
+
+## Secret rotation
+
+### `AGENT_PAT`
+
+`AGENT_PAT` is a fine-grained personal access token scoped to
+`arepresas/repterm` with Contents, Pull requests, and Issues read/write. It is
+used only for publishing agent PRs and pushes that must trigger downstream CI.
+
+1. Create the replacement token with the same fine-grained scopes and a short
+   expiry.
+2. Update the repository secret `AGENT_PAT`.
+3. Run one `agent-todo` or `agent-fix-review` publish to confirm the token can
+   push and open or comment on a PR.
+4. Revoke the old token.
+
+Never commit a token. If `AGENT_PAT` is unset, the workflow warns and falls
+back to `GITHUB_TOKEN`; PRs created with that fallback do not trigger
+downstream workflows and need manual approval.
+
+### `TINYFISH_API_KEY`
+
+The key is loaded only into the review step and passed to the local TinyFish MCP
+proxy through its environment. The proxy necessarily keeps the key in its own
+process environment while it runs, so treat the process table as key-bearing.
+
+1. Create a replacement key in the TinyFish dashboard.
+2. Update the repository secret `TINYFISH_API_KEY`.
+3. Run `agent-review` on a small PR and confirm the MCP smoke test passes.
+4. Revoke the old key.
+
+Rotate immediately if a key appears in logs, a diff, or a public process list.
+The agent itself runs without `TINYFISH_API_KEY` and `GH_TOKEN`; do not move
+either into the agent config.
+
+### `OPENCODE_API_KEY`
+
+Use the same update-then-revoke sequence. The agent model runs through
+`OPENCODE_API_KEY`; it must not be available to PR-controlled cargo tests.
+
+## Troubleshooting
+
+| Symptom | Check | Action |
+| --- | --- | --- |
+| Issue stays `In progress` | `refs/agent-locks/issue-N`, workflow run log | Run the janitor dry-run; if the run is gone, release and set `Todo` |
+| Issue keeps being skipped | Lock age and `agent:stuck` label | Wait for TTL or release the stale lock manually |
+| Agent PR has no labels | Bookkeeping step did not run | Run `scripts/agent/labels.sh apply N "In review"` |
+| No timing summary | Validation stopped before metrics | Fix the failing gate, then rerun; summary is best-effort |
+| Commitlint rejects the title | Scope not in `CONTRIBUTING.md` | Regenerate with `scripts/agent/commit-title.sh` |
+| Large PR review is partial | Diff cap or truncated file | Use per-file/hunk review and note it in the summary |
+| `/fix-review` does nothing | Author association or fork PR | Use `workflow_dispatch` on a same-repo PR, or ask a maintainer |
+| Review skipped entirely | `TINYFISH_API_KEY` unset or Dependabot actor | Set the secret; Dependabot runs intentionally skip review |
+
+When in doubt, prefer leaving the lock in place and asking a human over
+stealing active work. A released lock only removes the compare-and-swap guard;
+set the issue status back to `Todo` before the next scheduled run can claim it.

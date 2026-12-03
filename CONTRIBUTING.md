@@ -81,6 +81,16 @@ Do not commit the key.
 - Push uses `AGENT_PAT` so downstream CI runs. `GITHUB_TOKEN` fallback does not trigger workflows.
 - Human review required. No auto-merge.
 
+## Agent operations
+
+The agent runbook covers status labels, timing metrics, commitlint-safe commit
+titles, the stale-lock janitor, parallel worktrees, retriggering, and secret
+rotation: [docs/AGENTS-OPS.md](docs/AGENTS-OPS.md).
+
+Use `scripts/agent/commit-title.sh` to build a `type(scope): subject` title
+from an issue, `scripts/agent/labels.sh` for `agent:*` labels, and
+`scripts/agent/lock-janitor.sh` for stale `refs/agent-locks/issue-N` refs.
+
 ## Releases
 
 Releases come from `main`. Do not create tags by hand.

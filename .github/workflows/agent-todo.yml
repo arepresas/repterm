@@ -108,6 +108,8 @@ jobs:
             local issue="$1"
             local reason="$2"
             echo "::error::Issue #$issue: $reason"
+            scripts/agent/labels.sh apply "$issue" failed || true
+            scripts/agent/metrics.sh record --file agent-metrics.json --issue "$issue" --status failed || true
             release_lock "$issue"
             gh_api "repos/$GITHUB_REPOSITORY/issues/$issue/comments" \
               -f body="OpenCode Go agent failed: $reason. Status returned to Todo." >/dev/null
@@ -123,6 +125,10 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
           MAIN_SHA="$(git rev-parse HEAD)"
+
+          chmod +x scripts/agent/*.sh || true
+          scripts/agent/labels.sh sync || true
+          : > agent-metrics.json
 
           mkdir -p /tmp/agent-publish
           : > /tmp/agent-publish/queue.jsonl
@@ -141,6 +147,7 @@ jobs:
             if [ -n "$EXISTING_PR" ]; then
               echo "Open PR #$EXISTING_PR already exists for $BRANCH; mark In review"
               set_status "$ISSUE_NUMBER" "In review"
+              scripts/agent/labels.sh apply "$ISSUE_NUMBER" "In review" || true
               continue
             fi
 
@@ -160,6 +167,8 @@ jobs:
               release_lock "$ISSUE_NUMBER"
               exit 1
             fi
+            scripts/agent/labels.sh apply "$ISSUE_NUMBER" "In progress" || true
+            ISSUE_START=$(date +%s)
 
             if ! git fetch origin main --depth=1; then
               fail_issue "$ISSUE_NUMBER" "git fetch failed"
@@ -214,14 +223,16 @@ jobs:
             }')"
             export OPENCODE_CONFIG_CONTENT
 
+            # Prompt must live inside workspace (mktemp, unique per issue to avoid symlink clobber).
+            PROMPT_FILE="$(mktemp ./.agent-prompt.XXXXXX)"
             jq -nr \
               --arg repo "$GITHUB_REPOSITORY" \
               --arg number "$ISSUE_NUMBER" \
               --argjson issue "$ISSUE_JSON" \
               '"Repo: \($repo) (Rust, Cargo). Issue #\($number): \($issue.title)\n\n\($issue.body // "")\n\nStrict rules:\n- Make only the minimal changes needed to close this issue.\n- Leave changes in the working tree. Do not commit, push, merge, or create a PR.\n- Do not modify .env* or .github/workflows/*.\n- Do not use gh, curl, wget, npm, npx, pnpm, yarn, bun, sudo, rm, dd, mkfs, shutdown, reboot, poweroff, or halt.\n- Do not expose secrets or credentials in the diff.\n- Follow CONTRIBUTING.md and Conventional Commits for any commit message you propose.\n- If the issue is ambiguous, choose the simplest solution and document the assumption in code."' \
-              > /tmp/prompt.md
+              > "$PROMPT_FILE"
 
-            PROMPT_BYTES=$(wc -c < /tmp/prompt.md || echo 0)
+            PROMPT_BYTES=$(wc -c < "$PROMPT_FILE" || echo 0)
             echo "Todo prompt size for #$ISSUE_NUMBER: ${PROMPT_BYTES} bytes"
 
             if ! env -u GH_TOKEN opencode --standalone run \
@@ -229,23 +240,26 @@ jobs:
               --auto \
               --session "ses_agent_issue_${ISSUE_NUMBER}" \
               --archived \
-              -f /tmp/prompt.md \
-              "Resolve issue #$ISSUE_NUMBER following the attached prompt file /tmp/prompt.md."; then
+              -f "$PROMPT_FILE" \
+              "Resolve issue #$ISSUE_NUMBER following the attached prompt file $PROMPT_FILE."; then
               fail_issue "$ISSUE_NUMBER" "opencode run failed"
             fi
 
-            if ! {
-              cargo fmt --all
-              cargo fmt --all -- --check
-              cargo clippy --all-targets -- -D warnings
-              cargo test
-              cargo build
-            }; then
+            FMT_S=0; CLIPPY_S=0; TEST_S=0; BUILD_S=0; VALID_STATUS=0
+            T0=$(date +%s); if ! cargo fmt --all; then VALID_STATUS=1; fi; FMT_S=$(( $(date +%s) - T0 ))
+            T0=$(date +%s); if ! cargo fmt --all -- --check; then VALID_STATUS=1; fi; FMT_S=$(( FMT_S + $(date +%s) - T0 ))
+            T0=$(date +%s); if ! cargo clippy --all-targets -- -D warnings; then VALID_STATUS=1; fi; CLIPPY_S=$(( $(date +%s) - T0 ))
+            T0=$(date +%s); if ! cargo test; then VALID_STATUS=1; fi; TEST_S=$(( $(date +%s) - T0 ))
+            T0=$(date +%s); if ! cargo build; then VALID_STATUS=1; fi; BUILD_S=$(( $(date +%s) - T0 ))
+            DURATION=$(( $(date +%s) - ISSUE_START ))
+            if [ "$VALID_STATUS" -ne 0 ]; then
               fail_issue "$ISSUE_NUMBER" "validation failed"
             fi
 
+            # Prompt helper lives in workspace for agent read; never stage it.
+            rm -f "$PROMPT_FILE"
             git add -A
-            if git diff --cached --name-only | grep -Eq '(^|/)\.env|^\.github/|^AGENTS\.md$|^commitlint\.config\.js$'; then
+            if git diff --cached --name-only | grep -Eq '(^|/)\.env|^\.github/|^AGENTS\.md$|^commitlint\.config\.js$|\.agent-prompt\.'; then
               fail_issue "$ISSUE_NUMBER" "agent modified protected paths"
             fi
             if git diff --cached | grep -Eq 'gh[pousr]_[A-Za-z0-9]{20,}|github_pat_'; then
@@ -255,14 +269,18 @@ jobs:
               gh_api "repos/$GITHUB_REPOSITORY/issues/$ISSUE_NUMBER/comments" \
                 -f body="OpenCode Go agent produced no changes. Manual review required. Status returned to Todo." >/dev/null
               set_status "$ISSUE_NUMBER" "Todo"
+              scripts/agent/labels.sh remove "$ISSUE_NUMBER" || true
               release_lock "$ISSUE_NUMBER"
               continue
             fi
 
-            COMMIT_TITLE="fix: resolve issue ${ISSUE_NUMBER}"
+            AREA=$(printf '%s' "$ISSUE_JSON" | jq -r '.body // ""' | awk '/^### Area/{getline; print; exit}')
+            COMMIT_TITLE=$(scripts/agent/commit-title.sh --title "$TITLE" --issue "$ISSUE_NUMBER" --area "$AREA")
+            echo "Commit title: $COMMIT_TITLE (area: $AREA)"
             if ! git commit -m "$COMMIT_TITLE"; then
               fail_issue "$ISSUE_NUMBER" "git commit failed"
             fi
+            scripts/agent/metrics.sh record --file agent-metrics.json --issue "$ISSUE_NUMBER" --status success --duration "$DURATION" --fmt "$FMT_S" --clippy "$CLIPPY_S" --test "$TEST_S" --build "$BUILD_S" || true
 
             jq -nc \
               --arg number "$ISSUE_NUMBER" \
@@ -271,6 +289,17 @@ jobs:
               >> /tmp/agent-publish/queue.jsonl
             echo "Queued #$ISSUE_NUMBER on $BRANCH for publish"
           done < /tmp/todo.tsv
+
+          echo "### Agent metrics" >> "$GITHUB_STEP_SUMMARY"
+          scripts/agent/metrics.sh summary --file agent-metrics.json >> "$GITHUB_STEP_SUMMARY" || true
+
+      - name: Upload agent metrics
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: agent-metrics
+          path: agent-metrics.json
+          if-no-files-found: ignore
 
       - name: Publish agent PRs
         if: always()
@@ -300,6 +329,8 @@ jobs:
             local issue="$1"
             local reason="$2"
             echo "::error::Issue #$issue: $reason"
+            scripts/agent/labels.sh apply "$issue" failed || true
+            scripts/agent/metrics.sh record --file agent-metrics.json --issue "$issue" --status failed || true
             release_lock "$issue"
             gh_api "repos/$GITHUB_REPOSITORY/issues/$issue/comments" \
               -f body="OpenCode Go agent failed: $reason. Status returned to Todo." >/dev/null
@@ -311,6 +342,8 @@ jobs:
             local issue="$1"
             local reason="$2"
             echo "::error::Issue #$issue: $reason"
+            scripts/agent/labels.sh apply "$issue" failed || true
+            scripts/agent/metrics.sh record --file agent-metrics.json --issue "$issue" --status failed || true
             release_lock "$issue"
             gh_api "repos/$GITHUB_REPOSITORY/issues/$issue/comments" \
               -f body="OpenCode Go agent failed to publish: $reason. Status kept In progress for manual review." >/dev/null
@@ -331,6 +364,7 @@ jobs:
             if [ -n "$EXISTING_PR" ]; then
               echo "Open PR #$EXISTING_PR already exists for $BRANCH; skip push"
               set_status "$ISSUE_NUMBER" "In review"
+              scripts/agent/labels.sh apply "$ISSUE_NUMBER" "In review" || true
               release_lock "$ISSUE_NUMBER"
               continue
             fi
@@ -357,6 +391,7 @@ jobs:
             fi
 
             set_status "$ISSUE_NUMBER" "In review"
+            scripts/agent/labels.sh apply "$ISSUE_NUMBER" "In review" || true
             release_lock "$ISSUE_NUMBER"
             gh_api "repos/$GITHUB_REPOSITORY/issues/$ISSUE_NUMBER/comments" \
               -f body="Opened PR from \`$BRANCH\` with OpenCode Go. Status In review. Human review required; no auto-merge." >/dev/null
