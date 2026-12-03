@@ -190,7 +190,8 @@ jobs:
               "permissions": {
                 "edit": {
                   ".env*": "deny",
-                  ".github/workflows/*": "deny"
+                  ".github/workflows/*": "deny",
+                  "scripts/agent/*": "deny"
                 },
                 "external_directory": "deny",
                 "webfetch": "deny",
@@ -246,11 +247,11 @@ jobs:
             fi
 
             FMT_S=0; CLIPPY_S=0; TEST_S=0; BUILD_S=0; VALID_STATUS=0
-            T0=$(date +%s); if ! cargo fmt --all; then VALID_STATUS=1; fi; FMT_S=$(( $(date +%s) - T0 ))
-            T0=$(date +%s); if ! cargo fmt --all -- --check; then VALID_STATUS=1; fi; FMT_S=$(( FMT_S + $(date +%s) - T0 ))
-            T0=$(date +%s); if ! cargo clippy --all-targets -- -D warnings; then VALID_STATUS=1; fi; CLIPPY_S=$(( $(date +%s) - T0 ))
-            T0=$(date +%s); if ! cargo test; then VALID_STATUS=1; fi; TEST_S=$(( $(date +%s) - T0 ))
-            T0=$(date +%s); if ! cargo build; then VALID_STATUS=1; fi; BUILD_S=$(( $(date +%s) - T0 ))
+            T0=$(date +%s); if ! env -u GH_TOKEN -u OPENCODE_API_KEY cargo fmt --all; then VALID_STATUS=1; fi; FMT_S=$(( $(date +%s) - T0 ))
+            T0=$(date +%s); if ! env -u GH_TOKEN -u OPENCODE_API_KEY cargo fmt --all -- --check; then VALID_STATUS=1; fi; FMT_S=$(( FMT_S + $(date +%s) - T0 ))
+            T0=$(date +%s); if ! env -u GH_TOKEN -u OPENCODE_API_KEY cargo clippy --all-targets -- -D warnings; then VALID_STATUS=1; fi; CLIPPY_S=$(( $(date +%s) - T0 ))
+            T0=$(date +%s); if ! env -u GH_TOKEN -u OPENCODE_API_KEY cargo test; then VALID_STATUS=1; fi; TEST_S=$(( $(date +%s) - T0 ))
+            T0=$(date +%s); if ! env -u GH_TOKEN -u OPENCODE_API_KEY cargo build; then VALID_STATUS=1; fi; BUILD_S=$(( $(date +%s) - T0 ))
             DURATION=$(( $(date +%s) - ISSUE_START ))
             if [ "$VALID_STATUS" -ne 0 ]; then
               fail_issue "$ISSUE_NUMBER" "validation failed"
@@ -274,22 +275,29 @@ jobs:
               continue
             fi
 
-            AREA=$(printf '%s' "$ISSUE_JSON" | jq -r '.body // ""' | awk '/^### Area/{getline; print; exit}')
+            AREA=$(printf '%s' "$ISSUE_JSON" | jq -r '.body // ""' | awk '/^### Area/{f=1; next} f && NF {print; exit}')
             COMMIT_TITLE=$(scripts/agent/commit-title.sh --title "$TITLE" --issue "$ISSUE_NUMBER" --area "$AREA")
             echo "Commit title: $COMMIT_TITLE (area: $AREA)"
             if ! git commit -m "$COMMIT_TITLE"; then
               fail_issue "$ISSUE_NUMBER" "git commit failed"
             fi
-            scripts/agent/metrics.sh record --file agent-metrics.json --issue "$ISSUE_NUMBER" --status success --duration "$DURATION" --fmt "$FMT_S" --clippy "$CLIPPY_S" --test "$TEST_S" --build "$BUILD_S" || true
-
             jq -nc \
               --arg number "$ISSUE_NUMBER" \
               --arg branch "$BRANCH" \
-              '{number: $number, branch: $branch}' \
+              --arg title "$COMMIT_TITLE" \
+              --arg duration "$DURATION" \
+              --arg fmt "$FMT_S" \
+              --arg clippy "$CLIPPY_S" \
+              --arg test "$TEST_S" \
+              --arg build "$BUILD_S" \
+              '{number: $number, branch: $branch, title: $title, duration: $duration, fmt: $fmt, clippy: $clippy, test: $test, build: $build}' \
               >> /tmp/agent-publish/queue.jsonl
             echo "Queued #$ISSUE_NUMBER on $BRANCH for publish"
           done < /tmp/todo.tsv
 
+      - name: Agent metrics summary
+        if: always()
+        run: |
           echo "### Agent metrics" >> "$GITHUB_STEP_SUMMARY"
           scripts/agent/metrics.sh summary --file agent-metrics.json >> "$GITHUB_STEP_SUMMARY" || true
 
@@ -357,7 +365,7 @@ jobs:
 
           gh auth setup-git
 
-          while IFS=$'\t' read -r ISSUE_NUMBER BRANCH _; do
+          while IFS=$'\t' read -r ISSUE_NUMBER BRANCH PR_TITLE DURATION FMT_S CLIPPY_S TEST_S BUILD_S; do
             echo "=== Publishing #$ISSUE_NUMBER from $BRANCH ==="
 
             EXISTING_PR="$(gh pr list --head "$BRANCH" --state open --json number --jq '.[0].number // empty')"
@@ -365,6 +373,8 @@ jobs:
               echo "Open PR #$EXISTING_PR already exists for $BRANCH; skip push"
               set_status "$ISSUE_NUMBER" "In review"
               scripts/agent/labels.sh apply "$ISSUE_NUMBER" "In review" || true
+              scripts/agent/labels.sh apply "$EXISTING_PR" "In review" || true
+              scripts/agent/metrics.sh record --file agent-metrics.json --issue "$ISSUE_NUMBER" --status success --duration "${DURATION:-0}" --fmt "${FMT_S:-0}" --clippy "${CLIPPY_S:-0}" --test "${TEST_S:-0}" --build "${BUILD_S:-0}" || true
               release_lock "$ISSUE_NUMBER"
               continue
             fi
@@ -382,7 +392,7 @@ jobs:
               > /tmp/pr-body.md
 
             if ! gh pr create \
-              --title "fix: resolve issue ${ISSUE_NUMBER}" \
+              --title "$PR_TITLE" \
               --body-file /tmp/pr-body.md \
               --base main \
               --head "$BRANCH"; then
@@ -390,12 +400,18 @@ jobs:
               continue
             fi
 
+            PR_NUMBER="$(gh pr list --head "$BRANCH" --state open --json number --jq '.[0].number // empty')"
+            scripts/agent/metrics.sh record --file agent-metrics.json --issue "$ISSUE_NUMBER" --status success --duration "${DURATION:-0}" --fmt "${FMT_S:-0}" --clippy "${CLIPPY_S:-0}" --test "${TEST_S:-0}" --build "${BUILD_S:-0}" || true
+
             set_status "$ISSUE_NUMBER" "In review"
             scripts/agent/labels.sh apply "$ISSUE_NUMBER" "In review" || true
+            if [ -n "${PR_NUMBER:-}" ]; then
+              scripts/agent/labels.sh apply "$PR_NUMBER" "In review" || true
+            fi
             release_lock "$ISSUE_NUMBER"
             gh_api "repos/$GITHUB_REPOSITORY/issues/$ISSUE_NUMBER/comments" \
               -f body="Opened PR from \`$BRANCH\` with OpenCode Go. Status In review. Human review required; no auto-merge." >/dev/null
             echo "=== Completed #$ISSUE_NUMBER ==="
-          done < <(jq -r '[.number, .branch] | @tsv' /tmp/agent-publish/queue.jsonl)
+          done < <(jq -r '[.number, .branch, .title, .duration, .fmt, .clippy, .test, .build] | @tsv' /tmp/agent-publish/queue.jsonl)
 
           exit "$FAILED"

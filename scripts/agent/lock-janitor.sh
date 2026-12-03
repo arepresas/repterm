@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Release stale refs/agent-locks/issue-N refs.
 #
-# agent-todo steals a lock after the 60 minute job timeout, but a run that dies
+# agent-todo steals a lock after the 70-minute stale-lock threshold (4200s), but a run that dies
 # before bookkeeping can still leave a ref behind. This janitor is meant for a
 # daily schedule: it only touches refs older than the TTL (2 hours by default),
 # releases them, and comments on the issue so the event is not silent.
@@ -34,10 +34,16 @@ die() {
   exit 2
 }
 
+need_value() {
+  [ -n "${2:-}" ] || die "$1 needs a value"
+}
+
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+
 while (($#)); do
   case "$1" in
-    --repo) REPO="${2:-}"; shift 2 ;;
-    --ttl) TTL_SECONDS="${2:-}"; shift 2 ;;
+    --repo) need_value "$1" "${2:-}"; REPO="$2"; shift 2 ;;
+    --ttl) need_value "$1" "${2:-}"; TTL_SECONDS="$2"; shift 2 ;;
     --dry-run) DRY_RUN=1; shift ;;
     --mark-stuck) MARK_STUCK=1; shift ;;
     -h|--help) usage; exit 0 ;;
@@ -122,8 +128,7 @@ while IFS=$'\t' read -r REF SHA; do
   fi
 
   if ((MARK_STUCK)); then
-    gh_api -X POST "repos/${REPO}/issues/${ISSUE}/labels" \
-      -f 'labels[]=agent:stuck' >/dev/null \
+    GITHUB_REPOSITORY="$REPO" "$SCRIPT_DIR/labels.sh" apply "$ISSUE" stuck >/dev/null \
       || echo "::warning::Could not add agent:stuck to #${ISSUE}" >&2
   fi
 

@@ -94,6 +94,10 @@ case "$1" in
     [ -n "$STATE" ] || die "apply needs NUMBER and STATE"
     [[ "$NUMBER" =~ ^[0-9]+$ ]] || die "NUMBER must be numeric"
     LABEL="$(label_for_state "$STATE")"
+    case "$(printf '%s' "$STATE" | tr '[:upper:] _' '[:lower:]--')" in
+      todo|closed|in-progress|inprogress|progress|in-review|inreview|review|failed|failure|error|stuck|blocked) ;;
+      *) die "unknown state: $STATE" ;;
+    esac
     remove_agent_labels "$NUMBER"
     if [ -n "$LABEL" ]; then
       gh_api -X POST "repos/${REPO}/issues/${NUMBER}/labels" \

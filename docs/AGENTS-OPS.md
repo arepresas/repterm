@@ -123,14 +123,13 @@ scripts/agent/commit-title.sh \
 The type is inferred from the issue title (`[Feature]` becomes `feat`, `[Bug]`
 becomes `fix`) and can be overridden with `--type`. The subject is lower-cased,
 stripped of punctuation and emoji, and truncated on a word boundary so the
-whole header stays within the 100-character commitlint limit. The workflow
-uses this generated title for the commit; the publish step still uses the
-legacy `fix: resolve issue N` PR title.
+whole header stays within the 100-character commitlint limit. Use the same
+title for the PR title and the commit message.
 
 ## Lock hygiene
 
 `agent-todo` claims each issue with a compare-and-swap ref under
-`refs/agent-locks/issue-N` and steals it after the 60-minute job timeout. A run
+`refs/agent-locks/issue-N` and steals it after the 70-minute stale-lock threshold (4200s). A run
 that dies before bookkeeping can still leave a ref behind. The janitor is a
 daily safety net with a 2-hour TTL:
 
@@ -253,7 +252,8 @@ either into the agent config.
 ### `OPENCODE_API_KEY`
 
 Use the same update-then-revoke sequence. The agent model runs through
-`OPENCODE_API_KEY`; it must not be available to PR-controlled cargo tests.
+`OPENCODE_API_KEY`; run PR-controlled cargo gates with
+`env -u OPENCODE_API_KEY -u GH_TOKEN`, as `agent-fix-review` does.
 
 ## Troubleshooting
 
