@@ -279,6 +279,9 @@ impl App {
                         });
                 });
 
+                ui.weak("Desktop notifications and tab badges for commands that finish in the background.");
+                ui.checkbox(&mut focus_on_click, "Focus terminal on notification click");
+
                 ui.separator();
                 ui.label("Appearance");
                 ui.horizontal(|ui| {
@@ -296,8 +299,6 @@ impl App {
                             }
                         });
                 });
-                ui.weak("Desktop notifications and tab badges for commands that finish in the background.");
-                ui.checkbox(&mut focus_on_click, "Focus terminal on notification click");
                 ui.horizontal(|ui| {
                     ui.label("Font");
                     let selected = if form.font_family.is_empty() {

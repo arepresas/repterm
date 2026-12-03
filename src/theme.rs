@@ -61,6 +61,43 @@ impl Default for TerminalColors {
     }
 }
 
+impl TerminalColors {
+    fn has_valid_colors(&self) -> bool {
+        [
+            &self.foreground,
+            &self.background,
+            &self.black,
+            &self.red,
+            &self.green,
+            &self.yellow,
+            &self.blue,
+            &self.magenta,
+            &self.cyan,
+            &self.white,
+            &self.bright_black,
+            &self.bright_red,
+            &self.bright_green,
+            &self.bright_yellow,
+            &self.bright_blue,
+            &self.bright_magenta,
+            &self.bright_cyan,
+            &self.bright_white,
+            &self.dim_foreground,
+            &self.dim_black,
+            &self.dim_red,
+            &self.dim_green,
+            &self.dim_yellow,
+            &self.dim_blue,
+            &self.dim_magenta,
+            &self.dim_cyan,
+            &self.dim_white,
+        ]
+        .into_iter()
+        .all(|value| valid_hex(value))
+            && self.bright_foreground.as_deref().is_none_or(valid_hex)
+    }
+}
+
 impl From<&TerminalColors> for ColorPalette {
     fn from(colors: &TerminalColors) -> Self {
         Self {
@@ -103,6 +140,14 @@ impl Default for Theme {
 }
 
 impl Theme {
+    fn has_valid_colors(&self) -> bool {
+        valid_hex(&self.accent)
+            && valid_hex(&self.add)
+            && valid_hex(&self.del)
+            && valid_hex(&self.warn)
+            && self.terminal.has_valid_colors()
+    }
+
     pub fn terminal_theme(&self) -> TerminalTheme {
         TerminalTheme::new(Box::new(ColorPalette::from(&self.terminal)))
     }
@@ -149,6 +194,8 @@ impl Theme {
         visuals.window_fill = background;
         visuals.extreme_bg_color = background;
         visuals.faint_bg_color = blend(background, foreground, 0.04);
+        visuals.widgets.noninteractive.weak_bg_fill = blend(background, foreground, 0.06);
+        visuals.widgets.inactive.weak_bg_fill = blend(background, foreground, 0.06);
         visuals.selection.bg_fill = with_alpha(self.accent(), 0.35);
         visuals.selection.stroke.color = foreground;
         visuals.hyperlink_color = self.accent();
@@ -178,7 +225,8 @@ pub fn load_from(dir: &Path) -> Vec<Theme> {
             .ok()
             .and_then(|file| serde_json::from_reader::<_, Theme>(file).ok());
         match parsed {
-            Some(theme) => upsert(&mut themes, theme),
+            Some(theme) if theme.has_valid_colors() => upsert(&mut themes, theme),
+            Some(_) => log::warn!("ignoring theme with invalid colors: {}", path.display()),
             None => log::warn!("ignoring invalid theme {}", path.display()),
         }
     }
@@ -211,9 +259,13 @@ pub fn with_alpha(color: Color32, alpha: f32) -> Color32 {
     Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), alpha)
 }
 
+fn valid_hex(value: &str) -> bool {
+    value.len() == 7 && value.starts_with('#') && value[1..].bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 fn color(hex: &str) -> Color32 {
     let value = hex.trim_start_matches('#');
-    if value.len() != 6 {
+    if value.len() != 6 || !value.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Color32::GRAY;
     }
     let parse = |range| u8::from_str_radix(&value[range], 16).unwrap_or(128);
@@ -489,6 +541,15 @@ mod tests {
     #[test]
     fn malformed_colors_fall_back_to_gray() {
         assert_eq!(color("nope"), Color32::GRAY);
+        assert_eq!(color("aééa"), Color32::GRAY);
         assert_eq!(color("#ffffff"), Color32::WHITE);
+    }
+
+    #[test]
+    fn themes_with_invalid_colors_are_rejected() {
+        let mut theme = Theme::default();
+        assert!(theme.has_valid_colors());
+        theme.terminal.red = "not-a-color".to_owned();
+        assert!(!theme.has_valid_colors());
     }
 }

@@ -430,6 +430,11 @@ impl<'a> TerminalView<'a> {
         let cursor_line = cursor.line.0 + content.grid.display_offset() as i32;
         let blink_visible = !self.cursor_blink
             || (layout.ctx.input(|input| input.time) * 2.0).fract() < 0.5;
+        if self.cursor_blink {
+            layout
+                .ctx
+                .request_repaint_after(std::time::Duration::from_millis(250));
+        }
         let indicator_active = agent_indicator_active(
             self.agent_conversation,
             state.bang_draft.is_some(),

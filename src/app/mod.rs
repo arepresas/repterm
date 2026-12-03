@@ -608,6 +608,9 @@ impl eframe::App for App {
         self.show_close_pane_confirm(ctx);
 
         if self.settings_open {
+            egui::CentralPanel::default()
+                .frame(egui::Frame::NONE.fill(self.theme.background()))
+                .show(ui, |_| {});
             self.show_settings(ctx);
             self.take_copy_commands(ctx);
             return;
@@ -636,7 +639,7 @@ impl eframe::App for App {
             let chat_open = self.chat_open;
             let settings_open = self.settings_open;
             let picker_open = self.picker.is_some();
-            egui::CentralPanel::default().show(ui, |ui| {
+            egui::CentralPanel::no_frame().show(ui, |ui| {
                 let Some(tab) = self.tabs.active_tab_mut() else {
                     ui.centered_and_justified(|ui| {
                         ui.label("No tabs. Press Ctrl+T to open one.");
