@@ -24,7 +24,7 @@ die() {
 }
 
 usage() {
-  sed -n '2,13p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+  sed -n '2,14p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
 }
 
 target_ref=""
@@ -69,10 +69,9 @@ meta_value() {
 upstream_url="$(meta_value UPSTREAM_URL)"
 pinned_ref="$(meta_value UPSTREAM_REF)"
 pinned_sha="$(meta_value UPSTREAM_SHA)"
-target_ref="${target_ref:-main}"
 
 [ -n "$upstream_url" ] || die "$META has no UPSTREAM_URL"
-[ -n "$target_ref" ] || die "$META has no UPSTREAM_REF and no --ref was given"
+target_ref="${target_ref:-main}"
 printf '%s' "$pinned_sha" | grep -Eq '^[0-9a-f]{40}$' \
   || die "$META has an invalid UPSTREAM_SHA: '${pinned_sha}'"
 

@@ -81,7 +81,9 @@ whole PR.
 `chore(deps): sync egui_term to <sha>` and lets the normal six required checks
 gate the merge. This change does not add that workflow and does not close issue
 #66: agent changes are restricted from editing `.github/workflows/*`. A
-maintainer must add `vendor-sync.yml` that checks out with `AGENT_PAT` and runs:
+maintainer must add `vendor-sync.yml` that checks out with
+`persist-credentials: false`, runs the merge/tests without a push token, and
+only then pushes the branch with `AGENT_PAT`:
 
 ```bash
 scripts/sync-egui-term.sh --open-pr

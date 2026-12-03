@@ -57,9 +57,13 @@ else
   # step with the human-readable pin so a sync cannot silently point at a
   # different tree.
   vcs_info="vendor/egui_term/.cargo_vcs_info.json"
-  if [ -f "$vcs_info" ]; then
+  if [ ! -f "$vcs_info" ]; then
+    fail "$vcs_info is missing"
+  else
     vcs_sha="$(sed -n 's/.*"sha1": *"\([0-9a-f]*\)".*/\1/p' "$vcs_info" | head -n 1)"
-    if [ -n "$vcs_sha" ] && [ "$vcs_sha" != "$upstream_sha" ]; then
+    if [ -z "$vcs_sha" ]; then
+      fail "$vcs_info has no sha1"
+    elif [ "$vcs_sha" != "$upstream_sha" ]; then
       fail "$vcs_info says $vcs_sha but $readme pins $upstream_sha"
     fi
   fi
@@ -120,11 +124,12 @@ else
   fi
 fi
 
-if duplicates="$(cargo tree -d 2>/dev/null)"; then
-  if printf '%s\n' "$duplicates" | grep -Eq '^(egui_term|alacritty_terminal) v'; then
-    fail "duplicate egui_term or alacritty_terminal versions in the dependency graph"
-    printf '%s\n' "$duplicates" | grep -E '^(egui_term|alacritty_terminal) v' >&2
-  fi
+if ! duplicates="$(cargo tree -d 2>&1)"; then
+  fail "cargo tree -d failed"
+  printf '%s\n' "$duplicates" >&2
+elif printf '%s\n' "$duplicates" | grep -Eq '^(egui_term|alacritty_terminal) v'; then
+  fail "duplicate egui_term or alacritty_terminal versions in the dependency graph"
+  printf '%s\n' "$duplicates" | grep -E '^(egui_term|alacritty_terminal) v' >&2
 fi
 
 if [ "$status" -ne 0 ]; then
