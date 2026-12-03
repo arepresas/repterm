@@ -1,8 +1,9 @@
-use super::{clip_title, App, ADD_COLOR, DEL_COLOR, WARN_COLOR};
+use super::{clip_title, App};
 use crate::gitinfo::{
     branches, change_totals, checkout_command, diff_for, format_git_label, open_url, probe,
     BranchInfo, ChangedFile, RepoStatus,
 };
+use crate::theme::Theme;
 use egui_term::BackendCommand;
 
 const PROBE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(2);
@@ -87,6 +88,7 @@ impl App {
     }
 
     pub(super) fn show_picker(&mut self, ctx: &egui::Context) {
+        let theme = self.theme.clone();
         let Some(picker) = self.picker.as_mut() else {
             return;
         };
@@ -150,8 +152,10 @@ impl App {
                     .show(ui, |ui| {
                         for (row, &i) in matches.iter().enumerate() {
                             let b = &list[i];
-                            let resp =
-                                ui.selectable_label(row == picker.selected, branch_row(ui, b));
+                            let resp = ui.selectable_label(
+                                row == picker.selected,
+                                branch_row(ui, b, &theme),
+                            );
                             if moved && row == picker.selected {
                                 resp.scroll_to_me(None);
                             }
@@ -180,6 +184,7 @@ impl App {
     pub(super) fn show_changes(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
         let ctx = &ctx;
+        let theme = self.theme.clone();
         let Some(id) = self.tabs.active() else {
             return;
         };
@@ -239,8 +244,8 @@ impl App {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 6.0;
                         ui.weak(format!("{count} {}", files_noun(count)));
-                        ui.colored_label(ADD_COLOR, format!("+{added}"));
-                        ui.colored_label(DEL_COLOR, format!("−{removed}"));
+                        ui.colored_label(theme.add(), format!("+{added}"));
+                        ui.colored_label(theme.del(), format!("−{removed}"));
                     });
                 }
                 ui.separator();
@@ -262,7 +267,7 @@ impl App {
                             for f in group {
                                 let is_sel = state.selected_file.as_ref()
                                     == Some(&(f.path.clone(), f.staged));
-                                if ui.selectable_label(is_sel, file_row(f)).clicked() {
+                                if ui.selectable_label(is_sel, file_row(f, &theme)).clicked() {
                                     pick = Some((f.path.clone(), f.staged));
                                 }
                             }
@@ -288,8 +293,8 @@ impl App {
                             .show_rows(ui, height, lines.len(), |ui, range| {
                                 for line in &lines[range] {
                                     let color = match classify_diff_line(line) {
-                                        DiffLine::Add => ADD_COLOR,
-                                        DiffLine::Del => DEL_COLOR,
+                                        DiffLine::Add => theme.add(),
+                                        DiffLine::Del => theme.del(),
                                         DiffLine::Meta => ui.visuals().weak_text_color(),
                                         DiffLine::Context => ui.visuals().text_color(),
                                     };
@@ -378,12 +383,12 @@ fn text_format(ui: &egui::Ui, color: egui::Color32) -> egui::TextFormat {
     }
 }
 
-fn branch_row(ui: &egui::Ui, b: &BranchInfo) -> egui::text::LayoutJob {
+fn branch_row(ui: &egui::Ui, b: &BranchInfo, theme: &Theme) -> egui::text::LayoutJob {
     let normal = ui.visuals().text_color();
     let dim = ui.visuals().weak_text_color();
     let mut job = egui::text::LayoutJob::default();
     if b.is_current {
-        job.append("● ", 0.0, text_format(ui, ADD_COLOR));
+        job.append("● ", 0.0, text_format(ui, theme.add()));
     } else {
         job.append("   ", 0.0, text_format(ui, dim));
     }
@@ -397,7 +402,7 @@ fn branch_row(ui: &egui::Ui, b: &BranchInfo) -> egui::text::LayoutJob {
     job
 }
 
-fn file_row(f: &ChangedFile) -> egui::text::LayoutJob {
+fn file_row(f: &ChangedFile, theme: &Theme) -> egui::text::LayoutJob {
     let mut job = egui::text::LayoutJob::default();
     let font = egui::FontId::monospace(12.0);
     let mut part = |text: &str, color: egui::Color32| {
@@ -412,15 +417,18 @@ fn file_row(f: &ChangedFile) -> egui::text::LayoutJob {
         );
     };
     let status_color = match f.status {
-        'A' | '?' => ADD_COLOR,
-        'D' => DEL_COLOR,
-        _ => WARN_COLOR,
+        'A' | '?' => theme.add(),
+        'D' => theme.del(),
+        _ => theme.warn(),
     };
     part(&format!("{} ", f.status), status_color);
-    part(&clip_title(&f.path, 34), egui::Color32::GRAY);
+    part(
+        &clip_title(&f.path, 34),
+        theme.foreground().linear_multiply(0.7),
+    );
     if f.added > 0 || f.removed > 0 {
-        part(&format!("  +{}", f.added), ADD_COLOR);
-        part(&format!(" −{}", f.removed), DEL_COLOR);
+        part(&format!("  +{}", f.added), theme.add());
+        part(&format!(" −{}", f.removed), theme.del());
     }
     job
 }
@@ -436,7 +444,7 @@ fn chip(ui: &mut egui::Ui, job: egui::text::LayoutJob) -> egui::Response {
 }
 
 /// Draws the git chip bar; returns (branch chip clicked, changes chip clicked).
-pub(super) fn show_repo_bar(ui: &mut egui::Ui, repo: &RepoStatus) -> (bool, bool) {
+pub(super) fn show_repo_bar(ui: &mut egui::Ui, repo: &RepoStatus, theme: &Theme) -> (bool, bool) {
     let mut clicks = (false, false);
     egui::Panel::top("git").show(ui, |ui| {
         ui.horizontal(|ui| {
@@ -456,10 +464,10 @@ pub(super) fn show_repo_bar(ui: &mut egui::Ui, repo: &RepoStatus) -> (bool, bool
                 job.append(
                     &format!("{count} {} · ", files_noun(count)),
                     0.0,
-                    text_format(ui, WARN_COLOR),
+                    text_format(ui, theme.warn()),
                 );
-                job.append(&format!("+{added} "), 0.0, text_format(ui, ADD_COLOR));
-                job.append(&format!("−{removed}"), 0.0, text_format(ui, DEL_COLOR));
+                job.append(&format!("+{added} "), 0.0, text_format(ui, theme.add()));
+                job.append(&format!("−{removed}"), 0.0, text_format(ui, theme.del()));
                 clicks.1 = chip(ui, job).on_hover_text("View changes").clicked();
             }
             if let Some(pr) = &repo.pr {

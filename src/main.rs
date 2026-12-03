@@ -3,6 +3,7 @@
 mod app;
 mod chat_view;
 mod events;
+mod fonts;
 mod gitinfo;
 mod llm;
 mod notifications;
@@ -10,6 +11,7 @@ mod session;
 mod settings;
 mod shell;
 mod tabs;
+mod theme;
 mod tools;
 
 fn main() -> eframe::Result {
@@ -22,7 +24,8 @@ fn main() -> eframe::Result {
     let mut options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([900.0, 600.0])
-            .with_min_inner_size([320.0, 240.0]),
+            .with_min_inner_size([320.0, 240.0])
+            .with_transparent(true),
         // Let Ctrl+C/V/X reach the PTY; repterm uses Ctrl+Shift for clipboard.
         clipboard_shortcuts: false,
         ..Default::default()

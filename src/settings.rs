@@ -4,6 +4,29 @@ use std::path::{Path, PathBuf};
 
 const DEFAULT_BASE_URL: &str = "http://localhost:4000/v1";
 
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum CursorStyle {
+    #[default]
+    Block,
+    Beam,
+    Underline,
+}
+
+impl CursorStyle {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Block => "Block",
+            Self::Beam => "Beam",
+            Self::Underline => "Underline",
+        }
+    }
+
+    pub fn all() -> [Self; 3] {
+        [Self::Block, Self::Beam, Self::Underline]
+    }
+}
+
 #[derive(Serialize, Deserialize, Clone, PartialEq)]
 #[serde(default)]
 pub struct Settings {
@@ -16,6 +39,14 @@ pub struct Settings {
     pub show_footer: bool,
     pub notify_threshold_secs: Option<u64>,
     pub focus_on_notification_click: bool,
+    pub theme: String,
+    pub font_family: String,
+    pub font_size: f32,
+    pub ligatures: bool,
+    pub line_height: f32,
+    pub opacity: f32,
+    pub cursor_style: CursorStyle,
+    pub cursor_blink: bool,
 }
 
 impl std::fmt::Debug for Settings {
@@ -33,6 +64,14 @@ impl std::fmt::Debug for Settings {
                 "focus_on_notification_click",
                 &self.focus_on_notification_click,
             )
+            .field("theme", &self.theme)
+            .field("font_family", &self.font_family)
+            .field("font_size", &self.font_size)
+            .field("ligatures", &self.ligatures)
+            .field("line_height", &self.line_height)
+            .field("opacity", &self.opacity)
+            .field("cursor_style", &self.cursor_style)
+            .field("cursor_blink", &self.cursor_blink)
             .finish()
     }
 }
@@ -49,19 +88,32 @@ impl Default for Settings {
             show_footer: true,
             notify_threshold_secs: Some(crate::notifications::DEFAULT_THRESHOLD_SECS),
             focus_on_notification_click: true,
+            theme: "Dark".to_owned(),
+            font_family: String::new(),
+            font_size: 14.0,
+            ligatures: false,
+            line_height: 1.0,
+            opacity: 1.0,
+            cursor_style: CursorStyle::Block,
+            cursor_blink: true,
         }
     }
 }
 
-/// `$XDG_CONFIG_HOME/repterm/settings.json`, falling back to
-/// `~/.config/repterm/settings.json`.
-pub fn settings_path() -> PathBuf {
+/// `$XDG_CONFIG_HOME/repterm`, falling back to `~/.config/repterm`.
+pub fn config_dir() -> PathBuf {
     let base = std::env::var_os("XDG_CONFIG_HOME")
         .map(PathBuf::from)
         .filter(|p| !p.as_os_str().is_empty())
         .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))
         .unwrap_or_else(|| PathBuf::from("."));
-    base.join("repterm").join("settings.json")
+    base.join("repterm")
+}
+
+/// `$XDG_CONFIG_HOME/repterm/settings.json`, falling back to
+/// `~/.config/repterm/settings.json`.
+pub fn settings_path() -> PathBuf {
+    config_dir().join("settings.json")
 }
 
 /// Reads settings from `path`, falling back to defaults when the file is
@@ -158,6 +210,14 @@ mod tests {
             show_footer: false,
             notify_threshold_secs: None,
             focus_on_notification_click: false,
+            theme: "Dracula".into(),
+            font_family: "Hack".into(),
+            font_size: 16.0,
+            ligatures: true,
+            line_height: 1.2,
+            opacity: 0.8,
+            cursor_style: CursorStyle::Beam,
+            cursor_blink: false,
         };
         s.save_to(&path).unwrap();
         assert_eq!(load_from(&path).api_key, "secret");
@@ -167,6 +227,14 @@ mod tests {
         assert!(!load_from(&path).show_footer);
         assert_eq!(load_from(&path).notify_threshold_secs, None);
         assert!(!load_from(&path).focus_on_notification_click);
+        assert_eq!(load_from(&path).theme, "Dracula");
+        assert_eq!(load_from(&path).font_family, "Hack");
+        assert_eq!(load_from(&path).font_size, 16.0);
+        assert!(load_from(&path).ligatures);
+        assert_eq!(load_from(&path).line_height, 1.2);
+        assert_eq!(load_from(&path).opacity, 0.8);
+        assert_eq!(load_from(&path).cursor_style, CursorStyle::Beam);
+        assert!(!load_from(&path).cursor_blink);
         std::fs::remove_dir_all(&dir).ok();
     }
 

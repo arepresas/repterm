@@ -9,6 +9,8 @@ A fast, simple terminal emulator built with Rust, egui, and egui_term.
 
 - Multiple tabs with keyboard and mouse controls
 - Up to four split panes per tab with independent PTYs and optional broadcast input
+- Built-in Dark, Light, Solarized, Dracula, Catppuccin and Warp themes, plus custom JSON themes
+- Font family/size, line height, ligatures, cursor style and terminal opacity controls with live preview
 - A compact bottom footer with the active directory, shell, tab/pane, CPU/RAM, model, clock and shortcut hints
 - Git and GitHub status in a bar below the tabs
 - Clickable branch chip with a searchable local/remote branch picker
@@ -62,6 +64,10 @@ CPU and resident memory are sampled once per second from `/proc/self` on Linux. 
 When a command takes longer than the configured threshold and finishes in a background tab, repterm sends a desktop notification and marks the tab with a red (failure) or green (success) dot until you focus it. A focused tab only notifies for failures. Choose 10, 30 or 60 seconds, or **Never** to disable notifications and badges, under **Notify on long tasks** in Settings; the value is stored as `notify_threshold_secs` (`null` means never). **Focus terminal on notification click** is stored as `focus_on_notification_click`.
 
 Command start and finish markers come from lightweight bash, zsh and fish prompt hooks stored as OSC 633 sequences in a per-tab runtime file; the user's shell and prompt are not replaced. Linux uses `notify-rust` over the XDG/zbus notification backend. macOS and Windows currently log a placeholder, like the non-Linux CPU/RAM placeholders.
+
+## Themes and appearance
+
+Open **Settings → Appearance** to choose a theme, system monospace font, font size, line height, ligatures, terminal opacity, and block/beam/underline cursor style. Changes are previewed live and saved to `settings.json`. Custom themes live in `$XDG_CONFIG_HOME/repterm/themes/*.json`; see [docs/THEMES.md](docs/THEMES.md) for the format and authoring guide.
 
 ## AI agent mode
 

@@ -1,5 +1,13 @@
 use egui::Vec2;
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum CursorStyle {
+    #[default]
+    Block,
+    Beam,
+    Underline,
+}
+
 #[derive(Debug, Default, Clone, Copy, PartialEq)]
 pub struct Size {
     pub width: f32,

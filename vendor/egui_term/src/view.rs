@@ -18,7 +18,7 @@ use crate::bindings::Binding;
 use crate::bindings::{BindingAction, BindingsLayout, InputKind};
 use crate::font::TerminalFont;
 use crate::theme::TerminalTheme;
-use crate::types::Size;
+use crate::types::{CursorStyle, Size};
 
 const EGUI_TERM_WIDGET_ID_PREFIX: &str = "egui_term::instance::";
 
@@ -78,6 +78,9 @@ pub struct TerminalView<'a> {
     release_overlay: bool,
     clear_draft: bool,
     selection_requires_shift: bool,
+    opacity: f32,
+    cursor_style: CursorStyle,
+    cursor_blink: bool,
 }
 
 impl Widget for TerminalView<'_> {
@@ -126,6 +129,9 @@ impl<'a> TerminalView<'a> {
             release_overlay: false,
             clear_draft: false,
             selection_requires_shift: false,
+            opacity: 1.0,
+            cursor_style: CursorStyle::Block,
+            cursor_blink: false,
         }
     }
 
@@ -190,6 +196,20 @@ impl<'a> TerminalView<'a> {
     #[inline]
     pub fn set_font(mut self, font: TerminalFont) -> Self {
         self.font = font;
+        self
+    }
+
+    /// Background opacity, where 1.0 is fully opaque.
+    #[inline]
+    pub fn set_opacity(mut self, opacity: f32) -> Self {
+        self.opacity = opacity.clamp(0.0, 1.0);
+        self
+    }
+
+    #[inline]
+    pub fn set_cursor_style(mut self, style: CursorStyle, blink: bool) -> Self {
+        self.cursor_style = style;
+        self.cursor_blink = blink;
         self
     }
 
@@ -402,10 +422,19 @@ impl<'a> TerminalView<'a> {
         let layout_max = layout.rect.max;
         let cell_height = content.terminal_size.cell_height as f32;
         let cell_width = content.terminal_size.cell_width as f32;
-        let global_bg =
-            self.theme.get_color(Color::Named(NamedColor::Background));
+        let global_bg = with_opacity(
+            self.theme.get_color(Color::Named(NamedColor::Background)),
+            self.opacity,
+        );
         let cursor = content.grid.cursor.point;
         let cursor_line = cursor.line.0 + content.grid.display_offset() as i32;
+        let blink_visible = !self.cursor_blink
+            || (layout.ctx.input(|input| input.time) * 2.0).fract() < 0.5;
+        if self.cursor_blink {
+            layout
+                .ctx
+                .request_repaint_after(std::time::Duration::from_millis(250));
+        }
         let indicator_active = agent_indicator_active(
             self.agent_conversation,
             state.bang_draft.is_some(),
@@ -434,6 +463,7 @@ impl<'a> TerminalView<'a> {
             CornerRadius::ZERO,
             global_bg,
         ))];
+        let mut text_run: Option<TextRun> = None;
 
         for indexed in content.grid.display_iter() {
             let flags = indexed.cell.flags;
@@ -478,6 +508,7 @@ impl<'a> TerminalView<'a> {
             if is_inverse || is_selected {
                 std::mem::swap(&mut fg, &mut bg);
             }
+            bg = with_opacity(bg, self.opacity);
             let is_indicator = indexed.point.line == cursor.line
                 && indicator_column == Some(indexed.point.column.0);
             if is_indicator {
@@ -508,39 +539,85 @@ impl<'a> TerminalView<'a> {
                 });
             }
 
+            let cursor_here =
+                content.grid.cursor.point == indexed.point && state.bang_draft.is_none();
+
             // Handle cursor rendering
-            if content.grid.cursor.point == indexed.point && state.bang_draft.is_none() {
+            if cursor_here && blink_visible {
                 let cursor_color = self.theme.get_color(content.cursor.fg);
-                shapes.push(Shape::Rect(RectShape::filled(
-                    Rect::from_min_size(
-                        Pos2::new(x, y),
-                        Vec2::new(cell_width, cell_height),
-                    ),
-                    CornerRadius::default(),
+                shapes.push(cursor_shape(
+                    self.cursor_style,
+                    x,
+                    y,
+                    cell_width,
+                    cell_height,
                     cursor_color,
-                )));
+                ));
             }
 
-            // Draw text content
-            if !is_indicator && indexed.c != ' ' && indexed.c != '\t' {
-                if content.grid.cursor.point == indexed.point
-                    && is_app_cursor_mode
-                {
-                    std::mem::swap(&mut fg, &mut bg);
+            let can_shape_run = self.font.ligatures()
+                && !cursor_here
+                && !is_indicator
+                && !is_selected
+                && !is_inverse
+                && !is_wide_char
+                && indexed.c != '\t';
+            if can_shape_run {
+                let end_x = x + cell_width;
+                let appended = text_run.as_mut().is_some_and(|run| {
+                    if run.line == line_num
+                        && run.color == fg
+                        && (run.end_x - x).abs() < 0.01
+                    {
+                        run.text.push(indexed.c);
+                        run.end_x = end_x;
+                        true
+                    } else {
+                        false
+                    }
+                });
+                if !appended {
+                    if let Some(run) = text_run.take() {
+                        push_text_run(&mut shapes, painter, run, self.font.font_type());
+                    }
+                    text_run = Some(TextRun {
+                        text: indexed.c.to_string(),
+                        x,
+                        y,
+                        end_x,
+                        line: line_num,
+                        color: fg,
+                    });
+                }
+            } else {
+                if let Some(run) = text_run.take() {
+                    push_text_run(&mut shapes, painter, run, self.font.font_type());
                 }
 
-                shapes.push(painter.fonts_mut(|fonts| Shape::text(
-                    fonts,
-                    Pos2 {
-                        x: x + (cell_width / 2.0),
-                        y,
-                    },
-                    Align2::CENTER_TOP,
-                    indexed.c,
-                    self.font.font_type(),
-                    fg,
-                )));
+                // Draw text content
+                if !is_indicator && indexed.c != ' ' && indexed.c != '\t' {
+                    if content.grid.cursor.point == indexed.point
+                        && is_app_cursor_mode
+                    {
+                        std::mem::swap(&mut fg, &mut bg);
+                    }
+
+                    shapes.push(painter.fonts_mut(|fonts| Shape::text(
+                        fonts,
+                        Pos2 {
+                            x: x + (cell_width / 2.0),
+                            y,
+                        },
+                        Align2::CENTER_TOP,
+                        indexed.c,
+                        self.font.font_type(),
+                        fg,
+                    )));
+                }
             }
+        }
+        if let Some(run) = text_run.take() {
+            push_text_run(&mut shapes, painter, run, self.font.font_type());
         }
 
         let cursor_x = layout_min.x + cell_width * cursor.column.0 as f32;
@@ -558,17 +635,16 @@ impl<'a> TerminalView<'a> {
                 draft,
             );
             let cursor_color = self.theme.get_color(content.cursor.fg);
-            shapes.push(Shape::Rect(RectShape::filled(
-                Rect::from_min_size(
-                    Pos2::new(
-                        cursor_x + state.bang_cursor.min(draft.chars().count()) as f32 * cell_width,
-                        cursor_y,
-                    ),
-                    Vec2::new(cell_width, cell_height),
-                ),
-                CornerRadius::default(),
-                cursor_color,
-            )));
+            if blink_visible {
+                shapes.push(cursor_shape(
+                    self.cursor_style,
+                    cursor_x + state.bang_cursor.min(draft.chars().count()) as f32 * cell_width,
+                    cursor_y,
+                    cell_width,
+                    cell_height,
+                    cursor_color,
+                ));
+            }
         }
         if let Some(committed) = state.bang_committed.as_deref() {
             let response = self.inline_lines.unwrap_or(&[]);
@@ -654,6 +730,59 @@ fn paint_robot(painter: &Painter, cell: Rect, color: Color32, eye_color: Color32
     painter.circle_filled(point(0.32, 0.5), (cell.width() * 0.1).max(0.7), eye_color);
     painter.circle_filled(point(0.68, 0.5), (cell.width() * 0.1).max(0.7), eye_color);
     painter.line_segment([point(0.3, 0.69), point(0.7, 0.69)], Stroke::new(1.0_f32, eye_color));
+}
+
+fn with_opacity(color: Color32, opacity: f32) -> Color32 {
+    let alpha = (color.a() as f32 * opacity.clamp(0.0, 1.0)).round() as u8;
+    Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), alpha)
+}
+
+fn cursor_shape(
+    style: CursorStyle,
+    x: f32,
+    y: f32,
+    width: f32,
+    height: f32,
+    color: Color32,
+) -> Shape {
+    let (offset, size) = match style {
+        CursorStyle::Block => (Pos2::new(x, y), Vec2::new(width, height)),
+        CursorStyle::Beam => (
+            Pos2::new(x, y),
+            Vec2::new((width * 0.12).max(1.5), height),
+        ),
+        CursorStyle::Underline => (
+            Pos2::new(x, y + height - (height * 0.12).max(1.5)),
+            Vec2::new(width, (height * 0.12).max(1.5)),
+        ),
+    };
+    Shape::Rect(RectShape::filled(
+        Rect::from_min_size(offset, size),
+        CornerRadius::ZERO,
+        color,
+    ))
+}
+
+struct TextRun {
+    text: String,
+    x: f32,
+    y: f32,
+    end_x: f32,
+    line: i32,
+    color: Color32,
+}
+
+fn push_text_run(shapes: &mut Vec<Shape>, painter: &Painter, run: TextRun, font: FontId) {
+    shapes.push(painter.fonts_mut(|fonts| {
+        Shape::text(
+            fonts,
+            Pos2::new(run.x, run.y),
+            Align2::LEFT_TOP,
+            run.text,
+            font,
+            run.color,
+        )
+    }));
 }
 
 fn push_terminal_line(
