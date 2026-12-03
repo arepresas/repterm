@@ -98,8 +98,9 @@ changed="$(printf '%s\n' "$changed" | sed '/^$/d' | sort -u)"
 if [ -n "$changed" ]; then
   significant="$(printf '%s\n' "$changed" | grep -Ev '^vendor/[^/]+/(README\.repterm\.md|UPSTREAM-TODO\.md)$' || true)"
   if [ -n "$significant" ]; then
-    if ! printf '%s\n' "$changed" | grep -qx 'vendor/egui_term/README.repterm.md'; then
-      fail "vendor/ changed without updating vendor/egui_term/README.repterm.md"
+    crate="$(printf '%s\n' "$significant" | sed -n 's|^vendor/\([^/]*\)/.*|\1|p' | head -n 1)"
+    if ! printf '%s\n' "$changed" | grep -qx "vendor/$crate/README.repterm.md"; then
+      fail "vendor/ changed without updating vendor/$crate/README.repterm.md"
       printf '%s\n' "$significant" | sed 's/^/  changed: /' >&2
     fi
   fi

@@ -1,7 +1,7 @@
 # Upstream work for egui_term
 
 Goal: shrink the local patch list in `README.repterm.md` and get repterm fixes
-merged into <https://github.com/Harzu/egui_term>.
+merged into <https://github.com/kemokempo/egui_term>.
 
 Status legend: `todo` not started, `sent` PR opened upstream, `merged` landed
 upstream and can be removed from the vendored tree.

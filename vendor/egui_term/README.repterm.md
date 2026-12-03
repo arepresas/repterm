@@ -1,6 +1,6 @@
 # repterm fork of egui_term
 
-This directory is a vendored copy of [`egui_term`](https://github.com/Harzu/egui_term)
+This directory is a vendored copy of [`egui_term`](https://github.com/kemokempo/egui_term)
 with local patches. It is wired in through `[patch.crates-io]` in the root
 `Cargo.toml`, so `cargo build` and `cargo test` use this tree instead of the
 registry crate. Because the repository is a single package and not a workspace,
@@ -14,7 +14,7 @@ cargo test
 ## Upstream pin
 
 ```text
-UPSTREAM_URL=https://github.com/Harzu/egui_term
+UPSTREAM_URL=https://github.com/kemokempo/egui_term
 UPSTREAM_REF=0.1.0
 UPSTREAM_SHA=84555c78981231e9516e9fe13e27254179d61d50
 ```
@@ -82,8 +82,8 @@ whole PR.
 gate the merge. This change does not add that workflow and does not close issue
 #66: agent changes are restricted from editing `.github/workflows/*`. A
 maintainer must add `vendor-sync.yml` that checks out with
-`persist-credentials: false`, runs the merge/tests without a push token, and
-only then pushes the branch with `AGENT_PAT`:
+`persist-credentials: false`, runs `scripts/sync-egui-term.sh` without a push
+token, and only then runs a separate push/PR step with `AGENT_PAT`:
 
 ```bash
 scripts/sync-egui-term.sh --open-pr

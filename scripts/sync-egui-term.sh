@@ -78,7 +78,7 @@ printf '%s' "$pinned_sha" | grep -Eq '^[0-9a-f]{40}$' \
 # Paths Cargo publishes and repterm vendors. Cargo.toml is handled separately:
 # the vendored one is Cargo-normalized and carries the dependency bump, so
 # merging upstream's raw manifest into it would always conflict.
-sync_paths=(src Cargo.toml.orig README.md LICENSE clippy.toml rustfmt.toml .gitignore)
+sync_paths=(src Cargo.toml.orig README.md LICENSE clippy.toml rustfmt.toml .gitignore build.rs)
 
 work="$(mktemp -d "${TMPDIR:-/tmp}/repterm-egui-term-sync.XXXXXX")"
 cleanup() {
@@ -119,6 +119,7 @@ copy_tree() {
 
 for path in "${sync_paths[@]}"; do
   if [ -e "$VENDOR/$path" ]; then
+    rm -rf "$work/upstream/$path"
     copy_tree "$VENDOR/$path" "$work/upstream/$path"
   fi
 done
@@ -173,6 +174,7 @@ for path in "${sync_paths[@]}"; do
 done
 
 new_ref="$(git -C "$work/upstream" describe --tags --exact-match "$target_sha" 2>/dev/null || printf '%s' "$target_ref")"
+[[ "$new_ref" =~ ^[A-Za-z0-9._/-]+$ ]] || die "unsafe upstream ref name: $new_ref"
 sed -i.bak -e "s|^UPSTREAM_REF=.*|UPSTREAM_REF=${new_ref}|" \
   -e "s|^UPSTREAM_SHA=.*|UPSTREAM_SHA=${target_sha}|" "$META"
 rm -f "$META.bak"
@@ -237,6 +239,10 @@ Automated three-way sync of vendored egui_term to upstream ${new_ref} (${target_
 - [ ] No secrets or credentials in the diff
 EOF
 )"
+  if gh pr list --head "$branch" --state open --json number --jq '.[].number' | grep -q .; then
+    echo "open sync PR already exists for $branch; nothing to do"
+    exit 0
+  fi
   git -C "$ROOT" checkout --quiet -b "$branch"
   git -C "$ROOT" add vendor/egui_term
   git -C "$ROOT" commit --quiet -m "chore(deps): sync egui_term to ${target_sha:0:12}"
