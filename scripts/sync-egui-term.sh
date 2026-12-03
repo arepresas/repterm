@@ -7,7 +7,8 @@
 #
 # The merge happens in a temporary clone so a conflict never leaves the working
 # tree half-merged. On success the merged source is copied back, the pin is
-# updated and `cargo test -p egui_term` runs. Review and commit the result.
+# updated and the vendored crate's own `cargo test` runs. Review and commit the
+# result.
 #
 # Usage:
 #   scripts/sync-egui-term.sh [--ref <tag|branch|sha>] [--skip-tests] [--open-pr]
@@ -98,8 +99,7 @@ if [ "$target_sha" = "$pinned_sha" ]; then
   exit 0
 fi
 
-if ! git -C "$ROOT" diff --quiet -- vendor/egui_term \
-  || [ -n "$(git -C "$ROOT" ls-files --others --exclude-standard -- vendor/egui_term | grep -v -E 'README\.repterm\.md|UPSTREAM-TODO\.md' || true)" ]; then
+if [ -n "$(git -C "$ROOT" status --porcelain --untracked-files=all -- vendor/egui_term)" ]; then
   die "vendor/egui_term has uncommitted changes; commit or stash them first"
 fi
 
@@ -194,8 +194,8 @@ git -C "$work/upstream" diff --stat "$pinned_sha" "$target_sha" \
 
 if [ "$run_tests" -eq 1 ]; then
   echo
-  echo "Running cargo test -p egui_term"
-  (cd "$ROOT" && cargo test -p egui_term)
+  echo "Running cargo test in vendor/egui_term"
+  (cd "$VENDOR" && cargo test)
 fi
 
 echo
@@ -218,7 +218,7 @@ Automated three-way sync of vendored egui_term to upstream ${new_ref} (${target_
 
 - Verification:
   scripts/sync-egui-term.sh completed the three-way merge.
-  cargo test -p egui_term: ${test_status}.
+  cargo test (in vendor/egui_term): ${test_status}.
   Patch table reviewed in vendor/egui_term/README.repterm.md.
 
 ## Merge Danger

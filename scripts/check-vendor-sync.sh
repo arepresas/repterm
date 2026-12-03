@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Verify the vendored egui_term tree is documented and dependency-unique.
 #
-# This is the check the issue calls the CI "verifier" job. It does not need
-# network access. Run it before opening a PR that touches vendor/:
+# This is the check the issue calls the CI "verifier" job. It may fetch crates
+# if the local cargo cache or lockfile is incomplete. Run it before opening a
+# PR that touches vendor/:
 #
 #   scripts/check-vendor-sync.sh
 #
@@ -10,6 +11,9 @@
 # for example:
 #
 #   BASE_REF=origin/main scripts/check-vendor-sync.sh
+#
+# In CI, check out with `fetch-depth: 0` and set BASE_REF so the changed-file
+# check covers the whole branch instead of only the latest commit.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -63,14 +67,13 @@ fi
 
 # 2. A vendor change must come with a README.repterm.md update. Documentation
 #    files alone do not count as a source change.
-#    Prefer an explicit BASE_REF. Fall back to origin/main, then the previous
-#    commit, so the script also works in a fresh local clone.
+#    Prefer an explicit BASE_REF. Fall back to origin/main when it is available;
+#    otherwise require BASE_REF so the check cannot silently look at only the
+#    latest commit.
 base_ref="${BASE_REF:-}"
 if [ -z "$base_ref" ]; then
   if git rev-parse --verify --quiet origin/main >/dev/null; then
     base_ref=origin/main
-  elif git rev-parse --verify --quiet HEAD~1 >/dev/null; then
-    base_ref=HEAD~1
   else
     fail "cannot determine base ref; set BASE_REF (for example origin/main)"
   fi

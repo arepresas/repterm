@@ -8,7 +8,7 @@ upstream and can be removed from the vendored tree.
 
 | Item | Local patch | Upstream status | Notes |
 | --- | --- | --- | --- |
-| Ctrl+U and Ctrl+Shift+U send `0x15` | `src/bindings.rs` | merged upstream (`91b03bc`) | Present in upstream `main`; drop on the next sync. |
+| Ctrl+U and Ctrl+Shift+U send `0x15` | `src/bindings.rs` | merged upstream (`91b03bc`) | Present in upstream `main`; kept until the next sync to keep this tooling change scoped, then drop. |
 | Mouse capture and Shift-to-select | `src/view.rs` (`PointerRoute`, `primary_route`) | todo | Forward plain drags to applications that enable mouse reporting, keep Shift for text selection, and keep the route stable for the whole drag. Add unit tests from `pointer_route_tests`. |
 | Selection copy confirmation | `src/view.rs` (`finish_selection`, `OutputCommand::TextSelectionSettled`) | todo | Upstream only copies to the clipboard. Emitting an egui output command lets hosts show feedback without polling. |
 | egui/alacritty version bump | `Cargo.toml` | merged upstream (`31bbc7a` tracks newer versions) | Re-evaluate on sync; upstream now depends on `alacritty_terminal 0.26` and newer egui. |

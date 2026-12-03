@@ -1,9 +1,15 @@
 # repterm fork of egui_term
 
 This directory is a vendored copy of [`egui_term`](https://github.com/Harzu/egui_term)
-with local patches. It is wired in through `[patch.crates-io]` in the workspace
+with local patches. It is wired in through `[patch.crates-io]` in the root
 `Cargo.toml`, so `cargo build` and `cargo test` use this tree instead of the
-registry crate.
+registry crate. Because the repository is a single package and not a workspace,
+run the vendored crate's own tests from this directory:
+
+```bash
+cd vendor/egui_term
+cargo test
+```
 
 ## Upstream pin
 
@@ -28,7 +34,7 @@ upstream and add new ones in the same PR that introduces them.
 | --- | --- | --- |
 | Dependency alignment | repterm uses `egui 0.37` and `alacritty_terminal 0.26`; bumping the vendored crate avoids duplicate terminal/egui versions. The normalized `Cargo.toml` is the one Cargo reads. | `Cargo.toml` (normalized) |
 | egui 0.37 font APIs | `ctx.fonts`/`painter.fonts` were replaced by `fonts_mut`, and `Shape::text` now takes the font collection first. Required to compile against egui 0.37. | `src/font.rs`, `src/view.rs` |
-| Ctrl+U terminal byte | Upstream 0.1.0 sent `0x51` (`Q`) for Ctrl+U and Ctrl+Shift+U instead of `0x15`. Fixed upstream in commit `91b03bc`; the patch can be dropped on the next sync. | `src/bindings.rs` |
+| Ctrl+U terminal byte | Upstream 0.1.0 sent `0x51` (`Q`) for Ctrl+U and Ctrl+Shift+U instead of `0x15`. Fixed upstream in commit `91b03bc`; kept until the next sync to keep this tooling change scoped, then drop. | `src/bindings.rs` |
 | Prompt-preserving output injection | The agent streams replies into the same terminal while the shell prompt is being edited. `inject_output_preserving_prompt` writes output, then restores the prompt cells, cursor template, charsets and pending wrap state. | `src/backend/mod.rs` |
 | Agent input overlay and selection | repterm draws `!` drafts and streamed agent replies itself, adds a prompt robot indicator, copies drag selections with a visible confirmation, and routes mouse drags to the application when it captures the mouse (Shift selects). | `src/view.rs` |
 
@@ -58,11 +64,16 @@ the working tree untouched; resolve them manually and update `UPSTREAM_SHA`,
 manifest can be mapped to `Cargo.toml.orig` and the normalized dependency
 alignment can be updated by hand.
 
-Run the non-network checks locally before opening a PR that touches `vendor/`:
+Run the verifier locally before opening a PR that touches `vendor/`:
 
 ```bash
 scripts/check-vendor-sync.sh
 ```
+
+The verifier uses `cargo tree`, so it may fetch crates if the local cache or
+lockfile is incomplete. In CI, check out with `fetch-depth: 0` and run it with
+`BASE_REF=origin/${{ github.base_ref }}` so the changed-file check covers the
+whole PR.
 
 ## CI automation
 

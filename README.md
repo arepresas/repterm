@@ -155,8 +155,8 @@ Before committing a change that touches `vendor/`, run:
 scripts/check-vendor-sync.sh
 ```
 
-`scripts/sync-egui-term.sh` performs the three-way upstream merge and runs
-`cargo test -p egui_term`.
+`scripts/sync-egui-term.sh` performs the three-way upstream merge and runs the
+vendored crate's tests from `vendor/egui_term`.
 
 ## Shell setup: Oh My Zsh
 
