@@ -190,8 +190,7 @@ jobs:
               "permissions": {
                 "edit": {
                   ".env*": "deny",
-                  ".github/workflows/*": "deny",
-                  "scripts/agent/*": "deny"
+                  ".github/workflows/*": "deny"
                 },
                 "external_directory": "deny",
                 "webfetch": "deny",
@@ -245,6 +244,10 @@ jobs:
               "Resolve issue #$ISSUE_NUMBER following the attached prompt file $PROMPT_FILE."; then
               fail_issue "$ISSUE_NUMBER" "opencode run failed"
             fi
+
+            # Helpers run with tokens in env: restore trusted copy from before agent.
+            # Discards prompt-injected edits to helpers while keeping other agent changes.
+            git checkout "$MAIN_SHA" -- scripts/agent/ 2>/dev/null || true
 
             FMT_S=0; CLIPPY_S=0; TEST_S=0; BUILD_S=0; VALID_STATUS=0
             T0=$(date +%s); if ! env -u GH_TOKEN -u OPENCODE_API_KEY cargo fmt --all; then VALID_STATUS=1; fi; FMT_S=$(( $(date +%s) - T0 ))

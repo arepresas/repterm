@@ -10,7 +10,9 @@ checkout of any other service.
 
 > **Scope note:** `agent-todo` rejects agent changes under `.github/`,
 > `.env*`, `AGENTS.md`, and `commitlint.config.js`, so maintainers wire the
-> helpers from the protected workflow YAML. The lock janitor requires
+> helpers from the protected workflow YAML. Helpers run with tokens in env,
+> so the workflow restores `scripts/agent/` from `MAIN_SHA` after the agent
+> run to discard prompt-injected edits. The lock janitor requires
 > `contents: write` because it deletes stale refs. Helper calls stay
 > best-effort and never block an agent run.
 
