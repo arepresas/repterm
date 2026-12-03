@@ -1,5 +1,6 @@
 use super::{App, DEL_COLOR, WARN_COLOR};
 use crate::llm::LlmClient;
+use crate::notifications;
 use crate::settings::Settings;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
@@ -39,6 +40,8 @@ impl SettingsForm {
             send_session_id: false,
             selection_requires_shift: false,
             show_footer: true,
+            notify_threshold_secs: Some(notifications::DEFAULT_THRESHOLD_SECS),
+            focus_on_notification_click: true,
         }
     }
 }
@@ -59,6 +62,8 @@ impl App {
         self.settings_send_session_id = self.settings.send_session_id;
         self.settings_selection_shift = self.settings.selection_requires_shift;
         self.settings_show_footer = self.settings.show_footer;
+        self.settings_notify_threshold = self.settings.notify_threshold_secs;
+        self.settings_focus_on_click = self.settings.focus_on_notification_click;
         self.settings_save_error = None;
         self.settings_open = true;
         self.load_models(ctx);
@@ -122,6 +127,8 @@ impl App {
         let mut send_session_id = self.settings_send_session_id;
         let mut selection_shift = self.settings_selection_shift;
         let mut show_footer = self.settings_show_footer;
+        let mut notify_threshold = self.settings_notify_threshold;
+        let mut focus_on_click = self.settings_focus_on_click;
         let mut action = SettingsAction::None;
         let save_error = self.settings_save_error.clone().unwrap_or_default();
         let models = self.model_list.clone();
@@ -210,6 +217,24 @@ impl App {
                     );
                 ui.checkbox(&mut show_footer, "Show session footer")
                     .on_hover_text("Shows directory, shell, tab, CPU/RAM, model and clock at the bottom.");
+                ui.horizontal(|ui| {
+                    ui.label("Notify on long tasks");
+                    let selected = notifications::threshold_label(notify_threshold);
+                    egui::ComboBox::from_id_salt("notify-threshold")
+                        .selected_text(selected)
+                        .show_ui(ui, |ui| {
+                            for &(value, label) in notifications::THRESHOLD_CHOICES {
+                                if ui
+                                    .selectable_label(notify_threshold == value, label)
+                                    .clicked()
+                                {
+                                    notify_threshold = value;
+                                }
+                            }
+                        });
+                });
+                ui.weak("Desktop notifications and tab badges for commands that finish in the background.");
+                ui.checkbox(&mut focus_on_click, "Focus terminal on notification click");
                 if !save_error.is_empty() {
                     ui.colored_label(DEL_COLOR, &save_error);
                 }
@@ -228,6 +253,8 @@ impl App {
         self.settings_send_session_id = send_session_id;
         self.settings_selection_shift = selection_shift;
         self.settings_show_footer = show_footer;
+        self.settings_notify_threshold = notify_threshold;
+        self.settings_focus_on_click = focus_on_click;
         self.settings_save_error = if save_error.is_empty() {
             None
         } else {
@@ -245,6 +272,8 @@ impl App {
                     settings.send_session_id = self.settings_send_session_id;
                     settings.selection_requires_shift = self.settings_selection_shift;
                     settings.show_footer = self.settings_show_footer;
+                    settings.notify_threshold_secs = self.settings_notify_threshold;
+                    settings.focus_on_notification_click = self.settings_focus_on_click;
                     match settings.save() {
                         Ok(()) => {
                             self.settings = settings;

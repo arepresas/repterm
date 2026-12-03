@@ -1,8 +1,21 @@
-use crate::shell::{history_setup_command, resolve_shell, shell_args};
+use crate::notifications::{
+    first_error_line, CommandMarker, MarkerBuffer, TaskBadge, TaskFinished,
+};
+use crate::shell::{history_setup_command, notification_setup_command, resolve_shell, shell_args};
 use egui_term::{BackendCommand, BackendSettings, PtyEvent, TerminalBackend};
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::io::{Read, Seek, SeekFrom};
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::time::{Duration, Instant};
+
+const TASK_POLL_INTERVAL: Duration = Duration::from_millis(200);
+
+struct RunningTask {
+    started: Instant,
+    command: String,
+    from_chat: bool,
+}
 
 /// v1 keeps one split direction per tab and divides it into equal panes.
 /// Mixed vertical/horizontal trees and drag-resizing are deferred. Layouts are
@@ -21,6 +34,12 @@ pub struct Pane {
     pub backend: TerminalBackend,
     pub title: String,
     pub running: bool,
+    notification_hooks: bool,
+    task: Option<RunningTask>,
+    badge: Option<TaskBadge>,
+    event_path: Option<PathBuf>,
+    event_offset: u64,
+    event_buffer: MarkerBuffer,
 }
 
 pub struct Tab {
@@ -36,6 +55,7 @@ pub struct Tabs {
     next_id: u64,
     sender: Sender<(u64, PtyEvent)>,
     events: Receiver<(u64, PtyEvent)>,
+    last_task_poll: Option<Instant>,
 }
 
 impl Tabs {
@@ -47,6 +67,7 @@ impl Tabs {
             next_id: 0,
             sender,
             events,
+            last_task_poll: None,
         }
     }
 
@@ -54,6 +75,7 @@ impl Tabs {
         &mut self,
         ctx: &egui::Context,
         working_directory: Option<PathBuf>,
+        notifications_enabled: bool,
     ) -> Result<Pane, Box<dyn std::error::Error + Send + Sync>> {
         let id = self.next_id;
         let shell = resolve_shell(std::env::var("SHELL").ok().as_deref());
@@ -75,14 +97,32 @@ impl Tabs {
         })?;
 
         self.next_id += 1;
+        let event_path = if notifications_enabled {
+            prepare_event_file(id)
+        } else {
+            None
+        };
         let mut pane = Pane {
             backend,
             title: format!("shell {id}"),
             running: true,
+            task: None,
+            badge: None,
+            notification_hooks: false,
+            event_path: event_path.clone(),
+            event_offset: 0,
+            event_buffer: MarkerBuffer::default(),
         };
         if let Some(setup) = history_setup_command(&shell) {
             pane.backend
                 .process_command(BackendCommand::Write(setup.into_bytes()));
+        }
+        if let Some(path) = event_path.as_deref() {
+            if let Some(setup) = notification_setup_command(&shell, path) {
+                pane.notification_hooks = true;
+                pane.backend
+                    .process_command(BackendCommand::Write(setup.into_bytes()));
+            }
         }
         Ok(pane)
     }
@@ -90,8 +130,9 @@ impl Tabs {
     pub fn add(
         &mut self,
         ctx: &egui::Context,
+        notifications_enabled: bool,
     ) -> Result<u64, Box<dyn std::error::Error + Send + Sync>> {
-        let pane = self.spawn_pane(ctx, None)?;
+        let pane = self.spawn_pane(ctx, None, notifications_enabled)?;
         let id = pane.backend.id;
         self.entries.insert(
             id,
@@ -113,6 +154,7 @@ impl Tabs {
         ctx: &egui::Context,
         axis: SplitAxis,
         working_directory: Option<PathBuf>,
+        notifications_enabled: bool,
     ) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
         let Some(tab_id) = self.active else {
             return Ok(false);
@@ -129,7 +171,7 @@ impl Tabs {
             .map(|pane| pane.title.clone())
             .unwrap_or_else(|| format!("shell {}", self.next_id));
 
-        let mut pane = self.spawn_pane(ctx, working_directory)?;
+        let mut pane = self.spawn_pane(ctx, working_directory, notifications_enabled)?;
         pane.title = title;
         let Some(tab) = self.entries.get_mut(&tab_id) else {
             return Ok(false);
@@ -141,8 +183,17 @@ impl Tabs {
     }
 
     pub fn remove(&mut self, id: u64) {
-        self.entries.remove(&id);
+        if let Some(tab) = self.entries.remove(&id) {
+            for pane in &tab.panes {
+                if let Some(path) = pane.event_path.as_deref() {
+                    remove_event_file(path);
+                }
+            }
+        }
         self.active = select_active_after_removal(&self.ids(), id, self.active);
+        if let Some(active) = self.active {
+            self.clear_tab_badges(active);
+        }
     }
 
     /// Removes one pane. The tab is removed when its last pane closes.
@@ -160,19 +211,39 @@ impl Tabs {
             if pane_close_removes_tab(tab.panes.len()) {
                 true
             } else {
-                tab.panes.remove(index);
+                let pane = tab.panes.remove(index);
+                if let Some(path) = pane.event_path.as_deref() {
+                    remove_event_file(path);
+                }
                 tab.active_pane =
                     active_pane_after_removal(tab.active_pane, index, tab.panes.len());
+                tab.panes[tab.active_pane].badge = None;
                 false
             }
         };
         if remove_tab {
-            self.entries.remove(&tab_id);
+            if let Some(tab) = self.entries.remove(&tab_id) {
+                for pane in &tab.panes {
+                    if let Some(path) = pane.event_path.as_deref() {
+                        remove_event_file(path);
+                    }
+                }
+            }
             self.active = select_active_after_removal(&self.ids(), tab_id, self.active);
+            if let Some(active) = self.active {
+                self.clear_tab_badges(active);
+            }
         }
     }
 
     pub fn clear(&mut self) {
+        for tab in self.entries.values() {
+            for pane in &tab.panes {
+                if let Some(path) = pane.event_path.as_deref() {
+                    remove_event_file(path);
+                }
+            }
+        }
         self.entries.clear();
         self.active = None;
     }
@@ -188,24 +259,206 @@ impl Tabs {
     pub fn set_active(&mut self, id: u64) {
         if self.entries.contains_key(&id) {
             self.active = Some(id);
+            self.clear_tab_badges(id);
         }
+    }
+
+    /// Focuses a pane by its backend id: activates its tab, selects the pane,
+    /// and clears its badge.
+    pub fn focus_pane(&mut self, pane_id: u64) {
+        let Some(tab_id) = self.tab_for_pane(pane_id) else {
+            return;
+        };
+        if let Some(tab) = self.entries.get_mut(&tab_id) {
+            if let Some(index) = tab.panes.iter().position(|pane| pane.backend.id == pane_id) {
+                tab.active_pane = index;
+                tab.panes[index].badge = None;
+            }
+        }
+        self.active = Some(tab_id);
     }
 
     pub fn select_relative(&mut self, delta: isize) {
         self.active = select_relative(&self.ids(), self.active, delta);
+        if let Some(active) = self.active {
+            self.clear_tab_badges(active);
+        }
     }
 
     pub fn select_pane_relative(&mut self, delta: isize) {
-        let Some(tab) = self.active.and_then(|id| self.entries.get_mut(&id)) else {
+        let Some(tab_id) = self.active else {
+            return;
+        };
+        let Some(tab) = self.entries.get_mut(&tab_id) else {
             return;
         };
         if let Some(index) = select_pane_index(tab.panes.len(), tab.active_pane, delta) {
             tab.active_pane = index;
+            tab.panes[index].badge = None;
         }
     }
 
     pub fn title(&self, id: u64) -> Option<&str> {
         self.entries.get(&id).map(Tab::title)
+    }
+
+    /// Tab badge aggregates its panes: a failed pane wins over a successful
+    /// one, so background failures stay visible in the tab bar.
+    pub fn badge(&self, id: u64) -> Option<TaskBadge> {
+        let tab = self.entries.get(&id)?;
+        let mut seen_success = false;
+        for pane in &tab.panes {
+            match pane.badge {
+                Some(badge) if badge.is_failure() => return Some(badge),
+                Some(badge) => {
+                    let _ = badge;
+                    seen_success = true;
+                }
+                None => {}
+            }
+        }
+        seen_success.then_some(TaskBadge::Success)
+    }
+
+    fn resolve_pane(&self, id: u64) -> Option<&Pane> {
+        if let Some(tab_id) = self.tab_for_pane(id) {
+            return self
+                .entries
+                .get(&tab_id)
+                .and_then(|tab| tab.panes.iter().find(|pane| pane.backend.id == id));
+        }
+        let tab = self.entries.get(&id)?;
+        let active = tab.active_pane.min(tab.panes.len().saturating_sub(1));
+        tab.panes.get(active)
+    }
+
+    fn resolve_pane_mut(&mut self, id: u64) -> Option<&mut Pane> {
+        if let Some(tab_id) = self.tab_for_pane(id) {
+            return self
+                .entries
+                .get_mut(&tab_id)
+                .and_then(|tab| tab.panes.iter_mut().find(|pane| pane.backend.id == id));
+        }
+        let tab = self.entries.get_mut(&id)?;
+        let active = tab.active_pane.min(tab.panes.len().saturating_sub(1));
+        tab.panes.get_mut(active)
+    }
+
+    pub fn start_task(&mut self, id: u64, command: impl Into<String>, from_chat: bool) {
+        if let Some(pane) = self.resolve_pane_mut(id) {
+            pane.task = Some(RunningTask {
+                started: Instant::now(),
+                command: command.into(),
+                from_chat,
+            });
+        }
+    }
+
+    /// Starts a `!command` task before the shell hook reports it. The hook can
+    /// then finish it with the real exit code, or replace it when the shell
+    /// expands the command differently.
+    pub fn start_chat_task(&mut self, id: u64, command: impl Into<String>) {
+        let hooks = self
+            .resolve_pane(id)
+            .is_some_and(|pane| pane.notification_hooks);
+        if hooks {
+            self.start_task(id, command, true);
+        }
+    }
+
+    pub fn finish_task(
+        &mut self,
+        id: u64,
+        code: Option<i32>,
+        now: Instant,
+        threshold: Option<Duration>,
+    ) -> Option<TaskFinished> {
+        let tab_id = self.tab_for_pane(id)?;
+        let tab_number = self
+            .ids()
+            .iter()
+            .position(|candidate| *candidate == tab_id)?
+            .saturating_add(1);
+        let focused = self.active_pane_id() == Some(id);
+        let pane = self.pane_mut(id)?;
+        let task = pane.task.take()?;
+        let (mut finished, badge) =
+            evaluate_finished_task(&task, id, tab_number, code, now, threshold, focused)?;
+        if let Some(badge) = badge {
+            pane.badge = Some(badge);
+        }
+        if finished.failed() {
+            finished.detail = terminal_error_line(pane);
+        }
+        Some(finished)
+    }
+
+    /// Reads the shell marker files and turns completed long tasks into events.
+    pub fn poll_tasks(&mut self, threshold: Option<Duration>, now: Instant) -> Vec<TaskFinished> {
+        if threshold.is_none() {
+            for tab in self.entries.values_mut() {
+                for pane in tab.panes.iter_mut() {
+                    pane.task = None;
+                    pane.badge = None;
+                    truncate_event_file(
+                        pane.event_path.as_deref(),
+                        &mut pane.event_offset,
+                        &mut pane.event_buffer,
+                    );
+                }
+            }
+            return Vec::new();
+        }
+        if self
+            .last_task_poll
+            .is_some_and(|last| now.duration_since(last) < TASK_POLL_INTERVAL)
+        {
+            return Vec::new();
+        }
+        self.last_task_poll = Some(now);
+
+        let mut finished = Vec::new();
+        for pane_id in self
+            .entries
+            .values()
+            .flat_map(|tab| tab.panes.iter().map(|pane| pane.backend.id))
+            .collect::<Vec<_>>()
+        {
+            let markers = self
+                .pane_mut(pane_id)
+                .map(read_task_markers)
+                .unwrap_or_default();
+            for marker in markers {
+                match marker {
+                    CommandMarker::Started(command) => {
+                        let command = command.unwrap_or_else(|| "command".to_owned());
+                        let keep_chat_timer = self
+                            .pane_mut(pane_id)
+                            .and_then(|pane| pane.task.as_ref())
+                            .is_some_and(|task| {
+                                task.from_chat && task.command.trim() == command.trim()
+                            });
+                        if !keep_chat_timer {
+                            self.start_task(pane_id, command, false);
+                        }
+                    }
+                    CommandMarker::Finished(code) => {
+                        if let Some(task) = self.finish_task(pane_id, code, now, threshold) {
+                            finished.push(task);
+                        }
+                    }
+                }
+            }
+        }
+        finished
+    }
+
+    fn clear_tab_badges(&mut self, id: u64) {
+        if let Some(tab) = self.entries.get_mut(&id) {
+            for pane in tab.panes.iter_mut() {
+                pane.badge = None;
+            }
+        }
     }
 
     /// Returns whether the updated pane is the visible one, so the caller can
@@ -325,6 +578,176 @@ impl Tab {
             .map(|pane| pane.title.as_str())
             .unwrap_or("shell")
     }
+}
+
+fn evaluate_finished_task(
+    task: &RunningTask,
+    tab_id: u64,
+    tab_number: usize,
+    code: Option<i32>,
+    now: Instant,
+    threshold: Option<Duration>,
+    focused: bool,
+) -> Option<(TaskFinished, Option<TaskBadge>)> {
+    let threshold = threshold?;
+    let elapsed = now.saturating_duration_since(task.started);
+    if elapsed < threshold {
+        return None;
+    }
+    let finished = TaskFinished {
+        tab_id,
+        tab_number,
+        command: task.command.clone(),
+        code,
+        elapsed,
+        focused,
+        detail: None,
+    };
+    if !finished.should_notify() {
+        return None;
+    }
+    let badge = (!focused).then(|| TaskBadge::from_exit_code(code));
+    Some((finished, badge))
+}
+
+fn prepare_event_file(id: u64) -> Option<PathBuf> {
+    let base = std::env::var_os("XDG_RUNTIME_DIR")
+        .map(PathBuf::from)
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or_else(std::env::temp_dir);
+    for _ in 0..8 {
+        let dir = base.join(format!(
+            "repterm-{}-{:016x}",
+            std::process::id(),
+            event_dir_suffix()
+        ));
+        match create_private_dir(&dir) {
+            Ok(()) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(_) => {
+                let _ = std::fs::remove_dir_all(&dir);
+                return None;
+            }
+        }
+        let path = dir.join(format!("tab-{id}.osc"));
+        if create_private_event_file(&path).is_ok() {
+            return Some(path);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        return None;
+    }
+    None
+}
+
+fn event_dir_suffix() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_nanos() as u64)
+        .unwrap_or(0);
+    let mut value = nanos ^ ((std::process::id() as u64) << 32);
+    value ^= COUNTER
+        .fetch_add(1, Ordering::Relaxed)
+        .wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    value ^= value << 13;
+    value ^= value >> 7;
+    value ^= value << 17;
+    value
+}
+
+fn create_private_dir(dir: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        let mut builder = std::fs::DirBuilder::new();
+        builder.mode(0o700);
+        builder.create(dir)?;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::create_dir(dir)
+    }
+}
+
+fn create_private_event_file(path: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(path)?;
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(path)
+            .map(|_| ())
+    }
+}
+
+fn remove_event_file(path: &Path) {
+    let _ = std::fs::remove_file(path);
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::remove_dir(dir);
+    }
+}
+
+fn read_task_markers(pane: &mut Pane) -> Vec<CommandMarker> {
+    let Some(path) = pane.event_path.as_deref() else {
+        return Vec::new();
+    };
+    read_markers_at(path, &mut pane.event_offset, &mut pane.event_buffer)
+}
+
+fn read_markers_at(path: &Path, offset: &mut u64, buffer: &mut MarkerBuffer) -> Vec<CommandMarker> {
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return Vec::new();
+    };
+    if file.seek(SeekFrom::Start(*offset)).is_err() {
+        return Vec::new();
+    }
+    let mut bytes = Vec::new();
+    if file.read_to_end(&mut bytes).is_err() {
+        return Vec::new();
+    }
+    *offset = (*offset).saturating_add(bytes.len() as u64);
+    buffer.push(&bytes)
+}
+
+fn truncate_event_file(path: Option<&Path>, offset: &mut u64, buffer: &mut MarkerBuffer) {
+    *offset = 0;
+    *buffer = MarkerBuffer::default();
+    let Some(path) = path else {
+        return;
+    };
+    if let Ok(file) = std::fs::OpenOptions::new().write(true).open(path) {
+        let _ = file.set_len(0);
+    }
+}
+
+fn terminal_error_line(pane: &mut Pane) -> Option<String> {
+    let content = pane.backend.sync();
+    let mut lines: BTreeMap<i32, String> = BTreeMap::new();
+    for indexed in content.grid.display_iter() {
+        lines
+            .entry(indexed.point.line.0)
+            .or_default()
+            .push(indexed.c);
+    }
+    let lines: Vec<String> = lines
+        .into_values()
+        .map(|line| line.trim_end().to_owned())
+        .collect();
+    first_error_line(&lines)
 }
 
 pub fn select_active_after_removal(ids: &[u64], removed: u64, current: Option<u64>) -> Option<u64> {
@@ -500,5 +923,173 @@ mod tests {
         assert!(pane_title_visible(true, 1, 1));
         assert!(!pane_title_visible(true, 0, 1));
         assert!(!pane_title_visible(false, 1, 1));
+    }
+
+    fn temp_event_path(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "repterm-test-{}-{}-{}",
+            name,
+            std::process::id(),
+            event_dir_suffix()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir.join("events.osc")
+    }
+
+    fn running_task(started: Instant, command: &str) -> RunningTask {
+        RunningTask {
+            started,
+            command: command.to_owned(),
+            from_chat: false,
+        }
+    }
+
+    #[test]
+    fn threshold_and_badge_decisions_cover_focus_and_elapsed() {
+        let start = Instant::now();
+        let threshold = Some(Duration::from_secs(30));
+
+        // Below the threshold never produces a notification or badge.
+        assert_eq!(
+            evaluate_finished_task(
+                &running_task(start, "make"),
+                1,
+                1,
+                Some(0),
+                start + Duration::from_secs(29),
+                threshold,
+                false,
+            ),
+            None
+        );
+
+        // A background success notifies and gets a success badge.
+        let (task, badge) = evaluate_finished_task(
+            &running_task(start, "make"),
+            1,
+            2,
+            Some(0),
+            start + Duration::from_secs(30),
+            threshold,
+            false,
+        )
+        .unwrap();
+        assert_eq!(badge, Some(TaskBadge::Success));
+        assert_eq!(task.elapsed, Duration::from_secs(30));
+        assert!(!task.focused);
+
+        // A background failure gets the failure badge.
+        let (_, badge) = evaluate_finished_task(
+            &running_task(start, "false"),
+            1,
+            1,
+            Some(1),
+            start + Duration::from_secs(45),
+            threshold,
+            false,
+        )
+        .unwrap();
+        assert_eq!(badge, Some(TaskBadge::Failure));
+
+        // A focused failure notifies but does not add a badge; the badge is
+        // reserved for background tabs.
+        let (task, badge) = evaluate_finished_task(
+            &running_task(start, "false"),
+            1,
+            1,
+            Some(1),
+            start + Duration::from_secs(45),
+            threshold,
+            true,
+        )
+        .unwrap();
+        assert!(task.focused);
+        assert_eq!(badge, None);
+
+        // A focused success needs no attention.
+        assert_eq!(
+            evaluate_finished_task(
+                &running_task(start, "make"),
+                1,
+                1,
+                Some(0),
+                start + Duration::from_secs(45),
+                threshold,
+                true,
+            ),
+            None
+        );
+
+        // `Never` disables notifications even for long background failures.
+        assert_eq!(
+            evaluate_finished_task(
+                &running_task(start, "make"),
+                1,
+                1,
+                Some(1),
+                start + Duration::from_secs(120),
+                None,
+                false,
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn marker_reads_only_consume_new_bytes() {
+        let path = temp_event_path("markers");
+        std::fs::write(&path, b"\x1b]633;C;first\x07\x1b]633;D;0\x07").unwrap();
+        let mut offset = 0;
+        let mut buffer = MarkerBuffer::default();
+        assert_eq!(
+            read_markers_at(&path, &mut offset, &mut buffer),
+            vec![
+                CommandMarker::Started(Some("first".to_owned())),
+                CommandMarker::Finished(Some(0)),
+            ]
+        );
+        // A second poll at the same offset must not replay stale markers.
+        assert!(read_markers_at(&path, &mut offset, &mut buffer).is_empty());
+
+        use std::io::Write;
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap();
+        file.write_all(b"\x1b]633;C;second\x07").unwrap();
+        assert_eq!(
+            read_markers_at(&path, &mut offset, &mut buffer),
+            vec![CommandMarker::Started(Some("second".to_owned()))]
+        );
+        std::fs::remove_dir_all(path.parent().unwrap()).ok();
+    }
+
+    #[test]
+    fn disabling_notifications_truncates_stale_markers() {
+        let path = temp_event_path("truncate");
+        std::fs::write(&path, b"\x1b]633;C;old\x07\x1b]633;D;0\x07").unwrap();
+        let mut offset = 0;
+        let mut buffer = MarkerBuffer::default();
+
+        truncate_event_file(Some(&path), &mut offset, &mut buffer);
+
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), 0);
+        assert_eq!(offset, 0);
+        assert!(read_markers_at(&path, &mut offset, &mut buffer).is_empty());
+        std::fs::remove_dir_all(path.parent().unwrap()).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn event_directories_and_files_are_private() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let path = prepare_event_file(7).unwrap();
+        let dir = path.parent().unwrap();
+        let dir_mode = std::fs::metadata(dir).unwrap().permissions().mode() & 0o777;
+        let file_mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(dir_mode, 0o700);
+        assert_eq!(file_mode, 0o600);
+        std::fs::remove_dir_all(dir).ok();
     }
 }

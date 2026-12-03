@@ -401,6 +401,7 @@ impl App {
         };
         tab.backend_mut()
             .process_command(BackendCommand::Write(format!("{command}\n").into_bytes()));
+        self.tabs.start_chat_task(id, command.to_owned());
         self.chat.input.clear();
         self.chat
             .messages

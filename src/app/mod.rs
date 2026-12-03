@@ -11,9 +11,10 @@ pub use chat::ChatState;
 #[allow(unused_imports)]
 pub use tools_turn::{PermissionDecision, PermissionRequest, ToolTurn};
 
-use crate::events::classify;
+use crate::events::{classify, Action};
 use crate::gitinfo::{expand_home, BranchInfo, RepoStatus};
 use crate::llm::new_session_id;
+use crate::notifications::{self, TaskBadge};
 use crate::session::SessionStats;
 use crate::settings::Settings;
 use crate::tabs::{SplitAxis, Tabs};
@@ -61,7 +62,11 @@ pub struct App {
     settings_send_session_id: bool,
     settings_selection_shift: bool,
     settings_show_footer: bool,
+    settings_notify_threshold: Option<u64>,
+    settings_focus_on_click: bool,
     settings_save_error: Option<String>,
+    notification_focus_tx: std::sync::mpsc::Sender<u64>,
+    notification_focus_rx: std::sync::mpsc::Receiver<u64>,
     session_id: String,
     inline_agent_open: bool,
     agent_conversation: bool,
@@ -83,12 +88,16 @@ impl App {
     pub fn new(
         cc: &eframe::CreationContext<'_>,
     ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
+        let settings = crate::settings::load();
         let mut tabs = Tabs::new();
-        tabs.add(&cc.egui_ctx)?;
+        tabs.add(
+            &cc.egui_ctx,
+            settings.notify_threshold_secs.is_some() && notifications::supported(),
+        )?;
         let (probe_tx, probe_rx) = std::sync::mpsc::channel();
         let (branch_tx, branch_rx) = std::sync::mpsc::channel();
         let (diff_tx, diff_rx) = std::sync::mpsc::channel();
-        let settings = crate::settings::load();
+        let (notification_focus_tx, notification_focus_rx) = std::sync::mpsc::channel();
         Ok(Self {
             tabs,
             repo: None,
@@ -113,7 +122,11 @@ impl App {
             settings_send_session_id: settings.send_session_id,
             settings_selection_shift: settings.selection_requires_shift,
             settings_show_footer: settings.show_footer,
+            settings_notify_threshold: settings.notify_threshold_secs,
+            settings_focus_on_click: settings.focus_on_notification_click,
             settings_save_error: None,
+            notification_focus_tx,
+            notification_focus_rx,
             session_id: new_session_id(),
             inline_agent_open: false,
             agent_conversation: false,
@@ -133,7 +146,9 @@ impl App {
         })
     }
     fn add_tab(&mut self, ctx: &egui::Context) {
-        if let Err(err) = self.tabs.add(ctx) {
+        let notifications_enabled =
+            self.settings.notify_threshold_secs.is_some() && notifications::supported();
+        if let Err(err) = self.tabs.add(ctx, notifications_enabled) {
             log::error!("failed to add tab: {err}");
         }
     }
@@ -148,7 +163,12 @@ impl App {
             .active_cwd()
             .map(std::path::PathBuf::from)
             .filter(|path| path.is_dir());
-        if let Err(err) = self.tabs.split(ctx, axis, cwd) {
+        if let Err(err) = self.tabs.split(
+            ctx,
+            axis,
+            cwd,
+            self.settings.notify_threshold_secs.is_some() && notifications::supported(),
+        ) {
             log::error!("failed to split pane: {err}");
         }
     }
@@ -247,6 +267,53 @@ impl App {
             }
             _ => {}
         }
+    }
+
+    fn poll_notifications(&mut self, ctx: &egui::Context) {
+        while let Ok(pane_id) = self.notification_focus_rx.try_recv() {
+            self.tabs.focus_pane(pane_id);
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            ctx.request_repaint();
+        }
+        let threshold = self
+            .settings
+            .notify_threshold_secs
+            .map(std::time::Duration::from_secs);
+        for task in self.tabs.poll_tasks(threshold, std::time::Instant::now()) {
+            self.notify_task(task);
+        }
+    }
+
+    fn notify_task(&self, task: notifications::TaskFinished) {
+        let detail = task.detail.clone();
+        notifications::show(
+            task,
+            detail,
+            self.settings.focus_on_notification_click,
+            self.notification_focus_tx.clone(),
+        );
+    }
+}
+
+fn tab_row(ui: &egui::Ui, title: &str, badge: Option<TaskBadge>) -> egui::text::LayoutJob {
+    let mut job = egui::text::LayoutJob::default();
+    if let Some(badge) = badge {
+        let color = if badge.is_failure() {
+            DEL_COLOR
+        } else {
+            ADD_COLOR
+        };
+        job.append("● ", 0.0, text_format(ui, color));
+    }
+    job.append(title, 0.0, text_format(ui, ui.visuals().text_color()));
+    job
+}
+
+fn text_format(ui: &egui::Ui, color: egui::Color32) -> egui::TextFormat {
+    egui::TextFormat {
+        font_id: egui::TextStyle::Body.resolve(ui.style()),
+        color,
+        ..Default::default()
     }
 }
 
@@ -400,12 +467,35 @@ impl eframe::App for App {
         }
 
         self.poll_repo(ctx);
+        self.poll_notifications(ctx);
 
         let events: Vec<_> = self.tabs.try_iter().take(256).collect();
         for (id, event) in events {
-            if apply_action(classify(&event), ctx, id, &mut self.tabs) {
-                self.take_copy_commands(ctx);
-                return;
+            match classify(&event) {
+                // A shell can disappear while a long command is running; use its
+                // exit status as the terminal-side fallback when no OSC marker
+                // reached the event file.
+                Action::ChildExited(code) => {
+                    if let Some(pane) = self.tabs.pane_mut(id) {
+                        pane.running = false;
+                    }
+                    let threshold = self
+                        .settings
+                        .notify_threshold_secs
+                        .map(std::time::Duration::from_secs);
+                    if let Some(task) =
+                        self.tabs
+                            .finish_task(id, code, std::time::Instant::now(), threshold)
+                    {
+                        self.notify_task(task);
+                    }
+                }
+                action => {
+                    if apply_action(action, ctx, id, &mut self.tabs) {
+                        self.take_copy_commands(ctx);
+                        return;
+                    }
+                }
             }
         }
 
@@ -414,7 +504,10 @@ impl eframe::App for App {
                 ui.spacing_mut().item_spacing.x = 4.0;
                 for id in self.tabs.ids() {
                     let title = clip_title(self.tabs.title(id).unwrap_or("shell"), TAB_TITLE_CHARS);
-                    let tab = ui.selectable_label(self.tabs.active() == Some(id), title);
+                    let tab = ui.selectable_label(
+                        self.tabs.active() == Some(id),
+                        tab_row(ui, &title, self.tabs.badge(id)),
+                    );
                     if tab.clicked() {
                         self.tabs.set_active(id);
                     }

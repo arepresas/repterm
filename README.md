@@ -16,6 +16,7 @@ A fast, simple terminal emulator built with Rust, egui, and egui_term.
 - AI chat mode backed by a LiteLLM proxy, with streaming answers and repository context
 - Proposed commands are inserted into the terminal by hand — nothing is executed automatically
 - OSC 52 clipboard support
+- Desktop notifications and red/green tab badges for long-running background commands
 - Configurable shell via the `SHELL` environment variable (Oh My Zsh recommended — see [Shell setup](#shell-setup-oh-my-zsh))
 
 ## Controls
@@ -55,6 +56,12 @@ Click the branch chip to switch branches (writes `git checkout <branch>` into th
 A thin footer at the bottom of the window shows the active tab's directory (`$HOME` abbreviated to `~`), shell name, tab index, active pane position and title, CPU and RAM usage, the AI model while chat is open, the local clock, and the `Ctrl+T` / `Ctrl+W` / `Ctrl+D` hints. It also shows a `BROADCAST` marker while broadcast input is enabled. It is visible by default, never takes focus from the terminal, and hides automatically when the window is narrower than 700 px. Disable it with **Show session footer** in Settings; the choice is stored as `show_footer` in the settings file.
 
 CPU and resident memory are sampled once per second from `/proc/self` on Linux. Other platforms show placeholders; the clock is also a placeholder on non-Unix targets.
+
+## Long-task notifications
+
+When a command takes longer than the configured threshold and finishes in a background tab, repterm sends a desktop notification and marks the tab with a red (failure) or green (success) dot until you focus it. A focused tab only notifies for failures. Choose 10, 30 or 60 seconds, or **Never** to disable notifications and badges, under **Notify on long tasks** in Settings; the value is stored as `notify_threshold_secs` (`null` means never). **Focus terminal on notification click** is stored as `focus_on_notification_click`.
+
+Command start and finish markers come from lightweight bash, zsh and fish prompt hooks stored as OSC 633 sequences in a per-tab runtime file; the user's shell and prompt are not replaced. Linux uses `notify-rust` over the XDG/zbus notification backend. macOS and Windows currently log a placeholder, like the non-Linux CPU/RAM placeholders.
 
 ## AI agent mode
 
