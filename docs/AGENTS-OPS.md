@@ -9,12 +9,12 @@ same `gh api` and `jq` tooling as the workflows and do not require a local
 checkout of any other service.
 
 > **Scope note:** `agent-todo` rejects agent changes under `.github/`,
-> `.env*`, `AGENTS.md`, and `commitlint.config.js`, so maintainers wire the
-> helpers from the protected workflow YAML. Helpers run with tokens in env,
-> so the workflow restores `scripts/agent/` from `MAIN_SHA` after the agent
-> run to discard prompt-injected edits. The lock janitor requires
-> `contents: write` because it deletes stale refs. Helper calls stay
-> best-effort and never block an agent run.
+> `.env*`, `scripts/agent/`, `AGENTS.md`, and `commitlint.config.js`, so
+> maintainers wire the helpers from the protected workflow YAML. Helpers run
+> with tokens in env, so the workflow restores `scripts/agent/` from
+> `MAIN_SHA` after the agent run to discard prompt-injected edits. The lock
+> janitor requires `contents: write` because it deletes stale refs. Helper
+> calls stay best-effort and never block an agent run.
 
 ## Labels
 
@@ -144,9 +144,10 @@ scripts/agent/lock-janitor.sh --mark-stuck
 ```
 
 The script only matches `refs/agent-locks/issue-<number>`, compares the lock
-commit date with the current time, deletes stale refs, and posts a comment with
-the lock age. It exits non-zero if a ref could not be read or released, so a
-red janitor job means manual inspection is needed.
+commit date with the current time, deletes stale refs, resets the issue status
+to `Todo`, and posts a comment with the lock age. It exits non-zero if a ref
+could not be read or released, so a red janitor job means manual inspection is
+needed.
 
 An owner-managed daily schedule can call it like this (the workflow file is
 protected from agent edits):
@@ -272,4 +273,5 @@ Use the same update-then-revoke sequence. The agent model runs through
 
 When in doubt, prefer leaving the lock in place and asking a human over
 stealing active work. A released lock only removes the compare-and-swap guard;
-set the issue status back to `Todo` before the next scheduled run can claim it.
+the janitor also resets the issue status to `Todo` so the next scheduled run
+can claim it.
