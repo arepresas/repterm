@@ -149,7 +149,18 @@ impl Theme {
     }
 
     pub fn terminal_theme(&self) -> TerminalTheme {
-        TerminalTheme::new(Box::new(ColorPalette::from(&self.terminal)))
+        if self.terminal.has_valid_colors() {
+            TerminalTheme::new(Box::new(ColorPalette::from(&self.terminal)))
+        } else {
+            // `load_from` rejects malformed themes, but keep this fallback so a
+            // hand-built `Theme` can never reach the vendored palette parser
+            // with an invalid color.
+            log::warn!(
+                "theme {} has invalid terminal colors; using the default palette",
+                self.name
+            );
+            TerminalTheme::default()
+        }
     }
 
     pub fn foreground(&self) -> Color32 {
@@ -194,7 +205,9 @@ impl Theme {
         visuals.window_fill = background;
         visuals.extreme_bg_color = background;
         visuals.faint_bg_color = blend(background, foreground, 0.04);
+        visuals.widgets.noninteractive.bg_fill = blend(background, foreground, 0.10);
         visuals.widgets.noninteractive.weak_bg_fill = blend(background, foreground, 0.06);
+        visuals.widgets.inactive.bg_fill = blend(background, foreground, 0.10);
         visuals.widgets.inactive.weak_bg_fill = blend(background, foreground, 0.06);
         visuals.selection.bg_fill = with_alpha(self.accent(), 0.35);
         visuals.selection.stroke.color = foreground;
@@ -551,5 +564,18 @@ mod tests {
         assert!(theme.has_valid_colors());
         theme.terminal.red = "not-a-color".to_owned();
         assert!(!theme.has_valid_colors());
+    }
+
+    #[test]
+    fn invalid_terminal_colors_fall_back_without_panicking() {
+        use alacritty_terminal::vte::ansi::{Color, NamedColor};
+
+        let mut theme = Theme::default();
+        theme.terminal.red = "not-a-color".to_owned();
+        let terminal = theme.terminal_theme();
+        assert_eq!(
+            terminal.get_color(Color::Named(NamedColor::Red)),
+            color("#ac4242")
+        );
     }
 }

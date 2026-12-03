@@ -394,6 +394,17 @@ fn clip_title(title: &str, max_chars: usize) -> String {
     format!("…{tail}")
 }
 impl eframe::App for App {
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        // The terminal paints its own background so it can fade to the desktop
+        // when opacity is below 1. Keep fully opaque areas on the theme color
+        // instead of eframe's translucent dark default.
+        if self.settings.opacity < 1.0 {
+            egui::Color32::TRANSPARENT.to_normalized_gamma_f32()
+        } else {
+            self.theme.background().to_normalized_gamma_f32()
+        }
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         let ctx = &ctx;
