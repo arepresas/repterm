@@ -141,6 +141,23 @@ cargo build
 cargo run
 ```
 
+### Vendored egui_term
+
+`egui_term` is vendored under `vendor/egui_term` through `[patch.crates-io]`.
+The pinned upstream commit and every local patch are listed in
+[`vendor/egui_term/README.repterm.md`](vendor/egui_term/README.repterm.md), and
+future upstream work is tracked in
+[`vendor/egui_term/UPSTREAM-TODO.md`](vendor/egui_term/UPSTREAM-TODO.md).
+
+Before committing a change that touches `vendor/`, run:
+
+```bash
+scripts/check-vendor-sync.sh
+```
+
+`scripts/sync-egui-term.sh` performs the three-way upstream merge and runs the
+vendored crate's tests from `vendor/egui_term`.
+
 ## Shell setup: Oh My Zsh
 
 Each tab runs your `$SHELL`, so using zsh with Oh My Zsh is the recommended way

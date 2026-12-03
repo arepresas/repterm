@@ -25,4 +25,6 @@ libc = "0.2"
 notify-rust = "4.19"
 
 [patch.crates-io]
+# Vendored fork: provenance and local patches live in
+# vendor/egui_term/README.repterm.md. Sync with scripts/sync-egui-term.sh.
 egui_term = { path = "vendor/egui_term" }
