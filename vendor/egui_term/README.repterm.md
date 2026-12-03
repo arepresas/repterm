@@ -87,8 +87,8 @@ token, and only then runs a separate push/PR step with `AGENT_PAT`:
 
 ```bash
 scripts/sync-egui-term.sh
-# separate step, token only:
-scripts/sync-egui-term.sh --skip-tests --open-pr
+# separate publish step, token only (no upstream code executes here):
+scripts/sync-egui-term.sh --publish-only
 ```
 
 and lets `ci / build` and `ci / test` block a broken sync. Until then, run the

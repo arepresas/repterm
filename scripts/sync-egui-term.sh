@@ -11,7 +11,7 @@
 # result.
 #
 # Usage:
-#   scripts/sync-egui-term.sh [--ref <tag|branch|sha>] [--skip-tests] [--open-pr]
+#   scripts/sync-egui-term.sh [--ref <tag|branch|sha>] [--skip-tests] [--open-pr] [--publish-only]
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -30,6 +30,7 @@ usage() {
 target_ref=""
 run_tests=1
 open_pr=0
+publish_only=0
 
 while [ "$#" -gt 0 ]; do
   case "$1" in
@@ -48,6 +49,12 @@ while [ "$#" -gt 0 ]; do
       ;;
     --open-pr)
       open_pr=1
+      shift
+      ;;
+    --publish-only)
+      publish_only=1
+      open_pr=1
+      run_tests=0
       shift
       ;;
     -h|--help)
@@ -80,21 +87,26 @@ printf '%s' "$pinned_sha" | grep -Eq '^[0-9a-f]{40}$' \
 # merging upstream's raw manifest into it would always conflict.
 sync_paths=(src Cargo.toml.orig README.md LICENSE clippy.toml rustfmt.toml .gitignore build.rs)
 
+if [ "$publish_only" -eq 1 ]; then
+  target_sha="$pinned_sha"
+fi
+
 work="$(mktemp -d "${TMPDIR:-/tmp}/repterm-egui-term-sync.XXXXXX")"
 cleanup() {
   rm -rf "$work"
 }
 trap cleanup EXIT
 
+if [ "$publish_only" -eq 0 ]; then
 git clone --quiet "$upstream_url" "$work/upstream"
 git -C "$work/upstream" fetch --quiet origin "$target_ref" 2>/dev/null || true
 git -C "$work/upstream" cat-file -e "${pinned_sha}^{commit}" \
   || die "upstream does not contain pinned commit $pinned_sha"
 
-target_sha="$(git -C "$work/upstream" rev-parse --verify "${target_ref}^{commit}")" \
+target_sha="$(git -C "$work/upstream" rev-parse --verify "${target_ref}^{commit}" 2>/dev/null || git -C "$work/upstream" rev-parse --verify "origin/${target_ref}^{commit}" 2>/dev/null)" \
   || die "upstream ref not found: $target_ref"
 
-if [ "$target_sha" = "$pinned_sha" ]; then
+if [ "$publish_only" -eq 0 ] && [ "$target_sha" = "$pinned_sha" ]; then
   echo "egui_term is already pinned to $pinned_sha ($pinned_ref)"
   exit 0
 fi
@@ -203,6 +215,13 @@ fi
 echo
 echo "Sync complete. Review vendor/egui_term/README.repterm.md (patch table) and commit."
 
+fi
+
+if [ "$publish_only" -eq 1 ]; then
+  new_ref="$pinned_ref"
+  target_sha="$pinned_sha"
+fi
+
 if [ "$open_pr" -eq 1 ]; then
   command -v gh >/dev/null 2>&1 || die "--open-pr needs an authenticated gh CLI"
   branch="chore/sync-egui-term-${target_sha:0:12}"
@@ -244,9 +263,10 @@ EOF
     echo "open sync PR already exists for $branch; nothing to do"
     exit 0
   fi
+  command -v gh >/dev/null 2>&1 && gh auth setup-git 2>/dev/null || true
   git -C "$ROOT" checkout --quiet -b "$branch"
   git -C "$ROOT" add vendor/egui_term
-  git -C "$ROOT" commit --quiet -m "chore(deps): sync egui_term to ${target_sha:0:12}"
+  git -C "$ROOT" -c user.name="repterm sync" -c user.email="repterm-sync@users.noreply.github.com" commit --quiet -m "chore(deps): sync egui_term to ${target_sha:0:12}"
   git -C "$ROOT" push --quiet -u origin "$branch"
   gh pr create \
     --title "chore(deps): sync egui_term to ${target_sha:0:12}" \
