@@ -139,7 +139,11 @@ while IFS=$'\t' read -r REF SHA; do
   fi
 
   RELEASED=$((RELEASED + 1))
-  ISSUE_STATE="$(gh_api "repos/${REPO}/issues/${ISSUE}" --jq .state)"
+  if ! ISSUE_STATE="$(gh_api "repos/${REPO}/issues/${ISSUE}" --jq .state)"; then
+    echo "::warning::Released #${ISSUE} but could not read issue state; attempting reset" >&2
+    ERRORS=$((ERRORS + 1))
+    ISSUE_STATE="open"
+  fi
   RESET_NOTE="The issue status has been reset to Todo so the next run can claim it."
   if [ "$ISSUE_STATE" != "open" ]; then
     RESET_NOTE="Issue is ${ISSUE_STATE}; status left unchanged."

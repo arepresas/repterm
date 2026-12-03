@@ -61,6 +61,9 @@ case "$args" in
     printf '%s\n' "Todo"
     ;;
   *issues/*state*)
+    if [ "${GH_ISSUE_STATE:-open}" = "error" ]; then
+      echo "gh: HTTP 500" >&2; exit 1
+    fi
     printf '%s\n' "${GH_ISSUE_STATE:-open}"
     ;;
   *"-X DELETE"*"git/refs/agent-locks/"*)
@@ -158,6 +161,13 @@ if [ "$RC" -eq 0 ] && logged "-X DELETE" && ! logged "-X PATCH" \
   pass "closed issue lock released without status reset"
 else
   fail "closed issue lock released without status reset (rc=$RC): $OUTPUT"
+fi
+
+run_case "state-error" "same" "ok" "error"
+if [ "$RC" -eq 1 ] && logged "-X PATCH"; then
+  pass "state read failure still attempts reset"
+else
+  fail "state read failure still attempts reset (rc=$RC): $OUTPUT"
 fi
 
 if [ "$FAIL" -ne 0 ]; then

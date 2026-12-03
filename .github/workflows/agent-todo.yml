@@ -249,6 +249,9 @@ jobs:
 
             # Helpers run with tokens in env: restore trusted copy from before agent.
             # Discards prompt-injected edits to helpers while keeping other agent changes.
+            # Tokens stay unset for restore + git ops; export only around gh helpers.
+            GH_TOKEN_SAVED="${GH_TOKEN:-}"; OPENCODE_API_KEY_SAVED="${OPENCODE_API_KEY:-}"
+            unset GH_TOKEN OPENCODE_API_KEY
             if ! git checkout "$BASE_SHA" -- scripts/agent/; then
               echo "::error::could not restore trusted agent helpers"
               exit 1
@@ -256,24 +259,21 @@ jobs:
             git clean -fdq -- scripts/agent/
 
             if [ "$OPENCODE_RC" -ne 0 ]; then
+              export GH_TOKEN="$GH_TOKEN_SAVED" OPENCODE_API_KEY="$OPENCODE_API_KEY_SAVED"
               fail_issue "$ISSUE_NUMBER" "opencode run failed"
             fi
 
-            # Cargo gates run PR-controlled code. Full isolation needs a separate
-            # job without secrets (or a sandbox hiding /proc); best-effort here
-            # is to drop secrets from this shell while the gates run.
-            GH_TOKEN_SAVED="${GH_TOKEN:-}"; OPENCODE_API_KEY_SAVED="${OPENCODE_API_KEY:-}"
-            unset GH_TOKEN OPENCODE_API_KEY
+            # Cargo gates run PR-controlled code with tokens already unset above.
+            # Full isolation needs a separate job without secrets (or sandbox hiding /proc).
             FMT_S=0; CLIPPY_S=0; TEST_S=0; BUILD_S=0; VALID_STATUS=0
             T0=$(date +%s); if ! env -u GH_TOKEN -u OPENCODE_API_KEY cargo fmt --all; then VALID_STATUS=1; fi; FMT_S=$(( $(date +%s) - T0 ))
             T0=$(date +%s); if ! env -u GH_TOKEN -u OPENCODE_API_KEY cargo fmt --all -- --check; then VALID_STATUS=1; fi; FMT_S=$(( FMT_S + $(date +%s) - T0 ))
             T0=$(date +%s); if ! env -u GH_TOKEN -u OPENCODE_API_KEY cargo clippy --all-targets -- -D warnings; then VALID_STATUS=1; fi; CLIPPY_S=$(( $(date +%s) - T0 ))
             T0=$(date +%s); if ! env -u GH_TOKEN -u OPENCODE_API_KEY cargo test; then VALID_STATUS=1; fi; TEST_S=$(( $(date +%s) - T0 ))
             T0=$(date +%s); if ! env -u GH_TOKEN -u OPENCODE_API_KEY cargo build; then VALID_STATUS=1; fi; BUILD_S=$(( $(date +%s) - T0 ))
-            export GH_TOKEN="$GH_TOKEN_SAVED" OPENCODE_API_KEY="$OPENCODE_API_KEY_SAVED"
-            unset GH_TOKEN_SAVED OPENCODE_API_KEY_SAVED
             DURATION=$(( $(date +%s) - ISSUE_START ))
             if [ "$VALID_STATUS" -ne 0 ]; then
+              export GH_TOKEN="$GH_TOKEN_SAVED" OPENCODE_API_KEY="$OPENCODE_API_KEY_SAVED"
               fail_issue "$ISSUE_NUMBER" "validation failed"
             fi
 
@@ -281,12 +281,15 @@ jobs:
             rm -f "$PROMPT_FILE"
             git add -A
             if git diff --cached --name-only | grep -Eq '(^|/)\.env|^\.github/|^scripts/agent/|^AGENTS\.md$|^commitlint\.config\.js$|\.agent-prompt\.'; then
+              export GH_TOKEN="$GH_TOKEN_SAVED" OPENCODE_API_KEY="$OPENCODE_API_KEY_SAVED"
               fail_issue "$ISSUE_NUMBER" "agent modified protected paths"
             fi
             if git diff --cached | grep -Eq 'gh[pousr]_[A-Za-z0-9]{20,}|github_pat_'; then
+              export GH_TOKEN="$GH_TOKEN_SAVED" OPENCODE_API_KEY="$OPENCODE_API_KEY_SAVED"
               fail_issue "$ISSUE_NUMBER" "agent staged a credential-like string"
             fi
             if git diff --cached --quiet; then
+              export GH_TOKEN="$GH_TOKEN_SAVED" OPENCODE_API_KEY="$OPENCODE_API_KEY_SAVED"
               gh_api "repos/$GITHUB_REPOSITORY/issues/$ISSUE_NUMBER/comments" \
                 -f body="OpenCode Go agent produced no changes. Manual review required. Status returned to Todo." >/dev/null
               set_status "$ISSUE_NUMBER" "Todo"
@@ -299,8 +302,10 @@ jobs:
             COMMIT_TITLE=$(scripts/agent/commit-title.sh --title "$TITLE" --issue "$ISSUE_NUMBER" --area "$AREA")
             echo "Commit title: $COMMIT_TITLE (area: $AREA)"
             if ! git commit -m "$COMMIT_TITLE"; then
+              export GH_TOKEN="$GH_TOKEN_SAVED" OPENCODE_API_KEY="$OPENCODE_API_KEY_SAVED"
               fail_issue "$ISSUE_NUMBER" "git commit failed"
             fi
+            unset GH_TOKEN OPENCODE_API_KEY
             jq -nc \
               --arg number "$ISSUE_NUMBER" \
               --arg branch "$BRANCH" \
