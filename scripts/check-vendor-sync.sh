@@ -108,8 +108,8 @@ if [ -n "$changed" ]; then
 fi
 
 # 3. egui_term must be present exactly once and use one alacritty_terminal.
-if ! tree="$(CARGO_TERM_COLOR=never cargo tree -p egui_term --prefix none 2>&1)"; then
-  fail "cargo tree -p egui_term failed"
+if ! tree="$(CARGO_TERM_COLOR=never cargo tree --locked -p egui_term --prefix none 2>&1)"; then
+  fail "cargo tree --locked -p egui_term failed"
   printf '%s\n' "$tree" >&2
 else
   alacritty_versions="$(printf '%s\n' "$tree" | grep -oE 'alacritty_terminal v[0-9]+\.[0-9]+\.[0-9]+' | sort -u || true)"
@@ -126,8 +126,8 @@ else
   fi
 fi
 
-if ! duplicates="$(CARGO_TERM_COLOR=never cargo tree -d 2>&1)"; then
-  fail "cargo tree -d failed"
+if ! duplicates="$(CARGO_TERM_COLOR=never cargo tree --locked -d 2>&1)"; then
+  fail "cargo tree --locked -d failed"
   printf '%s\n' "$duplicates" >&2
 elif printf '%s\n' "$duplicates" | grep -Eq '^(egui_term|alacritty_terminal) v'; then
   fail "duplicate egui_term or alacritty_terminal versions in the dependency graph"

@@ -11,7 +11,7 @@
 # result.
 #
 # Usage:
-#   scripts/sync-egui-term.sh [--ref <tag|branch|sha>] [--skip-tests] [--open-pr] [--publish-only]
+#   scripts/sync-egui-term.sh [--ref <tag|branch|sha>] [--skip-tests] [--open-pr] [--publish-only] [--from-ref R --from-sha S]
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -31,6 +31,8 @@ target_ref=""
 run_tests=1
 open_pr=0
 publish_only=0
+from_ref=""
+from_sha=""
 
 while [ "$#" -gt 0 ]; do
   case "$1" in
@@ -50,6 +52,16 @@ while [ "$#" -gt 0 ]; do
     --open-pr)
       open_pr=1
       shift
+      ;;
+    --from-ref)
+      [ "$#" -ge 2 ] || die "--from-ref needs a value"
+      from_ref="$2"
+      shift 2
+      ;;
+    --from-sha)
+      [ "$#" -ge 2 ] || die "--from-sha needs a value"
+      from_sha="$2"
+      shift 2
       ;;
     --publish-only)
       publish_only=1
@@ -93,7 +105,7 @@ fi
 
 work="$(mktemp -d "${TMPDIR:-/tmp}/repterm-egui-term-sync.XXXXXX")"
 cleanup() {
-  rm -rf "$work"
+  [ "${KEEP_WORK:-0}" -eq 1 ] || rm -rf "$work"
 }
 trap cleanup EXIT
 
@@ -159,12 +171,15 @@ if [ "$merge_status" -ne 0 ]; then
     echo
     echo "Conflicts; vendor/egui_term was not modified. Conflicted paths:"
     printf '%s\n' "$conflicts" | sed 's/^/  /'
+    echo "Merge kept in $work/upstream for manual resolution."
+    KEEP_WORK=1
     die "resolve the merge manually, or pick an older ref that applies cleanly"
   fi
   die "git merge failed; vendor/egui_term was not modified"
 fi
 
-if ! git -C "$work/upstream" diff --quiet "$pinned_sha" "$target_sha" -- Cargo.toml; then
+if [ "${ALLOW_CARGO_TOML_CHANGE:-0}" -ne 1 ] \
+  && ! git -C "$work/upstream" diff --quiet "$pinned_sha" "$target_sha" -- Cargo.toml; then
   echo
   echo "error: upstream Cargo.toml changed; vendor/egui_term was not modified."
   echo "       Map the new upstream manifest to vendor/egui_term/Cargo.toml.orig,"
@@ -172,8 +187,12 @@ if ! git -C "$work/upstream" diff --quiet "$pinned_sha" "$target_sha" -- Cargo.t
   echo "       and egui/alacritty alignment), then re-run the sync:"
   git -C "$work/upstream" diff --stat "$pinned_sha" "$target_sha" -- Cargo.toml \
     | sed 's/^/  /' >&2
-  die "manual Cargo.toml update required before syncing"
+  die "map the manifest, then re-run with ALLOW_CARGO_TOML_CHANGE=1"
 fi
+
+# Compute and validate the new ref before touching vendor/.
+new_ref="$(git -C "$work/upstream" describe --tags --exact-match "$target_sha" 2>/dev/null || printf '%s' "$target_ref")"
+[[ "$new_ref" =~ ^[A-Za-z0-9._/-]+$ ]] || die "unsafe upstream ref name: $new_ref"
 
 # Copy the merged result back. Remove first so files deleted upstream are also
 # deleted here.
@@ -186,8 +205,17 @@ for path in "${sync_paths[@]}"; do
   fi
 done
 
-new_ref="$(git -C "$work/upstream" describe --tags --exact-match "$target_sha" 2>/dev/null || printf '%s' "$target_ref")"
-[[ "$new_ref" =~ ^[A-Za-z0-9._/-]+$ ]] || die "unsafe upstream ref name: $new_ref"
+echo
+echo "Upstream changes ${pinned_sha:0:12}..${target_sha:0:12}:"
+git -C "$work/upstream" diff --stat "$pinned_sha" "$target_sha" \
+  -- src Cargo.toml.orig README.md LICENSE clippy.toml rustfmt.toml .gitignore | tail -n 30
+
+if [ "$run_tests" -eq 1 ]; then
+  echo
+  echo "Running cargo test in vendor/egui_term"
+  (cd "$VENDOR" && cargo test)
+fi
+
 sed -i.bak -e "s|^UPSTREAM_REF=.*|UPSTREAM_REF=${new_ref}|" \
   -e "s|^UPSTREAM_SHA=.*|UPSTREAM_SHA=${target_sha}|" "$META"
 rm -f "$META.bak"
@@ -202,17 +230,6 @@ cat > "$VENDOR/.cargo_vcs_info.json" <<EOF
 EOF
 
 echo
-echo "Upstream changes ${pinned_sha:0:12}..${target_sha:0:12}:"
-git -C "$work/upstream" diff --stat "$pinned_sha" "$target_sha" \
-  -- src Cargo.toml.orig README.md LICENSE clippy.toml rustfmt.toml .gitignore | tail -n 30
-
-if [ "$run_tests" -eq 1 ]; then
-  echo
-  echo "Running cargo test in vendor/egui_term"
-  (cd "$VENDOR" && cargo test)
-fi
-
-echo
 echo "Sync complete. Review vendor/egui_term/README.repterm.md (patch table) and commit."
 
 fi
@@ -220,6 +237,17 @@ fi
 if [ "$publish_only" -eq 1 ]; then
   new_ref="$pinned_ref"
   target_sha="$pinned_sha"
+  if [ -z "$from_sha" ]; then
+    from_sha="$(git -C "$ROOT" show "HEAD:${META#$ROOT/}" 2>/dev/null | sed -n "s/^UPSTREAM_SHA=//p" | head -n 1)"
+    [ -n "$from_sha" ] || from_sha="$pinned_sha"
+  fi
+  if [ -z "$from_ref" ]; then
+    from_ref="$(git -C "$ROOT" show "HEAD:${META#$ROOT/}" 2>/dev/null | sed -n "s/^UPSTREAM_REF=//p" | head -n 1)"
+    [ -n "$from_ref" ] || from_ref="$pinned_ref"
+  fi
+else
+  from_sha="$pinned_sha"
+  from_ref="$pinned_ref"
 fi
 
 if [ "$open_pr" -eq 1 ]; then
@@ -234,7 +262,7 @@ Automated three-way sync of vendored egui_term to upstream ${new_ref} (${target_
 
 ## Evidence
 
-- **Before:** vendor/egui_term was pinned to ${pinned_ref} (${pinned_sha:0:12}).
+- **Before:** vendor/egui_term was pinned to ${from_ref} (${from_sha:0:12}).
   **After:** vendor/egui_term is pinned to ${new_ref} (${target_sha:0:12}) from ${upstream_url}.
 
 - Verification:
@@ -259,7 +287,9 @@ Automated three-way sync of vendored egui_term to upstream ${new_ref} (${target_
 - [ ] No secrets or credentials in the diff
 EOF
 )"
-  if gh pr list --head "$branch" --state open --json number --jq '.[].number' | grep -q .; then
+  if ! pr_list="$(gh pr list --head "$branch" --state open --json number --jq '.[].number')"; then
+    die "gh pr list failed"
+elif printf '%s\n' "$pr_list" | grep -q .; then
     echo "open sync PR already exists for $branch; nothing to do"
     exit 0
   fi
