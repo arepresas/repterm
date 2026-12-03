@@ -87,6 +87,7 @@ cleanup() {
 trap cleanup EXIT
 
 git clone --quiet "$upstream_url" "$work/upstream"
+git -C "$work/upstream" fetch --quiet origin "$target_ref" 2>/dev/null || true
 git -C "$work/upstream" cat-file -e "${pinned_sha}^{commit}" \
   || die "upstream does not contain pinned commit $pinned_sha"
 

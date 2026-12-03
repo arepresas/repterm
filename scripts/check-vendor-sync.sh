@@ -89,8 +89,8 @@ fi
 
 changed=""
 if [ -n "$base_ref" ]; then
-  merge_base="$(git merge-base "$base_ref" HEAD 2>/dev/null || printf '%s' "$base_ref")"
-  changed="$(git diff --name-only "$merge_base"...HEAD -- vendor 2>/dev/null || true)"
+  merge_base="$(git merge-base "$base_ref" HEAD 2>/dev/null)" || fail "cannot find merge-base with $base_ref"
+  changed="$(git diff --name-only "$merge_base"...HEAD -- vendor 2>/dev/null)" || fail "git diff against $merge_base failed"
 fi
 changed="${changed}"$'\n'"$(git status --porcelain --untracked-files=all -- vendor | sed 's/^...//')"
 changed="$(printf '%s\n' "$changed" | sed '/^$/d' | sort -u)"
@@ -98,16 +98,17 @@ changed="$(printf '%s\n' "$changed" | sed '/^$/d' | sort -u)"
 if [ -n "$changed" ]; then
   significant="$(printf '%s\n' "$changed" | grep -Ev '^vendor/[^/]+/(README\.repterm\.md|UPSTREAM-TODO\.md)$' || true)"
   if [ -n "$significant" ]; then
-    crate="$(printf '%s\n' "$significant" | sed -n 's|^vendor/\([^/]*\)/.*|\1|p' | head -n 1)"
-    if ! printf '%s\n' "$changed" | grep -qx "vendor/$crate/README.repterm.md"; then
-      fail "vendor/ changed without updating vendor/$crate/README.repterm.md"
-      printf '%s\n' "$significant" | sed 's/^/  changed: /' >&2
-    fi
+    for crate in $(printf '%s\n' "$significant" | sed -n 's|^vendor/\([^/]*\)/.*|\1|p' | sort -u); do
+      if ! printf '%s\n' "$changed" | grep -qx "vendor/$crate/README.repterm.md"; then
+        fail "vendor/ changed without updating vendor/$crate/README.repterm.md"
+        printf '%s\n' "$significant" | sed 's/^/  changed: /' >&2
+      fi
+    done
   fi
 fi
 
 # 3. egui_term must be present exactly once and use one alacritty_terminal.
-if ! tree="$(cargo tree -p egui_term --prefix none 2>&1)"; then
+if ! tree="$(CARGO_TERM_COLOR=never cargo tree -p egui_term --prefix none 2>&1)"; then
   fail "cargo tree -p egui_term failed"
   printf '%s\n' "$tree" >&2
 else
@@ -125,7 +126,7 @@ else
   fi
 fi
 
-if ! duplicates="$(cargo tree -d 2>&1)"; then
+if ! duplicates="$(CARGO_TERM_COLOR=never cargo tree -d 2>&1)"; then
   fail "cargo tree -d failed"
   printf '%s\n' "$duplicates" >&2
 elif printf '%s\n' "$duplicates" | grep -Eq '^(egui_term|alacritty_terminal) v'; then

@@ -86,7 +86,9 @@ maintainer must add `vendor-sync.yml` that checks out with
 token, and only then runs a separate push/PR step with `AGENT_PAT`:
 
 ```bash
-scripts/sync-egui-term.sh --open-pr
+scripts/sync-egui-term.sh
+# separate step, token only:
+scripts/sync-egui-term.sh --skip-tests --open-pr
 ```
 
 and lets `ci / build` and `ci / test` block a broken sync. Until then, run the
