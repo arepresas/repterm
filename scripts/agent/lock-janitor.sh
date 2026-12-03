@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Release stale refs/agent-locks/issue-N refs.
 #
-# agent-todo steals a lock after the 60 minute job timeout, but a run that dies
+# agent-todo steals a lock after the 70-minute stale-lock threshold (4200s), but a run that dies
 # before bookkeeping can still leave a ref behind. This janitor is meant for a
 # daily schedule: it only touches refs older than the TTL (2 hours by default),
 # releases them, and comments on the issue so the event is not silent.
@@ -34,10 +34,16 @@ die() {
   exit 2
 }
 
+need_value() {
+  [ -n "${2:-}" ] || die "$1 needs a value"
+}
+
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+
 while (($#)); do
   case "$1" in
-    --repo) REPO="${2:-}"; shift 2 ;;
-    --ttl) TTL_SECONDS="${2:-}"; shift 2 ;;
+    --repo) need_value "$1" "${2:-}"; REPO="$2"; shift 2 ;;
+    --ttl) need_value "$1" "${2:-}"; TTL_SECONDS="$2"; shift 2 ;;
     --dry-run) DRY_RUN=1; shift ;;
     --mark-stuck) MARK_STUCK=1; shift ;;
     -h|--help) usage; exit 0 ;;
@@ -96,9 +102,33 @@ while IFS=$'\t' read -r REF SHA; do
     continue
   fi
 
+  # The lock may have been stolen and replaced after the listing. Never delete
+  # a ref whose SHA differs from the stale one we inspected. A 404 means the
+  # lock vanished; any other read error must fail the run instead of hiding.
+  if ! CURRENT_SHA="$(gh_api "repos/${REPO}/git/ref/agent-locks/issue-${ISSUE}" --jq '.object.sha' 2>&1)"; then
+    case "$CURRENT_SHA" in
+      *"HTTP 404"*|*"Not Found"*)
+        echo "Lock #${ISSUE} disappeared while checking; skip"
+        ;;
+      *)
+        echo "::warning::Could not read lock #${ISSUE}: ${CURRENT_SHA}" >&2
+        ERRORS=$((ERRORS + 1))
+        ;;
+    esac
+    continue
+  fi
+  if [ -z "$CURRENT_SHA" ]; then
+    echo "::warning::Empty SHA while reading lock #${ISSUE}" >&2
+    ERRORS=$((ERRORS + 1))
+    continue
+  fi
+  if [ "$CURRENT_SHA" != "$SHA" ]; then
+    echo "Lock #${ISSUE} changed while checking; skip"
+    continue
+  fi
+
   if ((MARK_STUCK)); then
-    gh_api -X POST "repos/${REPO}/issues/${ISSUE}/labels" \
-      -f 'labels[]=agent:stuck' >/dev/null \
+    GITHUB_REPOSITORY="$REPO" "$SCRIPT_DIR/labels.sh" apply "$ISSUE" stuck >/dev/null \
       || echo "::warning::Could not add agent:stuck to #${ISSUE}" >&2
   fi
 
@@ -109,13 +139,26 @@ while IFS=$'\t' read -r REF SHA; do
   fi
 
   RELEASED=$((RELEASED + 1))
-  COMMENT="Agent lock for #${ISSUE} was ${AGE_MIN} minutes old (TTL $((TTL_SECONDS / 60)) minutes) and has been released by the lock janitor. Reset the issue status to Todo before the next run can claim it."
+  if ! ISSUE_STATE="$(gh_api "repos/${REPO}/issues/${ISSUE}" --jq .state)"; then
+    echo "::warning::Released #${ISSUE} but could not read issue state; attempting reset" >&2
+    ERRORS=$((ERRORS + 1))
+    ISSUE_STATE="open"
+  fi
+  RESET_NOTE="The issue status has been reset to Todo so the next run can claim it."
+  if [ "$ISSUE_STATE" != "open" ]; then
+    RESET_NOTE="Issue is ${ISSUE_STATE}; status left unchanged."
+  elif ! gh_api -X PATCH "repos/${REPO}/issues/${ISSUE}" -f status="Todo" --jq .status.name >/dev/null; then
+    echo "::warning::Released #${ISSUE} but could not return status to Todo" >&2
+    ERRORS=$((ERRORS + 1))
+    RESET_NOTE="Reset the issue status to Todo before the next run can claim it."
+  fi
+  COMMENT="Agent lock for #${ISSUE} was ${AGE_MIN} minutes old (TTL $((TTL_SECONDS / 60)) minutes) and has been released by the lock janitor. ${RESET_NOTE}"
   if ! gh_api "repos/${REPO}/issues/${ISSUE}/comments" -f body="$COMMENT" >/dev/null; then
     echo "::warning::Released #${ISSUE} but could not post the janitor comment" >&2
     ERRORS=$((ERRORS + 1))
     continue
   fi
-  echo "Released #${ISSUE} (age ${AGE_MIN}m)"
+  echo "Released #${ISSUE} (age ${AGE_MIN}m): ${RESET_NOTE}"
 done <<< "$REFS_TSV"
 
 SUMMARY="Agent lock janitor: ${STALE} stale, ${RELEASED} released, ${ERRORS} error(s)."

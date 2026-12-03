@@ -9,10 +9,14 @@ same `gh api` and `jq` tooling as the workflows and do not require a local
 checkout of any other service.
 
 > **Scope note:** `agent-todo` rejects agent changes under `.github/`,
-> `.env*`, `AGENTS.md`, and `commitlint.config.js`, so maintainers wire the
-> helpers from the protected workflow YAML. The lock janitor requires
-> `contents: write` because it deletes stale refs. Helper calls stay
-> best-effort and never block an agent run.
+> `.env*`, `scripts/agent/`, `AGENTS.md`, and `commitlint.config.js`, so
+> maintainers wire the helpers from the protected workflow YAML. Helpers run
+> with tokens in env, so the workflow restores tracked `scripts/agent/`
+> helpers from the pre-agent base SHA, removes untracked helpers with
+> `git clean`, and fails closed when restore fails, to discard
+> prompt-injected edits. The lock
+> janitor requires `contents: write` because it deletes stale refs. Helper
+> calls stay best-effort and never block an agent run.
 
 ## Labels
 
@@ -123,14 +127,13 @@ scripts/agent/commit-title.sh \
 The type is inferred from the issue title (`[Feature]` becomes `feat`, `[Bug]`
 becomes `fix`) and can be overridden with `--type`. The subject is lower-cased,
 stripped of punctuation and emoji, and truncated on a word boundary so the
-whole header stays within the 100-character commitlint limit. The workflow
-uses this generated title for the commit; the publish step still uses the
-legacy `fix: resolve issue N` PR title.
+whole header stays within the 100-character commitlint limit. Use the same
+title for the PR title and the commit message.
 
 ## Lock hygiene
 
 `agent-todo` claims each issue with a compare-and-swap ref under
-`refs/agent-locks/issue-N` and steals it after the 60-minute job timeout. A run
+`refs/agent-locks/issue-N` and steals it after the 70-minute stale-lock threshold (4200s). A run
 that dies before bookkeeping can still leave a ref behind. The janitor is a
 daily safety net with a 2-hour TTL:
 
@@ -143,9 +146,10 @@ scripts/agent/lock-janitor.sh --mark-stuck
 ```
 
 The script only matches `refs/agent-locks/issue-<number>`, compares the lock
-commit date with the current time, deletes stale refs, and posts a comment with
-the lock age. It exits non-zero if a ref could not be read or released, so a
-red janitor job means manual inspection is needed.
+commit date with the current time, deletes stale refs, resets the issue status
+to `Todo`, and posts a comment with the lock age. It exits non-zero if a ref
+could not be read or released, so a red janitor job means manual inspection is
+needed.
 
 An owner-managed daily schedule can call it like this (the workflow file is
 protected from agent edits):
@@ -253,7 +257,8 @@ either into the agent config.
 ### `OPENCODE_API_KEY`
 
 Use the same update-then-revoke sequence. The agent model runs through
-`OPENCODE_API_KEY`; it must not be available to PR-controlled cargo tests.
+`OPENCODE_API_KEY`; run PR-controlled cargo gates with
+`env -u OPENCODE_API_KEY -u GH_TOKEN`, as `agent-fix-review` does.
 
 ## Troubleshooting
 
@@ -270,4 +275,5 @@ Use the same update-then-revoke sequence. The agent model runs through
 
 When in doubt, prefer leaving the lock in place and asking a human over
 stealing active work. A released lock only removes the compare-and-swap guard;
-set the issue status back to `Todo` before the next scheduled run can claim it.
+the janitor also resets the issue status to `Todo` so the next scheduled run
+can claim it.

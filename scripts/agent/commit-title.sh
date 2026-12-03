@@ -53,8 +53,8 @@ while (($#)); do
 done
 
 [ -n "$TITLE" ] || die "--title is required"
-[[ "$MAX_HEADER" =~ ^[0-9]+$ ]] || die "--max must be a positive integer"
-((MAX_HEADER > 0)) || die "--max must be a positive integer"
+[[ "$MAX_HEADER" =~ ^[0-9]+$ ]] || die "--max must be an integer"
+((MAX_HEADER > 0 && MAX_HEADER <= 100)) || die "--max must be between 1 and 100"
 
 lower() {
   printf '%s' "$1" | tr '[:upper:]' '[:lower:]'
