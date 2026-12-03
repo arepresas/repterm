@@ -18,6 +18,16 @@ pub(super) fn close_tab(ctx: &egui::Context, tabs: &mut Tabs, id: u64) -> bool {
     }
 }
 
+pub(super) fn close_pane(ctx: &egui::Context, tabs: &mut Tabs, id: u64) -> bool {
+    tabs.close_pane(id);
+    if tabs.is_empty() {
+        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        true
+    } else {
+        false
+    }
+}
+
 pub(super) fn apply_action(
     action: Action,
     ctx: &egui::Context,
@@ -26,25 +36,23 @@ pub(super) fn apply_action(
 ) -> bool {
     match action {
         Action::Close => {
-            if close_tab(ctx, tabs, tab_id) {
+            if close_pane(ctx, tabs, tab_id) {
                 return true;
             }
         }
         Action::SetTitle(title) => {
-            tabs.set_title(tab_id, tab_label(&title));
-            if tabs.active() == Some(tab_id) {
+            if tabs.set_pane_title(tab_id, tab_label(&title)) {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Title(title));
             }
         }
         Action::ResetTitle => {
-            tabs.set_title(tab_id, "shell".to_owned());
-            if tabs.active() == Some(tab_id) {
+            if tabs.set_pane_title(tab_id, "shell".to_owned()) {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Title("repterm".to_owned()));
             }
         }
         Action::WriteToPty(bytes) => {
-            if let Some(tab) = tabs.tab_mut(tab_id) {
-                tab.backend.process_command(BackendCommand::Write(bytes));
+            if let Some(pane) = tabs.pane_mut(tab_id) {
+                pane.backend.process_command(BackendCommand::Write(bytes));
             }
         }
         Action::StoreClipboard(text) => ctx.copy_text(text),
@@ -56,23 +64,26 @@ pub(super) fn apply_action(
                 log::warn!("clipboard read failed: {err}");
                 String::new()
             });
-            if let Some(tab) = tabs.tab_mut(tab_id) {
-                write_response(&mut tab.backend, formatter(&text));
+            if let Some(pane) = tabs.pane_mut(tab_id) {
+                write_response(&mut pane.backend, formatter(&text));
             }
         }
         Action::RespondColor(index, formatter) => {
             log::debug!("color request for index {index}");
-            if let Some(tab) = tabs.tab_mut(tab_id) {
-                write_response(&mut tab.backend, formatter(terminal_color(index)));
+            if let Some(pane) = tabs.pane_mut(tab_id) {
+                write_response(&mut pane.backend, formatter(terminal_color(index)));
             }
         }
         Action::RespondSize(formatter) => {
-            if let Some(tab) = tabs.tab_mut(tab_id) {
-                write_response(&mut tab.backend, formatter(default_window_size()));
+            if let Some(pane) = tabs.pane_mut(tab_id) {
+                write_response(&mut pane.backend, formatter(default_window_size()));
             }
         }
         Action::ChildExited(code) => {
-            log::debug!("tab {tab_id} shell exited with code {code:?}");
+            log::debug!("pane {tab_id} shell exited with code {code:?}");
+            if let Some(pane) = tabs.pane_mut(tab_id) {
+                pane.running = false;
+            }
         }
         Action::Ignore => {}
     }

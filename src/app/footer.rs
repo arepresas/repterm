@@ -23,14 +23,16 @@ impl App {
             .and_then(|id| {
                 let index = ids.iter().position(|candidate| *candidate == id)?;
                 let title = self.tabs.title(id).unwrap_or("shell");
-                Some(format!(
-                    "tab {}/{} {}",
-                    index + 1,
-                    ids.len(),
-                    clip_title(title, 16)
-                ))
+                let mut label = format!("tab {}/{}", index + 1, ids.len());
+                if let Some((pane, count)) = self.tabs.pane_position() {
+                    label.push_str(&format!(" pane {pane}/{count}"));
+                }
+                label.push(' ');
+                label.push_str(&clip_title(title, 16));
+                Some(label)
             })
             .unwrap_or_else(|| "no tab".to_owned());
+        let broadcast = self.tabs.broadcast_active().then_some("BROADCAST");
         let model = self.chat_open.then(|| {
             if self.settings.model.trim().is_empty() {
                 "AI no model".to_owned()
@@ -54,10 +56,13 @@ impl App {
                     footer_text(ui, &cpu);
                     footer_text(ui, &ram);
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        footer_text(ui, "Ctrl+T new  Ctrl+W close");
+                        footer_text(ui, "Ctrl+T new  Ctrl+W close  Ctrl+D pane");
                         footer_text(ui, &clock);
                         if let Some(model) = &model {
                             footer_text(ui, model);
+                        }
+                        if let Some(broadcast) = broadcast {
+                            footer_text(ui, broadcast);
                         }
                     });
                 });

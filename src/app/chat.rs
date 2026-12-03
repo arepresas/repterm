@@ -318,7 +318,7 @@ impl App {
             return;
         }
         self.inline_agent_open = true;
-        self.agent_tab = self.tabs.active();
+        self.agent_pane = self.tabs.active_pane_id();
         self.agent_output_committed = false;
         self.agent_typed = typed.trim().to_owned();
         self.chat.input = question.to_owned();
@@ -358,8 +358,8 @@ impl App {
             output.push_str(&visible_terminal_line(line));
             output.push_str("\r\n");
         }
-        if let Some(tab) = self.agent_tab.and_then(|id| self.tabs.tab_mut(id)) {
-            tab.backend
+        if let Some(pane) = self.agent_pane.and_then(|id| self.tabs.pane_mut(id)) {
+            pane.backend
                 .inject_output_preserving_prompt(output.as_bytes());
         }
         self.agent_output_committed = true;
@@ -399,7 +399,7 @@ impl App {
             self.chat.error = Some("No active tab to run the command".to_owned());
             return;
         };
-        tab.backend
+        tab.backend_mut()
             .process_command(BackendCommand::Write(format!("{command}\n").into_bytes()));
         self.chat.input.clear();
         self.chat
@@ -416,7 +416,7 @@ impl App {
             return;
         };
         if let Some(tab) = self.tabs.tab_mut(id) {
-            tab.backend
+            tab.backend_mut()
                 .process_command(BackendCommand::Write(text.as_bytes().to_vec()));
         }
         self.close_chat(ctx);

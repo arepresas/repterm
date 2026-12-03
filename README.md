@@ -8,7 +8,8 @@ A fast, simple terminal emulator built with Rust, egui, and egui_term.
 ## Features
 
 - Multiple tabs with keyboard and mouse controls
-- A compact bottom footer with the active directory, shell, tab, CPU/RAM, model, clock and shortcut hints
+- Up to four split panes per tab with independent PTYs and optional broadcast input
+- A compact bottom footer with the active directory, shell, tab/pane, CPU/RAM, model, clock and shortcut hints
 - Git and GitHub status in a bar below the tabs
 - Clickable branch chip with a searchable local/remote branch picker
 - Clickable changes chip with a staged/unstaged file list and unified diffs
@@ -25,6 +26,13 @@ A fast, simple terminal emulator built with Rust, egui, and egui_term.
 | Close tab | `Ctrl+W`, `Ctrl+Delete`, middle-click, or the `×` button |
 | Previous tab | `Ctrl+PageUp` |
 | Next tab | `Ctrl+PageDown` |
+| Pane prefix | `Ctrl+D`, then the key below |
+| Split vertically (side by side) | `Ctrl+D`, `V` |
+| Split horizontally (stacked) | `Ctrl+D`, `H` |
+| Close pane | `Ctrl+D`, `X` |
+| Focus previous / next pane | `Ctrl+D`, `←`/`↑` / `→`/`↓` |
+| Toggle broadcast input | `Ctrl+D`, `B` |
+| Cancel pane prefix | `Esc` |
 | Delete word | `Ctrl+Backspace` |
 | Toggle AI chat / terminal | `Ctrl+Shift+Enter` |
 | Ask AI without leaving the terminal | `!question`, then `Enter` |
@@ -38,11 +46,13 @@ A fast, simple terminal emulator built with Rust, egui, and egui_term.
 
 `Ctrl+C`, `Ctrl+V` and `Ctrl+X` are sent to the running program, so shortcuts inside TUIs such as nano keep working.
 
+Split panes are equal-sized and share the tab's directory and git bar; switching focus updates both to the focused pane. A new pane starts in the active pane's directory. Up to four panes are supported per tab, and layouts are not persisted across restarts yet. Broadcast mode sends keyboard input to every pane in the tab and is shown in the tab bar and footer; press `Esc` or `Ctrl+D`, `B` to leave it. Closing a pane whose process is still running asks for confirmation. `Ctrl+D` is the pane prefix, so run `exit` in the shell instead of using it as end-of-file.
+
 Click the branch chip to switch branches (writes `git checkout <branch>` into the active terminal), or the changes chip to open the diff panel. In the branch picker, type to filter, use `↑`/`↓` to navigate, `Enter` to select and `Esc` to cancel.
 
 ## Session footer
 
-A thin footer at the bottom of the window shows the active tab's directory (`$HOME` abbreviated to `~`), shell name, tab index and title, CPU and RAM usage, the AI model while chat is open, the local clock, and the `Ctrl+T` / `Ctrl+W` hints. It is visible by default, never takes focus from the terminal, and hides automatically when the window is narrower than 700 px. Disable it with **Show session footer** in Settings; the choice is stored as `show_footer` in the settings file.
+A thin footer at the bottom of the window shows the active tab's directory (`$HOME` abbreviated to `~`), shell name, tab index, active pane position and title, CPU and RAM usage, the AI model while chat is open, the local clock, and the `Ctrl+T` / `Ctrl+W` / `Ctrl+D` hints. It also shows a `BROADCAST` marker while broadcast input is enabled. It is visible by default, never takes focus from the terminal, and hides automatically when the window is narrower than 700 px. Disable it with **Show session footer** in Settings; the choice is stored as `show_footer` in the settings file.
 
 CPU and resident memory are sampled once per second from `/proc/self` on Linux. Other platforms show placeholders; the clock is also a placeholder on non-Unix targets.
 

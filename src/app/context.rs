@@ -10,7 +10,7 @@ impl App {
             return Vec::new();
         };
         let mut lines: std::collections::BTreeMap<i32, String> = std::collections::BTreeMap::new();
-        for indexed in tab.backend.last_content().grid.display_iter() {
+        for indexed in tab.backend_mut().last_content().grid.display_iter() {
             lines
                 .entry(indexed.point.line.0)
                 .or_default()
@@ -32,7 +32,7 @@ impl App {
         let selection = self
             .tabs
             .active_tab_mut()
-            .map(|tab| tab.backend.selectable_content())
+            .map(|tab| tab.backend_mut().selectable_content())
             .unwrap_or_default();
         let selection = selection.trim();
         let lines = self.terminal_lines();

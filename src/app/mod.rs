@@ -16,7 +16,7 @@ use crate::gitinfo::{expand_home, BranchInfo, RepoStatus};
 use crate::llm::new_session_id;
 use crate::session::SessionStats;
 use crate::settings::Settings;
-use crate::tabs::Tabs;
+use crate::tabs::{SplitAxis, Tabs};
 use crate::tools::PermissionKey;
 use egui_term::TerminalView;
 use std::collections::{HashMap, HashSet};
@@ -25,7 +25,7 @@ use std::sync::mpsc::Receiver;
 use footer::FOOTER_MIN_WIDTH;
 use git_panel::{show_repo_bar, ChangesState, DiffKey, Picker};
 use keymap::{
-    apply_action, clipboard_shortcut_events, close_tab, ctrl_backspace_bindings,
+    apply_action, clipboard_shortcut_events, close_pane, close_tab, ctrl_backspace_bindings,
     is_clipboard_paste_shortcut, read_clipboard,
 };
 use settings::SettingsForm;
@@ -65,7 +65,7 @@ pub struct App {
     session_id: String,
     inline_agent_open: bool,
     agent_conversation: bool,
-    agent_tab: Option<u64>,
+    agent_pane: Option<u64>,
     agent_typed: String,
     agent_output_committed: bool,
     agent_history: Vec<String>,
@@ -76,6 +76,8 @@ pub struct App {
     allowed_tools: HashSet<PermissionKey>,
     copy_toast: Option<std::time::Instant>,
     stats: SessionStats,
+    pane_prefix: bool,
+    pending_close_pane: Option<u64>,
 }
 impl App {
     pub fn new(
@@ -115,7 +117,7 @@ impl App {
             session_id: new_session_id(),
             inline_agent_open: false,
             agent_conversation: false,
-            agent_tab: None,
+            agent_pane: None,
             agent_typed: String::new(),
             agent_output_committed: false,
             agent_history: Vec::new(),
@@ -126,6 +128,8 @@ impl App {
             allowed_tools: HashSet::new(),
             copy_toast: None,
             stats: SessionStats::new(),
+            pane_prefix: false,
+            pending_close_pane: None,
         })
     }
     fn add_tab(&mut self, ctx: &egui::Context) {
@@ -137,6 +141,112 @@ impl App {
         let id = self.tabs.active()?;
         let title = self.tabs.title(id)?;
         expand_home(title, std::env::var("HOME").ok().as_deref())
+    }
+
+    fn split_pane(&mut self, ctx: &egui::Context, axis: SplitAxis) {
+        let cwd = self
+            .active_cwd()
+            .map(std::path::PathBuf::from)
+            .filter(|path| path.is_dir());
+        if let Err(err) = self.tabs.split(ctx, axis, cwd) {
+            log::error!("failed to split pane: {err}");
+        }
+    }
+
+    fn close_active_pane(&mut self, ctx: &egui::Context) {
+        if let Some(id) = self.tabs.active_pane_id() {
+            if self.tabs.pane_running(id) {
+                self.pending_close_pane = Some(id);
+            } else {
+                close_pane(ctx, &mut self.tabs, id);
+            }
+        }
+    }
+
+    fn show_close_pane_confirm(&mut self, ctx: &egui::Context) {
+        let Some(id) = self.pending_close_pane else {
+            return;
+        };
+        let title = self.tabs.pane_title(id).unwrap_or("shell").to_owned();
+        let mut confirm = false;
+        let mut cancel = false;
+        let modal = egui::Modal::new(egui::Id::unique("repterm-close-pane")).show(ctx, |ui| {
+            ui.set_width(380.0);
+            ui.strong("Close pane with a running process?");
+            ui.add_space(6.0);
+            ui.label(format!(
+                "A process is still running in “{title}”. Closing the pane will end it."
+            ));
+            ui.separator();
+            ui.horizontal(|ui| {
+                if ui.button("Close pane").clicked() {
+                    confirm = true;
+                }
+                if ui.button("Cancel").clicked() {
+                    cancel = true;
+                }
+            });
+        });
+        if modal.backdrop_response.clicked()
+            || ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+        {
+            cancel = true;
+        }
+        if confirm {
+            self.pending_close_pane = None;
+            close_pane(ctx, &mut self.tabs, id);
+        } else if cancel {
+            self.pending_close_pane = None;
+        }
+    }
+
+    fn handle_pane_prefix(&mut self, ctx: &egui::Context) {
+        let none = egui::Modifiers::NONE;
+        let key = ctx.input_mut(|input| {
+            let key = [
+                egui::Key::V,
+                egui::Key::H,
+                egui::Key::X,
+                egui::Key::B,
+                egui::Key::ArrowLeft,
+                egui::Key::ArrowUp,
+                egui::Key::ArrowRight,
+                egui::Key::ArrowDown,
+                egui::Key::Escape,
+            ]
+            .into_iter()
+            .find(|key| input.consume_key(none, *key))?;
+            let text = match key {
+                egui::Key::V => Some("v"),
+                egui::Key::H => Some("h"),
+                egui::Key::X => Some("x"),
+                egui::Key::B => Some("b"),
+                _ => None,
+            };
+            if let Some(text) = text {
+                if let Some(index) = input.events.iter().position(|event| {
+                    matches!(event, egui::Event::Text(value) if value.eq_ignore_ascii_case(text))
+                }) {
+                    input.events.remove(index);
+                }
+            }
+            Some(key)
+        });
+        match key {
+            Some(egui::Key::V) => self.split_pane(ctx, SplitAxis::Vertical),
+            Some(egui::Key::H) => self.split_pane(ctx, SplitAxis::Horizontal),
+            Some(egui::Key::X) => self.close_active_pane(ctx),
+            Some(egui::Key::B) => {
+                self.tabs.toggle_broadcast();
+            }
+            Some(egui::Key::ArrowLeft | egui::Key::ArrowUp) => {
+                self.tabs.select_pane_relative(-1);
+            }
+            Some(egui::Key::ArrowRight | egui::Key::ArrowDown) => {
+                self.tabs.select_pane_relative(1);
+            }
+            _ => {}
+        }
     }
 }
 
@@ -177,11 +287,13 @@ impl eframe::App for App {
         self.commit_agent_output();
 
         let permission_pending = permission_pending(self.chat.turn.as_ref());
+        let pending_close = self.pending_close_pane.is_some();
 
         let terminal_focused = !self.chat_open
             && !self.settings_open
             && self.picker.is_none()
             && !permission_pending
+            && !pending_close
             && self.tabs.active().is_some();
         let needs_clipboard = ctx.input(|input| {
             input.events.iter().any(is_clipboard_paste_shortcut)
@@ -209,12 +321,26 @@ impl eframe::App for App {
             );
         });
 
+        if !terminal_focused {
+            self.pane_prefix = false;
+        }
+        if terminal_focused
+            && !self.pane_prefix
+            && ctx.input_mut(|input| input.consume_key(egui::Modifiers::COMMAND, egui::Key::D))
+        {
+            self.pane_prefix = true;
+        } else if self.pane_prefix {
+            self.pane_prefix = false;
+            self.handle_pane_prefix(ctx);
+        }
+
         let mut exit_agent = false;
         if (self.inline_agent_open || self.agent_conversation)
-            && agent_tab_is_active(self.tabs.active(), self.agent_tab)
+            && agent_pane_is_active(self.tabs.active_pane_id(), self.agent_pane)
             && !self.chat_open
             && !self.settings_open
             && !permission_pending
+            && !pending_close
             && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
         {
             exit_agent = true;
@@ -224,15 +350,22 @@ impl eframe::App for App {
             self.commit_agent_output();
             self.agent_conversation = false;
             self.inline_agent_open = false;
-            self.agent_tab = None;
+            self.agent_pane = None;
             ctx.request_repaint();
+        }
+
+        if terminal_focused
+            && self.tabs.broadcast_active()
+            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+        {
+            self.tabs.set_broadcast(false);
         }
 
         if permission_pending {
             if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
                 self.resolve_permission(PermissionDecision::Deny, ctx);
             }
-        } else if !self.settings_open {
+        } else if !self.settings_open && !pending_close {
             if ctx.input_mut(|i| {
                 i.consume_key(
                     egui::Modifiers::CTRL | egui::Modifiers::SHIFT,
@@ -296,6 +429,9 @@ impl eframe::App for App {
                 if ui.button("[+]").clicked() {
                     self.add_tab(ctx);
                 }
+                if self.tabs.broadcast_active() {
+                    ui.label(egui::RichText::new("BROADCAST").small().color(WARN_COLOR));
+                }
             });
         });
 
@@ -323,6 +459,7 @@ impl eframe::App for App {
             self.show_changes(ui);
         }
         self.show_picker(ctx);
+        self.show_close_pane_confirm(ctx);
 
         if self.settings_open {
             self.show_settings(ctx);
@@ -336,37 +473,82 @@ impl eframe::App for App {
         } else {
             let mut inline_question = None;
             let mut bang_draft = None;
-            let agent_tab_active = agent_tab_is_active(self.tabs.active(), self.agent_tab);
-            let inline_lines = if agent_tab_active {
+            let agent_pane_active =
+                agent_pane_is_active(self.tabs.active_pane_id(), self.agent_pane);
+            let inline_lines = if agent_pane_active {
                 self.inline_agent_lines()
             } else {
                 Vec::new()
             };
+            let agent_history = &self.agent_history;
+            let agent_conversation = self.agent_conversation;
+            let agent_output_committed = self.agent_output_committed;
+            let selection_requires_shift = self.settings.selection_requires_shift;
+            let chat_open = self.chat_open;
+            let settings_open = self.settings_open;
+            let picker_open = self.picker.is_some();
             egui::CentralPanel::default().show(ui, |ui| {
-                if let Some(tab) = self.tabs.active_tab_mut() {
-                    let size = ui.available_size();
-                    let terminal = TerminalView::new(ui, &mut tab.backend)
-                        .set_focus(
-                            !self.chat_open
-                                && !self.settings_open
-                                && self.picker.is_none()
-                                && !permission_pending,
-                        )
-                        .set_size(size)
-                        .set_bang_submit(&mut inline_question)
-                        .set_bang_draft(&mut bang_draft)
-                        .set_agent_history(&self.agent_history)
-                        .set_inline_lines(&inline_lines)
-                        .set_agent_conversation(agent_tab_active && self.agent_conversation)
-                        .set_release_overlay(agent_tab_active && self.agent_output_committed)
-                        .set_clear_draft(exit_agent)
-                        .set_selection_requires_shift(self.settings.selection_requires_shift)
-                        .add_bindings(ctrl_backspace_bindings());
-                    ui.add(terminal);
-                } else {
+                let Some(tab) = self.tabs.active_tab_mut() else {
                     ui.centered_and_justified(|ui| {
                         ui.label("No tabs. Press Ctrl+T to open one.");
                     });
+                    return;
+                };
+                let area = ui.available_rect_before_wrap();
+                let count = tab.panes.len();
+                if count == 0 {
+                    return;
+                }
+                let active = tab.active_pane.min(count - 1);
+                let split = tab.split;
+                let broadcast = tab.broadcast;
+                let mut clicked_pane = None;
+                for index in 0..count {
+                    let rect = pane_rect(area, split, index, count);
+                    let focused = index == active;
+                    let (before, rest) = tab.panes.split_at_mut(index);
+                    let (pane, after) = rest.split_at_mut(1);
+                    let pane = &mut pane[0];
+                    let targets = if focused && broadcast {
+                        before
+                            .iter_mut()
+                            .chain(after.iter_mut())
+                            .map(|pane| &mut pane.backend)
+                            .collect()
+                    } else {
+                        Vec::new()
+                    };
+                    ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
+                        let mut terminal = TerminalView::new(ui, &mut pane.backend)
+                            .set_focus(
+                                focused
+                                    && !chat_open
+                                    && !settings_open
+                                    && !picker_open
+                                    && !permission_pending
+                                    && !pending_close,
+                            )
+                            .set_size(rect.size())
+                            .set_selection_requires_shift(selection_requires_shift)
+                            .add_bindings(ctrl_backspace_bindings());
+                        if focused {
+                            terminal = terminal
+                                .set_bang_submit(&mut inline_question)
+                                .set_bang_draft(&mut bang_draft)
+                                .set_agent_history(agent_history)
+                                .set_inline_lines(&inline_lines)
+                                .set_agent_conversation(agent_pane_active && agent_conversation)
+                                .set_release_overlay(agent_pane_active && agent_output_committed)
+                                .set_clear_draft(exit_agent)
+                                .set_broadcast_targets(targets);
+                        }
+                        if ui.add(terminal).clicked() {
+                            clicked_pane = Some(index);
+                        }
+                    });
+                }
+                if let Some(index) = clicked_pane {
+                    tab.active_pane = index;
                 }
             });
 
@@ -378,18 +560,44 @@ impl eframe::App for App {
         self.take_copy_commands(ctx);
     }
 }
-fn agent_tab_is_active(active: Option<u64>, agent_tab: Option<u64>) -> bool {
-    active.is_some() && active == agent_tab
+fn agent_pane_is_active(active: Option<u64>, agent_pane: Option<u64>) -> bool {
+    active.is_some() && active == agent_pane
+}
+
+fn pane_rect(area: egui::Rect, split: SplitAxis, index: usize, count: usize) -> egui::Rect {
+    if count <= 1 {
+        return area;
+    }
+    let gap = 2.0;
+    let total_gap = gap * (count - 1) as f32;
+    match split {
+        SplitAxis::Vertical => {
+            let width = ((area.width() - total_gap) / count as f32).max(1.0);
+            let left = area.left() + index as f32 * (width + gap);
+            egui::Rect::from_min_size(
+                egui::pos2(left, area.top()),
+                egui::vec2(width, area.height()),
+            )
+        }
+        SplitAxis::Horizontal => {
+            let height = ((area.height() - total_gap) / count as f32).max(1.0);
+            let top = area.top() + index as f32 * (height + gap);
+            egui::Rect::from_min_size(
+                egui::pos2(area.left(), top),
+                egui::vec2(area.width(), height),
+            )
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{agent_tab_is_active, clip_title, tab_label};
+    use super::{agent_pane_is_active, clip_title, tab_label};
     #[test]
-    fn agent_mode_is_only_active_on_its_originating_tab() {
-        assert!(agent_tab_is_active(Some(1), Some(1)));
-        assert!(!agent_tab_is_active(Some(2), Some(1)));
-        assert!(!agent_tab_is_active(None, None));
+    fn agent_mode_is_only_active_on_its_originating_pane() {
+        assert!(agent_pane_is_active(Some(1), Some(1)));
+        assert!(!agent_pane_is_active(Some(2), Some(1)));
+        assert!(!agent_pane_is_active(None, None));
     }
     #[test]
     fn clip_title_keeps_short_text() {
