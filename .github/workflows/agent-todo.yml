@@ -150,6 +150,7 @@ jobs:
               set_status "$ISSUE_NUMBER" "In review"
               scripts/agent/labels.sh apply "$ISSUE_NUMBER" "In review" || true
               scripts/agent/labels.sh apply "$EXISTING_PR" "In review" || true
+              release_lock "$ISSUE_NUMBER"
               continue
             fi
 
@@ -271,6 +272,13 @@ jobs:
             T0=$(date +%s); if ! env -u GH_TOKEN -u OPENCODE_API_KEY cargo clippy --all-targets -- -D warnings; then VALID_STATUS=1; fi; CLIPPY_S=$(( $(date +%s) - T0 ))
             T0=$(date +%s); if ! env -u GH_TOKEN -u OPENCODE_API_KEY cargo test; then VALID_STATUS=1; fi; TEST_S=$(( $(date +%s) - T0 ))
             T0=$(date +%s); if ! env -u GH_TOKEN -u OPENCODE_API_KEY cargo build; then VALID_STATUS=1; fi; BUILD_S=$(( $(date +%s) - T0 ))
+            # Cargo gates execute PR-controlled code; restore helpers again
+            # before any gh/helper call, including the failure paths below.
+            if ! git checkout "$BASE_SHA" -- scripts/agent/; then
+              echo "::error::could not restore trusted agent helpers"
+              exit 1
+            fi
+            git clean -fdq -- scripts/agent/
             DURATION=$(( $(date +%s) - ISSUE_START ))
             if [ "$VALID_STATUS" -ne 0 ]; then
               export GH_TOKEN="$GH_TOKEN_SAVED" OPENCODE_API_KEY="$OPENCODE_API_KEY_SAVED"
@@ -376,6 +384,11 @@ jobs:
           fi
 
           gh auth setup-git
+          if ! git checkout origin/main -- scripts/agent/; then
+            echo "::error::could not restore trusted agent helpers"
+            exit 1
+          fi
+          git clean -fdq -- scripts/agent/
 
           while IFS=$'\t' read -r ISSUE_NUMBER BRANCH PR_TITLE DURATION FMT_S CLIPPY_S TEST_S BUILD_S; do
             echo "=== Publishing #$ISSUE_NUMBER from $BRANCH ==="
@@ -412,7 +425,7 @@ jobs:
               continue
             fi
 
-            PR_NUMBER="$(gh pr list --head "$BRANCH" --state open --json number --jq '.[0].number // empty')"
+            PR_NUMBER="$(gh pr list --head "$BRANCH" --state open --json number --jq '.[0].number // empty' || true)"
             scripts/agent/metrics.sh record --file agent-metrics.json --issue "$ISSUE_NUMBER" --status success --duration "${DURATION:-0}" --fmt "${FMT_S:-0}" --clippy "${CLIPPY_S:-0}" --test "${TEST_S:-0}" --build "${BUILD_S:-0}" || true
 
             set_status "$ISSUE_NUMBER" "In review"
