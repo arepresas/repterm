@@ -69,8 +69,9 @@ jobs:
           }
 
           # Compare-and-swap claim. Creating the ref fails with 422 if another
-          # run already holds it. A lock older than the 60 minute job timeout
-          # is stolen so a killed run cannot pin the issue at Todo forever.
+          # run already holds it. A lock older than the 70-minute stale-lock
+          # threshold (4200s) is stolen so a killed run cannot pin the issue
+          # at Todo forever.
           claim_issue() {
             local issue="$1"
             local tree lock_sha held held_date held_epoch now age
@@ -148,6 +149,7 @@ jobs:
               echo "Open PR #$EXISTING_PR already exists for $BRANCH; mark In review"
               set_status "$ISSUE_NUMBER" "In review"
               scripts/agent/labels.sh apply "$ISSUE_NUMBER" "In review" || true
+              scripts/agent/labels.sh apply "$EXISTING_PR" "In review" || true
               continue
             fi
 
@@ -235,26 +237,41 @@ jobs:
             PROMPT_BYTES=$(wc -c < "$PROMPT_FILE" || echo 0)
             echo "Todo prompt size for #$ISSUE_NUMBER: ${PROMPT_BYTES} bytes"
 
-            if ! env -u GH_TOKEN opencode --standalone run \
+            BASE_SHA="$(git rev-parse HEAD)"
+            OPENCODE_RC=0
+            env -u GH_TOKEN opencode --standalone run \
               --model "$MODEL_SELECTOR" \
               --auto \
               --session "ses_agent_issue_${ISSUE_NUMBER}" \
               --archived \
               -f "$PROMPT_FILE" \
-              "Resolve issue #$ISSUE_NUMBER following the attached prompt file $PROMPT_FILE."; then
-              fail_issue "$ISSUE_NUMBER" "opencode run failed"
-            fi
+              "Resolve issue #$ISSUE_NUMBER following the attached prompt file $PROMPT_FILE." || OPENCODE_RC=$?
 
             # Helpers run with tokens in env: restore trusted copy from before agent.
             # Discards prompt-injected edits to helpers while keeping other agent changes.
-            git checkout "$MAIN_SHA" -- scripts/agent/ 2>/dev/null || true
+            if ! git checkout "$BASE_SHA" -- scripts/agent/; then
+              echo "::error::could not restore trusted agent helpers"
+              exit 1
+            fi
+            git clean -fdq -- scripts/agent/
 
+            if [ "$OPENCODE_RC" -ne 0 ]; then
+              fail_issue "$ISSUE_NUMBER" "opencode run failed"
+            fi
+
+            # Cargo gates run PR-controlled code. Full isolation needs a separate
+            # job without secrets (or a sandbox hiding /proc); best-effort here
+            # is to drop secrets from this shell while the gates run.
+            GH_TOKEN_SAVED="${GH_TOKEN:-}"; OPENCODE_API_KEY_SAVED="${OPENCODE_API_KEY:-}"
+            unset GH_TOKEN OPENCODE_API_KEY
             FMT_S=0; CLIPPY_S=0; TEST_S=0; BUILD_S=0; VALID_STATUS=0
             T0=$(date +%s); if ! env -u GH_TOKEN -u OPENCODE_API_KEY cargo fmt --all; then VALID_STATUS=1; fi; FMT_S=$(( $(date +%s) - T0 ))
             T0=$(date +%s); if ! env -u GH_TOKEN -u OPENCODE_API_KEY cargo fmt --all -- --check; then VALID_STATUS=1; fi; FMT_S=$(( FMT_S + $(date +%s) - T0 ))
             T0=$(date +%s); if ! env -u GH_TOKEN -u OPENCODE_API_KEY cargo clippy --all-targets -- -D warnings; then VALID_STATUS=1; fi; CLIPPY_S=$(( $(date +%s) - T0 ))
             T0=$(date +%s); if ! env -u GH_TOKEN -u OPENCODE_API_KEY cargo test; then VALID_STATUS=1; fi; TEST_S=$(( $(date +%s) - T0 ))
             T0=$(date +%s); if ! env -u GH_TOKEN -u OPENCODE_API_KEY cargo build; then VALID_STATUS=1; fi; BUILD_S=$(( $(date +%s) - T0 ))
+            export GH_TOKEN="$GH_TOKEN_SAVED" OPENCODE_API_KEY="$OPENCODE_API_KEY_SAVED"
+            unset GH_TOKEN_SAVED OPENCODE_API_KEY_SAVED
             DURATION=$(( $(date +%s) - ISSUE_START ))
             if [ "$VALID_STATUS" -ne 0 ]; then
               fail_issue "$ISSUE_NUMBER" "validation failed"
@@ -263,7 +280,7 @@ jobs:
             # Prompt helper lives in workspace for agent read; never stage it.
             rm -f "$PROMPT_FILE"
             git add -A
-            if git diff --cached --name-only | grep -Eq '(^|/)\.env|^\.github/|^AGENTS\.md$|^commitlint\.config\.js$|\.agent-prompt\.'; then
+            if git diff --cached --name-only | grep -Eq '(^|/)\.env|^\.github/|^scripts/agent/|^AGENTS\.md$|^commitlint\.config\.js$|\.agent-prompt\.'; then
               fail_issue "$ISSUE_NUMBER" "agent modified protected paths"
             fi
             if git diff --cached | grep -Eq 'gh[pousr]_[A-Za-z0-9]{20,}|github_pat_'; then
@@ -297,20 +314,6 @@ jobs:
               >> /tmp/agent-publish/queue.jsonl
             echo "Queued #$ISSUE_NUMBER on $BRANCH for publish"
           done < /tmp/todo.tsv
-
-      - name: Agent metrics summary
-        if: always()
-        run: |
-          echo "### Agent metrics" >> "$GITHUB_STEP_SUMMARY"
-          scripts/agent/metrics.sh summary --file agent-metrics.json >> "$GITHUB_STEP_SUMMARY" || true
-
-      - name: Upload agent metrics
-        if: always()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        with:
-          name: agent-metrics
-          path: agent-metrics.json
-          if-no-files-found: ignore
 
       - name: Publish agent PRs
         if: always()
@@ -418,3 +421,17 @@ jobs:
           done < <(jq -r '[.number, .branch, .title, .duration, .fmt, .clippy, .test, .build] | @tsv' /tmp/agent-publish/queue.jsonl)
 
           exit "$FAILED"
+
+      - name: Agent metrics summary
+        if: always()
+        run: |
+          echo "### Agent metrics" >> "$GITHUB_STEP_SUMMARY"
+          scripts/agent/metrics.sh summary --file agent-metrics.json >> "$GITHUB_STEP_SUMMARY" || true
+
+      - name: Upload agent metrics
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: agent-metrics
+          path: agent-metrics.json
+          if-no-files-found: ignore

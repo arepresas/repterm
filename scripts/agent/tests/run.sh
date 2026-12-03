@@ -3,6 +3,9 @@
 #
 # The lock-janitor cases use a stub `gh` and JANITOR_NOW so the 404,
 # changed-SHA, and status-reset branches stay deterministic.
+command -v jq >/dev/null 2>&1 || { echo "jq not installed; skipping agent helper tests"; exit 0; }
+date -u -d '2020-01-01T00:00:00Z' +%s >/dev/null 2>&1 \
+  || { echo "GNU date not available; skipping agent helper tests"; exit 0; }
 set -euo pipefail
 
 ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../../.." && pwd)"
@@ -57,6 +60,9 @@ case "$args" in
     fi
     printf '%s\n' "Todo"
     ;;
+  *issues/*state*)
+    printf '%s\n' "${GH_ISSUE_STATE:-open}"
+    ;;
   *"-X DELETE"*"git/refs/agent-locks/"*)
     ;;
   *"issues/"*"comments"*)
@@ -88,6 +94,7 @@ run_case() {
   local name="$1"
   local ref_mode="$2"
   local patch_mode="$3"
+  local issue_state="${4:-open}"
 
   export GH_LOG="$TMP/$name.log"
   : > "$GH_LOG"
@@ -99,6 +106,7 @@ run_case() {
     GH_LOCK_DATE="$LOCK_DATE" \
     GH_REF_MODE="$ref_mode" \
     GH_PATCH_MODE="$patch_mode" \
+    GH_ISSUE_STATE="$issue_state" \
     bash "$JANITOR" 2>&1)"
   RC=$?
   set -e
@@ -142,6 +150,14 @@ if [ "$RC" -eq 1 ] && logged "-X PATCH" \
   pass "failed status reset is reported"
 else
   fail "failed status reset is reported (rc=$RC): $OUTPUT"
+fi
+
+run_case "closed" "same" "ok" "closed"
+if [ "$RC" -eq 0 ] && logged "-X DELETE" && ! logged "-X PATCH" \
+  && contains "$OUTPUT" "status left unchanged"; then
+  pass "closed issue lock released without status reset"
+else
+  fail "closed issue lock released without status reset (rc=$RC): $OUTPUT"
 fi
 
 if [ "$FAIL" -ne 0 ]; then

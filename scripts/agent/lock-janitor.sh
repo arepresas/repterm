@@ -139,8 +139,11 @@ while IFS=$'\t' read -r REF SHA; do
   fi
 
   RELEASED=$((RELEASED + 1))
+  ISSUE_STATE="$(gh_api "repos/${REPO}/issues/${ISSUE}" --jq .state)"
   RESET_NOTE="The issue status has been reset to Todo so the next run can claim it."
-  if ! gh_api -X PATCH "repos/${REPO}/issues/${ISSUE}" -f status="Todo" --jq .status.name >/dev/null; then
+  if [ "$ISSUE_STATE" != "open" ]; then
+    RESET_NOTE="Issue is ${ISSUE_STATE}; status left unchanged."
+  elif ! gh_api -X PATCH "repos/${REPO}/issues/${ISSUE}" -f status="Todo" --jq .status.name >/dev/null; then
     echo "::warning::Released #${ISSUE} but could not return status to Todo" >&2
     ERRORS=$((ERRORS + 1))
     RESET_NOTE="Reset the issue status to Todo before the next run can claim it."
@@ -151,7 +154,7 @@ while IFS=$'\t' read -r REF SHA; do
     ERRORS=$((ERRORS + 1))
     continue
   fi
-  echo "Released #${ISSUE} (age ${AGE_MIN}m)"
+  echo "Released #${ISSUE} (age ${AGE_MIN}m): ${RESET_NOTE}"
 done <<< "$REFS_TSV"
 
 SUMMARY="Agent lock janitor: ${STALE} stale, ${RELEASED} released, ${ERRORS} error(s)."

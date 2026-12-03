@@ -60,7 +60,7 @@ remove_agent_labels() {
   while IFS= read -r label; do
     [ -n "$label" ] || continue
     gh_api -X DELETE "repos/${REPO}/issues/${number}/labels/${label}" >/dev/null \
-      || die "could not remove ${label} from #${number}"
+      || echo "labels: could not remove ${label} from #${number}" >&2
   done <<< "$labels"
 }
 
