@@ -94,13 +94,48 @@ jobs:
           }
 
           fetch_review() {
+            # 1. Last automated review from github-actions[bot].
             gh_api "repos/$GITHUB_REPOSITORY/issues/$PR_NUMBER/comments" --paginate --slurp \
               | jq -r '(add // []) | map(select(
                   .user.login == "github-actions[bot]" and
                   (.body | startswith("## Automated Code Review"))
-                )) | last | .body // ""' > /tmp/review.md || true
-            if [ ! -s /tmp/review.md ]; then
-              echo "No automated review body. Use diff and failing checks." > /tmp/review.md
+                )) | last | .body // ""' > /tmp/review-auto.md || true
+            # 2. Human submitted PR reviews (REQUEST_CHANGES / COMMENTED, collaborators only).
+            # Outside collaborators and forks are ignored by author_association filter.
+            gh_api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER/reviews" --paginate --slurp \
+              | jq -r '(add // [])
+                | map(select(
+                  (.author_association as $a | ["MEMBER","OWNER","COLLABORATOR"] | index($a)) and
+                  (.state == "CHANGES_REQUESTED" or .state == "COMMENTED") and
+                  ((.body // "") | length > 0) and
+                  .user.login != "github-actions[bot]"
+                ))
+                | sort_by(.submitted_at) | .[-10:]
+                | map("- @\(.user.login) [\(.state) \(.submitted_at) commit=\(.commit_id)]:\n\(.body)")
+                | join("\n\n")' > /tmp/review-human.md || true
+            # 3. Inline review comments (collaborators only, ignore outsiders).
+            gh_api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER/comments" --paginate --slurp \
+              | jq -r '(add // [])
+                | map(select(
+                  (.author_association as $a | ["MEMBER","OWNER","COLLABORATOR"] | index($a)) and
+                  ((.body // "") | length > 0) and
+                  .user.login != "github-actions[bot]"
+                ))
+                | sort_by(.created_at) | .[-20:]
+                | map("- `\(.path):\(.line // .original_line)` @\(.user.login) [\(.created_at)]:\n\(.body)")
+                | join("\n\n")' > /tmp/review-inline.md || true
+            {
+              echo "# Automated review"
+              cat /tmp/review-auto.md 2>/dev/null || true
+              echo ""
+              echo "# Human PR reviews (CHANGES_REQUESTED/COMMENTED, collaborators only)"
+              cat /tmp/review-human.md 2>/dev/null || true
+              echo ""
+              echo "# Inline review comments (collaborators only)"
+              cat /tmp/review-inline.md 2>/dev/null || true
+            } > /tmp/review.md
+            if [ ! -s /tmp/review.md ] || ! grep -q '[^[:space:]]' /tmp/review.md; then
+              echo "No automated or human review body. Use diff and failing checks." > /tmp/review.md
             fi
           }
 
@@ -181,8 +216,12 @@ jobs:
 
           fetch_review
 
-          # Exact first-line marker from agent-review. Do not match free text.
-          if grep -q '^VERDICT: APPROVE$' /tmp/review.md && [ "${{ github.event_name }}" = "workflow_run" ]; then
+          # Skip only when automated review approves AND no human findings exist.
+          # Templates emit "## Verdict\n\nApprove"; legacy marker "VERDICT: APPROVE" kept for compat.
+          if [ "${{ github.event_name }}" = "workflow_run" ] && \
+            grep -Eq '^VERDICT: APPROVE$|^Approve$' /tmp/review-auto.md 2>/dev/null && \
+            [ -z "$(tr -d '[:space:]' < /tmp/review-human.md 2>/dev/null)" ] && \
+            [ -z "$(tr -d '[:space:]' < /tmp/review-inline.md 2>/dev/null)" ]; then
             echo "Review approves, checking CI status"
             if [ -z "$(gh pr view "$PR_NUMBER" --json statusCheckRollup --jq '.statusCheckRollup[] | select(.conclusion != "SUCCESS" and .conclusion != "SKIPPED" and .conclusion != "NEUTRAL") | .name')" ]; then
               echo "Checks pass, nothing to fix"
@@ -255,7 +294,7 @@ jobs:
             --rawfile diff /tmp/diff-cut.txt \
             --rawfile checks /tmp/checks.json \
             --rawfile prevlog /tmp/validate.log \
-            '"Repo: \($repo) (Rust, Cargo). Fix PR #\($number), attempt \($attempt)/\($max).\n\nLatest review:\n\($review)\n\nFailing checks:\n\($checks)\n\nPrevious validation log:\n\($prevlog)\n\nStrict rules:\n- Fix only important errors: VERDICT: REQUEST_CHANGES, high/major severity findings, failing cargo fmt/clippy/test/build, secrets leak, wrong Conventional Commits scope.\n- Ignore minor style suggestions.\n- Make minimal diff, no unrelated changes.\n- Leave changes in working tree. Do not commit, push, merge, or create PR.\n- Do not modify .env* or .github/workflows/*.\n- Do not use gh, curl, wget, npm, npx, pnpm, yarn, bun, sudo, rm.\n- English only.\n- Follow CONTRIBUTING.md gates: cargo fmt --check, clippy -D warnings, test, build." + "\n\nDIFF:\n" + $diff' \
+            '"Repo: \($repo) (Rust, Cargo). Fix PR #\($number), attempt \($attempt)/\($max).\n\nLatest review (automated + human collaborator reviews + inline comments):\n\($review)\n\nFailing checks:\n\($checks)\n\nPrevious validation log:\n\($prevlog)\n\nStrict rules:\n- Fix only important errors from any source: automated VERDICT REQUEST_CHANGES / Request changes, human CHANGES_REQUESTED / COMMENTED, inline comments, high/major severity findings, failing cargo fmt/clippy/test/build, secrets leak, wrong Conventional Commits scope.\n- Ignore minor style suggestions and INFO nits unless trivial.\n- Make minimal diff, no unrelated changes.\n- Leave changes in working tree. Do not commit, push, merge, or create PR.\n- Do not modify .env* or .github/workflows/*.\n- Do not use gh, curl, wget, npm, npx, pnpm, yarn, bun, sudo, rm.\n- English only.\n- Follow CONTRIBUTING.md gates: cargo fmt --check, clippy -D warnings, test, build." + "\n\nDIFF:\n" + $diff' \
             > /tmp/prompt.md
 
           PROMPT_BYTES=$(wc -c < /tmp/prompt.md || echo 0)

@@ -3,6 +3,8 @@ name: agent-review
 on:
   pull_request_target:
     types: [opened, synchronize, reopened]
+  issue_comment:
+    types: [created]
   workflow_dispatch:
     inputs:
       pr_number:
@@ -13,7 +15,7 @@ on:
 permissions: {}
 
 concurrency:
-  group: agent-review-${{ github.event.pull_request.number || inputs.pr_number }}
+  group: agent-review-${{ github.event.pull_request.number || github.event.issue.number || inputs.pr_number }}
   cancel-in-progress: true
 
 jobs:
@@ -21,7 +23,15 @@ jobs:
     # Dependabot-triggered pull_request_target runs only receive Dependabot
     # secrets, never Actions secrets, so the TinyFish key check below would
     # always fail for them. Skip the job there instead of failing the PR.
-    if: github.actor != 'dependabot[bot]'
+    # For issue_comment, only run on exact /review from collaborators on PRs.
+    if: >
+      github.actor != 'dependabot[bot]' && (
+        github.event_name != 'issue_comment' || (
+          github.event.issue.pull_request != null &&
+          github.event.comment.body == '/review' &&
+          contains(fromJSON('["MEMBER","OWNER","COLLABORATOR"]'), github.event.comment.author_association)
+        )
+      )
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
@@ -76,7 +86,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
           TINYFISH_API_KEY: ${{ secrets.TINYFISH_API_KEY }}
-          PR_NUMBER: ${{ github.event.pull_request.number || inputs.pr_number }}
+          PR_NUMBER: ${{ github.event.pull_request.number || github.event.issue.number || inputs.pr_number }}
         run: |
           set -euo pipefail
 
@@ -280,7 +290,7 @@ jobs:
         if: steps.review.outputs.reviewed == 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          PR_NUMBER: ${{ github.event.pull_request.number || inputs.pr_number }}
+          PR_NUMBER: ${{ github.event.pull_request.number || github.event.issue.number || inputs.pr_number }}
         run: |
           set -euo pipefail
 
@@ -296,7 +306,7 @@ jobs:
           jq -nr \
             --arg model "$MODEL_SELECTOR" \
             --rawfile review /tmp/review-cut.md \
-            '"## Automated Code Review\nModel `\($model)`.\n\n\($review)\n\n---\nHuman review required, no auto-merge."' \
+            '"## Automated Code Review\nModel `\($model)`.\n\n\($review)\n\n---\nHuman review required, no auto-merge.\n\nComment `/review` to re-review, `/fix-review` to auto-fix."' \
             > /tmp/comment.md
 
           gh pr comment "$PR_NUMBER" --body-file /tmp/comment.md
