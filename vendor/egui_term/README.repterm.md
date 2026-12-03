@@ -39,11 +39,11 @@ Tests for every patch live in the same files (`prompt_preservation_tests`,
 ## Syncing
 
 ```bash
-# Merge the pinned upstream ref into this tree, run egui_term tests and print
-# the upstream diff summary. Review the result, then commit it yourself.
+# Merge upstream main into this tree, run egui_term tests and print the
+# upstream diff summary. Review the result, then commit it yourself.
 scripts/sync-egui-term.sh
 
-# Try a newer tag, branch or commit without editing the pin first.
+# Sync a specific tag, branch or commit instead.
 scripts/sync-egui-term.sh --ref <tag-or-sha>
 
 # Also create the branch, commit and PR (requires an authenticated gh CLI).
@@ -53,7 +53,10 @@ scripts/sync-egui-term.sh --ref <tag-or-sha> --open-pr
 The merge is a real three-way merge: upstream at `UPSTREAM_SHA` is the base,
 this directory is "ours", and the requested ref is "theirs". Conflicts leave
 the working tree untouched; resolve them manually and update `UPSTREAM_SHA`,
-`UPSTREAM_REF` and this patch table afterwards.
+`UPSTREAM_REF` and this patch table afterwards. If upstream changed its
+`Cargo.toml`, the script stops before modifying `vendor/egui_term` so the new
+manifest can be mapped to `Cargo.toml.orig` and the normalized dependency
+alignment can be updated by hand.
 
 Run the non-network checks locally before opening a PR that touches `vendor/`:
 
@@ -65,19 +68,21 @@ scripts/check-vendor-sync.sh
 
 `scripts/sync-egui-term.sh` is designed to run weekly from a workflow that opens
 `chore(deps): sync egui_term to <sha>` and lets the normal six required checks
-gate the merge. The workflow file is intentionally not added by this change:
-agent changes are restricted from editing `.github/workflows/*`. A maintainer
-should add `vendor-sync.yml` that checks out with `AGENT_PAT`, runs:
+gate the merge. This change does not add that workflow and does not close issue
+#66: agent changes are restricted from editing `.github/workflows/*`. A
+maintainer must add `vendor-sync.yml` that checks out with `AGENT_PAT` and runs:
 
 ```bash
 scripts/sync-egui-term.sh --open-pr
 ```
 
 and lets `ci / build` and `ci / test` block a broken sync. Until then, run the
-script locally on the same weekly cadence.
+script locally on the same weekly cadence and keep #66 open. The issue also
+requires at least one upstream PR; none has been opened yet (see
+`UPSTREAM-TODO.md`).
 
-`scripts/check-vendor-sync.sh` is the `verifier` check from the issue: it fails
-when `vendor/` changes without an accompanying `README.repterm.md` update, when
-the pinned SHA and Cargo metadata disagree, or when more than one
-`egui_term`/`alacritty_terminal` version ends up in the dependency graph. Add it
-to CI once workflow edits are allowed.
+`scripts/check-vendor-sync.sh` is the `verifier` check described by the issue: it
+fails when `vendor/` changes without an accompanying `README.repterm.md` update,
+when the pinned SHA and Cargo metadata disagree, or when more than one
+`egui_term`/`alacritty_terminal` version ends up in the dependency graph. It
+needs to be added to CI once workflow edits are allowed.

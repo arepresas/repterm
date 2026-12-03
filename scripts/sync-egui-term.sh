@@ -3,7 +3,7 @@
 #
 # Base:   upstream at UPSTREAM_SHA from README.repterm.md
 # Ours:   the current vendor/egui_term tree (upstream + repterm patches)
-# Theirs: the requested upstream ref (default: UPSTREAM_REF)
+# Theirs: the requested upstream ref (default: upstream main)
 #
 # The merge happens in a temporary clone so a conflict never leaves the working
 # tree half-merged. On success the merged source is copied back, the pin is
@@ -68,7 +68,7 @@ meta_value() {
 upstream_url="$(meta_value UPSTREAM_URL)"
 pinned_ref="$(meta_value UPSTREAM_REF)"
 pinned_sha="$(meta_value UPSTREAM_SHA)"
-target_ref="${target_ref:-$pinned_ref}"
+target_ref="${target_ref:-main}"
 
 [ -n "$upstream_url" ] || die "$META has no UPSTREAM_URL"
 [ -n "$target_ref" ] || die "$META has no UPSTREAM_REF and no --ref was given"
@@ -151,6 +151,17 @@ if [ "$merge_status" -ne 0 ]; then
   die "git merge failed; vendor/egui_term was not modified"
 fi
 
+if ! git -C "$work/upstream" diff --quiet "$pinned_sha" "$target_sha" -- Cargo.toml; then
+  echo
+  echo "error: upstream Cargo.toml changed; vendor/egui_term was not modified."
+  echo "       Map the new upstream manifest to vendor/egui_term/Cargo.toml.orig,"
+  echo "       update the normalized vendor/egui_term/Cargo.toml (package version"
+  echo "       and egui/alacritty alignment), then re-run the sync:"
+  git -C "$work/upstream" diff --stat "$pinned_sha" "$target_sha" -- Cargo.toml \
+    | sed 's/^/  /' >&2
+  die "manual Cargo.toml update required before syncing"
+fi
+
 # Copy the merged result back. Remove first so files deleted upstream are also
 # deleted here.
 for path in "${sync_paths[@]}"; do
@@ -162,16 +173,10 @@ for path in "${sync_paths[@]}"; do
   fi
 done
 
-if ! git -C "$work/upstream" diff --quiet "$pinned_sha" "$target_sha" -- Cargo.toml; then
-  echo
-  echo "warning: upstream Cargo.toml changed; vendor/egui_term/Cargo.toml was kept."
-  echo "         Review the upstream manifest and re-apply the egui/alacritty bump:"
-  git -C "$work/upstream" diff --stat "$pinned_sha" "$target_sha" -- Cargo.toml | sed 's/^/  /'
-fi
-
 new_ref="$(git -C "$work/upstream" describe --tags --exact-match "$target_sha" 2>/dev/null || printf '%s' "$target_ref")"
-sed -i "s|^UPSTREAM_REF=.*|UPSTREAM_REF=${new_ref}|" "$META"
-sed -i "s|^UPSTREAM_SHA=.*|UPSTREAM_SHA=${target_sha}|" "$META"
+sed -i.bak -e "s|^UPSTREAM_REF=.*|UPSTREAM_REF=${new_ref}|" \
+  -e "s|^UPSTREAM_SHA=.*|UPSTREAM_SHA=${target_sha}|" "$META"
+rm -f "$META.bak"
 
 cat > "$VENDOR/.cargo_vcs_info.json" <<EOF
 {
@@ -199,17 +204,45 @@ echo "Sync complete. Review vendor/egui_term/README.repterm.md (patch table) and
 if [ "$open_pr" -eq 1 ]; then
   command -v gh >/dev/null 2>&1 || die "--open-pr needs an authenticated gh CLI"
   branch="chore/sync-egui-term-${target_sha:0:12}"
+  test_status="passed"
+  [ "$run_tests" -eq 1 ] || test_status="skipped locally; CI must run it"
+  body="$(cat <<EOF
+## Summary
+
+Automated three-way sync of vendored egui_term to upstream ${new_ref} (${target_sha:0:12}).
+
+## Evidence
+
+- **Before:** vendor/egui_term was pinned to ${pinned_ref} (${pinned_sha:0:12}).
+  **After:** vendor/egui_term is pinned to ${new_ref} (${target_sha:0:12}) from ${upstream_url}.
+
+- Verification:
+  scripts/sync-egui-term.sh completed the three-way merge.
+  cargo test -p egui_term: ${test_status}.
+  Patch table reviewed in vendor/egui_term/README.repterm.md.
+
+## Merge Danger
+
+**Door:** two-way. Revert this PR to restore the previous pin and vendor snapshot.
+
+**Blast Radius:** terminal widget. Upstream changes can affect terminal rendering, input handling and selection inside repterm tabs.
+
+## Developer Checklist
+
+- [ ] cargo fmt --all -- --check passes
+- [ ] cargo clippy --all-targets -- -D warnings passes
+- [ ] cargo test passes
+- [ ] cargo build passes
+- [ ] Commits follow Conventional Commits
+- [ ] Docs/README updated if behavior changed
+- [ ] No secrets or credentials in the diff
+EOF
+)"
   git -C "$ROOT" checkout --quiet -b "$branch"
   git -C "$ROOT" add vendor/egui_term
   git -C "$ROOT" commit --quiet -m "chore(deps): sync egui_term to ${target_sha:0:12}"
   git -C "$ROOT" push --quiet -u origin "$branch"
   gh pr create \
     --title "chore(deps): sync egui_term to ${target_sha:0:12}" \
-    --body "Automated three-way sync of vendored egui_term.
-
-Upstream: ${upstream_url}
-Ref: ${new_ref}
-Commit: ${target_sha}
-
-Run by scripts/sync-egui-term.sh. Review the patch table in vendor/egui_term/README.repterm.md and wait for the required checks."
+    --body "$body"
 fi

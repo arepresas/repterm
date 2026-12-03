@@ -71,7 +71,13 @@ if [ -z "$base_ref" ]; then
     base_ref=origin/main
   elif git rev-parse --verify --quiet HEAD~1 >/dev/null; then
     base_ref=HEAD~1
+  else
+    fail "cannot determine base ref; set BASE_REF (for example origin/main)"
   fi
+fi
+
+if [ -n "$base_ref" ] && ! git rev-parse --verify --quiet "${base_ref}^{commit}" >/dev/null; then
+  fail "base ref not found: $base_ref"
 fi
 
 changed=""

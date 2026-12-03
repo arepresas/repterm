@@ -24,6 +24,7 @@ upstream and can be removed from the vendored tree.
    patch row from `README.repterm.md`, and delete the code only if the merged
    upstream version is equivalent.
 
-At least one PR should be linked here before the fork delta is considered
-tracked. No upstream PR has been opened yet: creating one needs network write
-access to `Harzu/egui_term`, which is outside this repository's automation.
+At least one upstream PR is required before issue #66 can be closed. No
+upstream PR has been opened yet: creating one needs network write access to
+`Harzu/egui_term`, which is outside this repository's automation. Issue #66
+stays open until a PR is linked here.
