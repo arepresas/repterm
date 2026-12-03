@@ -305,7 +305,8 @@ jobs:
               export GH_TOKEN="$GH_TOKEN_SAVED" OPENCODE_API_KEY="$OPENCODE_API_KEY_SAVED"
               fail_issue "$ISSUE_NUMBER" "git commit failed"
             fi
-            unset GH_TOKEN OPENCODE_API_KEY
+            # Restore for next iteration's gh calls; next issue re-saves + unsets before untrusted ops.
+            export GH_TOKEN="$GH_TOKEN_SAVED" OPENCODE_API_KEY="$OPENCODE_API_KEY_SAVED"
             jq -nc \
               --arg number "$ISSUE_NUMBER" \
               --arg branch "$BRANCH" \
