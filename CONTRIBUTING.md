@@ -72,9 +72,11 @@ Do not commit the key.
 
 ## Agent fix-review loop
 
-`agent-fix-review` auto-fixes important review findings on same-repo PRs only. Fork PRs are a no-op.
+`agent-fix-review` auto-fixes important review findings on same-repo PRs only. Fork PRs are a no-op. Human reviews from outside collaborators are ignored.
 
-- Trigger: successful `agent-review` run, `workflow_dispatch`, or an exact `/fix-review` comment from `OWNER`, `MEMBER`, or `COLLABORATOR`.
+- Triggers: successful `agent-review` run, `workflow_dispatch`, or an exact `/fix-review` comment from `OWNER`, `MEMBER`, or `COLLABORATOR`.
+- Manual commands from the PR conversation tab (no custom PR button exists in GitHub): `/review` to re-run `agent-review`, `/fix-review` to run `agent-fix-review`. Both require `OWNER`, `MEMBER`, or `COLLABORATOR` association.
+- Sources: last `## Automated Code Review` comment plus human PR reviews (`CHANGES_REQUESTED` / `COMMENTED`, last 10) plus inline review comments (last 20), all filtered to collaborators only. Skip-if-approve only applies when automated review approves and no human findings exist.
 - Cap: global max 3 commits matching `fix(ci): code-review pr-N attempt-N`. One push per run; the next review owns the next attempt.
 - Push uses `AGENT_PAT` so downstream CI runs. `GITHUB_TOKEN` fallback does not trigger workflows.
 - Human review required. No auto-merge.
