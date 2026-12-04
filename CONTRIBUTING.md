@@ -82,8 +82,9 @@ request workflow passes no data; it only provides the trusted event boundary. Th
 review workflow checks out the default branch, resolves the PR from the triggering
 workflow's repository and branch, verifies the resolved head SHA, treats the fetched
 diff as data, and posts the comment from a separate step. The trusted review target
-artifact lets `agent-fix-review` continue after a chained `workflow_run`. Automatic
-review is advisory, not a required check: a PR that removes or renames
+artifact is published only after a non-empty review, and `agent-fix-review` resolves
+it in a read-only job before serializing auto-fix per PR. Automatic review is
+advisory, not a required check: a PR that removes or renames
 `agent-review-request.yml` skips it, and `/review` remains available. Rollback: revert
 the workflow split; automatic review stops until a trusted trigger is restored.
 

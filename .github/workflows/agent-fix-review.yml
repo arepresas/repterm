@@ -23,12 +23,8 @@ on:
 
 permissions: {}
 
-concurrency:
-  group: agent-fix-review-${{ github.event.pull_request.number || github.event.issue.number || inputs.pr_number || github.event.workflow_run.pull_requests[0].number || github.event.workflow_run.id }}
-  cancel-in-progress: false
-
 jobs:
-  fix:
+  resolve:
     # Members/owners/collaborators only for /fix-review. workflow_run only on success from this repo.
     if: >
       github.event_name == 'workflow_dispatch' ||
@@ -39,6 +35,87 @@ jobs:
       (github.event_name == 'workflow_run' &&
         github.event.workflow_run.conclusion == 'success' &&
         github.event.workflow_run.head_repository.full_name == github.repository)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      actions: read
+      contents: read
+      pull-requests: read
+    defaults:
+      run:
+        shell: bash
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      GH_REPO: ${{ github.repository }}
+      DISPATCH_PR: ${{ inputs.pr_number }}
+    outputs:
+      pr_number: ${{ steps.resolve.outputs.pr_number }}
+      reviewed_sha: ${{ steps.resolve.outputs.reviewed_sha }}
+    steps:
+      - name: Resolve PR and reviewed commit
+        id: resolve
+        run: |
+          set -euo pipefail
+
+          gh_api() {
+            gh api -H "X-GitHub-Api-Version: 2026-03-10" "$@"
+          }
+
+          PR_NUMBER=""
+          REVIEWED_SHA=""
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            PR_NUMBER="${DISPATCH_PR:-}"
+          elif [ "${{ github.event_name }}" = "issue_comment" ]; then
+            PR_NUMBER="${{ github.event.issue.number }}"
+          elif [ "${{ github.event_name }}" = "workflow_run" ]; then
+            # A workflow_run chained after agent-review has no pull_requests
+            # association and its head_sha is the default-branch tip. Require
+            # the trusted agent-review result artifact; only use payload data
+            # for a direct pull_request-triggered review run.
+            RUN_ID="$(jq -r '.workflow_run.id // empty' "$GITHUB_EVENT_PATH")"
+            if [ -n "$RUN_ID" ]; then
+              TARGET_DIR="$(mktemp -d /tmp/review-target.XXXXXX)"
+              if gh run download "$RUN_ID" --repo "$GITHUB_REPOSITORY" --name agent-review-result --dir "$TARGET_DIR" >/dev/null 2>&1; then
+                if [ -s "$TARGET_DIR/pr_number" ]; then
+                  PR_NUMBER="$(tr -dc '0-9' < "$TARGET_DIR/pr_number" | head -c 20)"
+                fi
+                if [ -s "$TARGET_DIR/reviewed_sha" ]; then
+                  REVIEWED_SHA="$(tr -d '[:space:]' < "$TARGET_DIR/reviewed_sha")"
+                fi
+              fi
+            fi
+            if ! [[ "$PR_NUMBER" =~ ^[0-9]+$ ]]; then
+              PAYLOAD_PR="$(jq -r '.workflow_run.pull_requests[0].number // empty' "$GITHUB_EVENT_PATH")"
+              if [[ "$PAYLOAD_PR" =~ ^[0-9]+$ ]]; then
+                PR_NUMBER="$PAYLOAD_PR"
+              fi
+            fi
+            if [ -z "$REVIEWED_SHA" ] && [[ "$PR_NUMBER" =~ ^[0-9]+$ ]]; then
+              REVIEWED_SHA="$(jq -r '.workflow_run.head_sha // empty' "$GITHUB_EVENT_PATH")"
+            fi
+            if ! [[ "$PR_NUMBER" =~ ^[0-9]+$ ]] && [ -n "$REVIEWED_SHA" ]; then
+              # commits/{sha}/pulls also returns merged/closed PRs: keep only an
+              # open PR whose head is the exact commit that was reviewed.
+              PR_NUMBER="$(gh_api "repos/$GITHUB_REPOSITORY/commits/$REVIEWED_SHA/pulls" \
+                | jq -r --arg sha "$REVIEWED_SHA" \
+                    '[.[] | select(.state == "open" and .head.sha == $sha)][0].number // empty' \
+                || true)"
+            fi
+          fi
+
+          if ! [[ "$PR_NUMBER" =~ ^[0-9]+$ ]]; then
+            echo "No numeric PR number resolved"
+            exit 0
+          fi
+          echo "pr_number=$PR_NUMBER" >> "$GITHUB_OUTPUT"
+          echo "reviewed_sha=$REVIEWED_SHA" >> "$GITHUB_OUTPUT"
+
+  fix:
+    needs: resolve
+    if: needs.resolve.outputs.pr_number != ''
+    concurrency:
+      group: agent-fix-review-${{ needs.resolve.outputs.pr_number }}
+      cancel-in-progress: false
     runs-on: ubuntu-latest
     timeout-minutes: 60
     permissions:
@@ -60,7 +137,8 @@ jobs:
       OPENCODE_DISABLE_PROJECT_CONFIG: "1"
       OPENCODE_DISABLE_EXTERNAL_SKILLS: "1"
       OPENCODE_DISABLE_CLAUDE_CODE_SKILLS: "1"
-      DISPATCH_PR: ${{ inputs.pr_number }}
+      PR_NUMBER: ${{ needs.resolve.outputs.pr_number }}
+      REVIEWED_SHA: ${{ needs.resolve.outputs.reviewed_sha }}
       DISPATCH_MAX: ${{ inputs.max_attempts }}
 
     steps:
@@ -139,50 +217,8 @@ jobs:
             fi
           }
 
-          # Inputs via env, never interpolated into the script source.
-          PR_NUMBER=""
-          REVIEWED_SHA=""
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            PR_NUMBER="${DISPATCH_PR:-}"
-          elif [ "${{ github.event_name }}" = "issue_comment" ]; then
-            PR_NUMBER="${{ github.event.issue.number }}"
-          elif [ "${{ github.event_name }}" = "workflow_run" ]; then
-            # A workflow_run chained after agent-review has no pull_requests
-            # association and its head_sha is the default-branch tip. Prefer the
-            # trusted agent-review result artifact, then fall back to payloads
-            # from direct pull_request-triggered review runs.
-            RUN_ID="$(jq -r '.workflow_run.id // empty' "$GITHUB_EVENT_PATH")"
-            if [ -n "$RUN_ID" ]; then
-              TARGET_DIR="$(mktemp -d /tmp/review-target.XXXXXX)"
-              if gh run download "$RUN_ID" --name agent-review-result --dir "$TARGET_DIR" >/dev/null 2>&1; then
-                if [ -s "$TARGET_DIR/pr_number" ]; then
-                  PR_NUMBER="$(tr -dc '0-9' < "$TARGET_DIR/pr_number" | head -c 20)"
-                fi
-                if [ -s "$TARGET_DIR/reviewed_sha" ]; then
-                  REVIEWED_SHA="$(tr -d '[:space:]' < "$TARGET_DIR/reviewed_sha")"
-                fi
-              fi
-            fi
-            if ! [[ "$PR_NUMBER" =~ ^[0-9]+$ ]]; then
-              PR_NUMBER="$(jq -r '.workflow_run.pull_requests[0].number // empty' "$GITHUB_EVENT_PATH")"
-            fi
-            if [ -z "$REVIEWED_SHA" ]; then
-              REVIEWED_SHA="$(jq -r '.workflow_run.head_sha // empty' "$GITHUB_EVENT_PATH")"
-            fi
-            if ! [[ "$PR_NUMBER" =~ ^[0-9]+$ ]] && [ -n "$REVIEWED_SHA" ]; then
-              # commits/{sha}/pulls also returns merged/closed PRs: keep only an
-              # open PR whose head is the exact commit that was reviewed.
-              PR_NUMBER="$(gh_api "repos/$GITHUB_REPOSITORY/commits/$REVIEWED_SHA/pulls" \
-                | jq -r --arg sha "$REVIEWED_SHA" \
-                    '[.[] | select(.state == "open" and .head.sha == $sha)][0].number // empty' \
-                || true)"
-            fi
-          fi
-          if ! [[ "$PR_NUMBER" =~ ^[0-9]+$ ]]; then
-            echo "No numeric PR number resolved, exit 0"
-            exit 0
-          fi
           echo "Fixing PR #$PR_NUMBER"
+          echo "Reviewed commit: ${REVIEWED_SHA:-unknown}"
 
           MAX_ATTEMPTS="${DISPATCH_MAX:-3}"
           case "$MAX_ATTEMPTS" in

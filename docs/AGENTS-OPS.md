@@ -220,8 +220,10 @@ output format.
   resolves the PR from trusted workflow metadata.
 - `agent-fix-review`: use **Actions → agent-fix-review → Run workflow** with a
   PR number and `max_attempts` (1-3), or comment exactly `/fix-review` on the
-  PR as an owner, member, or collaborator. The global cap is three commits
-  matching `fix(ci): code-review pr-N attempt-N`.
+  PR as an owner, member, or collaborator. A read-only resolve job downloads the
+  trusted `agent-review-result`, then the fix job runs under a per-PR concurrency
+  group. The global cap is three commits matching
+  `fix(ci): code-review pr-N attempt-N`.
 
 ## Secret rotation
 
