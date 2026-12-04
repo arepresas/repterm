@@ -61,9 +61,11 @@ Run the coverage gate with:
 scripts/coverage.sh
 ```
 
-It runs `cargo llvm-cov nextest --workspace --profile ci --lcov --output-path lcov.info`
+It runs `NEXTEST_PROFILE=ci cargo llvm-cov nextest --workspace --lcov --output-path lcov.info`
 and fails when line coverage for the initial target modules (`src/tools.rs`,
 `src/llm.rs`, `src/gitinfo.rs`) is below the current threshold (70% at 0.5.0).
+(Do not pass `--profile ci` to `cargo llvm-cov`: it selects the Cargo profile,
+not the nextest one.)
 The threshold ratchets by +2% per minor release until it reaches 85%; override
 it locally with `COVERAGE_THRESHOLD=...`. Override `COVERAGE_SCOPE` to widen the
 gate to other files. The full workspace report is written to `lcov.info` for

@@ -44,7 +44,10 @@ if ! cargo nextest --version >/dev/null 2>&1; then
   exit 2
 fi
 
-cargo llvm-cov nextest --workspace --profile ci --lcov --output-path "$report"
+# Select the nextest profile through the environment: `cargo llvm-cov` treats
+# `--profile` as the Cargo profile, so passing `--profile ci` would look for a
+# nonexistent `ci` Cargo profile instead of the nextest one.
+NEXTEST_PROFILE=ci cargo llvm-cov nextest --workspace --lcov --output-path "$report"
 
 if [[ ! -s "$report" ]]; then
   echo "error: no coverage report was written to $report" >&2
