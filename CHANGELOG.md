@@ -2,6 +2,32 @@
 
 All notable changes to this project are documented here.
 
+## [0.5.0](https://github.com/arepresas/repterm/compare/v0.4.0...v0.5.0) (2026-12-03)
+
+
+### Features
+
+* **ci:** wire agent helpers into todo and janitor ([#95](https://github.com/arepresas/repterm/issues/95)) ([ed0d380](https://github.com/arepresas/repterm/commit/ed0d3809210776cca0e276ea4b56f6c9ac35550d))
+
+
+### Bug Fixes
+
+* **ci:** address review pipefail and smoke hardening ([ec6c22c](https://github.com/arepresas/repterm/commit/ec6c22ccb86983366bd6bf0bcd9169b749d312b7))
+* **ci:** bound proxy checks and prove tool auth ([09e53ef](https://github.com/arepresas/repterm/commit/09e53ef2c64c79a7de3977590a9ebaf581b799b3))
+* **ci:** only auto-fix open PRs at the reviewed commit ([deeb861](https://github.com/arepresas/repterm/commit/deeb8616bc517610b5f6226bfe76ad9af892d286))
+* **ci:** pass opencode prompt via file to avoid E2BIG ([c76786a](https://github.com/arepresas/repterm/commit/c76786a8951e482fc495f5702096e93fb70e4349))
+* **ci:** resolve PR number from workflow_run payload ([9d12ab7](https://github.com/arepresas/repterm/commit/9d12ab77fcd490222f7c38712770d4c61c9952ac))
+* resolve issue 47 ([69f7894](https://github.com/arepresas/repterm/commit/69f789451779c3fd5102dd8b70263dd85c0c531a))
+* resolve issue 48 ([99e7913](https://github.com/arepresas/repterm/commit/99e79131378715f89cd4d4e271d54f3d287d23cd))
+* resolve issue 49 ([b221498](https://github.com/arepresas/repterm/commit/b22149839a79deed6df5592284d0ca51b2a1d3d2))
+* resolve issue 50 ([9ca452e](https://github.com/arepresas/repterm/commit/9ca452ed6a2290d5ddaaadd7b5e710877f8eba23))
+* resolve issue 51 ([3bff427](https://github.com/arepresas/repterm/commit/3bff4274b8712cd4b2da37d22b3d5d8cbee7e60a))
+* resolve issue 62 ([6afb29c](https://github.com/arepresas/repterm/commit/6afb29c5cd5fc82d442a91bc4293d289be9ef4d0))
+* resolve issue 65 ([#90](https://github.com/arepresas/repterm/issues/90)) ([ff32e98](https://github.com/arepresas/repterm/commit/ff32e9830863b833fba6c252b17405ac0fdeddc7))
+* resolve issue 69 ([#89](https://github.com/arepresas/repterm/issues/89)) ([9cdb9fc](https://github.com/arepresas/repterm/commit/9cdb9fcb2be02026377aef54d2e4c29877292bea))
+* resolve issue 76 ([#93](https://github.com/arepresas/repterm/issues/93)) ([4b7de75](https://github.com/arepresas/repterm/commit/4b7de75bd27ca010c30c412433fbe7cc5bb56e17))
+* resolve issue 77 ([#88](https://github.com/arepresas/repterm/issues/88)) ([4651f91](https://github.com/arepresas/repterm/commit/4651f91395182a15c514b9cfada65967d97bc7c4))
+
 ## [0.4.0](https://github.com/arepresas/repterm/compare/v0.3.3...v0.4.0) (2026-12-01)
 
 
