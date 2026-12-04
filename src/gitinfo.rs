@@ -581,6 +581,20 @@ mod tests {
     }
 
     #[test]
+    fn format_git_label_marks_ahead_and_behind_independently() {
+        let status = |ahead, behind| GitStatus {
+            branch: "main".to_owned(),
+            dirty: false,
+            ahead,
+            behind,
+        };
+        assert_eq!(format_git_label(&status(0, 0)), "main");
+        assert_eq!(format_git_label(&status(2, 0)), "main +2");
+        assert_eq!(format_git_label(&status(0, 3)), "main -3");
+        assert_eq!(format_git_label(&status(2, 3)), "main +2 -3");
+    }
+
+    #[test]
     fn missing_branch_is_not_a_repo() {
         assert_eq!(parse_git_status("fatal: not a git repository\n"), None);
     }

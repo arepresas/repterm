@@ -323,6 +323,15 @@ mod tests {
     }
 
     #[test]
+    fn is_within_compares_path_components_not_string_prefixes() {
+        let cwd = Path::new("/repo/project");
+        assert!(is_within(Path::new("/repo/project/src/main.rs"), cwd));
+        assert!(is_within(cwd, cwd));
+        assert!(!is_within(Path::new("/repo/project-other/file"), cwd));
+        assert!(!is_within(Path::new("/repo"), cwd));
+    }
+
+    #[test]
     fn edit_file_requires_unique_match_and_valid_utf8() {
         let root = std::env::temp_dir().join(format!("repterm-edit-{}", std::process::id()));
         std::fs::create_dir_all(&root).unwrap();

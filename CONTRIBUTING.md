@@ -24,11 +24,12 @@ ci: add release workflow
 
 ## Local checks
 
-Run the same gates as CI before opening a PR:
+Run the CI gates locally before opening a PR, plus the nextest smoke test:
 
 ```bash
 cargo fmt --all -- --check
 cargo clippy --all-targets -- -D warnings
+cargo nextest run
 cargo test
 cargo build
 ```
@@ -37,9 +38,47 @@ The toolchain is pinned in `rust-toolchain.toml` (1.99.1 with rustfmt and clippy
 `cargo test` also runs `scripts/agent/tests/run.sh`, which exercises the agent
 helpers and runs `shellcheck` when it is installed.
 
+## Coverage
+
+Install the optional local tools once:
+
+```bash
+cargo install cargo-nextest --locked
+rustup component add llvm-tools-preview
+cargo install cargo-llvm-cov --locked
+```
+
+`cargo nextest run` uses the configuration in `.config/nextest.toml`; the
+`ci` profile disables fail-fast for the coverage gate:
+
+```bash
+cargo nextest run --profile ci
+```
+
+Run the coverage gate with:
+
+```bash
+scripts/coverage.sh
+```
+
+It runs `NEXTEST_PROFILE=ci cargo llvm-cov nextest --workspace --lcov --output-path lcov.info`
+and fails when line coverage for the initial target modules (`src/tools.rs`,
+`src/llm.rs`, `src/gitinfo.rs`) is below the current threshold (70% at 0.5.0).
+(Do not pass `--profile ci` to `cargo llvm-cov`: it selects the Cargo profile,
+not the nextest one.)
+The threshold ratchets by +2% per minor release until it reaches 85%; override
+it locally with `COVERAGE_THRESHOLD=...`. Override `COVERAGE_SCOPE` to widen the
+gate to other files. The full workspace report is written to `lcov.info` for
+browsing and future expansion.
+To browse the report interactively:
+
+```bash
+cargo llvm-cov report --open
+```
+
 ## Pull requests
 
-Use the repository PR template. `main` requires all six checks (`ci / fmt`, `ci / clippy`, `ci / test`, `ci / build`, `ci / actionlint`, `commitlint / lint`). No approval is required. Direct pushes to `main` are blocked for non-admins; admins can bypass protection and force a merge with failing checks via `gh pr merge --admin`.
+Use the repository PR template. `main` requires all seven checks (`ci / fmt`, `ci / clippy`, `ci / test`, `ci / build`, `ci / coverage`, `ci / actionlint`, `commitlint / lint`). The `ci / coverage` job was added by a maintainer because it required `.github/workflows` access and now runs on PRs. No approval is required. Direct pushes to `main` are blocked for non-admins; admins can bypass protection and force a merge with failing checks via `gh pr merge --admin`.
 
 Dependabot opens weekly grouped updates for Cargo and GitHub Actions. It does not auto-merge.
 
