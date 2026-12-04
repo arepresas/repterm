@@ -36,6 +36,10 @@ A fast, simple terminal emulator built with Rust, egui, and egui_term.
 | Focus previous / next pane | `Ctrl+D`, `←`/`↑` / `→`/`↓` |
 | Toggle broadcast input | `Ctrl+D`, `B` |
 | Cancel pane prefix | `Esc` |
+| Find in active pane scrollback | `Ctrl+F` |
+| Find with regex | `Ctrl+Shift+F` |
+| Next / previous search match | `Enter` / `Shift+Enter`, `F3` / `Shift+F3` |
+| Close search and return to terminal | `Esc` |
 | Delete word | `Ctrl+Backspace` |
 | Toggle AI chat / terminal | `Ctrl+Shift+Enter` |
 | Ask AI without leaving the terminal | `!question`, then `Enter` |
@@ -52,6 +56,10 @@ A fast, simple terminal emulator built with Rust, egui, and egui_term.
 Split panes are equal-sized and share the tab's directory and git bar; switching focus updates both to the focused pane. A new pane starts in the active pane's directory. Up to four panes are supported per tab, and layouts are not persisted across restarts yet. Broadcast mode sends keyboard input to every pane in the tab and is shown in the tab bar and footer; press `Esc` or `Ctrl+D`, `B` to leave it. Closing a pane whose process is still running asks for confirmation. `Ctrl+D` is the pane prefix, so run `exit` in the shell instead of using it as end-of-file.
 
 Click the branch chip to switch branches (writes `git checkout <branch>` into the active terminal), or the changes chip to open the diff panel. In the branch picker, type to filter, use `↑`/`↓` to navigate, `Enter` to select and `Esc` to cancel.
+
+## Scrollback search
+
+Press `Ctrl+F` (`Ctrl+Shift+F` starts with regex enabled) to search the active pane's scrollback and visible screen. The search bar has toggles for case, regular expressions and whole words (whole word applies to plain-text searches), shows the current match count, highlights every match in yellow and the current one in orange, and adds match dots to a minimap gutter on the right edge. `Enter` and `Shift+Enter` (or `F3` and `Shift+F3`) cycle matches and scroll them into view; `Esc` closes the bar and returns focus to the terminal. The last query stays available for `Ctrl+F3` during the session. This version searches the active pane only.
 
 ## Session footer
 

@@ -13,7 +13,7 @@ use alacritty_terminal::selection::{
 use alacritty_terminal::sync::FairMutex;
 use alacritty_terminal::term::search::{Match, RegexIter, RegexSearch};
 use alacritty_terminal::term::{
-    self, cell::Cell, test::TermSize, viewport_to_point, Term, TermMode,
+    self, cell::Cell, cell::Flags, test::TermSize, viewport_to_point, Term, TermMode,
 };
 use alacritty_terminal::{tty, Grid};
 use egui::Modifiers;
@@ -22,8 +22,13 @@ use std::borrow::Cow;
 use std::cmp::min;
 use std::io::Result;
 use std::ops::{Index, RangeInclusive};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{mpsc, Arc};
+
+/// Number of scrollback lines scanned while holding the terminal lock. The
+/// worker releases the lock between chunks so rendering can interleave.
+const SEARCH_CHUNK_LINES: i32 = 512;
 
 pub type TerminalMode = TermMode;
 pub type PtyEvent = Event;
@@ -38,6 +43,23 @@ pub enum BackendCommand {
     SelectUpdate(f32, f32),
     ProcessLink(LinkAction, Point),
     MouseReport(MouseButton, Modifiers, Point, bool),
+}
+
+/// One scrollback match. `start`/`end` are inclusive terminal grid points.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SearchMatch {
+    pub start: Point,
+    pub end: Point,
+}
+
+/// Snapshot result for a scrollback search. `total_lines` includes visible and
+/// scrollback lines so the host can place matches on a minimap.
+#[derive(Clone, Debug, Default)]
+pub struct SearchResult {
+    pub matches: Vec<SearchMatch>,
+    pub total_lines: usize,
+    pub screen_lines: usize,
+    pub truncated: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -295,6 +317,71 @@ impl TerminalBackend {
         inject_output_preserving_prompt(&mut term, bytes);
     }
 
+    /// Searches the full scrollback and visible screen. `max_matches` caps the
+    /// result, and the scan releases the terminal lock between line chunks so
+    /// large buffers do not block rendering for the whole search. Callers
+    /// debounce query changes.
+    pub fn search(
+        &self,
+        query: &str,
+        use_regex: bool,
+        case_sensitive: bool,
+        whole_word: bool,
+        max_matches: usize,
+    ) -> std::result::Result<SearchResult, String> {
+        search_query(
+            &self.term,
+            query,
+            use_regex,
+            case_sensitive,
+            whole_word,
+            max_matches,
+            None,
+        )
+    }
+
+    /// Runs [`Self::search`] on a worker thread. The scan is split into line
+    /// chunks and the terminal lock is released between them, so rendering can
+    /// interleave; setting `cancel` stops the worker early. `done` receives the
+    /// result after the final lock is released.
+    pub fn search_async<F>(
+        &self,
+        query: String,
+        use_regex: bool,
+        case_sensitive: bool,
+        whole_word: bool,
+        max_matches: usize,
+        cancel: Arc<AtomicBool>,
+        done: F,
+    ) -> std::io::Result<()>
+    where
+        F: FnOnce(std::result::Result<SearchResult, String>) + Send + 'static,
+    {
+        let term = self.term.clone();
+        std::thread::Builder::new()
+            .name("repterm-search".to_owned())
+            .spawn(move || {
+                let result = search_query(
+                    &term,
+                    &query,
+                    use_regex,
+                    case_sensitive,
+                    whole_word,
+                    max_matches,
+                    Some(&cancel),
+                );
+                done(result);
+            })?;
+        Ok(())
+    }
+
+    /// Scrolls `line` into view, centering it when it is outside the viewport,
+    /// without writing anything to the PTY.
+    pub fn scroll_to_line(&mut self, line: i32) {
+        let mut term = self.term.lock();
+        scroll_term_to_line(&mut term, line);
+    }
+
     fn process_link_action(
         &mut self,
         terminal: &Term<EventProxy>,
@@ -535,6 +622,192 @@ impl TerminalBackend {
             .find(|rm| rm.contains(&point));
         x
     }
+}
+
+fn search_pattern(
+    query: &str,
+    use_regex: bool,
+    case_sensitive: bool,
+    whole_word: bool,
+) -> String {
+    let mut pattern = String::new();
+    pattern.push_str(if case_sensitive { "(?-i)" } else { "(?i)" });
+    if whole_word && !use_regex {
+        // Alacritty's lazy DFAs reject Unicode word boundaries. ASCII
+        // boundaries cover identifiers, paths and compiler output in the
+        // terminal while keeping the search engine available. Only add a
+        // boundary on an edge that actually ends in a word character;
+        // otherwise queries such as `error[E1]`, `#include` or `--flag`
+        // could never satisfy the boundary.
+        if query.chars().next().is_some_and(is_word_char) {
+            pattern.push_str(r"(?-u:\b)");
+        }
+        pattern.push_str("(?:");
+    }
+    if use_regex {
+        pattern.push_str(query);
+    } else {
+        pattern.push_str(&escape_regex(query));
+    }
+    if whole_word && !use_regex {
+        pattern.push(')');
+        if query.chars().last().is_some_and(is_word_char) {
+            pattern.push_str(r"(?-u:\b)");
+        }
+    }
+    pattern
+}
+
+fn is_word_char(ch: char) -> bool {
+    ch.is_ascii_alphanumeric() || ch == '_'
+}
+
+fn escape_regex(text: &str) -> String {
+    let mut escaped = String::with_capacity(text.len());
+    for ch in text.chars() {
+        if matches!(
+            ch,
+            '\\' | '^' | '$' | '.' | '|' | '?' | '*' | '+' | '(' | ')' | '[' | ']' | '{' | '}'
+        ) {
+            escaped.push('\\');
+        }
+        escaped.push(ch);
+    }
+    escaped
+}
+
+/// Centers `line` in the viewport when it is not already visible. Also used by
+/// the headless scroll tests.
+fn scroll_term_to_line<T>(term: &mut Term<T>, line: i32) {
+    let screen = term.screen_lines() as i32;
+    let history = term.history_size() as i32;
+    let top = -(history);
+    let line = line.clamp(top, screen - 1);
+    let current = term.grid().display_offset() as i32;
+    let viewport_top = -current;
+    let viewport_bottom = viewport_top + screen - 1;
+    if line >= viewport_top && line <= viewport_bottom {
+        return;
+    }
+    let desired = (screen / 2 - line).clamp(0, history);
+    if desired != current {
+        term.grid_mut()
+            .scroll_display(Scroll::Delta(desired - current));
+    }
+}
+
+fn search_query<T>(
+    term: &FairMutex<Term<T>>,
+    query: &str,
+    use_regex: bool,
+    case_sensitive: bool,
+    whole_word: bool,
+    max_matches: usize,
+    cancel: Option<&AtomicBool>,
+) -> std::result::Result<SearchResult, String> {
+    if query.is_empty() {
+        let term = term.lock();
+        return Ok(SearchResult {
+            matches: Vec::new(),
+            total_lines: term.total_lines(),
+            screen_lines: term.screen_lines(),
+            truncated: false,
+        });
+    }
+    let pattern = search_pattern(query, use_regex, case_sensitive, whole_word);
+    search_term_chunked(term, &pattern, max_matches, cancel)
+}
+
+/// Headless search entry point for the repository-level tests in
+/// `tests/search.rs`. Not part of the supported public API.
+#[doc(hidden)]
+pub fn search_term_for_tests<T>(
+    term: &FairMutex<Term<T>>,
+    query: &str,
+    use_regex: bool,
+    case_sensitive: bool,
+    whole_word: bool,
+    max_matches: usize,
+    cancel: Option<&AtomicBool>,
+) -> std::result::Result<SearchResult, String> {
+    search_query(
+        term,
+        query,
+        use_regex,
+        case_sensitive,
+        whole_word,
+        max_matches,
+        cancel,
+    )
+}
+
+/// Headless scroll entry point for the repository-level tests in
+/// `tests/search.rs`. Not part of the supported public API.
+#[doc(hidden)]
+pub fn scroll_to_line_for_tests<T>(term: &mut Term<T>, line: i32) {
+    scroll_term_to_line(term, line);
+}
+
+/// Chunked variant used by [`TerminalBackend::search`]. Chunk boundaries are
+/// moved to hard line breaks so a match cannot span two chunks, and the lock is
+/// dropped between chunks so the render thread can run.
+fn search_term_chunked<T>(
+    term: &FairMutex<Term<T>>,
+    pattern: &str,
+    max_matches: usize,
+    cancel: Option<&AtomicBool>,
+) -> std::result::Result<SearchResult, String> {
+    let mut regex = RegexSearch::new(pattern).map_err(|err| err.to_string())?;
+    let (mut next_line, bottom, total_lines, screen_lines) = {
+        let term = term.lock();
+        (
+            term.topmost_line().0,
+            term.bottommost_line().0,
+            term.total_lines(),
+            term.screen_lines(),
+        )
+    };
+    let mut matches = Vec::new();
+    let mut truncated = false;
+    while next_line <= bottom {
+        if cancel.is_some_and(|cancel| cancel.load(Ordering::Relaxed)) {
+            truncated = true;
+            break;
+        }
+        let term = term.lock();
+        let last_column = term.last_column();
+        let mut chunk_end = (next_line + SEARCH_CHUNK_LINES - 1).min(bottom);
+        while chunk_end < bottom
+            && term.grid()[Line(chunk_end)][last_column]
+                .flags
+                .contains(Flags::WRAPLINE)
+        {
+            chunk_end += 1;
+        }
+        let start = Point::new(Line(next_line), Column(0));
+        let end = Point::new(Line(chunk_end), last_column);
+        for found in RegexIter::new(start, end, Direction::Right, &term, &mut regex) {
+            if matches.len() >= max_matches {
+                truncated = true;
+                break;
+            }
+            matches.push(SearchMatch {
+                start: *found.start(),
+                end: *found.end(),
+            });
+        }
+        drop(term);
+        if truncated {
+            break;
+        }
+        next_line = chunk_end + 1;
+    }
+    Ok(SearchResult {
+        matches,
+        total_lines,
+        screen_lines,
+        truncated,
+    })
 }
 
 fn inject_output_preserving_prompt<T: EventListener>(term: &mut Term<T>, bytes: &[u8]) {
