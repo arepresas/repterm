@@ -1,0 +1,18 @@
+name: agent-review-request
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+
+permissions: {}
+
+jobs:
+  request:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - name: Request trusted review
+        env:
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: echo "PR $PR_NUMBER ready for trusted review"

@@ -1,8 +1,11 @@
 name: agent-review
 
 on:
-  pull_request_target:
-    types: [opened, synchronize, reopened]
+  workflow_run:
+    workflows:
+      - agent-review-request
+    types:
+      - completed
   issue_comment:
     types: [created]
   workflow_dispatch:
@@ -15,22 +18,27 @@ on:
 permissions: {}
 
 concurrency:
-  group: agent-review-${{ github.event.pull_request.number || github.event.issue.number || inputs.pr_number }}
+  group: agent-review-${{ github.event.pull_request.number || github.event.issue.number || github.event.workflow_run.pull_requests[0].number || inputs.pr_number || format('{0}:{1}', github.event.workflow_run.head_repository.full_name, github.event.workflow_run.head_branch) }}
   cancel-in-progress: true
 
 jobs:
   review:
-    # Dependabot-triggered pull_request_target runs only receive Dependabot
-    # secrets, never Actions secrets, so the TinyFish key check below would
-    # always fail for them. Skip the job there instead of failing the PR.
-    # For issue_comment, only run on exact /review from collaborators on PRs.
+    # Dependabot PRs are skipped to avoid spending review runs on dependency
+    # bumps; workflow_run executes from the default branch with Actions secrets.
+    # Automatic reviews run after the unprivileged agent-review-request workflow
+    # completes. The request workflow passes no data: the PR is resolved from
+    # trusted workflow_run metadata and the diff is fetched by this workflow.
     if: >
       github.actor != 'dependabot[bot]' && (
-        github.event_name != 'issue_comment' || (
+        (github.event_name == 'workflow_run' &&
+          github.event.workflow_run.event == 'pull_request' &&
+          github.event.workflow_run.conclusion == 'success' &&
+          github.event.workflow_run.name == 'agent-review-request') ||
+        (github.event_name == 'issue_comment' &&
           github.event.issue.pull_request != null &&
           github.event.comment.body == '/review' &&
-          contains(fromJSON('["MEMBER","OWNER","COLLABORATOR"]'), github.event.comment.author_association)
-        )
+          contains(fromJSON('["MEMBER","OWNER","COLLABORATOR"]'), github.event.comment.author_association)) ||
+        github.event_name == 'workflow_dispatch'
       )
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -53,10 +61,9 @@ jobs:
       - name: Checkout base repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          # pull_request_target sets github.sha to the default-branch tip that
-          # shipped this workflow. pull_request.base.sha stays at the tip from
-          # PR open and would miss .github/agent-review after this lands.
-          ref: ${{ github.sha }}
+          # workflow_run executes from the default branch. Keep prompts and
+          # helper files on trusted code, never from the PR head.
+          ref: ${{ github.event.repository.default_branch }}
           persist-credentials: false
 
       - name: Setup Node.js for TinyFish proxy
@@ -80,20 +87,74 @@ jobs:
           set -euo pipefail
           opencode --standalone models | grep -Fq "$MODEL_SELECTOR"
 
+      - name: Resolve PR number
+        id: pr
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_NUMBER: ${{ github.event.pull_request.number || github.event.issue.number || github.event.workflow_run.pull_requests[0].number || inputs.pr_number }}
+          RUN_HEAD_OWNER: ${{ github.event.workflow_run.head_repository.owner.login }}
+          RUN_HEAD_REPO: ${{ github.event.workflow_run.head_repository.full_name }}
+          RUN_HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
+          RUN_HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          set -euo pipefail
+
+          if [ -z "${PR_NUMBER:-}" ] && [ -n "${RUN_HEAD_OWNER:-}" ] && [ -n "${RUN_HEAD_BRANCH:-}" ]; then
+            PR_NUMBER="$(gh api -X GET "repos/$GITHUB_REPOSITORY/pulls" \
+              -f state=open -f head="$RUN_HEAD_OWNER:$RUN_HEAD_BRANCH" -f base="$DEFAULT_BRANCH" \
+              --jq "[.[] | select(.head.repo.full_name == \"$RUN_HEAD_REPO\")][0].number // empty" \
+              || true)"
+          fi
+
+          if [[ "$PR_NUMBER" =~ ^[0-9]+$ ]]; then
+            RESOLVED_SHA="$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER" --jq .head.sha)"
+            echo "head_sha=$RESOLVED_SHA" >> "$GITHUB_OUTPUT"
+            if [ -n "${RUN_HEAD_SHA:-}" ] && [ "$RESOLVED_SHA" != "$RUN_HEAD_SHA" ]; then
+              echo "::warning::PR head moved from $RUN_HEAD_SHA to $RESOLVED_SHA; skipping"
+              echo "resolved=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          fi
+
+          if ! [[ "$PR_NUMBER" =~ ^[0-9]+$ ]]; then
+            if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+              echo "::error::workflow_dispatch requires a numeric pr_number"
+              exit 1
+            fi
+            echo "::warning::No numeric PR number resolved, skipping review"
+            echo "resolved=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          echo "pr_number=$PR_NUMBER" >> "$GITHUB_OUTPUT"
+          echo "resolved=true" >> "$GITHUB_OUTPUT"
+
+      - name: Save review target
+        if: steps.pr.outputs.resolved == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_NUMBER: ${{ steps.pr.outputs.pr_number }}
+        run: |
+          set -euo pipefail
+          RESULT_DIR="${RUNNER_TEMP:-/tmp}/review-result"
+          mkdir -p "$RESULT_DIR"
+          printf '%s\n' "$PR_NUMBER" > "$RESULT_DIR/pr_number"
+          gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER" --jq .head.sha > "$RESULT_DIR/reviewed_sha"
+          wc -l "$RESULT_DIR/pr_number" "$RESULT_DIR/reviewed_sha"
+
       - name: Review PR with DeepSeek V4.1 Flash
         id: review
+        if: steps.pr.outputs.resolved == 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
           TINYFISH_API_KEY: ${{ secrets.TINYFISH_API_KEY }}
-          PR_NUMBER: ${{ github.event.pull_request.number || github.event.issue.number || inputs.pr_number }}
+          PR_NUMBER: ${{ steps.pr.outputs.pr_number }}
+          EXPECTED_SHA: ${{ steps.pr.outputs.head_sha }}
         run: |
           set -euo pipefail
 
-          if [ -z "${PR_NUMBER:-}" ]; then
-            echo "No PR number, exit"
-            exit 1
-          fi
           echo "Reviewing PR #$PR_NUMBER"
           if [ -z "${TINYFISH_API_KEY:-}" ]; then
             echo "::error::TINYFISH_API_KEY secret is unset"
@@ -101,6 +162,14 @@ jobs:
           fi
 
           gh pr view "$PR_NUMBER" --json number,title,body,baseRefName,headRefName,commits --jq . > /tmp/pr.json
+          if [ -n "${EXPECTED_SHA:-}" ]; then
+            CURRENT_SHA="$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER" --jq .head.sha || true)"
+            if [ -n "$CURRENT_SHA" ] && [ "$CURRENT_SHA" != "$EXPECTED_SHA" ]; then
+              echo "::warning::PR head moved from $EXPECTED_SHA to $CURRENT_SHA; skipping review"
+              echo "reviewed=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          fi
           gh pr diff "$PR_NUMBER" > /tmp/diff.txt
           wc -l /tmp/pr.json /tmp/diff.txt
           if [ ! -s /tmp/diff.txt ]; then
@@ -291,11 +360,20 @@ jobs:
           fi
           echo "reviewed=true" >> "$GITHUB_OUTPUT"
 
+      - name: Upload review target
+        if: steps.review.outputs.reviewed == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: agent-review-result
+          path: ${{ runner.temp }}/review-result
+          if-no-files-found: error
+          overwrite: true
+
       - name: Post review comment
         if: steps.review.outputs.reviewed == 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          PR_NUMBER: ${{ github.event.pull_request.number || github.event.issue.number || inputs.pr_number }}
+          PR_NUMBER: ${{ steps.pr.outputs.pr_number }}
         run: |
           set -euo pipefail
 

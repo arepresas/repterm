@@ -214,11 +214,21 @@ output format.
   its status back to `Todo`, remove any stale lock with the janitor, and clear
   `agent:failed`/`agent:stuck`.
 - `agent-review`: use **Actions → agent-review → Run workflow** and pass the PR
-  number, or push a new commit to the PR.
+  number, push a new commit to any PR, or comment `/review` to force a re-run.
+  Automatic review starts from `agent-review-request` on `pull_request`; the
+  secret-bearing review runs from the default branch via `workflow_run` and
+  resolves the PR from trusted workflow metadata.
 - `agent-fix-review`: use **Actions → agent-fix-review → Run workflow** with a
   PR number and `max_attempts` (1-3), or comment exactly `/fix-review` on the
-  PR as an owner, member, or collaborator. The global cap is three commits
-  matching `fix(ci): code-review pr-N attempt-N`.
+  PR as an owner, member, or collaborator. A read-only resolve job downloads the
+  trusted `agent-review-result`, then the fix job runs under a per-PR concurrency
+  group. The global cap is three commits matching
+  `fix(ci): code-review pr-N attempt-N`.
+- Post-merge smoke test for the review split: open a fork PR, approve the pending
+  `agent-review-request` run if GitHub asks, then confirm `agent-review` resolves
+  that PR and SHA and posts a review without checking out the fork. The automatic
+  `workflow_run` path cannot be exercised from the PR branch because
+  `workflow_run` always uses the default-branch workflow.
 
 ## Secret rotation
 
@@ -256,9 +266,14 @@ either into the agent config.
 
 ### `OPENCODE_API_KEY`
 
-Use the same update-then-revoke sequence. The agent model runs through
-`OPENCODE_API_KEY`; run PR-controlled cargo gates with
-`env -u OPENCODE_API_KEY -u GH_TOKEN`, as `agent-fix-review` does.
+`OPENCODE_API_KEY` is used by `agent-review`, `agent-todo`, and
+`agent-fix-review`. Use the same update-then-revoke sequence. The agent model runs
+through `OPENCODE_API_KEY`; run PR-controlled cargo gates with
+`env -u OPENCODE_API_KEY -u GH_TOKEN`, as `agent-fix-review` does. Rotate the key
+if any of those workflows can be made to expose it. Untrusted fork PR workflow
+changes run unprivileged; if that boundary is bypassed, rotate this key together
+with `TINYFISH_API_KEY` and `AGENT_PAT` and review recent writes for unauthorized
+activity.
 
 ## Troubleshooting
 
@@ -271,7 +286,9 @@ Use the same update-then-revoke sequence. The agent model runs through
 | Commitlint rejects the title | Scope not in `CONTRIBUTING.md` | Regenerate with `scripts/agent/commit-title.sh` |
 | Large PR review is partial | Diff cap or truncated file | Use per-file/hunk review and note it in the summary |
 | `/fix-review` does nothing | Author association or fork PR | Use `workflow_dispatch` on a same-repo PR, or ask a maintainer |
-| Review skipped entirely | `TINYFISH_API_KEY` unset or Dependabot actor | Set the secret; Dependabot runs intentionally skip review |
+| Review skipped entirely | `TINYFISH_API_KEY` unset or Dependabot actor | Set the secret; Dependabot PRs intentionally skip automatic review, use `/review` as a collaborator |
+| Fork PR review is pending | GitHub approval for first-time contributor workflow runs | Approve the `agent-review-request` run; the trusted review follows automatically |
+| Review does not run after a push | PR has a merge conflict | Resolve the conflict, approve a pending first-time-contributor run, or post `/review` as a collaborator |
 
 When in doubt, prefer leaving the lock in place and asking a human over
 stealing active work. A released lock only removes the compare-and-swap guard;
