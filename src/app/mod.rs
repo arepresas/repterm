@@ -208,7 +208,8 @@ impl App {
     fn active_cwd(&self) -> Option<String> {
         let id = self.tabs.active()?;
         let title = self.tabs.title(id)?;
-        expand_home(title, std::env::var("HOME").ok().as_deref())
+        pane_cwd_from_title(title, std::env::var("HOME").ok().as_deref())
+            .map(|path| path.to_string_lossy().into_owned())
     }
 
     fn split_pane(&mut self, ctx: &egui::Context, axis: SplitAxis) {
@@ -665,6 +666,10 @@ fn text_format(ui: &egui::Ui, color: egui::Color32) -> egui::TextFormat {
     }
 }
 
+fn pane_cwd_from_title(title: &str, home: Option<&str>) -> Option<std::path::PathBuf> {
+    expand_home(&tab_label(title), home).map(std::path::PathBuf::from)
+}
+
 fn tab_label(title: &str) -> String {
     let title = title.trim();
     let Some(host_path) = title.split_once('@').map(|(_, rest)| rest) else {
@@ -1004,8 +1009,7 @@ impl eframe::App for App {
                     let (before, rest) = tab.panes.split_at_mut(index);
                     let (pane, after) = rest.split_at_mut(1);
                     let pane = &mut pane[0];
-                    let pane_cwd =
-                        expand_home(&pane.title, home.as_deref()).map(std::path::PathBuf::from);
+                    let pane_cwd = pane_cwd_from_title(&pane.title, home.as_deref());
                     let targets = if focused && broadcast {
                         before
                             .iter_mut()
@@ -1071,12 +1075,9 @@ impl eframe::App for App {
                                 .hover_pos()
                                 .or_else(|| response.interact_pointer_pos());
                             if let Some(pointer) = pointer {
-                                if let Some((link, row, start, end)) = link_under_pointer(
-                                    &pane.backend,
-                                    rect,
-                                    pointer,
-                                    focused && in_git_repo,
-                                ) {
+                                if let Some((link, row, start, end)) =
+                                    link_under_pointer(&pane.backend, rect, pointer, in_git_repo)
+                                {
                                     let content = pane.backend.last_content();
                                     let mouse_captured = content
                                         .terminal_mode
@@ -1244,8 +1245,8 @@ fn pane_rect(area: egui::Rect, split: SplitAxis, index: usize, count: usize) -> 
 #[cfg(test)]
 mod tests {
     use super::{
-        agent_pane_is_active, clip_title, is_link_modifier, pointer_grid_point, tab_label,
-        GridPoint,
+        agent_pane_is_active, clip_title, is_link_modifier, pane_cwd_from_title,
+        pointer_grid_point, tab_label, GridPoint,
     };
 
     #[test]
@@ -1329,5 +1330,19 @@ mod tests {
     #[test]
     fn tab_label_keeps_plain_path() {
         assert_eq!(tab_label("~/Dev/Perso/repterm"), "~/Dev/Perso/repterm");
+    }
+
+    #[test]
+    fn pane_cwd_uses_path_from_user_host_title() {
+        assert_eq!(
+            pane_cwd_from_title("user@host:~/Dev/Perso/repterm", Some("/home/user")),
+            Some(std::path::PathBuf::from("/home/user/Dev/Perso/repterm"))
+        );
+    }
+
+    #[test]
+    fn pane_cwd_ignores_shell_and_command_titles() {
+        assert_eq!(pane_cwd_from_title("shell 1", Some("/home/user")), None);
+        assert_eq!(pane_cwd_from_title("vim", Some("/home/user")), None);
     }
 }

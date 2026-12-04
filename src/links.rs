@@ -126,31 +126,12 @@ pub fn find_links(line: &str, in_git_repo: bool) -> Vec<Link> {
         }
     }
 
+    for captures in spaced_file_regex().captures_iter(line) {
+        push_file_capture(&mut links, line, &captures);
+    }
+
     for captures in file_regex().captures_iter(line) {
-        let Some(path) = captures.name("path") else {
-            continue;
-        };
-        if !valid_file_path(path.as_str(), path.start(), line) {
-            continue;
-        }
-        let number = captures
-            .name("line")
-            .and_then(|value| value.as_str().parse::<u32>().ok());
-        let column = captures
-            .name("col")
-            .and_then(|value| value.as_str().parse::<u32>().ok());
-        push_unique(
-            &mut links,
-            Link {
-                start: char_index(line, path.start()),
-                end: char_index(line, captures.get(0).map_or(path.end(), |m| m.end())),
-                target: Target::File {
-                    path: PathBuf::from(path.as_str()),
-                    line: number,
-                    column,
-                },
-            },
-        );
+        push_file_capture(&mut links, line, &captures);
     }
 
     if in_git_repo {
@@ -394,9 +375,76 @@ fn run_editor(command: &str, path: &Path, line: Option<u32>, column: Option<u32>
     let Some((program, arguments)) = arguments.split_first() else {
         return false;
     };
+    if is_terminal_editor(program, arguments) {
+        // A detached spawn with null stdio makes vim/nano exit immediately and
+        // still looks successful. Open those in a terminal, or report failure
+        // so the GUI editor and desktop opener can run.
+        return spawn_terminal_editor(program, arguments);
+    }
     let mut command = Command::new(program);
     command.args(arguments);
     spawn_detached(&mut command)
+}
+
+fn is_terminal_editor(program: &str, arguments: &[String]) -> bool {
+    let name = program
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(program)
+        .to_ascii_lowercase();
+    if name == "emacs" || name == "emacsclient" {
+        return arguments
+            .iter()
+            .any(|argument| argument == "-nw" || argument == "--no-window");
+    }
+    matches!(
+        name.as_str(),
+        "vi" | "vim"
+            | "nvim"
+            | "vimdiff"
+            | "nano"
+            | "pico"
+            | "hx"
+            | "helix"
+            | "micro"
+            | "kak"
+            | "kakoune"
+            | "joe"
+            | "mg"
+            | "ne"
+    )
+}
+
+fn spawn_terminal_editor(program: &str, arguments: &[String]) -> bool {
+    let mut launched = false;
+    for (terminal, prefix) in terminal_editors() {
+        let mut command = Command::new(terminal);
+        command.args(*prefix).arg(program).args(arguments);
+        if spawn_detached(&mut command) {
+            launched = true;
+            break;
+        }
+    }
+    launched
+}
+
+fn terminal_editors() -> &'static [(&'static str, &'static [&'static str])] {
+    #[cfg(windows)]
+    {
+        &[("wt", &["-w", "0", "new-tab", "--"])]
+    }
+    #[cfg(not(windows))]
+    {
+        &[
+            ("alacritty", &["-e"]),
+            ("kitty", &["-e"]),
+            ("wezterm", &["start", "--"]),
+            ("gnome-terminal", &["--"]),
+            ("konsole", &["-e"]),
+            ("xfce4-terminal", &["-e"]),
+            ("xterm", &["-e"]),
+        ]
+    }
 }
 
 fn editor_arguments(
@@ -531,10 +579,50 @@ fn file_regex() -> &'static Regex {
     static REGEX: OnceLock<Regex> = OnceLock::new();
     REGEX.get_or_init(|| {
         Regex::new(
-            r#"(?P<path>(?:\.{1,2}/|/)?(?:[A-Za-z0-9_.@+\-]+/)*[A-Za-z0-9_.@+\-]+\.[A-Za-z0-9_+\-]+):(?P<line>\d+)(?::(?P<col>\d+))?"#,
+            r#"(?P<path>(?:\.{1,2}[/\\]|[/\\]|[A-Za-z]:[/\\])?(?:[A-Za-z0-9_.@+\-]+[/\\])*[A-Za-z0-9_.@+\-]+\.[A-Za-z0-9_+\-]+):(?P<line>\d+)(?::(?P<col>\d+))?"#,
         )
         .expect("valid file location regex")
     })
+}
+
+/// Absolute or explicit relative paths that may contain spaces or Windows
+/// separators. The short `file_regex` stays conservative so ordinary words are
+/// not swallowed into a path.
+fn spaced_file_regex() -> &'static Regex {
+    static REGEX: OnceLock<Regex> = OnceLock::new();
+    REGEX.get_or_init(|| {
+        Regex::new(
+            r#"(?P<path>(?:\.{1,2}[/\\]|[/\\]|[A-Za-z]:[/\\])(?:[^:\r\n"']*?[/\\])[^:\r\n"'/\\]+\.[A-Za-z0-9_+\-]+):(?P<line>\d+)(?::(?P<col>\d+))?"#,
+        )
+        .expect("valid spaced file location regex")
+    })
+}
+
+fn push_file_capture(links: &mut Vec<Link>, line: &str, captures: &regex::Captures<'_>) {
+    let Some(path) = captures.name("path") else {
+        return;
+    };
+    if !valid_file_path(path.as_str(), path.start(), line) {
+        return;
+    }
+    let number = captures
+        .name("line")
+        .and_then(|value| value.as_str().parse::<u32>().ok());
+    let column = captures
+        .name("col")
+        .and_then(|value| value.as_str().parse::<u32>().ok());
+    push_unique(
+        links,
+        Link {
+            start: char_index(line, path.start()),
+            end: char_index(line, captures.get(0).map_or(path.end(), |m| m.end())),
+            target: Target::File {
+                path: PathBuf::from(path.as_str()),
+                line: number,
+                column,
+            },
+        },
+    );
 }
 
 fn issue_regex() -> &'static Regex {
@@ -566,6 +654,40 @@ mod tests {
             &"thread 'main' panicked at src/app.rs:123:45:"[links[0].start..links[0].end],
             "src/app.rs:123:45"
         );
+    }
+
+    #[test]
+    fn finds_paths_with_spaces_and_windows_separators() {
+        let line = "panicked at /tmp/My Project/src/main.rs:12:3";
+        let links = find_links(line, false);
+        assert_eq!(links.len(), 1);
+        assert_eq!(
+            links[0].target,
+            file_link("/tmp/My Project/src/main.rs", Some(12), Some(3))
+        );
+        assert_eq!(
+            &line[links[0].start..links[0].end],
+            "/tmp/My Project/src/main.rs:12:3"
+        );
+
+        let windows = find_links(r"error at C:\src\My Project\main.rs:8", false);
+        assert_eq!(windows.len(), 1);
+        assert_eq!(
+            windows[0].target,
+            file_link(r"C:\src\My Project\main.rs", Some(8), None)
+        );
+    }
+
+    #[test]
+    fn terminal_editors_are_not_treated_as_gui_editors() {
+        assert!(is_terminal_editor("vim", &[]));
+        assert!(is_terminal_editor("/usr/bin/nano", &[]));
+        assert!(is_terminal_editor(
+            "emacs",
+            &["-nw".to_owned(), "file.rs".to_owned()]
+        ));
+        assert!(!is_terminal_editor("emacs", &[]));
+        assert!(!is_terminal_editor("code", &[]));
     }
 
     #[test]

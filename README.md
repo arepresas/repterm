@@ -114,14 +114,14 @@ commands by itself.
 
 Clickable links are opt-in. When enabled in Settings, repterm recognizes these targets in terminal scrollback:
 
-- `path:line` and `path:line:col` locations from Rust, Python and Node stack traces, including Python's `File "path", line N` form
+- `path:line` and `path:line:col` locations from Rust, Python and Node stack traces, including Python's `File "path", line N` form and absolute paths that contain spaces or Windows separators
 - `http://` and `https://` URLs, including GitHub pull request and issue URLs
 - `file://` URLs
 - `#123` issue/PR references when the active directory is inside a Git repository
 
 Hover a link to see its target and underline it, then `Ctrl+Click` (`Cmd+Click` on macOS) to open it. Files are opened at the requested line in your editor; URLs open in the default browser; `#123` opens with `gh browse`. Link opening is always explicit, never triggered by hover. Only these targets are linkified; other schemes (for example `mailto:`, `ssh:` or `git:`) are not opened by the link layer, and mouse-capturing TUIs keep receiving their own clicks. With clickable links disabled (the default), the terminal's built-in hyperlink handling stays active.
 
-Enable clickable links and configure the editor under **Settings → Clickable links**. An empty editor command uses `$VISUAL`, then `$EDITOR`, then `code --goto <file>:<line>:<col>`, then the desktop opener. Set a command with `{file}`, `{line}` and `{col}` placeholders, for example `code --goto {file}:{line}:{col}`; paths with spaces are passed as a single argument. The settings are stored as `links_enabled` and `editor_command` in `settings.json`.
+Enable clickable links and configure the editor under **Settings → Clickable links**. An empty editor command uses `$VISUAL`, then `$EDITOR`, then `code --goto <file>:<line>:<col>`, then the desktop opener. Terminal editors such as `vim` or `nano` are opened in a new terminal window; if no terminal emulator can be started, repterm does not treat that spawn as success and continues to `code` and the desktop opener. Set a command with `{file}`, `{line}` and `{col}` placeholders, for example `code --goto {file}:{line}:{col}`; paths with spaces are passed as a single argument. Relative file links resolve from the pane title when that title is an absolute path or a `user@host:path` prompt. The settings are stored as `links_enabled` and `editor_command` in `settings.json`.
 
 ## Copying text
 
