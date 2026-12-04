@@ -34,6 +34,10 @@ if ! cargo llvm-cov --version >/dev/null 2>&1; then
   echo "error: cargo-llvm-cov is not installed; run: cargo install cargo-llvm-cov --locked" >&2
   exit 2
 fi
+if ! cargo nextest --version >/dev/null 2>&1; then
+  echo "error: cargo-nextest is not installed; run: cargo install cargo-nextest --locked" >&2
+  exit 2
+fi
 
 cargo llvm-cov nextest --workspace --profile ci --lcov --output-path "$report"
 

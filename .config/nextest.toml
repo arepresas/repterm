@@ -2,8 +2,8 @@
 #
 # Local runs use the default profile:
 #   cargo nextest run
-# CI mirrors these settings with:
-#   cargo nextest run --profile ci
+# The coverage gate uses this profile:
+#   cargo llvm-cov nextest --profile ci
 [profile.ci]
 fail-fast = false
 retries = 0

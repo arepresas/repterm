@@ -49,7 +49,7 @@ cargo install cargo-llvm-cov --locked
 ```
 
 `cargo nextest run` uses the configuration in `.config/nextest.toml`; the
-`ci` profile mirrors CI and disables fail-fast:
+`ci` profile disables fail-fast for the coverage gate:
 
 ```bash
 cargo nextest run --profile ci
@@ -73,7 +73,7 @@ cargo llvm-cov open
 
 ## Pull requests
 
-Use the repository PR template. `main` requires all seven checks (`ci / fmt`, `ci / clippy`, `ci / test`, `ci / build`, `ci / coverage`, `ci / actionlint`, `commitlint / lint`). No approval is required. Direct pushes to `main` are blocked for non-admins; admins can bypass protection and force a merge with failing checks via `gh pr merge --admin`.
+Use the repository PR template. `main` requires all six checks (`ci / fmt`, `ci / clippy`, `ci / test`, `ci / build`, `ci / actionlint`, `commitlint / lint`). No approval is required. Direct pushes to `main` are blocked for non-admins; admins can bypass protection and force a merge with failing checks via `gh pr merge --admin`.
 
 Dependabot opens weekly grouped updates for Cargo and GitHub Actions. It does not auto-merge.
 
