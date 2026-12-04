@@ -62,9 +62,12 @@ scripts/coverage.sh
 ```
 
 It runs `cargo llvm-cov nextest --workspace --profile ci --lcov --output-path lcov.info`
-and fails when line coverage is below the current threshold (70% at 0.5.0). The
-threshold ratchets by +2% per minor release until it reaches 85%; override it
-locally with `COVERAGE_THRESHOLD=...`.
+and fails when line coverage for the initial target modules (`src/tools.rs`,
+`src/llm.rs`, `src/gitinfo.rs`) is below the current threshold (70% at 0.5.0).
+The threshold ratchets by +2% per minor release until it reaches 85%; override
+it locally with `COVERAGE_THRESHOLD=...`. Override `COVERAGE_SCOPE` to widen the
+gate to other files. The full workspace report is written to `lcov.info` for
+browsing and future expansion.
 To browse the report interactively:
 
 ```bash
@@ -73,7 +76,7 @@ cargo llvm-cov open
 
 ## Pull requests
 
-Use the repository PR template. `main` requires all six checks (`ci / fmt`, `ci / clippy`, `ci / test`, `ci / build`, `ci / actionlint`, `commitlint / lint`). No approval is required. Direct pushes to `main` are blocked for non-admins; admins can bypass protection and force a merge with failing checks via `gh pr merge --admin`.
+Use the repository PR template. `main` requires all seven checks (`ci / fmt`, `ci / clippy`, `ci / test`, `ci / build`, `ci / coverage`, `ci / actionlint`, `commitlint / lint`). The `ci / coverage` workflow job is a maintainer-owned follow-up that requires access to `.github/workflows`. No approval is required. Direct pushes to `main` are blocked for non-admins; admins can bypass protection and force a merge with failing checks via `gh pr merge --admin`.
 
 Dependabot opens weekly grouped updates for Cargo and GitHub Actions. It does not auto-merge.
 

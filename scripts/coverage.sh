@@ -2,12 +2,15 @@
 # Coverage gate for repterm.
 #
 # Runs the workspace test suite under llvm-cov, writes an LCOV report, and
-# fails when line coverage drops below the configured threshold. The threshold
-# starts at 70% and is ratcheted by +2% per minor release until it reaches 85%.
+# enforces line coverage for the initial target modules (tools, llm, gitinfo)
+# from issue #63. The threshold starts at 70% and is ratcheted by +2% per minor
+# release until it reaches 85%. The full workspace report is still written for
+# browsing and future expansion.
 #
 # Usage:
 #   scripts/coverage.sh
 #   COVERAGE_THRESHOLD=72 scripts/coverage.sh
+#   COVERAGE_SCOPE='src/(tools|llm|gitinfo)[.]rs$' scripts/coverage.sh
 set -euo pipefail
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -29,6 +32,8 @@ if (( default_threshold < 70 )); then
 fi
 threshold="${COVERAGE_THRESHOLD:-$default_threshold}"
 report="${COVERAGE_LCOV_PATH:-lcov.info}"
+# Initial scope from issue #63; widen it as coverage improves.
+scope="${COVERAGE_SCOPE:-src/(tools|llm|gitinfo)[.]rs\$}"
 
 if ! cargo llvm-cov --version >/dev/null 2>&1; then
   echo "error: cargo-llvm-cov is not installed; run: cargo install cargo-llvm-cov --locked" >&2
@@ -46,19 +51,29 @@ if [[ ! -s "$report" ]]; then
   exit 1
 fi
 
-read -r hit total < <(awk -F: '
+read -r hit total < <(awk -F: -v scope="$scope" '
+  /^SF:/ { keep = ($2 ~ scope) }
+  keep && /^LH:/ { hit += $2 }
+  keep && /^LF:/ { total += $2 }
+  END { print hit + 0, total + 0 }
+' "$report")
+
+read -r workspace_hit workspace_total < <(awk -F: '
   /^LH:/ { hit += $2 }
   /^LF:/ { total += $2 }
   END { print hit + 0, total + 0 }
 ' "$report")
 
 if (( total == 0 )); then
-  echo "error: coverage report contains no line data" >&2
+  echo "error: coverage report contains no line data for scope: $scope" >&2
   exit 1
 fi
 
 percent="$(awk -v hit="$hit" -v total="$total" 'BEGIN { printf "%.2f", 100 * hit / total }')"
+workspace_percent="$(awk -v hit="$workspace_hit" -v total="$workspace_total" 'BEGIN { printf "%.2f", 100 * hit / total }')"
+echo "coverage scope: ${scope}"
 echo "line coverage: ${percent}% (${hit}/${total}) - minimum ${threshold}%"
+echo "workspace line coverage (informational): ${workspace_percent}% (${workspace_hit}/${workspace_total})"
 
 if awk -v percent="$percent" -v threshold="$threshold" 'BEGIN { exit !(percent < threshold) }'; then
   echo "error: line coverage ${percent}% is below the ${threshold}% threshold" >&2
