@@ -76,16 +76,29 @@ so resolve the conflict to retrigger automatic review.
 
 Security tradeoff: `agent-review` uses the `pull_request` event, so GitHub runs the
 workflow definition from the PR merge commit. A same-repo PR can therefore change
-the review steps and run them with `TINYFISH_API_KEY`, `OPENCODE_API_KEY`, and the
-write-scoped `GITHUB_TOKEN`; the same-repo check is not a security boundary against
-writers. We explicitly trust users who can push same-repo branches with these
-secrets. If that trust changes, move the secret-bearing review into a trusted
-`workflow_run` workflow or restore `pull_request_target` where policy allows. To
-roll back, revert the workflow change; automatic review then stops until a trusted
-trigger is restored. The blast radius includes `agent-review`, `agent-todo`, and
-`agent-fix-review` because they share `OPENCODE_API_KEY`; the write-scoped
-`GITHUB_TOKEN` can also modify PRs and issues. Rotate every exposed key.
-Do not commit the key.
+the review steps and run them with `TINYFISH_API_KEY`, `OPENCODE_API_KEY`, the
+write-scoped `GITHUB_TOKEN`, and any other repository secret the workflow can
+reference; the same-repo check is not a security boundary against writers.
+**Merge decision:** maintainers accept this because write access to a same-repo
+branch already implies maintainer trust. If that trust is not acceptable, do not
+merge this change; move the secret-bearing review into a trusted `workflow_run`
+workflow (the `agent-fix-review` pattern) or restore `pull_request_target` where
+Actions policy allows. To roll back, revert the workflow change; automatic review
+then stops until a trusted trigger is restored.
+
+Blast radius and rotation:
+
+- `TINYFISH_API_KEY` grants access to the TinyFish account.
+- `OPENCODE_API_KEY` is shared by `agent-review`, `agent-todo`, and
+  `agent-fix-review`, so all three workflows are affected.
+- The write-scoped `GITHUB_TOKEN` can modify PRs and issues until the job ends;
+  revoke any long-lived token it could have read.
+- Any other repository secret, including `AGENT_PAT`, is reachable from modified
+  workflow code.
+
+Rotate every exposed long-lived key (`TINYFISH_API_KEY`, `OPENCODE_API_KEY`, and
+`AGENT_PAT`) and review recent writes for unauthorized activity. Never commit a
+key.
 
 ## Agent fix-review loop
 

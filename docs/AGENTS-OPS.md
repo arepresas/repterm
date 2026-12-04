@@ -260,7 +260,10 @@ either into the agent config.
 `agent-fix-review`. Use the same update-then-revoke sequence. The agent model runs
 through `OPENCODE_API_KEY`; run PR-controlled cargo gates with
 `env -u OPENCODE_API_KEY -u GH_TOKEN`, as `agent-fix-review` does. Rotate the key
-if any of those workflows can be made to expose it.
+if any of those workflows can be made to expose it. A same-repo PR that changes
+`.github/workflows/` can expose this key together with `TINYFISH_API_KEY` and
+`AGENT_PAT`, so rotate all three and review recent writes for unauthorized
+activity.
 
 ## Troubleshooting
 
