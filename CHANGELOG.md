@@ -2,6 +2,22 @@
 
 All notable changes to this project are documented here.
 
+## [0.6.0](https://github.com/arepresas/repterm/compare/v0.5.0...v0.6.0) (2026-12-04)
+
+
+### Features
+
+* **ci:** coverage gate with llvm cov and nextest starting with tools llm gitinfo ([#63](https://github.com/arepresas/repterm/issues/63)) ([#99](https://github.com/arepresas/repterm/issues/99)) ([0439d67](https://github.com/arepresas/repterm/commit/0439d67a0817c373a61d9415507a4baa844f5ace))
+* **tabs:** clickable file line and url links with ctrl click ([#72](https://github.com/arepresas/repterm/issues/72)) ([#98](https://github.com/arepresas/repterm/issues/98)) ([260553a](https://github.com/arepresas/repterm/commit/260553acdc9eb2fef9c754c3ff1118bfe021ddf9))
+* **tabs:** scrollback search ctrl f with regex and minimap ([#73](https://github.com/arepresas/repterm/issues/73)) ([#97](https://github.com/arepresas/repterm/issues/97)) ([fd73c11](https://github.com/arepresas/repterm/commit/fd73c11a5705501d60d6af1cdc6785e6c955e458))
+
+
+### Bug Fixes
+
+* **ci:** poll todo on issue events, document schedule limits ([#104](https://github.com/arepresas/repterm/issues/104)) ([64823b3](https://github.com/arepresas/repterm/commit/64823b3c8e7520abaf048ba02a88a2cdf5a9c6e2))
+* **ci:** restore agent review on public repo PRs ([#100](https://github.com/arepresas/repterm/issues/100)) ([3c0d069](https://github.com/arepresas/repterm/commit/3c0d069a02196294ae0bc4c425bea59baab68565))
+* **llm:** new tab inherits open ai chat instead of starting in terminal mode ([#102](https://github.com/arepresas/repterm/issues/102)) ([#105](https://github.com/arepresas/repterm/issues/105)) ([9a2d447](https://github.com/arepresas/repterm/commit/9a2d4478b174a58d91eda1b3f6a6afb693cbd7bf))
+
 ## [0.5.0](https://github.com/arepresas/repterm/compare/v0.4.0...v0.5.0) (2026-12-03)
 
 
