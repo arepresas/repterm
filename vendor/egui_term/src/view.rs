@@ -81,6 +81,7 @@ pub struct TerminalView<'a> {
     opacity: f32,
     cursor_style: CursorStyle,
     cursor_blink: bool,
+    links_enabled: bool,
 }
 
 impl Widget for TerminalView<'_> {
@@ -132,7 +133,16 @@ impl<'a> TerminalView<'a> {
             opacity: 1.0,
             cursor_style: CursorStyle::Block,
             cursor_blink: false,
+            links_enabled: true,
         }
+    }
+
+    /// Reserve Ctrl/Cmd+Click for host-managed links. When disabled, the
+    /// vendor's own `LinkOpen` binding keeps working.
+    #[inline]
+    pub fn set_links_enabled(mut self, enabled: bool) -> Self {
+        self.links_enabled = enabled;
+        self
     }
 
     #[inline]
@@ -366,6 +376,7 @@ impl<'a> TerminalView<'a> {
                     &modifiers,
                     pressed,
                     self.selection_requires_shift,
+                    self.links_enabled,
                 )),
                 egui::Event::PointerMoved(pos) => {
                     input_actions = process_mouse_move(
@@ -374,6 +385,7 @@ impl<'a> TerminalView<'a> {
                         self.backend,
                         pos,
                         &modifiers,
+                        self.links_enabled,
                     )
                 },
                 _ => {},
@@ -1357,6 +1369,7 @@ fn process_button_click(
     modifiers: &Modifiers,
     pressed: bool,
     selection_requires_shift: bool,
+    links_enabled: bool,
 ) -> InputAction {
     match button {
         PointerButton::Primary => process_left_button(
@@ -1368,9 +1381,20 @@ fn process_button_click(
             modifiers,
             pressed,
             selection_requires_shift,
+            links_enabled,
         ),
         _ => InputAction::Ignore,
     }
+}
+
+fn host_link_click(modifiers: Modifiers, terminal_mode: TermMode, links_enabled: bool) -> bool {
+    links_enabled
+        && modifiers.command_only()
+        && !terminal_mode.intersects(TermMode::MOUSE_MODE)
+}
+
+fn link_hover_enabled(links_enabled: bool, modifiers: Modifiers) -> bool {
+    !links_enabled && modifiers.command_only()
 }
 
 fn primary_route(
@@ -1410,8 +1434,19 @@ fn process_left_button(
     modifiers: &Modifiers,
     pressed: bool,
     selection_requires_shift: bool,
+    links_enabled: bool,
 ) -> InputAction {
     let terminal_mode = backend.last_content().terminal_mode;
+
+    // repterm: the host owns Ctrl/Cmd+Click link handling. Do not start a
+    // selection (which would copy a single cell) or send the click to a normal
+    // shell program. Mouse-capturing TUIs keep receiving it, and disabling
+    // links restores the vendor's own `LinkOpen` binding.
+    if host_link_click(*modifiers, terminal_mode, links_enabled) {
+        state.active_route = None;
+        return InputAction::Ignore;
+    }
+
     let route = primary_route(
         terminal_mode.intersects(TermMode::MOUSE_MODE),
         modifiers.contains(Modifiers::SHIFT),
@@ -1521,6 +1556,7 @@ fn process_mouse_move(
     backend: &TerminalBackend,
     position: Pos2,
     modifiers: &Modifiers,
+    links_enabled: bool,
 ) -> Vec<InputAction> {
     let terminal_content = backend.last_content();
     let cursor_x = position.x - layout.rect.min.x;
@@ -1553,8 +1589,10 @@ fn process_mouse_move(
     };
     actions.push(cmd);
 
-    // Handle link hover if applicable
-    if modifiers.command_only() {
+    // Handle link hover if applicable. The host draws its own hover underline
+    // while host-managed links are enabled; only fall back to the vendor
+    // handler (and its built-in `LinkOpen` binding) when they are disabled.
+    if link_hover_enabled(links_enabled, *modifiers) {
         actions.push(InputAction::BackendCall(BackendCommand::ProcessLink(
             LinkAction::Hover,
             state.current_mouse_position_on_grid,
@@ -1566,7 +1604,44 @@ fn process_mouse_move(
 
 #[cfg(test)]
 mod pointer_route_tests {
-    use super::{move_route, primary_route, PointerRoute};
+    use super::{host_link_click, link_hover_enabled, move_route, primary_route, PointerRoute};
+    use crate::TerminalMode;
+    use egui::Modifiers;
+
+    #[test]
+    fn link_hover_falls_back_to_vendor_only_when_disabled() {
+        assert!(link_hover_enabled(false, Modifiers::COMMAND));
+        assert!(!link_hover_enabled(true, Modifiers::COMMAND));
+        assert!(!link_hover_enabled(
+            false,
+            Modifiers::COMMAND | Modifiers::SHIFT
+        ));
+        assert!(!link_hover_enabled(false, Modifiers::CTRL));
+    }
+
+    #[test]
+    fn command_click_is_reserved_for_host_links() {
+        assert!(host_link_click(
+            Modifiers::COMMAND,
+            TerminalMode::empty(),
+            true
+        ));
+        assert!(!host_link_click(
+            Modifiers::COMMAND,
+            TerminalMode::MOUSE_MODE,
+            true
+        ));
+        assert!(!host_link_click(
+            Modifiers::COMMAND | Modifiers::SHIFT,
+            TerminalMode::empty(),
+            true
+        ));
+        assert!(!host_link_click(
+            Modifiers::COMMAND,
+            TerminalMode::empty(),
+            false
+        ));
+    }
 
     #[test]
     fn current_mode_plain_drag_in_mouse_mode_goes_to_app() {
