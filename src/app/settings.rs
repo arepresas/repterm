@@ -301,7 +301,7 @@ impl App {
                             "Use {file}, {line} and {col}. Example: code --goto {file}:{line}:{col}. Empty uses $VISUAL/$EDITOR.",
                         );
                 });
-                ui.weak("Empty uses $VISUAL/$EDITOR, then code --goto, then xdg-open.");
+                ui.weak("Empty uses $VISUAL/$EDITOR, then code --goto, then the desktop opener.");
 
                 ui.separator();
                 ui.label("Appearance");

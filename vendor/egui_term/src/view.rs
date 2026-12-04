@@ -81,6 +81,7 @@ pub struct TerminalView<'a> {
     opacity: f32,
     cursor_style: CursorStyle,
     cursor_blink: bool,
+    links_enabled: bool,
 }
 
 impl Widget for TerminalView<'_> {
@@ -132,7 +133,16 @@ impl<'a> TerminalView<'a> {
             opacity: 1.0,
             cursor_style: CursorStyle::Block,
             cursor_blink: false,
+            links_enabled: true,
         }
+    }
+
+    /// Reserve Ctrl/Cmd+Click for host-managed links. When disabled, the
+    /// vendor's own `LinkOpen` binding keeps working.
+    #[inline]
+    pub fn set_links_enabled(mut self, enabled: bool) -> Self {
+        self.links_enabled = enabled;
+        self
     }
 
     #[inline]
@@ -366,6 +376,7 @@ impl<'a> TerminalView<'a> {
                     &modifiers,
                     pressed,
                     self.selection_requires_shift,
+                    self.links_enabled,
                 )),
                 egui::Event::PointerMoved(pos) => {
                     input_actions = process_mouse_move(
@@ -374,6 +385,7 @@ impl<'a> TerminalView<'a> {
                         self.backend,
                         pos,
                         &modifiers,
+                        self.links_enabled,
                     )
                 },
                 _ => {},
@@ -1357,6 +1369,7 @@ fn process_button_click(
     modifiers: &Modifiers,
     pressed: bool,
     selection_requires_shift: bool,
+    links_enabled: bool,
 ) -> InputAction {
     match button {
         PointerButton::Primary => process_left_button(
@@ -1368,13 +1381,16 @@ fn process_button_click(
             modifiers,
             pressed,
             selection_requires_shift,
+            links_enabled,
         ),
         _ => InputAction::Ignore,
     }
 }
 
-fn host_link_click(modifiers: Modifiers, terminal_mode: TermMode) -> bool {
-    modifiers.command_only() && !terminal_mode.intersects(TermMode::MOUSE_MODE)
+fn host_link_click(modifiers: Modifiers, terminal_mode: TermMode, links_enabled: bool) -> bool {
+    links_enabled
+        && modifiers.command_only()
+        && !terminal_mode.intersects(TermMode::MOUSE_MODE)
 }
 
 fn primary_route(
@@ -1414,13 +1430,15 @@ fn process_left_button(
     modifiers: &Modifiers,
     pressed: bool,
     selection_requires_shift: bool,
+    links_enabled: bool,
 ) -> InputAction {
     let terminal_mode = backend.last_content().terminal_mode;
 
     // repterm: the host owns Ctrl/Cmd+Click link handling. Do not start a
     // selection (which would copy a single cell) or send the click to a normal
-    // shell program. Mouse-capturing TUIs keep receiving it.
-    if host_link_click(*modifiers, terminal_mode) {
+    // shell program. Mouse-capturing TUIs keep receiving it, and disabling
+    // links restores the vendor's own `LinkOpen` binding.
+    if host_link_click(*modifiers, terminal_mode, links_enabled) {
         state.active_route = None;
         return InputAction::Ignore;
     }
@@ -1534,6 +1552,7 @@ fn process_mouse_move(
     backend: &TerminalBackend,
     position: Pos2,
     modifiers: &Modifiers,
+    links_enabled: bool,
 ) -> Vec<InputAction> {
     let terminal_content = backend.last_content();
     let cursor_x = position.x - layout.rect.min.x;
@@ -1567,7 +1586,7 @@ fn process_mouse_move(
     actions.push(cmd);
 
     // Handle link hover if applicable
-    if modifiers.command_only() {
+    if links_enabled && modifiers.command_only() {
         actions.push(InputAction::BackendCall(BackendCommand::ProcessLink(
             LinkAction::Hover,
             state.current_mouse_position_on_grid,
@@ -1585,14 +1604,25 @@ mod pointer_route_tests {
 
     #[test]
     fn command_click_is_reserved_for_host_links() {
-        assert!(host_link_click(Modifiers::COMMAND, TerminalMode::empty()));
+        assert!(host_link_click(
+            Modifiers::COMMAND,
+            TerminalMode::empty(),
+            true
+        ));
         assert!(!host_link_click(
             Modifiers::COMMAND,
-            TerminalMode::MOUSE_MODE
+            TerminalMode::MOUSE_MODE,
+            true
         ));
         assert!(!host_link_click(
             Modifiers::COMMAND | Modifiers::SHIFT,
-            TerminalMode::empty()
+            TerminalMode::empty(),
+            true
+        ));
+        assert!(!host_link_click(
+            Modifiers::COMMAND,
+            TerminalMode::empty(),
+            false
         ));
     }
 

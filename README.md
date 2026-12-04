@@ -119,7 +119,7 @@ repterm recognizes these targets in terminal scrollback:
 - `file://` URLs
 - `#123` issue/PR references when the active directory is inside a Git repository
 
-Hover a link to see its target and underline it, then `Ctrl+Click` (`Cmd+Click` on macOS) to open it. Files are opened at the requested line in your editor; URLs open in the default browser; `#123` opens with `gh browse`. Link opening is always explicit, never triggered by hover.
+Hover a link to see its target and underline it, then `Ctrl+Click` (`Cmd+Click` on macOS) to open it. Files are opened at the requested line in your editor; URLs open in the default browser; `#123` opens with `gh browse`. Link opening is always explicit, never triggered by hover. Only these targets are linkified; other schemes (for example `mailto:`, `ssh:` or `git:`) are not opened by the link layer, and mouse-capturing TUIs keep receiving their own clicks. Disable clickable links in settings to use the terminal's built-in hyperlink handling.
 
 Configure the editor under **Settings → Clickable links**. An empty editor command uses `$VISUAL`, then `$EDITOR`, then `code --goto <file>:<line>:<col>`, then the desktop opener. Set a command with `{file}`, `{line}` and `{col}` placeholders, for example `code --goto {file}:{line}:{col}`; paths with spaces are passed as a single argument. The settings are stored as `links_enabled` and `editor_command` in `settings.json`.
 

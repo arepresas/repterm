@@ -343,7 +343,13 @@ fn open_file(path: &Path, line: Option<u32>, column: Option<u32>, editor_command
 
     #[cfg(target_os = "macos")]
     let mut opener = Command::new("open");
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "windows")]
+    let mut opener = {
+        let mut command = Command::new("cmd");
+        command.args(["/C", "start", ""]);
+        command
+    };
+    #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
     let mut opener = Command::new("xdg-open");
     opener.arg(path);
     spawn_detached(&mut opener)

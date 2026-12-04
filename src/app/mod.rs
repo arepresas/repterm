@@ -1030,6 +1030,7 @@ impl eframe::App for App {
                             .set_opacity(self.settings.opacity)
                             .set_cursor_style(cursor_style, cursor_blink)
                             .set_selection_requires_shift(selection_requires_shift)
+                            .set_links_enabled(links_enabled)
                             .add_bindings(ctrl_backspace_bindings());
                         if focused {
                             terminal = terminal
@@ -1092,10 +1093,9 @@ impl eframe::App for App {
                                     let mouse_captured = content
                                         .terminal_mode
                                         .contains(alacritty_terminal::term::TermMode::MOUSE_MODE);
-                                    let shift = ui.input(|input| input.modifiers.shift);
                                     if response.clicked()
                                         && is_link_modifier(ui.input(|input| input.modifiers))
-                                        && (!mouse_captured || shift)
+                                        && !mouse_captured
                                         && !crate::links::open(
                                             &link,
                                             link_cwd.as_deref(),
@@ -1131,7 +1131,7 @@ fn agent_pane_is_active(active: Option<u64>, agent_pane: Option<u64>) -> bool {
 }
 
 fn is_link_modifier(modifiers: egui::Modifiers) -> bool {
-    modifiers.command || modifiers.ctrl || modifiers.mac_cmd
+    modifiers.command_only()
 }
 
 /// Returns the link under a pointer, plus its visible row and character range.
@@ -1212,7 +1212,20 @@ fn pane_rect(area: egui::Rect, split: SplitAxis, index: usize, count: usize) -> 
 
 #[cfg(test)]
 mod tests {
-    use super::{agent_pane_is_active, clip_title, tab_label};
+    use super::{agent_pane_is_active, clip_title, is_link_modifier, tab_label};
+
+    #[test]
+    fn link_modifier_requires_command_without_shift_or_alt() {
+        assert!(is_link_modifier(egui::Modifiers::COMMAND));
+        assert!(!is_link_modifier(
+            egui::Modifiers::COMMAND | egui::Modifiers::SHIFT
+        ));
+        assert!(!is_link_modifier(
+            egui::Modifiers::COMMAND | egui::Modifiers::ALT
+        ));
+        assert!(!is_link_modifier(egui::Modifiers::CTRL));
+    }
+
     #[test]
     fn agent_mode_is_only_active_on_its_originating_pane() {
         assert!(agent_pane_is_active(Some(1), Some(1)));
