@@ -69,7 +69,8 @@ Checkout uses `persist-credentials: false`, secrets are scoped per step, the age
 itself gets no shell access, and the review comment posts from a separate step
 without the key.
 Dependabot PRs skip the job (`github.actor != 'dependabot[bot]'`) because Dependabot
-runs never receive Actions secrets.
+runs never receive Actions secrets. Automatic review runs on same-repo PRs only;
+fork PRs need an exact `/review` from a collaborator.
 Do not commit the key.
 
 ## Agent fix-review loop
