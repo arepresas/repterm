@@ -300,7 +300,7 @@ impl App {
         }
         if open_settings {
             self.open_settings(ctx);
-        } else if self.chat_open
+        } else if self.tabs.chat_open()
             && !had_insert
             && !close
             && !ctx.memory(|m| m.has_focus(composer_id))
