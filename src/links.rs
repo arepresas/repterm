@@ -92,10 +92,16 @@ pub fn find_links(line: &str, in_git_repo: bool) -> Vec<Link> {
         let Some(path) = captures.name("path") else {
             continue;
         };
+        let path_text = path.as_str();
+        if path_text.starts_with('<') && path_text.ends_with('>') {
+            // Python pseudo-files such as <stdin> and <frozen runpy> are not
+            // real paths.
+            continue;
+        }
         let number = captures
             .name("line")
             .and_then(|value| value.as_str().parse::<u32>().ok());
-        let target = if path.as_str().to_ascii_lowercase().starts_with("file://") {
+        let target = if path_text.to_ascii_lowercase().starts_with("file://") {
             parse_file_url(path.as_str()).map(|path| Target::File {
                 path,
                 line: number,
@@ -206,7 +212,15 @@ fn char_index(line: &str, byte_index: usize) -> usize {
 fn trim_url_end(line: &str, start: usize, mut end: usize) -> usize {
     while end > start {
         let ch = line[..end].chars().next_back().unwrap_or(' ');
-        if matches!(ch, '.' | ',' | ';' | ':' | '!' | '?' | ')' | ']' | '}') {
+        let url = &line[start..end];
+        let trim = match ch {
+            ')' => url.matches('(').count() < url.matches(')').count(),
+            ']' => url.matches('[').count() < url.matches(']').count(),
+            '}' => url.matches('{').count() < url.matches('}').count(),
+            '.' | ',' | ';' | ':' | '!' | '?' => true,
+            _ => false,
+        };
+        if trim {
             end -= ch.len_utf8();
         } else {
             break;
@@ -222,14 +236,34 @@ fn url_target(text: &str) -> Option<Target> {
     } else if lower.starts_with("github.com/") {
         Some(Target::Url(format!("https://{text}")))
     } else if lower.starts_with("file://") {
-        parse_file_url(text).map(|path| Target::File {
-            path,
-            line: None,
-            column: None,
-        })
+        let (location, line, column) = file_url_location(text);
+        parse_file_url(location).map(|path| Target::File { path, line, column })
     } else {
         None
     }
+}
+
+/// Splits a trailing `:line[:col]` from a `file://` URL. Numeric suffixes are
+/// locations, not part of the path.
+fn file_url_location(text: &str) -> (&str, Option<u32>, Option<u32>) {
+    let Some((before, last)) = text.rsplit_once(':') else {
+        return (text, None, None);
+    };
+    let Some(last) = location_number(last) else {
+        return (text, None, None);
+    };
+    if let Some((before_column, middle)) = before.rsplit_once(':') {
+        if let Some(middle) = location_number(middle) {
+            return (before_column, Some(middle), Some(last));
+        }
+    }
+    (before, Some(last), None)
+}
+
+fn location_number(value: &str) -> Option<u32> {
+    (!value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit()))
+        .then(|| value.parse().ok())
+        .flatten()
 }
 
 fn parse_file_url(url: &str) -> Option<PathBuf> {
@@ -580,6 +614,54 @@ mod tests {
             Target::Url("https://github.com/acme/repterm/pull/12".to_owned())
         );
         assert_eq!(links[2].target, file_link("/tmp/a b.rs", None, None));
+    }
+
+    #[test]
+    fn keeps_balanced_url_brackets() {
+        let links = find_links(
+            "see https://en.wikipedia.org/wiki/Rust_(programming_language) for more",
+            false,
+        );
+        assert_eq!(links.len(), 1);
+        assert_eq!(
+            links[0].target,
+            Target::Url("https://en.wikipedia.org/wiki/Rust_(programming_language)".to_owned())
+        );
+
+        let links = find_links("see https://example.com/x) for more", false);
+        assert_eq!(links.len(), 1);
+        assert_eq!(
+            links[0].target,
+            Target::Url("https://example.com/x".to_owned())
+        );
+
+        let links = find_links("see (https://example.com/x) for more", false);
+        assert_eq!(links.len(), 1);
+        assert_eq!(
+            links[0].target,
+            Target::Url("https://example.com/x".to_owned())
+        );
+    }
+
+    #[test]
+    fn finds_file_url_with_line_and_column() {
+        let links = find_links("at file:///tmp/a.rs:12:3", false);
+        assert_eq!(links.len(), 1);
+        assert_eq!(links[0].target, file_link("/tmp/a.rs", Some(12), Some(3)));
+
+        let links = find_links("at file:///tmp/a.rs:12", false);
+        assert_eq!(links.len(), 1);
+        assert_eq!(links[0].target, file_link("/tmp/a.rs", Some(12), None));
+    }
+
+    #[test]
+    fn ignores_python_pseudo_files() {
+        assert!(find_links(r#"  File "<stdin>", line 1, in <module>"#, false).is_empty());
+        assert!(find_links(
+            r#"  File "<frozen runpy>", line 198, in _run_module_as_main"#,
+            false
+        )
+        .is_empty());
     }
 
     #[test]

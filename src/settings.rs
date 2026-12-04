@@ -100,7 +100,7 @@ impl Default for Settings {
             opacity: 1.0,
             cursor_style: CursorStyle::Block,
             cursor_blink: true,
-            links_enabled: true,
+            links_enabled: false,
             editor_command: String::new(),
         }
     }
@@ -187,6 +187,8 @@ mod tests {
             Some(crate::notifications::DEFAULT_THRESHOLD_SECS)
         );
         assert!(s.focus_on_notification_click);
+        assert!(!s.links_enabled);
+        assert!(s.editor_command.is_empty());
     }
 
     #[test]

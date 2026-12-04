@@ -13,7 +13,7 @@ A fast, simple terminal emulator built with Rust, egui, and egui_term.
 - Font family/size, line height, ligatures, cursor style and terminal opacity controls with live preview
 - A compact bottom footer with the active directory, shell, tab/pane, CPU/RAM, model, clock and shortcut hints
 - Git and GitHub status in a bar below the tabs
-- Ctrl/Cmd+Click links for `file:line`, URLs, GitHub PRs and `#issue` references in scrollback
+- Optional Ctrl/Cmd+Click links for `file:line`, URLs, GitHub PRs and `#issue` references in scrollback
 - Clickable branch chip with a searchable local/remote branch picker
 - Clickable changes chip with a staged/unstaged file list and unified diffs
 - AI chat mode backed by a LiteLLM proxy, with streaming answers and repository context
@@ -112,16 +112,16 @@ commands by itself.
 
 ## Clickable links
 
-repterm recognizes these targets in terminal scrollback:
+Clickable links are opt-in. When enabled in Settings, repterm recognizes these targets in terminal scrollback:
 
 - `path:line` and `path:line:col` locations from Rust, Python and Node stack traces, including Python's `File "path", line N` form
 - `http://` and `https://` URLs, including GitHub pull request and issue URLs
 - `file://` URLs
 - `#123` issue/PR references when the active directory is inside a Git repository
 
-Hover a link to see its target and underline it, then `Ctrl+Click` (`Cmd+Click` on macOS) to open it. Files are opened at the requested line in your editor; URLs open in the default browser; `#123` opens with `gh browse`. Link opening is always explicit, never triggered by hover. Only these targets are linkified; other schemes (for example `mailto:`, `ssh:` or `git:`) are not opened by the link layer, and mouse-capturing TUIs keep receiving their own clicks. Disable clickable links in settings to use the terminal's built-in hyperlink handling.
+Hover a link to see its target and underline it, then `Ctrl+Click` (`Cmd+Click` on macOS) to open it. Files are opened at the requested line in your editor; URLs open in the default browser; `#123` opens with `gh browse`. Link opening is always explicit, never triggered by hover. Only these targets are linkified; other schemes (for example `mailto:`, `ssh:` or `git:`) are not opened by the link layer, and mouse-capturing TUIs keep receiving their own clicks. With clickable links disabled (the default), the terminal's built-in hyperlink handling stays active.
 
-Configure the editor under **Settings → Clickable links**. An empty editor command uses `$VISUAL`, then `$EDITOR`, then `code --goto <file>:<line>:<col>`, then the desktop opener. Set a command with `{file}`, `{line}` and `{col}` placeholders, for example `code --goto {file}:{line}:{col}`; paths with spaces are passed as a single argument. The settings are stored as `links_enabled` and `editor_command` in `settings.json`.
+Enable clickable links and configure the editor under **Settings → Clickable links**. An empty editor command uses `$VISUAL`, then `$EDITOR`, then `code --goto <file>:<line>:<col>`, then the desktop opener. Set a command with `{file}`, `{line}` and `{col}` placeholders, for example `code --goto {file}:{line}:{col}`; paths with spaces are passed as a single argument. The settings are stored as `links_enabled` and `editor_command` in `settings.json`.
 
 ## Copying text
 

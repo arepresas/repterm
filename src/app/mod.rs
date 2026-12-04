@@ -975,7 +975,7 @@ impl eframe::App for App {
             let picker_open = self.picker.is_some();
             let links_enabled = self.settings.links_enabled;
             let editor_command = self.settings.editor_command.clone();
-            let link_cwd = self.active_cwd().map(std::path::PathBuf::from);
+            let home = std::env::var("HOME").ok();
             let in_git_repo = self.repo.as_ref().is_some_and(|repo| repo.git.is_some());
             let link_color = self.theme.accent();
             egui::CentralPanel::no_frame().show(ui, |ui| {
@@ -1004,6 +1004,8 @@ impl eframe::App for App {
                     let (before, rest) = tab.panes.split_at_mut(index);
                     let (pane, after) = rest.split_at_mut(1);
                     let pane = &mut pane[0];
+                    let pane_cwd =
+                        expand_home(&pane.title, home.as_deref()).map(std::path::PathBuf::from);
                     let targets = if focused && broadcast {
                         before
                             .iter_mut()
@@ -1069,45 +1071,48 @@ impl eframe::App for App {
                                 .hover_pos()
                                 .or_else(|| response.interact_pointer_pos());
                             if let Some(pointer) = pointer {
-                                if let Some((link, row, start, end)) =
-                                    link_under_pointer(&pane.backend, rect, pointer, in_git_repo)
-                                {
+                                if let Some((link, row, start, end)) = link_under_pointer(
+                                    &pane.backend,
+                                    rect,
+                                    pointer,
+                                    focused && in_git_repo,
+                                ) {
                                     let content = pane.backend.last_content();
-                                    let cell_width = content.terminal_size.cell_width as f32;
-                                    let cell_height = content.terminal_size.cell_height as f32;
-                                    let underline_y =
-                                        rect.min.y + (row as f32 + 1.0) * cell_height - 1.0;
-                                    ui.painter().line_segment(
-                                        [
-                                            egui::pos2(
-                                                rect.min.x + start as f32 * cell_width,
-                                                underline_y,
-                                            ),
-                                            egui::pos2(
-                                                rect.min.x + end as f32 * cell_width,
-                                                underline_y,
-                                            ),
-                                        ],
-                                        egui::Stroke::new(1.0, link_color),
-                                    );
                                     let mouse_captured = content
                                         .terminal_mode
                                         .intersects(alacritty_terminal::term::TermMode::MOUSE_MODE);
-                                    if response.clicked()
-                                        && is_link_modifier(ui.input(|input| input.modifiers))
-                                        && !mouse_captured
-                                        && !crate::links::open(
-                                            &link,
-                                            link_cwd.as_deref(),
-                                            &editor_command,
-                                        )
-                                    {
-                                        log::warn!("failed to open link: {}", link.tooltip());
+                                    if !mouse_captured {
+                                        let cell_width = content.terminal_size.cell_width as f32;
+                                        let cell_height = content.terminal_size.cell_height as f32;
+                                        let underline_y =
+                                            rect.min.y + (row as f32 + 1.0) * cell_height - 1.0;
+                                        ui.painter().line_segment(
+                                            [
+                                                egui::pos2(
+                                                    rect.min.x + start as f32 * cell_width,
+                                                    underline_y,
+                                                ),
+                                                egui::pos2(
+                                                    rect.min.x + end as f32 * cell_width,
+                                                    underline_y,
+                                                ),
+                                            ],
+                                            egui::Stroke::new(1.0, link_color),
+                                        );
+                                        if response.clicked()
+                                            && is_link_modifier(ui.input(|input| input.modifiers))
+                                            && !crate::links::open(
+                                                &link,
+                                                pane_cwd.as_deref(),
+                                                &editor_command,
+                                            )
+                                        {
+                                            log::warn!("failed to open link: {}", link.tooltip());
+                                        }
+                                        response.on_hover_text(link.tooltip());
                                     }
-                                    response.on_hover_text(link.tooltip());
                                 }
                             }
-                        }
                         }
                     });
                 }
@@ -1134,17 +1139,20 @@ fn is_link_modifier(modifiers: egui::Modifiers) -> bool {
     modifiers.command_only()
 }
 
-/// Returns the link under a pointer, plus its visible row and character range.
-/// The range is used to draw the hover underline.
-fn link_under_pointer(
-    backend: &egui_term::TerminalBackend,
+#[derive(Debug, PartialEq, Eq)]
+struct GridPoint {
+    row: usize,
+    column: usize,
+    grid_line: i32,
+}
+
+fn pointer_grid_point(
     rect: egui::Rect,
     pointer: egui::Pos2,
-    in_git_repo: bool,
-) -> Option<(crate::links::Link, usize, usize, usize)> {
-    let content = backend.last_content();
-    let cell_width = content.terminal_size.cell_width as f32;
-    let cell_height = content.terminal_size.cell_height as f32;
+    cell_width: f32,
+    cell_height: f32,
+    display_offset: usize,
+) -> Option<GridPoint> {
     if cell_width <= 0.0 || cell_height <= 0.0 {
         return None;
     }
@@ -1154,8 +1162,31 @@ fn link_under_pointer(
         return None;
     }
     let row = (y / cell_height).floor() as i32;
-    let column = (x / cell_width).floor() as usize;
-    let grid_line = row - content.grid.display_offset() as i32;
+    Some(GridPoint {
+        row: row as usize,
+        column: (x / cell_width).floor() as usize,
+        grid_line: row - display_offset as i32,
+    })
+}
+
+/// Returns the link under a pointer, plus its visible row and character range.
+/// The range is used to draw the hover underline.
+fn link_under_pointer(
+    backend: &egui_term::TerminalBackend,
+    rect: egui::Rect,
+    pointer: egui::Pos2,
+    in_git_repo: bool,
+) -> Option<(crate::links::Link, usize, usize, usize)> {
+    let content = backend.last_content();
+    let point = pointer_grid_point(
+        rect,
+        pointer,
+        content.terminal_size.cell_width as f32,
+        content.terminal_size.cell_height as f32,
+        content.grid.display_offset(),
+    )?;
+    let column = point.column;
+    let grid_line = point.grid_line;
 
     let mut cells: Vec<char> = Vec::new();
     for indexed in content.grid.display_iter() {
@@ -1181,7 +1212,7 @@ fn link_under_pointer(
         .into_iter()
         .find(|link| link.start <= column && column < link.end)?;
     let (start, end) = (link.start, link.end);
-    Some((link, row as usize, start, end))
+    Some((link, point.row, start, end))
 }
 
 fn pane_rect(area: egui::Rect, split: SplitAxis, index: usize, count: usize) -> egui::Rect {
@@ -1212,7 +1243,48 @@ fn pane_rect(area: egui::Rect, split: SplitAxis, index: usize, count: usize) -> 
 
 #[cfg(test)]
 mod tests {
-    use super::{agent_pane_is_active, clip_title, is_link_modifier, tab_label};
+    use super::{
+        agent_pane_is_active, clip_title, is_link_modifier, pointer_grid_point, tab_label,
+        GridPoint,
+    };
+
+    #[test]
+    fn pointer_grid_point_rejects_zero_cells_and_out_of_bounds() {
+        let rect = egui::Rect::from_min_size(egui::pos2(10.0, 20.0), egui::vec2(100.0, 50.0));
+        let inside = egui::pos2(20.0, 30.0);
+        assert_eq!(pointer_grid_point(rect, inside, 0.0, 10.0, 0), None);
+        assert_eq!(pointer_grid_point(rect, inside, 10.0, 0.0, 0), None);
+        for pointer in [
+            egui::pos2(9.0, 30.0),
+            egui::pos2(20.0, 19.0),
+            egui::pos2(110.0, 30.0),
+            egui::pos2(20.0, 70.0),
+        ] {
+            assert_eq!(pointer_grid_point(rect, pointer, 10.0, 10.0, 0), None);
+        }
+    }
+
+    #[test]
+    fn pointer_grid_point_maps_cells_and_display_offset() {
+        let rect = egui::Rect::from_min_size(egui::pos2(10.0, 20.0), egui::vec2(100.0, 50.0));
+        let pointer = egui::pos2(25.0, 35.0);
+        assert_eq!(
+            pointer_grid_point(rect, pointer, 10.0, 10.0, 0),
+            Some(GridPoint {
+                row: 1,
+                column: 1,
+                grid_line: 1,
+            })
+        );
+        assert_eq!(
+            pointer_grid_point(rect, pointer, 10.0, 10.0, 3),
+            Some(GridPoint {
+                row: 1,
+                column: 1,
+                grid_line: -2,
+            })
+        );
+    }
 
     #[test]
     fn link_modifier_requires_command_without_shift_or_alt() {
