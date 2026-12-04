@@ -1057,7 +1057,7 @@ impl eframe::App for App {
                             );
                         }
                         let links_active = links_enabled
-                            && focused
+                            && (focused || response.clicked())
                             && !search_open
                             && !chat_open
                             && !settings_open
@@ -1092,7 +1092,7 @@ impl eframe::App for App {
                                     );
                                     let mouse_captured = content
                                         .terminal_mode
-                                        .contains(alacritty_terminal::term::TermMode::MOUSE_MODE);
+                                        .intersects(alacritty_terminal::term::TermMode::MOUSE_MODE);
                                     if response.clicked()
                                         && is_link_modifier(ui.input(|input| input.modifiers))
                                         && !mouse_captured

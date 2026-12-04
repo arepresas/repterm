@@ -1393,6 +1393,10 @@ fn host_link_click(modifiers: Modifiers, terminal_mode: TermMode, links_enabled:
         && !terminal_mode.intersects(TermMode::MOUSE_MODE)
 }
 
+fn link_hover_enabled(links_enabled: bool, modifiers: Modifiers) -> bool {
+    !links_enabled && modifiers.command_only()
+}
+
 fn primary_route(
     mouse_mode: bool,
     shift: bool,
@@ -1585,8 +1589,10 @@ fn process_mouse_move(
     };
     actions.push(cmd);
 
-    // Handle link hover if applicable
-    if links_enabled && modifiers.command_only() {
+    // Handle link hover if applicable. The host draws its own hover underline
+    // while host-managed links are enabled; only fall back to the vendor
+    // handler (and its built-in `LinkOpen` binding) when they are disabled.
+    if link_hover_enabled(links_enabled, *modifiers) {
         actions.push(InputAction::BackendCall(BackendCommand::ProcessLink(
             LinkAction::Hover,
             state.current_mouse_position_on_grid,
@@ -1598,9 +1604,20 @@ fn process_mouse_move(
 
 #[cfg(test)]
 mod pointer_route_tests {
-    use super::{host_link_click, move_route, primary_route, PointerRoute};
+    use super::{host_link_click, link_hover_enabled, move_route, primary_route, PointerRoute};
     use crate::TerminalMode;
     use egui::Modifiers;
+
+    #[test]
+    fn link_hover_falls_back_to_vendor_only_when_disabled() {
+        assert!(link_hover_enabled(false, Modifiers::COMMAND));
+        assert!(!link_hover_enabled(true, Modifiers::COMMAND));
+        assert!(!link_hover_enabled(
+            false,
+            Modifiers::COMMAND | Modifiers::SHIFT
+        ));
+        assert!(!link_hover_enabled(false, Modifiers::CTRL));
+    }
 
     #[test]
     fn command_click_is_reserved_for_host_links() {

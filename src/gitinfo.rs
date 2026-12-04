@@ -321,8 +321,8 @@ pub fn open_url(url: &str) -> bool {
     let mut opener = Command::new("open");
     #[cfg(target_os = "windows")]
     let mut opener = {
-        let mut command = Command::new("cmd");
-        command.args(["/C", "start", ""]);
+        let mut command = Command::new("rundll32");
+        command.arg("url.dll,FileProtocolHandler");
         command
     };
     #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]

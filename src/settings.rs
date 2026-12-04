@@ -224,7 +224,7 @@ mod tests {
             opacity: 0.8,
             cursor_style: CursorStyle::Beam,
             cursor_blink: false,
-            links_enabled: true,
+            links_enabled: false,
             editor_command: "code --goto {file}:{line}:{col}".into(),
         };
         s.save_to(&path).unwrap();
@@ -243,7 +243,7 @@ mod tests {
         assert_eq!(load_from(&path).opacity, 0.8);
         assert_eq!(load_from(&path).cursor_style, CursorStyle::Beam);
         assert!(!load_from(&path).cursor_blink);
-        assert!(load_from(&path).links_enabled);
+        assert!(!load_from(&path).links_enabled);
         assert_eq!(
             load_from(&path).editor_command,
             "code --goto {file}:{line}:{col}"

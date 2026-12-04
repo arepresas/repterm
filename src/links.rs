@@ -345,8 +345,8 @@ fn open_file(path: &Path, line: Option<u32>, column: Option<u32>, editor_command
     let mut opener = Command::new("open");
     #[cfg(target_os = "windows")]
     let mut opener = {
-        let mut command = Command::new("cmd");
-        command.args(["/C", "start", ""]);
+        let mut command = Command::new("rundll32");
+        command.arg("url.dll,FileProtocolHandler");
         command
     };
     #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
