@@ -215,6 +215,8 @@ output format.
   `agent:failed`/`agent:stuck`.
 - `agent-review`: use **Actions → agent-review → Run workflow** and pass the PR
   number, push a new commit to a same-repo PR, or comment `/review` on a fork PR.
+  Automatic review starts from `agent-review-request` on `pull_request`; the
+  secret-bearing review runs from the default branch via `workflow_run`.
 - `agent-fix-review`: use **Actions → agent-fix-review → Run workflow** with a
   PR number and `max_attempts` (1-3), or comment exactly `/fix-review` on the
   PR as an owner, member, or collaborator. The global cap is three commits

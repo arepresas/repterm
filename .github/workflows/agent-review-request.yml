@@ -1,0 +1,33 @@
+name: agent-review-request
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+
+permissions: {}
+
+jobs:
+  request:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      pull-requests: read
+    steps:
+      - name: Save PR context
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+          mkdir -p review-request
+          printf '%s\n' "$PR_NUMBER" > review-request/pr_number
+          gh pr diff "$PR_NUMBER" > review-request/diff.txt
+          wc -l review-request/diff.txt
+
+      - name: Upload PR context
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: agent-review-request
+          path: review-request
+          if-no-files-found: error

@@ -69,35 +69,19 @@ Checkout uses `persist-credentials: false`, secrets are scoped per step, the age
 itself gets no shell access, and the review comment posts from a separate step
 without the key.
 Dependabot PRs skip the job (`github.actor != 'dependabot[bot]'`) because Dependabot
-runs never receive Actions secrets. Automatic review runs on same-repo PRs only;
-fork PRs need an exact `/review` from a collaborator, which runs from the default
-branch with secrets. PRs with merge conflicts do not produce `pull_request` runs,
-so resolve the conflict to retrigger automatic review.
+runs never receive Actions secrets. Automatic review runs after the unprivileged
+`agent-review-request` workflow uploads the PR diff; the secret-bearing review runs
+from the default branch via `workflow_run`. Fork PRs need an exact `/review` from a
+collaborator, which also runs from the default branch with secrets.
 
-Security tradeoff: `agent-review` uses the `pull_request` event, so GitHub runs the
-workflow definition from the PR merge commit. A same-repo PR can therefore change
-the review steps and run them with `TINYFISH_API_KEY`, `OPENCODE_API_KEY`, the
-write-scoped `GITHUB_TOKEN`, and any other repository secret the workflow can
-reference; the same-repo check is not a security boundary against writers.
-**Merge decision:** maintainers accept this because write access to a same-repo
-branch already implies maintainer trust. If that trust is not acceptable, do not
-merge this change; move the secret-bearing review into a trusted `workflow_run`
-workflow (the `agent-fix-review` pattern) or restore `pull_request_target` where
-Actions policy allows. To roll back, revert the workflow change; automatic review
-then stops until a trusted trigger is restored.
+Security model: PR code and PR-controlled workflow files never execute with
+`TINYFISH_API_KEY`, `OPENCODE_API_KEY`, or the write-scoped `GITHUB_TOKEN`. The
+request workflow only reads the diff and uploads it as an artifact. The review
+workflow checks out the default branch, treats the diff as data, and posts the
+comment from a separate step. Rollback: revert the workflow split; automatic review
+stops until a trusted trigger is restored.
 
-Blast radius and rotation:
-
-- `TINYFISH_API_KEY` grants access to the TinyFish account.
-- `OPENCODE_API_KEY` is shared by `agent-review`, `agent-todo`, and
-  `agent-fix-review`, so all three workflows are affected.
-- The write-scoped `GITHUB_TOKEN` can modify PRs and issues until the job ends;
-  revoke any long-lived token it could have read.
-- Any other repository secret, including `AGENT_PAT`, is reachable from modified
-  workflow code.
-
-Rotate every exposed long-lived key (`TINYFISH_API_KEY`, `OPENCODE_API_KEY`, and
-`AGENT_PAT`) and review recent writes for unauthorized activity. Never commit a
+Rotate `TINYFISH_API_KEY` and `OPENCODE_API_KEY` if they are exposed. Never commit a
 key.
 
 ## Agent fix-review loop
