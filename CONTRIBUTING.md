@@ -82,8 +82,9 @@ writers. We explicitly trust users who can push same-repo branches with these
 secrets. If that trust changes, move the secret-bearing review into a trusted
 `workflow_run` workflow or restore `pull_request_target` where policy allows. To
 roll back, revert the workflow change; automatic review then stops until a trusted
-trigger is restored. The blast radius is limited to `agent-review`; CI and release
-workflows do not receive these secrets.
+trigger is restored. The blast radius includes `agent-review`, `agent-todo`, and
+`agent-fix-review` because they share `OPENCODE_API_KEY`; the write-scoped
+`GITHUB_TOKEN` can also modify PRs and issues. Rotate every exposed key.
 Do not commit the key.
 
 ## Agent fix-review loop

@@ -214,7 +214,7 @@ output format.
   its status back to `Todo`, remove any stale lock with the janitor, and clear
   `agent:failed`/`agent:stuck`.
 - `agent-review`: use **Actions → agent-review → Run workflow** and pass the PR
-  number, or push a new commit to the PR.
+  number, push a new commit to a same-repo PR, or comment `/review` on a fork PR.
 - `agent-fix-review`: use **Actions → agent-fix-review → Run workflow** with a
   PR number and `max_attempts` (1-3), or comment exactly `/fix-review` on the
   PR as an owner, member, or collaborator. The global cap is three commits
@@ -256,9 +256,11 @@ either into the agent config.
 
 ### `OPENCODE_API_KEY`
 
-Use the same update-then-revoke sequence. The agent model runs through
-`OPENCODE_API_KEY`; run PR-controlled cargo gates with
-`env -u OPENCODE_API_KEY -u GH_TOKEN`, as `agent-fix-review` does.
+`OPENCODE_API_KEY` is used by `agent-review`, `agent-todo`, and
+`agent-fix-review`. Use the same update-then-revoke sequence. The agent model runs
+through `OPENCODE_API_KEY`; run PR-controlled cargo gates with
+`env -u OPENCODE_API_KEY -u GH_TOKEN`, as `agent-fix-review` does. Rotate the key
+if any of those workflows can be made to expose it.
 
 ## Troubleshooting
 
