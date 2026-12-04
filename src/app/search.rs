@@ -2,6 +2,7 @@ use alacritty_terminal::grid::Dimensions;
 use alacritty_terminal::index::Point;
 use egui::{Color32, Pos2, Rect, Vec2};
 use egui_term::{RenderableContent, SearchMatch, SearchResult};
+use std::sync::mpsc::Receiver;
 use std::time::{Duration, Instant};
 
 /// Wait for typing to settle before touching the terminal snapshot. The search
@@ -10,8 +11,8 @@ use std::time::{Duration, Instant};
 pub const SEARCH_DEBOUNCE: Duration = Duration::from_millis(100);
 pub const MAX_SEARCH_MATCHES: usize = 5_000;
 
-const HIGHLIGHT: Color32 = Color32::from_rgba_premultiplied(255, 210, 0, 90);
-const CURRENT_HIGHLIGHT: Color32 = Color32::from_rgba_premultiplied(255, 140, 0, 140);
+const HIGHLIGHT: Color32 = Color32::from_rgba_unmultiplied_const(255, 210, 0, 90);
+const CURRENT_HIGHLIGHT: Color32 = Color32::from_rgba_unmultiplied_const(255, 140, 0, 140);
 const MINIMAP_HIGHLIGHT: Color32 = Color32::from_rgb(210, 170, 0);
 const MINIMAP_CURRENT: Color32 = Color32::from_rgb(255, 140, 0);
 
@@ -33,6 +34,9 @@ pub struct SearchState {
     pub focus_requested: bool,
     pub scroll_request: Option<Point>,
     pub pane_id: Option<u64>,
+    pub generation: u64,
+    pub pending: bool,
+    pub receiver: Option<Receiver<(u64, Result<SearchResult, String>)>>,
 }
 
 impl SearchState {
@@ -47,11 +51,17 @@ impl SearchState {
         self.open = false;
         self.focus_requested = false;
         self.scroll_request = None;
+        self.pending = false;
+        self.receiver = None;
+        self.generation = self.generation.wrapping_add(1);
     }
 
     pub fn mark_dirty(&mut self) {
         self.dirty = true;
         self.last_edit = Some(Instant::now());
+        // Invalidate any in-flight search so its stale grid indices are not
+        // applied after the query, options or terminal output changed.
+        self.generation = self.generation.wrapping_add(1);
     }
 
     /// A query or option change selects the first match, unlike a stale-output
@@ -65,6 +75,7 @@ impl SearchState {
     pub fn force(&mut self) {
         self.dirty = true;
         self.last_edit = None;
+        self.generation = self.generation.wrapping_add(1);
     }
 
     pub fn clear_results(&mut self) {
@@ -74,8 +85,12 @@ impl SearchState {
             self.truncated = false;
             self.error = None;
         }
+        self.scroll_request = None;
         self.dirty = false;
         self.last_edit = None;
+        self.pending = false;
+        self.receiver = None;
+        self.generation = self.generation.wrapping_add(1);
     }
 
     pub fn set_results(&mut self, pane_id: u64, result: SearchResult) {
@@ -215,6 +230,7 @@ fn paint_minimap(painter: &egui::Painter, rect: Rect, state: &SearchState) {
 mod tests {
     use super::*;
     use alacritty_terminal::index::{Column, Line};
+    use egui_term::{BackendSettings, PtyEvent, TerminalBackend};
 
     fn found(line: i32, column: usize) -> SearchMatch {
         let point = Point::new(Line(line), Column(column));
@@ -266,5 +282,118 @@ mod tests {
         assert_eq!(state.current, 0);
         assert_eq!(state.counter(), "0/0");
         assert_eq!(state.scroll_request, None);
+    }
+
+    struct TestBackend {
+        terminal: TerminalBackend,
+        // Keep the event receiver alive for the backend's subscription thread.
+        _events: std::sync::mpsc::Receiver<(u64, PtyEvent)>,
+    }
+
+    impl TestBackend {
+        fn new() -> Self {
+            let (sender, events) = std::sync::mpsc::channel();
+            let terminal = TerminalBackend::new(
+                1,
+                egui::Context::default(),
+                sender,
+                BackendSettings::default(),
+            )
+            .expect("terminal backend");
+            Self {
+                terminal,
+                _events: events,
+            }
+        }
+    }
+
+    #[test]
+    fn backend_search_honours_toggles_and_whole_word_edges() {
+        let mut harness = TestBackend::new();
+        harness.terminal.inject_output(
+            b"FAILED failed errorless ERROR e2e\r\nerror[E1]\r\n#include <stdio.h>\r\n--flag\r\n",
+        );
+
+        let regex = harness
+            .terminal
+            .search(r"error\[?e?\d*\]?", true, false, false, 10)
+            .unwrap();
+        assert!(!regex.matches.is_empty());
+
+        let insensitive = harness
+            .terminal
+            .search("failed", false, false, false, 10)
+            .unwrap();
+        assert_eq!(insensitive.matches.len(), 2);
+
+        let sensitive = harness
+            .terminal
+            .search("failed", false, true, false, 10)
+            .unwrap();
+        assert_eq!(sensitive.matches.len(), 1);
+
+        let whole = harness
+            .terminal
+            .search("error", false, false, true, 10)
+            .unwrap();
+        assert_eq!(whole.matches.len(), 2);
+
+        for query in ["error[E1]", "#include", "--flag"] {
+            let result = harness
+                .terminal
+                .search(query, false, false, true, 10)
+                .unwrap();
+            assert_eq!(result.matches.len(), 1, "whole-word search missed {query}");
+        }
+    }
+
+    #[test]
+    fn backend_search_caps_matches_and_reaches_scrollback() {
+        let mut harness = TestBackend::new();
+        harness.terminal.inject_output(b"qqqqqqqqqq\r\n");
+        let capped = harness
+            .terminal
+            .search("q", false, false, false, 3)
+            .unwrap();
+        assert_eq!(capped.matches.len(), 3);
+        assert!(capped.truncated);
+
+        for line in 0..80 {
+            harness
+                .terminal
+                .inject_output(format!("scrollback-needle-{line}\r\n").as_bytes());
+        }
+        let scrollback = harness
+            .terminal
+            .search("scrollback-needle-0", false, false, false, 10)
+            .unwrap();
+        assert_eq!(scrollback.matches.len(), 1);
+        assert!(scrollback.matches[0].start.line.0 < 0);
+        assert!(scrollback.total_lines > scrollback.screen_lines);
+    }
+
+    #[test]
+    fn backend_search_async_returns_on_a_worker_thread() {
+        let mut harness = TestBackend::new();
+        harness.terminal.inject_output(b"async-needle\r\n");
+        let (sender, receiver) = std::sync::mpsc::channel();
+        harness
+            .terminal
+            .search_async(
+                "async-needle".to_owned(),
+                false,
+                false,
+                false,
+                10,
+                move |result| {
+                    let _ = sender.send(result);
+                },
+            )
+            .unwrap();
+        let result = receiver
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("search result")
+            .expect("search");
+        assert_eq!(result.matches.len(), 1);
     }
 }

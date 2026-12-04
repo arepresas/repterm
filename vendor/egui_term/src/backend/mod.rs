@@ -324,18 +324,49 @@ impl TerminalBackend {
         max_matches: usize,
     ) -> std::result::Result<SearchResult, String> {
         let term = self.term.lock();
-        let total_lines = term.total_lines();
-        let screen_lines = term.screen_lines();
-        if query.is_empty() {
-            return Ok(SearchResult {
-                matches: Vec::new(),
-                total_lines,
-                screen_lines,
-                truncated: false,
-            });
-        }
-        let pattern = search_pattern(query, use_regex, case_sensitive, whole_word);
-        search_term(&term, &pattern, max_matches)
+        search_query(
+            &term,
+            query,
+            use_regex,
+            case_sensitive,
+            whole_word,
+            max_matches,
+        )
+    }
+
+    /// Runs [`Self::search`] on a worker thread so large scrollbacks do not
+    /// block the UI thread. `done` receives the result after the terminal lock
+    /// is released.
+    pub fn search_async<F>(
+        &self,
+        query: String,
+        use_regex: bool,
+        case_sensitive: bool,
+        whole_word: bool,
+        max_matches: usize,
+        done: F,
+    ) -> std::io::Result<()>
+    where
+        F: FnOnce(std::result::Result<SearchResult, String>) + Send + 'static,
+    {
+        let term = self.term.clone();
+        std::thread::Builder::new()
+            .name("repterm-search".to_owned())
+            .spawn(move || {
+                let result = {
+                    let term = term.lock();
+                    search_query(
+                        &term,
+                        &query,
+                        use_regex,
+                        case_sensitive,
+                        whole_word,
+                        max_matches,
+                    )
+                };
+                done(result);
+            })?;
+        Ok(())
     }
 
     /// Scrolls `line` into view, centering it when it is outside the viewport,
@@ -613,8 +644,14 @@ fn search_pattern(
     if whole_word {
         // Alacritty's lazy DFAs reject Unicode word boundaries. ASCII
         // boundaries cover identifiers, paths and compiler output in the
-        // terminal while keeping the search engine available.
-        pattern.push_str(r"(?-u:\b)(?:");
+        // terminal while keeping the search engine available. Only add a
+        // boundary on an edge that actually ends in a word character;
+        // otherwise queries such as `error[E1]`, `#include` or `--flag`
+        // could never satisfy the boundary.
+        if query.chars().next().is_some_and(is_word_char) {
+            pattern.push_str(r"(?-u:\b)");
+        }
+        pattern.push_str("(?:");
     }
     if use_regex {
         pattern.push_str(query);
@@ -622,9 +659,16 @@ fn search_pattern(
         pattern.push_str(&escape_regex(query));
     }
     if whole_word {
-        pattern.push_str(r")(?-u:\b)");
+        pattern.push(')');
+        if query.chars().last().is_some_and(is_word_char) {
+            pattern.push_str(r"(?-u:\b)");
+        }
     }
     pattern
+}
+
+fn is_word_char(ch: char) -> bool {
+    ch.is_ascii_alphanumeric() || ch == '_'
 }
 
 fn escape_regex(text: &str) -> String {
@@ -639,6 +683,28 @@ fn escape_regex(text: &str) -> String {
         escaped.push(ch);
     }
     escaped
+}
+
+fn search_query<T>(
+    term: &Term<T>,
+    query: &str,
+    use_regex: bool,
+    case_sensitive: bool,
+    whole_word: bool,
+    max_matches: usize,
+) -> std::result::Result<SearchResult, String> {
+    let total_lines = term.total_lines();
+    let screen_lines = term.screen_lines();
+    if query.is_empty() {
+        return Ok(SearchResult {
+            matches: Vec::new(),
+            total_lines,
+            screen_lines,
+            truncated: false,
+        });
+    }
+    let pattern = search_pattern(query, use_regex, case_sensitive, whole_word);
+    search_term(term, &pattern, max_matches)
 }
 
 fn search_term<T>(

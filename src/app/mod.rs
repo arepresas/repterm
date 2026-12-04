@@ -415,9 +415,34 @@ impl App {
             self.search.current = 0;
             self.search.mark_dirty();
         }
+
+        // Deliver a completed background search, dropping results computed for
+        // an older query, option set or terminal snapshot.
+        let mut received = None;
+        if let Some(receiver) = self.search.receiver.take() {
+            match receiver.try_recv() {
+                Ok(result) => received = Some(result),
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    self.search.receiver = Some(receiver);
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.search.pending = false;
+                }
+            }
+        }
+        if let Some((generation, result)) = received {
+            self.search.pending = false;
+            if generation == self.search.generation {
+                match result {
+                    Ok(result) => self.search.set_results(pane_id, result),
+                    Err(error) => self.search.set_error(pane_id, error),
+                }
+            }
+        }
+
         if self.search.query.is_empty() {
             self.search.clear_results();
-        } else if self.search.dirty {
+        } else if self.search.dirty && !self.search.pending {
             let due = self
                 .search
                 .last_edit
@@ -427,18 +452,30 @@ impl App {
                 let regex = self.search.regex;
                 let case_sensitive = self.search.case_sensitive;
                 let whole_word = self.search.whole_word;
-                let result = self.tabs.pane_mut(pane_id).map(|pane| {
-                    pane.backend.search(
-                        &query,
+                let generation = self.search.generation;
+                let ctx = ctx.clone();
+                let (sender, receiver) = std::sync::mpsc::channel();
+                let spawned = self.tabs.pane_mut(pane_id).map(|pane| {
+                    pane.backend.search_async(
+                        query,
                         regex,
                         case_sensitive,
                         whole_word,
                         MAX_SEARCH_MATCHES,
+                        move |result| {
+                            let _ = sender.send((generation, result));
+                            ctx.request_repaint();
+                        },
                     )
                 });
-                match result {
-                    Some(Ok(result)) => self.search.set_results(pane_id, result),
-                    Some(Err(error)) => self.search.set_error(pane_id, error),
+                match spawned {
+                    Some(Ok(())) => {
+                        self.search.receiver = Some(receiver);
+                        self.search.pending = true;
+                        self.search.dirty = false;
+                        self.search.last_edit = None;
+                    }
+                    Some(Err(error)) => self.search.set_error(pane_id, error.to_string()),
                     None => {}
                 }
             } else if let Some(edited) = self.search.last_edit {
@@ -660,7 +697,13 @@ impl eframe::App for App {
             && !permission_pending
             && !pending_close
             && self.tabs.active().is_some();
-        if self.search.open && (self.chat_open || self.settings_open) {
+        if self.search.open
+            && (self.chat_open
+                || self.settings_open
+                || self.picker.is_some()
+                || permission_pending
+                || pending_close)
+        {
             self.search.close();
         }
         self.handle_search_keys(ctx, search_can_open);
