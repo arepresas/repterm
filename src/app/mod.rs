@@ -325,9 +325,12 @@ impl App {
         let mut requested = None;
         if can_open || self.search.open {
             // Match the more specific shortcut first: consume_key ignores an
-            // extra Shift when matching, so Ctrl+Shift+F would also match Ctrl+F.
+            // extra Shift when matching, so Cmd+Shift+F would also match Cmd+F.
             if ctx.input_mut(|input| {
-                input.consume_key(egui::Modifiers::CTRL | egui::Modifiers::SHIFT, egui::Key::F)
+                input.consume_key(
+                    egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
+                    egui::Key::F,
+                )
             }) {
                 requested = Some(true);
             } else if ctx
@@ -413,6 +416,7 @@ impl App {
         if self.search.pane_id != Some(pane_id) {
             self.search.pane_id = Some(pane_id);
             self.search.current = 0;
+            self.search.clear_results();
             self.search.mark_dirty();
         }
 
@@ -454,6 +458,8 @@ impl App {
                 let whole_word = self.search.whole_word;
                 let generation = self.search.generation;
                 let ctx = ctx.clone();
+                let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let worker_cancel = cancel.clone();
                 let (sender, receiver) = std::sync::mpsc::channel();
                 let spawned = self.tabs.pane_mut(pane_id).map(|pane| {
                     pane.backend.search_async(
@@ -462,6 +468,7 @@ impl App {
                         case_sensitive,
                         whole_word,
                         MAX_SEARCH_MATCHES,
+                        worker_cancel,
                         move |result| {
                             let _ = sender.send((generation, result));
                             ctx.request_repaint();
@@ -470,6 +477,7 @@ impl App {
                 });
                 match spawned {
                     Some(Ok(())) => {
+                        self.search.cancel = Some(cancel);
                         self.search.receiver = Some(receiver);
                         self.search.pending = true;
                         self.search.dirty = false;
@@ -827,7 +835,7 @@ impl eframe::App for App {
         let events: Vec<_> = self.tabs.try_iter().take(256).collect();
         let theme = self.theme.clone();
         for (id, event) in events {
-            if self.search.open && !self.search.dirty {
+            if self.search.open && self.search.pane_id == Some(id) && !self.search.dirty {
                 // Grid line indices shift as output scrolls; refresh the
                 // snapshot once output settles instead of showing stale dots.
                 // Do not push back a pending query edit.

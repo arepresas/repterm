@@ -2,12 +2,14 @@ use alacritty_terminal::grid::Dimensions;
 use alacritty_terminal::index::Point;
 use egui::{Color32, Pos2, Rect, Vec2};
 use egui_term::{RenderableContent, SearchMatch, SearchResult};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Receiver;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-/// Wait for typing to settle before touching the terminal snapshot. The search
-/// itself is synchronous on a bounded snapshot (v1); the cap and debounce keep
-/// the worst-case work small enough for the UI thread.
+/// Wait for typing to settle before starting a background search. The debounce
+/// avoids launching a scan for every keystroke; `MAX_SEARCH_MATCHES` bounds the
+/// result delivered back to the UI thread.
 pub const SEARCH_DEBOUNCE: Duration = Duration::from_millis(100);
 pub const MAX_SEARCH_MATCHES: usize = 5_000;
 
@@ -37,6 +39,7 @@ pub struct SearchState {
     pub generation: u64,
     pub pending: bool,
     pub receiver: Option<Receiver<(u64, Result<SearchResult, String>)>>,
+    pub cancel: Option<Arc<AtomicBool>>,
 }
 
 impl SearchState {
@@ -51,9 +54,16 @@ impl SearchState {
         self.open = false;
         self.focus_requested = false;
         self.scroll_request = None;
+        self.cancel_in_flight();
+        self.generation = self.generation.wrapping_add(1);
+    }
+
+    fn cancel_in_flight(&mut self) {
+        if let Some(cancel) = self.cancel.take() {
+            cancel.store(true, Ordering::Relaxed);
+        }
         self.pending = false;
         self.receiver = None;
-        self.generation = self.generation.wrapping_add(1);
     }
 
     pub fn mark_dirty(&mut self) {
@@ -61,6 +71,7 @@ impl SearchState {
         self.last_edit = Some(Instant::now());
         // Invalidate any in-flight search so its stale grid indices are not
         // applied after the query, options or terminal output changed.
+        self.cancel_in_flight();
         self.generation = self.generation.wrapping_add(1);
     }
 
@@ -75,6 +86,7 @@ impl SearchState {
     pub fn force(&mut self) {
         self.dirty = true;
         self.last_edit = None;
+        self.cancel_in_flight();
         self.generation = self.generation.wrapping_add(1);
     }
 
@@ -88,8 +100,7 @@ impl SearchState {
         self.scroll_request = None;
         self.dirty = false;
         self.last_edit = None;
-        self.pending = false;
-        self.receiver = None;
+        self.cancel_in_flight();
         self.generation = self.generation.wrapping_add(1);
     }
 
@@ -102,6 +113,7 @@ impl SearchState {
         self.dirty = false;
         self.last_edit = None;
         self.pane_id = Some(pane_id);
+        self.cancel = None;
         if self.current >= self.matches.len() {
             self.current = 0;
         }
@@ -116,6 +128,7 @@ impl SearchState {
         self.dirty = false;
         self.last_edit = None;
         self.pane_id = Some(pane_id);
+        self.cancel = None;
         self.scroll_request = None;
     }
 
@@ -230,6 +243,7 @@ fn paint_minimap(painter: &egui::Painter, rect: Rect, state: &SearchState) {
 mod tests {
     use super::*;
     use alacritty_terminal::index::{Column, Line};
+    #[cfg(unix)]
     use egui_term::{BackendSettings, PtyEvent, TerminalBackend};
 
     fn found(line: i32, column: usize) -> SearchMatch {
@@ -284,12 +298,14 @@ mod tests {
         assert_eq!(state.scroll_request, None);
     }
 
+    #[cfg(unix)]
     struct TestBackend {
         terminal: TerminalBackend,
         // Keep the event receiver alive for the backend's subscription thread.
         _events: std::sync::mpsc::Receiver<(u64, PtyEvent)>,
     }
 
+    #[cfg(unix)]
     impl TestBackend {
         fn new() -> Self {
             let (sender, events) = std::sync::mpsc::channel();
@@ -307,6 +323,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn backend_search_honours_toggles_and_whole_word_edges() {
         let mut harness = TestBackend::new();
@@ -347,6 +364,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn backend_search_caps_matches_and_reaches_scrollback() {
         let mut harness = TestBackend::new();
@@ -372,6 +390,7 @@ mod tests {
         assert!(scrollback.total_lines > scrollback.screen_lines);
     }
 
+    #[cfg(unix)]
     #[test]
     fn backend_search_async_returns_on_a_worker_thread() {
         let mut harness = TestBackend::new();
@@ -385,6 +404,7 @@ mod tests {
                 false,
                 false,
                 10,
+                std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 move |result| {
                     let _ = sender.send(result);
                 },
