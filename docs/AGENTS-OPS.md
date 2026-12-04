@@ -263,9 +263,9 @@ either into the agent config.
 `agent-fix-review`. Use the same update-then-revoke sequence. The agent model runs
 through `OPENCODE_API_KEY`; run PR-controlled cargo gates with
 `env -u OPENCODE_API_KEY -u GH_TOKEN`, as `agent-fix-review` does. Rotate the key
-if any of those workflows can be made to expose it. PR-controlled workflow changes
-run unprivileged; if that boundary is bypassed, rotate this key together with
-`TINYFISH_API_KEY` and `AGENT_PAT` and review recent writes for unauthorized
+if any of those workflows can be made to expose it. Untrusted fork PR workflow
+changes run unprivileged; if that boundary is bypassed, rotate this key together
+with `TINYFISH_API_KEY` and `AGENT_PAT` and review recent writes for unauthorized
 activity.
 
 ## Troubleshooting

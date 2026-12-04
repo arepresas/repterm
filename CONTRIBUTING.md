@@ -76,14 +76,16 @@ default branch via `workflow_run`, resolves the PR from trusted workflow metadat
 and fetches the diff itself. Fork PRs are reviewed automatically after GitHub approves
 their `pull_request` run; collaborators can still post `/review` to force a re-run.
 
-Security model: PR code and PR-controlled workflow files never execute with
-`TINYFISH_API_KEY`, `OPENCODE_API_KEY`, or the write-scoped `GITHUB_TOKEN`. The
+Security model: untrusted fork PR code and PR-controlled workflow files never execute
+with `TINYFISH_API_KEY`, `OPENCODE_API_KEY`, or the write-scoped `GITHUB_TOKEN`. The
 request workflow passes no data; it only provides the trusted event boundary. The
 review workflow checks out the default branch, resolves the PR from the triggering
-workflow's repository and branch, treats the fetched diff as data, and posts the
-comment from a separate step. The trusted review target artifact lets
-`agent-fix-review` continue after a chained `workflow_run`. Rollback: revert the
-workflow split; automatic review stops until a trusted trigger is restored.
+workflow's repository and branch, verifies the resolved head SHA, treats the fetched
+diff as data, and posts the comment from a separate step. The trusted review target
+artifact lets `agent-fix-review` continue after a chained `workflow_run`. Automatic
+review is advisory, not a required check: a PR that removes or renames
+`agent-review-request.yml` skips it, and `/review` remains available. Rollback: revert
+the workflow split; automatic review stops until a trusted trigger is restored.
 
 Rotate `TINYFISH_API_KEY` and `OPENCODE_API_KEY` if they are exposed. Never commit a
 key.

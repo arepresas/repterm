@@ -94,6 +94,7 @@ jobs:
           PR_NUMBER: ${{ github.event.pull_request.number || github.event.issue.number || github.event.workflow_run.pull_requests[0].number || inputs.pr_number }}
           RUN_HEAD_OWNER: ${{ github.event.workflow_run.head_repository.owner.login }}
           RUN_HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
+          RUN_HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
         run: |
           set -euo pipefail
 
@@ -101,6 +102,15 @@ jobs:
             PR_NUMBER="$(gh api -X GET "repos/$GITHUB_REPOSITORY/pulls" \
               -f state=open -f head="$RUN_HEAD_OWNER:$RUN_HEAD_BRANCH" \
               --jq '.[0].number // empty' || true)"
+          fi
+
+          if [ -n "${RUN_HEAD_SHA:-}" ] && [[ "$PR_NUMBER" =~ ^[0-9]+$ ]]; then
+            RESOLVED_SHA="$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER" --jq .head.sha)"
+            if [ "$RESOLVED_SHA" != "$RUN_HEAD_SHA" ]; then
+              echo "::warning::PR head moved from $RUN_HEAD_SHA to $RESOLVED_SHA; skipping"
+              echo "resolved=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
           fi
 
           if ! [[ "$PR_NUMBER" =~ ^[0-9]+$ ]]; then
@@ -123,17 +133,18 @@ jobs:
           PR_NUMBER: ${{ steps.pr.outputs.pr_number }}
         run: |
           set -euo pipefail
-          mkdir -p review-result
-          printf '%s\n' "$PR_NUMBER" > review-result/pr_number
-          gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER" --jq .head.sha > review-result/reviewed_sha
-          wc -l review-result/pr_number review-result/reviewed_sha
+          RESULT_DIR="${RUNNER_TEMP:-/tmp}/review-result"
+          mkdir -p "$RESULT_DIR"
+          printf '%s\n' "$PR_NUMBER" > "$RESULT_DIR/pr_number"
+          gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER" --jq .head.sha > "$RESULT_DIR/reviewed_sha"
+          wc -l "$RESULT_DIR/pr_number" "$RESULT_DIR/reviewed_sha"
 
       - name: Upload review target
         if: steps.pr.outputs.resolved == 'true'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: agent-review-result
-          path: review-result
+          path: ${{ runner.temp }}/review-result
           if-no-files-found: error
 
       - name: Review PR with DeepSeek V4.1 Flash
