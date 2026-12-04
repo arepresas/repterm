@@ -76,7 +76,7 @@ default branch via `workflow_run`, resolves the PR from trusted workflow metadat
 and fetches the diff itself. Fork PRs are reviewed automatically after GitHub approves
 their `pull_request` run; collaborators can still post `/review` to force a re-run.
 
-Security model: untrusted fork PR code and PR-controlled workflow files never execute
+Security model: untrusted fork PR code and fork-controlled workflow files never execute
 with `TINYFISH_API_KEY`, `OPENCODE_API_KEY`, or the write-scoped `GITHUB_TOKEN`. The
 request workflow passes no data; it only provides the trusted event boundary. The
 review workflow checks out the default branch, resolves the PR from the triggering

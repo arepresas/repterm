@@ -224,6 +224,11 @@ output format.
   trusted `agent-review-result`, then the fix job runs under a per-PR concurrency
   group. The global cap is three commits matching
   `fix(ci): code-review pr-N attempt-N`.
+- Post-merge smoke test for the review split: open a fork PR, approve the pending
+  `agent-review-request` run if GitHub asks, then confirm `agent-review` resolves
+  that PR and SHA and posts a review without checking out the fork. The automatic
+  `workflow_run` path cannot be exercised from the PR branch because
+  `workflow_run` always uses the default-branch workflow.
 
 ## Secret rotation
 

@@ -367,6 +367,7 @@ jobs:
           name: agent-review-result
           path: ${{ runner.temp }}/review-result
           if-no-files-found: error
+          overwrite: true
 
       - name: Post review comment
         if: steps.review.outputs.reviewed == 'true'
