@@ -4,6 +4,11 @@ on:
   schedule:
     - cron: '*/15 * * * *'
   workflow_dispatch:
+  # GitHub starts `schedule` runs best-effort and has been observed to drop
+  # most of them (issue #103). New and reopened issues trigger a poll
+  # immediately so fresh Todo work does not wait for the next schedule slot.
+  issues:
+    types: [opened, reopened]
 
 permissions: {}
 

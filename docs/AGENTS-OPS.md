@@ -210,9 +210,18 @@ output format.
 ## Retriggering
 
 - `agent-todo`: use **Actions → agent-todo → Run workflow**
-  (`workflow_dispatch`). It also runs every 15 minutes. To retry one issue, set
+  (`workflow_dispatch`). It also runs every 15 minutes, fires on newly opened
+  or reopened issues, and polls `Todo` status each run. To retry one issue, set
   its status back to `Todo`, remove any stale lock with the janitor, and clear
   `agent:failed`/`agent:stuck`.
+- `agent-todo` schedule reliability: GitHub starts `schedule` runs
+  best-effort and has been observed to drop most 15-minute slots (issue
+  #103), so the cron is a backstop, not a guarantee. For a strict cadence,
+  run an external cron that dispatches the workflow, e.g. every 15 minutes:
+  `gh workflow run agent-todo.yml --repo arepresas/repterm` with a token
+  that has `actions: write` on the repository. Never put a literal token or
+  a realistic-looking token placeholder in the repo: the todo workflow fails
+  any run that stages a credential-like string.
 - `agent-review`: use **Actions → agent-review → Run workflow** and pass the PR
   number, push a new commit to any PR, or comment `/review` to force a re-run.
   Automatic review starts from `agent-review-request` on `pull_request`; the
