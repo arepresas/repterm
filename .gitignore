@@ -1,4 +1,5 @@
 /target
+/lcov.info
 *.log
 .DS_Store
 .tmp

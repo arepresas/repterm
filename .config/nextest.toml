@@ -1,0 +1,10 @@
+# cargo-nextest profiles.
+#
+# Local runs use the default profile:
+#   cargo nextest run
+# CI mirrors these settings with:
+#   cargo nextest run --profile ci
+[profile.ci]
+fail-fast = false
+retries = 0
+slow-timeout = { period = "60s", terminate-after = 2 }
