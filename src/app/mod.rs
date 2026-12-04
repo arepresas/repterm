@@ -208,7 +208,8 @@ impl App {
     fn active_cwd(&self) -> Option<String> {
         let id = self.tabs.active()?;
         let title = self.tabs.title(id)?;
-        expand_home(title, std::env::var("HOME").ok().as_deref())
+        pane_cwd_from_title(title, std::env::var("HOME").ok().as_deref())
+            .map(|path| path.to_string_lossy().into_owned())
     }
 
     fn split_pane(&mut self, ctx: &egui::Context, axis: SplitAxis) {
@@ -665,6 +666,10 @@ fn text_format(ui: &egui::Ui, color: egui::Color32) -> egui::TextFormat {
     }
 }
 
+fn pane_cwd_from_title(title: &str, home: Option<&str>) -> Option<std::path::PathBuf> {
+    expand_home(&tab_label(title), home).map(std::path::PathBuf::from)
+}
+
 fn tab_label(title: &str) -> String {
     let title = title.trim();
     let Some(host_path) = title.split_once('@').map(|(_, rest)| rest) else {
@@ -973,6 +978,11 @@ impl eframe::App for App {
             let chat_open = self.chat_open;
             let settings_open = self.settings_open;
             let picker_open = self.picker.is_some();
+            let links_enabled = self.settings.links_enabled;
+            let editor_command = self.settings.editor_command.clone();
+            let home = std::env::var("HOME").ok();
+            let in_git_repo = self.repo.as_ref().is_some_and(|repo| repo.git.is_some());
+            let link_color = self.theme.accent();
             egui::CentralPanel::no_frame().show(ui, |ui| {
                 let Some(tab) = self.tabs.active_tab_mut() else {
                     ui.centered_and_justified(|ui| {
@@ -999,6 +1009,7 @@ impl eframe::App for App {
                     let (before, rest) = tab.panes.split_at_mut(index);
                     let (pane, after) = rest.split_at_mut(1);
                     let pane = &mut pane[0];
+                    let pane_cwd = pane_cwd_from_title(&pane.title, home.as_deref());
                     let targets = if focused && broadcast {
                         before
                             .iter_mut()
@@ -1025,6 +1036,7 @@ impl eframe::App for App {
                             .set_opacity(self.settings.opacity)
                             .set_cursor_style(cursor_style, cursor_blink)
                             .set_selection_requires_shift(selection_requires_shift)
+                            .set_links_enabled(links_enabled)
                             .add_bindings(ctrl_backspace_bindings());
                         if focused {
                             terminal = terminal
@@ -1037,7 +1049,8 @@ impl eframe::App for App {
                                 .set_clear_draft(exit_agent)
                                 .set_broadcast_targets(targets);
                         }
-                        if ui.add(terminal).clicked() {
+                        let response = ui.add(terminal);
+                        if response.clicked() {
                             clicked_pane = Some(index);
                         }
                         if focused && search_open {
@@ -1048,6 +1061,59 @@ impl eframe::App for App {
                                 pane.backend.last_content(),
                                 &self.search,
                             );
+                        }
+                        let links_active = links_enabled
+                            && (focused || response.clicked())
+                            && !search_open
+                            && !chat_open
+                            && !settings_open
+                            && !picker_open
+                            && !permission_pending
+                            && !pending_close;
+                        if links_active {
+                            let pointer = response
+                                .hover_pos()
+                                .or_else(|| response.interact_pointer_pos());
+                            if let Some(pointer) = pointer {
+                                if let Some((link, row, start, end)) =
+                                    link_under_pointer(&pane.backend, rect, pointer, in_git_repo)
+                                {
+                                    let content = pane.backend.last_content();
+                                    let mouse_captured = content
+                                        .terminal_mode
+                                        .intersects(alacritty_terminal::term::TermMode::MOUSE_MODE);
+                                    if !mouse_captured {
+                                        let cell_width = content.terminal_size.cell_width as f32;
+                                        let cell_height = content.terminal_size.cell_height as f32;
+                                        let underline_y =
+                                            rect.min.y + (row as f32 + 1.0) * cell_height - 1.0;
+                                        ui.painter().line_segment(
+                                            [
+                                                egui::pos2(
+                                                    rect.min.x + start as f32 * cell_width,
+                                                    underline_y,
+                                                ),
+                                                egui::pos2(
+                                                    rect.min.x + end as f32 * cell_width,
+                                                    underline_y,
+                                                ),
+                                            ],
+                                            egui::Stroke::new(1.0, link_color),
+                                        );
+                                        if response.clicked()
+                                            && is_link_modifier(ui.input(|input| input.modifiers))
+                                            && !crate::links::open(
+                                                &link,
+                                                pane_cwd.as_deref(),
+                                                &editor_command,
+                                            )
+                                        {
+                                            log::warn!("failed to open link: {}", link.tooltip());
+                                        }
+                                        response.on_hover_text(link.tooltip());
+                                    }
+                                }
+                            }
                         }
                     });
                 }
@@ -1068,6 +1134,86 @@ impl eframe::App for App {
 }
 fn agent_pane_is_active(active: Option<u64>, agent_pane: Option<u64>) -> bool {
     active.is_some() && active == agent_pane
+}
+
+fn is_link_modifier(modifiers: egui::Modifiers) -> bool {
+    modifiers.command_only()
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct GridPoint {
+    row: usize,
+    column: usize,
+    grid_line: i32,
+}
+
+fn pointer_grid_point(
+    rect: egui::Rect,
+    pointer: egui::Pos2,
+    cell_width: f32,
+    cell_height: f32,
+    display_offset: usize,
+) -> Option<GridPoint> {
+    if cell_width <= 0.0 || cell_height <= 0.0 {
+        return None;
+    }
+    let x = pointer.x - rect.min.x;
+    let y = pointer.y - rect.min.y;
+    if x < 0.0 || y < 0.0 || x >= rect.width() || y >= rect.height() {
+        return None;
+    }
+    let row = (y / cell_height).floor() as i32;
+    Some(GridPoint {
+        row: row as usize,
+        column: (x / cell_width).floor() as usize,
+        grid_line: row - display_offset as i32,
+    })
+}
+
+/// Returns the link under a pointer, plus its visible row and character range.
+/// The range is used to draw the hover underline.
+fn link_under_pointer(
+    backend: &egui_term::TerminalBackend,
+    rect: egui::Rect,
+    pointer: egui::Pos2,
+    in_git_repo: bool,
+) -> Option<(crate::links::Link, usize, usize, usize)> {
+    let content = backend.last_content();
+    let point = pointer_grid_point(
+        rect,
+        pointer,
+        content.terminal_size.cell_width as f32,
+        content.terminal_size.cell_height as f32,
+        content.grid.display_offset(),
+    )?;
+    let column = point.column;
+    let grid_line = point.grid_line;
+
+    let mut cells: Vec<char> = Vec::new();
+    for indexed in content.grid.display_iter() {
+        if indexed.point.line.0 != grid_line
+            || indexed
+                .cell
+                .flags
+                .contains(alacritty_terminal::term::cell::Flags::WIDE_CHAR_SPACER)
+        {
+            continue;
+        }
+        let column = indexed.point.column.0;
+        if cells.len() <= column {
+            cells.resize(column + 1, ' ');
+        }
+        cells[column] = indexed.c;
+    }
+    if cells.is_empty() {
+        return None;
+    }
+    let line: String = cells.into_iter().collect();
+    let link = crate::links::find_links(&line, in_git_repo)
+        .into_iter()
+        .find(|link| link.start <= column && column < link.end)?;
+    let (start, end) = (link.start, link.end);
+    Some((link, point.row, start, end))
 }
 
 fn pane_rect(area: egui::Rect, split: SplitAxis, index: usize, count: usize) -> egui::Rect {
@@ -1098,7 +1244,61 @@ fn pane_rect(area: egui::Rect, split: SplitAxis, index: usize, count: usize) -> 
 
 #[cfg(test)]
 mod tests {
-    use super::{agent_pane_is_active, clip_title, tab_label};
+    use super::{
+        agent_pane_is_active, clip_title, is_link_modifier, pane_cwd_from_title,
+        pointer_grid_point, tab_label, GridPoint,
+    };
+
+    #[test]
+    fn pointer_grid_point_rejects_zero_cells_and_out_of_bounds() {
+        let rect = egui::Rect::from_min_size(egui::pos2(10.0, 20.0), egui::vec2(100.0, 50.0));
+        let inside = egui::pos2(20.0, 30.0);
+        assert_eq!(pointer_grid_point(rect, inside, 0.0, 10.0, 0), None);
+        assert_eq!(pointer_grid_point(rect, inside, 10.0, 0.0, 0), None);
+        for pointer in [
+            egui::pos2(9.0, 30.0),
+            egui::pos2(20.0, 19.0),
+            egui::pos2(110.0, 30.0),
+            egui::pos2(20.0, 70.0),
+        ] {
+            assert_eq!(pointer_grid_point(rect, pointer, 10.0, 10.0, 0), None);
+        }
+    }
+
+    #[test]
+    fn pointer_grid_point_maps_cells_and_display_offset() {
+        let rect = egui::Rect::from_min_size(egui::pos2(10.0, 20.0), egui::vec2(100.0, 50.0));
+        let pointer = egui::pos2(25.0, 35.0);
+        assert_eq!(
+            pointer_grid_point(rect, pointer, 10.0, 10.0, 0),
+            Some(GridPoint {
+                row: 1,
+                column: 1,
+                grid_line: 1,
+            })
+        );
+        assert_eq!(
+            pointer_grid_point(rect, pointer, 10.0, 10.0, 3),
+            Some(GridPoint {
+                row: 1,
+                column: 1,
+                grid_line: -2,
+            })
+        );
+    }
+
+    #[test]
+    fn link_modifier_requires_command_without_shift_or_alt() {
+        assert!(is_link_modifier(egui::Modifiers::COMMAND));
+        assert!(!is_link_modifier(
+            egui::Modifiers::COMMAND | egui::Modifiers::SHIFT
+        ));
+        assert!(!is_link_modifier(
+            egui::Modifiers::COMMAND | egui::Modifiers::ALT
+        ));
+        assert!(!is_link_modifier(egui::Modifiers::CTRL));
+    }
+
     #[test]
     fn agent_mode_is_only_active_on_its_originating_pane() {
         assert!(agent_pane_is_active(Some(1), Some(1)));
@@ -1130,5 +1330,19 @@ mod tests {
     #[test]
     fn tab_label_keeps_plain_path() {
         assert_eq!(tab_label("~/Dev/Perso/repterm"), "~/Dev/Perso/repterm");
+    }
+
+    #[test]
+    fn pane_cwd_uses_path_from_user_host_title() {
+        assert_eq!(
+            pane_cwd_from_title("user@host:~/Dev/Perso/repterm", Some("/home/user")),
+            Some(std::path::PathBuf::from("/home/user/Dev/Perso/repterm"))
+        );
+    }
+
+    #[test]
+    fn pane_cwd_ignores_shell_and_command_titles() {
+        assert_eq!(pane_cwd_from_title("shell 1", Some("/home/user")), None);
+        assert_eq!(pane_cwd_from_title("vim", Some("/home/user")), None);
     }
 }
