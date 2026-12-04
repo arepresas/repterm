@@ -147,11 +147,28 @@ jobs:
           elif [ "${{ github.event_name }}" = "issue_comment" ]; then
             PR_NUMBER="${{ github.event.issue.number }}"
           elif [ "${{ github.event_name }}" = "workflow_run" ]; then
-            # The workflow_run payload nests everything under .workflow_run.
-            # pull_requests can still be empty (e.g. pull_request_target runs),
-            # so fall back to resolving the PR from the reviewed commit.
-            REVIEWED_SHA="$(jq -r '.workflow_run.head_sha // empty' "$GITHUB_EVENT_PATH")"
-            PR_NUMBER="$(jq -r '.workflow_run.pull_requests[0].number // empty' "$GITHUB_EVENT_PATH")"
+            # A workflow_run chained after agent-review has no pull_requests
+            # association and its head_sha is the default-branch tip. Prefer the
+            # trusted agent-review result artifact, then fall back to payloads
+            # from direct pull_request-triggered review runs.
+            RUN_ID="$(jq -r '.workflow_run.id // empty' "$GITHUB_EVENT_PATH")"
+            if [ -n "$RUN_ID" ]; then
+              TARGET_DIR="$(mktemp -d /tmp/review-target.XXXXXX)"
+              if gh run download "$RUN_ID" --name agent-review-result --dir "$TARGET_DIR" >/dev/null 2>&1; then
+                if [ -s "$TARGET_DIR/pr_number" ]; then
+                  PR_NUMBER="$(tr -dc '0-9' < "$TARGET_DIR/pr_number" | head -c 20)"
+                fi
+                if [ -s "$TARGET_DIR/reviewed_sha" ]; then
+                  REVIEWED_SHA="$(tr -d '[:space:]' < "$TARGET_DIR/reviewed_sha")"
+                fi
+              fi
+            fi
+            if ! [[ "$PR_NUMBER" =~ ^[0-9]+$ ]]; then
+              PR_NUMBER="$(jq -r '.workflow_run.pull_requests[0].number // empty' "$GITHUB_EVENT_PATH")"
+            fi
+            if [ -z "$REVIEWED_SHA" ]; then
+              REVIEWED_SHA="$(jq -r '.workflow_run.head_sha // empty' "$GITHUB_EVENT_PATH")"
+            fi
             if ! [[ "$PR_NUMBER" =~ ^[0-9]+$ ]] && [ -n "$REVIEWED_SHA" ]; then
               # commits/{sha}/pulls also returns merged/closed PRs: keep only an
               # open PR whose head is the exact commit that was reviewed.

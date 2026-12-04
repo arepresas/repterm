@@ -9,26 +9,10 @@ permissions: {}
 jobs:
   request:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
-    permissions:
-      contents: read
-      pull-requests: read
+    timeout-minutes: 5
+    permissions: {}
     steps:
-      - name: Save PR context
+      - name: Request trusted review
         env:
-          GH_TOKEN: ${{ github.token }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
-        run: |
-          set -euo pipefail
-          mkdir -p review-request
-          printf '%s\n' "$PR_NUMBER" > review-request/pr_number
-          gh api -H "Accept: application/vnd.github.v3.diff" \
-            "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER" > review-request/diff.txt
-          wc -l review-request/diff.txt
-
-      - name: Upload PR context
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        with:
-          name: agent-review-request
-          path: review-request
-          if-no-files-found: error
+        run: echo "PR $PR_NUMBER ready for trusted review"

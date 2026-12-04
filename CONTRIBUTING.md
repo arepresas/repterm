@@ -68,18 +68,22 @@ so treat the job's process table as key-bearing and rotate the key if it leaks.
 Checkout uses `persist-credentials: false`, secrets are scoped per step, the agent
 itself gets no shell access, and the review comment posts from a separate step
 without the key.
-Dependabot PRs skip the job (`github.actor != 'dependabot[bot]'`) because Dependabot
-runs never receive Actions secrets. Automatic review runs after the unprivileged
-`agent-review-request` workflow uploads the PR diff; the secret-bearing review runs
-from the default branch via `workflow_run`. Fork PRs need an exact `/review` from a
-collaborator, which also runs from the default branch with secrets.
+Dependabot PRs skip the job (`github.actor != 'dependabot[bot]'`) to avoid spending
+review runs on dependency bumps; a `workflow_run` executes from the default branch
+with Actions secrets. Automatic review runs after the unprivileged
+`agent-review-request` workflow completes; the secret-bearing review runs from the
+default branch via `workflow_run`, resolves the PR from trusted workflow metadata,
+and fetches the diff itself. Fork PRs are reviewed automatically after GitHub approves
+their `pull_request` run; collaborators can still post `/review` to force a re-run.
 
 Security model: PR code and PR-controlled workflow files never execute with
 `TINYFISH_API_KEY`, `OPENCODE_API_KEY`, or the write-scoped `GITHUB_TOKEN`. The
-request workflow only reads the diff and uploads it as an artifact. The review
-workflow checks out the default branch, treats the diff as data, and posts the
-comment from a separate step. Rollback: revert the workflow split; automatic review
-stops until a trusted trigger is restored.
+request workflow passes no data; it only provides the trusted event boundary. The
+review workflow checks out the default branch, resolves the PR from the triggering
+workflow's repository and branch, treats the fetched diff as data, and posts the
+comment from a separate step. The trusted review target artifact lets
+`agent-fix-review` continue after a chained `workflow_run`. Rollback: revert the
+workflow split; automatic review stops until a trusted trigger is restored.
 
 Rotate `TINYFISH_API_KEY` and `OPENCODE_API_KEY` if they are exposed. Never commit a
 key.

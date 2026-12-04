@@ -18,20 +18,20 @@ on:
 permissions: {}
 
 concurrency:
-  group: agent-review-${{ github.event.pull_request.number || github.event.issue.number || github.event.workflow_run.pull_requests[0].number || github.event.workflow_run.id || inputs.pr_number }}
+  group: agent-review-${{ github.event.pull_request.number || github.event.issue.number || github.event.workflow_run.pull_requests[0].number || inputs.pr_number || format('{0}:{1}', github.event.workflow_run.head_repository.full_name, github.event.workflow_run.head_branch) }}
   cancel-in-progress: true
 
 jobs:
   review:
-    # Dependabot runs only receive Dependabot secrets, never Actions secrets,
-    # so the TinyFish key check below would always fail for them. Skip the job
-    # there instead of failing the PR. Automatic reviews run after the
-    # unprivileged agent-review-request workflow uploads the PR diff. Fork PRs
-    # need an exact /review from a collaborator, which runs from the default
-    # branch with secrets.
+    # Dependabot PRs are skipped to avoid spending review runs on dependency
+    # bumps; workflow_run executes from the default branch with Actions secrets.
+    # Automatic reviews run after the unprivileged agent-review-request workflow
+    # completes. The request workflow passes no data: the PR is resolved from
+    # trusted workflow_run metadata and the diff is fetched by this workflow.
     if: >
       github.actor != 'dependabot[bot]' && (
         (github.event_name == 'workflow_run' &&
+          github.event.workflow_run.event == 'pull_request' &&
           github.event.workflow_run.conclusion == 'success' &&
           github.event.workflow_run.name == 'agent-review-request') ||
         (github.event_name == 'issue_comment' &&
@@ -46,7 +46,6 @@ jobs:
       contents: read
       pull-requests: write
       issues: write
-      actions: read
     defaults:
       run:
         shell: bash
@@ -93,38 +92,49 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           PR_NUMBER: ${{ github.event.pull_request.number || github.event.issue.number || github.event.workflow_run.pull_requests[0].number || inputs.pr_number }}
-          RUN_ID: ${{ github.event.workflow_run.id }}
-          RUN_SHA: ${{ github.event.workflow_run.head_sha }}
+          RUN_HEAD_OWNER: ${{ github.event.workflow_run.head_repository.owner.login }}
+          RUN_HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
         run: |
           set -euo pipefail
 
-          if [ -n "${RUN_ID:-}" ]; then
-            ARTIFACT_ID="$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID/artifacts" \
-              --jq '.artifacts[] | select(.name=="agent-review-request" and .expired==false) | .id' \
-              | head -n1 || true)"
-            if [ -n "${ARTIFACT_ID:-}" ]; then
-              mkdir -p /tmp/review-request
-              gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$ARTIFACT_ID/zip" > /tmp/review-request.zip
-              unzip -q /tmp/review-request.zip -d /tmp/review-request
-              if [ -z "${PR_NUMBER:-}" ] && [ -s /tmp/review-request/pr_number ]; then
-                PR_NUMBER="$(tr -dc '0-9' < /tmp/review-request/pr_number | head -c 20)"
-              fi
-            fi
-          fi
-
-          if [ -z "${PR_NUMBER:-}" ] && [ -n "${RUN_SHA:-}" ]; then
-            PR_NUMBER="$(gh api "repos/$GITHUB_REPOSITORY/commits/$RUN_SHA/pulls" \
-              --jq '[.[] | select(.state=="open" and .head.sha==env.RUN_SHA)][0].number // empty' || true)"
+          if [ -z "${PR_NUMBER:-}" ] && [ -n "${RUN_HEAD_OWNER:-}" ] && [ -n "${RUN_HEAD_BRANCH:-}" ]; then
+            PR_NUMBER="$(gh api -X GET "repos/$GITHUB_REPOSITORY/pulls" \
+              -f state=open -f head="$RUN_HEAD_OWNER:$RUN_HEAD_BRANCH" \
+              --jq '.[0].number // empty' || true)"
           fi
 
           if ! [[ "$PR_NUMBER" =~ ^[0-9]+$ ]]; then
-            echo "No numeric PR number resolved, exit 0"
+            if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+              echo "::error::workflow_dispatch requires a numeric pr_number"
+              exit 1
+            fi
+            echo "::warning::No numeric PR number resolved, skipping review"
             echo "resolved=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
 
           echo "pr_number=$PR_NUMBER" >> "$GITHUB_OUTPUT"
           echo "resolved=true" >> "$GITHUB_OUTPUT"
+
+      - name: Save review target
+        if: steps.pr.outputs.resolved == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_NUMBER: ${{ steps.pr.outputs.pr_number }}
+        run: |
+          set -euo pipefail
+          mkdir -p review-result
+          printf '%s\n' "$PR_NUMBER" > review-result/pr_number
+          gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER" --jq .head.sha > review-result/reviewed_sha
+          wc -l review-result/pr_number review-result/reviewed_sha
+
+      - name: Upload review target
+        if: steps.pr.outputs.resolved == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: agent-review-result
+          path: review-result
+          if-no-files-found: error
 
       - name: Review PR with DeepSeek V4.1 Flash
         id: review
@@ -144,11 +154,7 @@ jobs:
           fi
 
           gh pr view "$PR_NUMBER" --json number,title,body,baseRefName,headRefName,commits --jq . > /tmp/pr.json
-          if [ -s /tmp/review-request/diff.txt ]; then
-            cp /tmp/review-request/diff.txt /tmp/diff.txt
-          else
-            gh pr diff "$PR_NUMBER" > /tmp/diff.txt
-          fi
+          gh pr diff "$PR_NUMBER" > /tmp/diff.txt
           wc -l /tmp/pr.json /tmp/diff.txt
           if [ ! -s /tmp/diff.txt ]; then
             echo "Empty diff, nothing to review"
