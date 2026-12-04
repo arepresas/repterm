@@ -41,7 +41,7 @@ impl ChatState {
 
 impl App {
     pub(super) fn open_chat(&mut self, ctx: &egui::Context) {
-        self.chat_open = true;
+        self.tabs.set_chat_open(true);
         self.chat_focus = true;
         self.inline_agent_open = false;
         self.picker = None;
@@ -52,14 +52,14 @@ impl App {
         if self.chat.turn.is_some() || self.chat.rx.is_some() {
             self.cancel_chat(ctx);
         }
-        self.chat_open = false;
+        self.tabs.set_chat_open(false);
         self.chat_focus = false;
         ctx.memory_mut(|m| m.surrender_focus(chat_composer_id()));
         ctx.request_repaint();
     }
 
     pub(super) fn toggle_chat(&mut self, ctx: &egui::Context) {
-        if self.chat_open {
+        if self.tabs.chat_open() {
             self.close_chat(ctx);
         } else {
             self.open_chat(ctx);

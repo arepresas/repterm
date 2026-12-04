@@ -33,7 +33,7 @@ impl App {
             })
             .unwrap_or_else(|| "no tab".to_owned());
         let broadcast = self.tabs.broadcast_active().then_some("BROADCAST");
-        let model = self.chat_open.then(|| {
+        let model = self.tabs.chat_open().then(|| {
             if self.settings.model.trim().is_empty() {
                 "AI no model".to_owned()
             } else {

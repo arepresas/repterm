@@ -53,7 +53,6 @@ pub struct App {
     changes: HashMap<u64, ChangesState>,
     diff_tx: std::sync::mpsc::Sender<(u64, DiffKey, Vec<String>)>,
     diff_rx: std::sync::mpsc::Receiver<(u64, DiffKey, Vec<String>)>,
-    chat_open: bool,
     chat: ChatState,
     chat_focus: bool,
     settings: Settings,
@@ -122,7 +121,6 @@ impl App {
             changes: HashMap::new(),
             diff_tx,
             diff_rx,
-            chat_open: false,
             chat: ChatState::new(),
             chat_focus: false,
             settings: settings.clone(),
@@ -516,7 +514,7 @@ impl App {
     }
 
     fn show_search_bar(&mut self, ctx: &egui::Context) {
-        if !self.search.open || self.chat_open || self.settings_open {
+        if !self.search.open || self.tabs.chat_open() || self.settings_open {
             return;
         }
         let mut query_changed = false;
@@ -721,14 +719,14 @@ impl eframe::App for App {
         let permission_pending = permission_pending(self.chat.turn.as_ref());
         let pending_close = self.pending_close_pane.is_some();
 
-        let search_can_open = !self.chat_open
+        let search_can_open = !self.tabs.chat_open()
             && !self.settings_open
             && self.picker.is_none()
             && !permission_pending
             && !pending_close
             && self.tabs.active().is_some();
         if self.search.open
-            && (self.chat_open
+            && (self.tabs.chat_open()
                 || self.settings_open
                 || self.picker.is_some()
                 || permission_pending
@@ -740,7 +738,7 @@ impl eframe::App for App {
         self.update_search(ctx);
         let search_open = self.search.open;
 
-        let terminal_focused = !self.chat_open
+        let terminal_focused = !self.tabs.chat_open()
             && !self.settings_open
             && self.picker.is_none()
             && !permission_pending
@@ -789,7 +787,7 @@ impl eframe::App for App {
         let mut exit_agent = false;
         if (self.inline_agent_open || self.agent_conversation)
             && agent_pane_is_active(self.tabs.active_pane_id(), self.agent_pane)
-            && !self.chat_open
+            && !self.tabs.chat_open()
             && !self.settings_open
             && !permission_pending
             && !pending_close
@@ -956,7 +954,7 @@ impl eframe::App for App {
         }
 
         self.show_permission(ctx);
-        if self.chat_open {
+        if self.tabs.chat_open() {
             self.show_chat(ui);
         } else {
             let mut inline_question = None;
@@ -975,7 +973,7 @@ impl eframe::App for App {
             let terminal_font = self.terminal_font();
             let terminal_theme = self.theme.terminal_theme();
             let (cursor_style, cursor_blink) = self.terminal_cursor();
-            let chat_open = self.chat_open;
+            let chat_open = self.tabs.chat_open();
             let settings_open = self.settings_open;
             let picker_open = self.picker.is_some();
             let links_enabled = self.settings.links_enabled;

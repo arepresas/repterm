@@ -47,6 +47,7 @@ pub struct Tab {
     pub active_pane: usize,
     pub split: SplitAxis,
     pub broadcast: bool,
+    pub chat_open: bool,
 }
 
 pub struct Tabs {
@@ -141,6 +142,7 @@ impl Tabs {
                 active_pane: 0,
                 split: SplitAxis::Vertical,
                 broadcast: false,
+                chat_open: false,
             },
         );
         self.active = Some(id);
@@ -539,6 +541,18 @@ impl Tabs {
         self.active_tab().is_some_and(|tab| tab.broadcast)
     }
 
+    /// Chat visibility is per tab so opening a chat in one tab does not change
+    /// the view in another.
+    pub fn chat_open(&self) -> bool {
+        self.active_tab().is_some_and(|tab| tab.chat_open)
+    }
+
+    pub fn set_chat_open(&mut self, open: bool) {
+        if let Some(tab) = self.active_tab_mut() {
+            tab.chat_open = open;
+        }
+    }
+
     pub fn active_tab(&self) -> Option<&Tab> {
         self.active.and_then(|id| self.entries.get(&id))
     }
@@ -908,6 +922,7 @@ mod tests {
                 active_pane: 0,
                 split: SplitAxis::Vertical,
                 broadcast: false,
+                chat_open: false,
             },
         );
         tabs.active = Some(7);
@@ -916,6 +931,31 @@ mod tests {
         assert!(tabs.toggle_broadcast());
         assert!(tabs.broadcast_active());
         assert!(!tabs.toggle_broadcast());
+    }
+
+    #[test]
+    fn chat_visibility_is_scoped_to_its_tab() {
+        let tab = |chat_open| Tab {
+            panes: Vec::new(),
+            active_pane: 0,
+            split: SplitAxis::Vertical,
+            broadcast: false,
+            chat_open,
+        };
+        let mut tabs = Tabs::new();
+        tabs.entries.insert(1, tab(false));
+        tabs.entries.insert(2, tab(false));
+        tabs.active = Some(1);
+
+        tabs.set_chat_open(true);
+        assert!(tabs.chat_open());
+
+        tabs.active = Some(2);
+        assert!(!tabs.chat_open());
+
+        tabs.set_chat_open(false);
+        tabs.active = Some(1);
+        assert!(tabs.chat_open());
     }
 
     #[test]
