@@ -18,7 +18,10 @@ cd "$root"
 
 # Ratchet the default threshold by +2% per minor release from 0.5.0, capped at
 # 85%. Releases at 1.0.0 and later use the final 85% threshold.
-read -r major minor < <(awk -F'[."]' '/^version = / { print $2, $3; exit }' Cargo.toml)
+read -r major minor < <(awk -F'[."]' '
+  /^\[package\]/ { in_package = 1; next }
+  in_package && /^version = / { print $2, $3; exit }
+' Cargo.toml)
 if (( major == 0 )); then
   default_threshold=$((70 + 2 * (minor - 5)))
 else

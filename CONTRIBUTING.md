@@ -73,12 +73,12 @@ browsing and future expansion.
 To browse the report interactively:
 
 ```bash
-cargo llvm-cov open
+cargo llvm-cov report --open
 ```
 
 ## Pull requests
 
-Use the repository PR template. `main` requires all seven checks (`ci / fmt`, `ci / clippy`, `ci / test`, `ci / build`, `ci / coverage`, `ci / actionlint`, `commitlint / lint`). The `ci / coverage` workflow job is a maintainer-owned follow-up that requires access to `.github/workflows`. No approval is required. Direct pushes to `main` are blocked for non-admins; admins can bypass protection and force a merge with failing checks via `gh pr merge --admin`.
+Use the repository PR template. `main` requires all seven checks (`ci / fmt`, `ci / clippy`, `ci / test`, `ci / build`, `ci / coverage`, `ci / actionlint`, `commitlint / lint`). The `ci / coverage` job was added by a maintainer because it required `.github/workflows` access and now runs on PRs. No approval is required. Direct pushes to `main` are blocked for non-admins; admins can bypass protection and force a merge with failing checks via `gh pr merge --admin`.
 
 Dependabot opens weekly grouped updates for Cargo and GitHub Actions. It does not auto-merge.
 
