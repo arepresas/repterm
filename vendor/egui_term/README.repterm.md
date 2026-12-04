@@ -40,8 +40,10 @@ upstream and add new ones in the same PR that introduces them.
 | Agent input overlay and selection | repterm draws `!` drafts and streamed agent replies itself, adds a prompt robot indicator, copies drag selections with a visible confirmation, and routes mouse drags to the application when it captures the mouse (Shift selects). | `src/view.rs` |
 
 Tests for every patch live in the same files (`prompt_preservation_tests`,
-`search_tests`, `ctrl_u_sends_ctrl_u_byte`, `pointer_route_tests`,
-`bang_edit_tests`, `agent_indicator_tests`).
+`ctrl_u_sends_ctrl_u_byte`, `pointer_route_tests`, `bang_edit_tests`,
+`agent_indicator_tests`). The scrollback-search tests live in the repository
+root at `tests/search.rs` so the root `cargo test` runs them; they use the
+doc-hidden `search_term_for_tests` and `scroll_to_line_for_tests` helpers.
 
 ## Syncing
 

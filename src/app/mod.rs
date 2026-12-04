@@ -22,6 +22,7 @@ use crate::settings::{CursorStyle, Settings};
 use crate::tabs::{SplitAxis, Tabs};
 use crate::theme::{self, Theme};
 use crate::tools::PermissionKey;
+use alacritty_terminal::grid::Dimensions;
 use egui_term::{CursorStyle as TerminalCursorStyle, FontSettings, TerminalFont, TerminalView};
 use std::collections::{HashMap, HashSet};
 use std::sync::mpsc::Receiver;
@@ -398,7 +399,7 @@ impl App {
             }
         } else if can_open
             && !self.search.query.is_empty()
-            && ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::F3))
+            && ctx.input_mut(|input| input.consume_key(egui::Modifiers::COMMAND, egui::Key::F3))
         {
             self.search.open(self.search.regex);
             self.search.force();
@@ -418,6 +419,22 @@ impl App {
             self.search.current = 0;
             self.search.clear_results();
             self.search.mark_dirty();
+        }
+
+        // A resize/reflow rewraps the grid and moves absolute line and column
+        // coordinates, so stored match points would otherwise keep pointing at
+        // different text. Output events do not fire for resizes.
+        let geometry = self.tabs.pane_mut(pane_id).map(|pane| {
+            let content = pane.backend.last_content();
+            (content.grid.columns(), content.grid.screen_lines())
+        });
+        if let Some((columns, screen_lines)) = geometry {
+            if self.search.grid_columns != columns || self.search.grid_screen_lines != screen_lines
+            {
+                self.search.grid_columns = columns;
+                self.search.grid_screen_lines = screen_lines;
+                self.search.mark_dirty();
+            }
         }
 
         // Deliver a completed background search, dropping results computed for

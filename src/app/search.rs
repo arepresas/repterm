@@ -35,6 +35,12 @@ pub struct SearchState {
     pub last_edit: Option<Instant>,
     pub focus_requested: bool,
     pub scroll_request: Option<Point>,
+    /// Whether the next result delivery should scroll to the current match.
+    /// Only explicit query/option changes request this; background refreshes
+    /// triggered by terminal output leave the user's viewport alone.
+    pub scroll_to_current: bool,
+    pub grid_columns: usize,
+    pub grid_screen_lines: usize,
     pub pane_id: Option<u64>,
     pub generation: u64,
     pub pending: bool,
@@ -47,6 +53,7 @@ impl SearchState {
         self.open = true;
         self.regex = regex;
         self.focus_requested = true;
+        self.scroll_to_current = true;
         self.mark_dirty();
     }
 
@@ -54,6 +61,7 @@ impl SearchState {
         self.open = false;
         self.focus_requested = false;
         self.scroll_request = None;
+        self.scroll_to_current = false;
         self.cancel_in_flight();
         self.generation = self.generation.wrapping_add(1);
     }
@@ -79,6 +87,7 @@ impl SearchState {
     /// refresh which keeps the current match when possible.
     pub fn query_changed(&mut self) {
         self.current = 0;
+        self.scroll_to_current = true;
         self.mark_dirty();
     }
 
@@ -86,6 +95,7 @@ impl SearchState {
     pub fn force(&mut self) {
         self.dirty = true;
         self.last_edit = None;
+        self.scroll_to_current = true;
         self.cancel_in_flight();
         self.generation = self.generation.wrapping_add(1);
     }
@@ -98,6 +108,7 @@ impl SearchState {
             self.error = None;
         }
         self.scroll_request = None;
+        self.scroll_to_current = false;
         self.dirty = false;
         self.last_edit = None;
         self.cancel_in_flight();
@@ -117,7 +128,9 @@ impl SearchState {
         if self.current >= self.matches.len() {
             self.current = 0;
         }
-        self.scroll_request = self.matches.get(self.current).map(|found| found.start);
+        if std::mem::take(&mut self.scroll_to_current) {
+            self.scroll_request = self.matches.get(self.current).map(|found| found.start);
+        }
     }
 
     pub fn set_error(&mut self, pane_id: u64, error: String) {
@@ -130,6 +143,7 @@ impl SearchState {
         self.pane_id = Some(pane_id);
         self.cancel = None;
         self.scroll_request = None;
+        self.scroll_to_current = false;
     }
 
     pub fn navigate(&mut self, delta: isize) {
@@ -161,7 +175,7 @@ pub fn paint(
     content: &RenderableContent,
     state: &SearchState,
 ) {
-    if !state.open || state.matches.is_empty() {
+    if !state.open || state.dirty || state.pending || state.matches.is_empty() {
         return;
     }
     let cell_width = content.terminal_size.cell_width as f32;
@@ -243,8 +257,6 @@ fn paint_minimap(painter: &egui::Painter, rect: Rect, state: &SearchState) {
 mod tests {
     use super::*;
     use alacritty_terminal::index::{Column, Line};
-    #[cfg(unix)]
-    use egui_term::{BackendSettings, PtyEvent, TerminalBackend};
 
     fn found(line: i32, column: usize) -> SearchMatch {
         let point = Point::new(Line(line), Column(column));
@@ -298,122 +310,22 @@ mod tests {
         assert_eq!(state.scroll_request, None);
     }
 
-    #[cfg(unix)]
-    struct TestBackend {
-        terminal: TerminalBackend,
-        // Keep the event receiver alive for the backend's subscription thread.
-        _events: std::sync::mpsc::Receiver<(u64, PtyEvent)>,
-    }
-
-    #[cfg(unix)]
-    impl TestBackend {
-        fn new() -> Self {
-            let (sender, events) = std::sync::mpsc::channel();
-            let terminal = TerminalBackend::new(
-                1,
-                egui::Context::default(),
-                sender,
-                BackendSettings::default(),
-            )
-            .expect("terminal backend");
-            Self {
-                terminal,
-                _events: events,
-            }
-        }
-    }
-
-    #[cfg(unix)]
     #[test]
-    fn backend_search_honours_toggles_and_whole_word_edges() {
-        let mut harness = TestBackend::new();
-        harness.terminal.inject_output(
-            b"FAILED failed errorless ERROR e2e\r\nerror[E1]\r\n#include <stdio.h>\r\n--flag\r\n",
-        );
+    fn background_refresh_keeps_the_viewport_but_query_changes_scroll() {
+        let mut state = SearchState::default();
+        state.open(false);
+        state.set_results(1, result(vec![found(-10, 2), found(0, 4)]));
+        // `update_search` consumes the request after the results arrive.
+        assert_eq!(state.scroll_request.take(), Some(found(-10, 2).start));
 
-        let regex = harness
-            .terminal
-            .search(r"error\[?e?\d*\]?", true, false, false, 10)
-            .unwrap();
-        assert!(!regex.matches.is_empty());
+        // Output-triggered refreshes must not yank the viewport back.
+        state.mark_dirty();
+        state.set_results(1, result(vec![found(-10, 2), found(0, 4)]));
+        assert_eq!(state.scroll_request, None);
 
-        let insensitive = harness
-            .terminal
-            .search("failed", false, false, false, 10)
-            .unwrap();
-        assert_eq!(insensitive.matches.len(), 2);
-
-        let sensitive = harness
-            .terminal
-            .search("failed", false, true, false, 10)
-            .unwrap();
-        assert_eq!(sensitive.matches.len(), 1);
-
-        let whole = harness
-            .terminal
-            .search("error", false, false, true, 10)
-            .unwrap();
-        assert_eq!(whole.matches.len(), 2);
-
-        for query in ["error[E1]", "#include", "--flag"] {
-            let result = harness
-                .terminal
-                .search(query, false, false, true, 10)
-                .unwrap();
-            assert_eq!(result.matches.len(), 1, "whole-word search missed {query}");
-        }
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn backend_search_caps_matches_and_reaches_scrollback() {
-        let mut harness = TestBackend::new();
-        harness.terminal.inject_output(b"qqqqqqqqqq\r\n");
-        let capped = harness
-            .terminal
-            .search("q", false, false, false, 3)
-            .unwrap();
-        assert_eq!(capped.matches.len(), 3);
-        assert!(capped.truncated);
-
-        for line in 0..80 {
-            harness
-                .terminal
-                .inject_output(format!("scrollback-needle-{line}\r\n").as_bytes());
-        }
-        let scrollback = harness
-            .terminal
-            .search("scrollback-needle-0", false, false, false, 10)
-            .unwrap();
-        assert_eq!(scrollback.matches.len(), 1);
-        assert!(scrollback.matches[0].start.line.0 < 0);
-        assert!(scrollback.total_lines > scrollback.screen_lines);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn backend_search_async_returns_on_a_worker_thread() {
-        let mut harness = TestBackend::new();
-        harness.terminal.inject_output(b"async-needle\r\n");
-        let (sender, receiver) = std::sync::mpsc::channel();
-        harness
-            .terminal
-            .search_async(
-                "async-needle".to_owned(),
-                false,
-                false,
-                false,
-                10,
-                std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
-                move |result| {
-                    let _ = sender.send(result);
-                },
-            )
-            .unwrap();
-        let result = receiver
-            .recv_timeout(std::time::Duration::from_secs(5))
-            .expect("search result")
-            .expect("search");
-        assert_eq!(result.matches.len(), 1);
+        // An explicit query/option change selects and reveals the first match.
+        state.query_changed();
+        state.set_results(1, result(vec![found(-10, 2), found(0, 4)]));
+        assert_eq!(state.scroll_request, Some(found(-10, 2).start));
     }
 }
