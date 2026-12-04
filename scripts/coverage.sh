@@ -3,7 +3,7 @@
 #
 # Runs the workspace test suite under llvm-cov, writes an LCOV report, and
 # fails when line coverage drops below the configured threshold. The threshold
-# starts at 70% and is ratcheted by +2% per release until it reaches 85%.
+# starts at 70% and is ratcheted by +2% per minor release until it reaches 85%.
 #
 # Usage:
 #   scripts/coverage.sh
@@ -13,7 +13,21 @@ set -euo pipefail
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$root"
 
-threshold="${COVERAGE_THRESHOLD:-70}"
+# Ratchet the default threshold by +2% per minor release from 0.5.0, capped at
+# 85%. Releases at 1.0.0 and later use the final 85% threshold.
+read -r major minor < <(awk -F'[."]' '/^version = / { print $2, $3; exit }' Cargo.toml)
+if (( major == 0 )); then
+  default_threshold=$((70 + 2 * (minor - 5)))
+else
+  default_threshold=85
+fi
+if (( default_threshold > 85 )); then
+  default_threshold=85
+fi
+if (( default_threshold < 70 )); then
+  default_threshold=70
+fi
+threshold="${COVERAGE_THRESHOLD:-$default_threshold}"
 report="${COVERAGE_LCOV_PATH:-lcov.info}"
 
 if ! cargo llvm-cov --version >/dev/null 2>&1; then
@@ -21,7 +35,7 @@ if ! cargo llvm-cov --version >/dev/null 2>&1; then
   exit 2
 fi
 
-cargo llvm-cov --workspace --lcov --output-path "$report"
+cargo llvm-cov nextest --workspace --profile ci --lcov --output-path "$report"
 
 if [[ ! -s "$report" ]]; then
   echo "error: no coverage report was written to $report" >&2
