@@ -22,7 +22,8 @@ jobs:
           set -euo pipefail
           mkdir -p review-request
           printf '%s\n' "$PR_NUMBER" > review-request/pr_number
-          gh pr diff "$PR_NUMBER" > review-request/diff.txt
+          gh api -H "Accept: application/vnd.github.v3.diff" \
+            "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER" > review-request/diff.txt
           wc -l review-request/diff.txt
 
       - name: Upload PR context
