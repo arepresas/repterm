@@ -47,6 +47,8 @@ pub struct Settings {
     pub opacity: f32,
     pub cursor_style: CursorStyle,
     pub cursor_blink: bool,
+    pub links_enabled: bool,
+    pub editor_command: String,
 }
 
 impl std::fmt::Debug for Settings {
@@ -72,6 +74,8 @@ impl std::fmt::Debug for Settings {
             .field("opacity", &self.opacity)
             .field("cursor_style", &self.cursor_style)
             .field("cursor_blink", &self.cursor_blink)
+            .field("links_enabled", &self.links_enabled)
+            .field("editor_command", &self.editor_command)
             .finish()
     }
 }
@@ -96,6 +100,8 @@ impl Default for Settings {
             opacity: 1.0,
             cursor_style: CursorStyle::Block,
             cursor_blink: true,
+            links_enabled: true,
+            editor_command: String::new(),
         }
     }
 }
@@ -218,6 +224,8 @@ mod tests {
             opacity: 0.8,
             cursor_style: CursorStyle::Beam,
             cursor_blink: false,
+            links_enabled: true,
+            editor_command: "code --goto {file}:{line}:{col}".into(),
         };
         s.save_to(&path).unwrap();
         assert_eq!(load_from(&path).api_key, "secret");
@@ -235,6 +243,11 @@ mod tests {
         assert_eq!(load_from(&path).opacity, 0.8);
         assert_eq!(load_from(&path).cursor_style, CursorStyle::Beam);
         assert!(!load_from(&path).cursor_blink);
+        assert!(load_from(&path).links_enabled);
+        assert_eq!(
+            load_from(&path).editor_command,
+            "code --goto {file}:{line}:{col}"
+        );
         std::fs::remove_dir_all(&dir).ok();
     }
 

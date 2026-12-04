@@ -20,6 +20,8 @@ pub(super) struct SettingsForm {
     pub opacity: f32,
     pub cursor_style: CursorStyle,
     pub cursor_blink: bool,
+    pub links_enabled: bool,
+    pub editor_command: String,
 }
 
 impl SettingsForm {
@@ -37,6 +39,8 @@ impl SettingsForm {
             opacity: settings.opacity,
             cursor_style: settings.cursor_style,
             cursor_blink: settings.cursor_blink,
+            links_enabled: settings.links_enabled,
+            editor_command: settings.editor_command.clone(),
         }
     }
 
@@ -67,6 +71,8 @@ impl SettingsForm {
             opacity: self.opacity,
             cursor_style: self.cursor_style,
             cursor_blink: self.cursor_blink,
+            links_enabled: self.links_enabled,
+            editor_command: self.editor_command.clone(),
         }
     }
 }
@@ -283,6 +289,21 @@ impl App {
                 ui.checkbox(&mut focus_on_click, "Focus terminal on notification click");
 
                 ui.separator();
+                ui.label("Clickable links");
+                ui.checkbox(&mut form.links_enabled, "Enable Ctrl/Cmd+Click links")
+                    .on_hover_text(
+                        "Linkifies file:line locations, URLs and #issue references in scrollback. Hover shows the target.",
+                    );
+                ui.horizontal(|ui| {
+                    ui.label("Editor command");
+                    ui.text_edit_singleline(&mut form.editor_command)
+                        .on_hover_text(
+                            "Use {file}, {line} and {col}. Example: code --goto {file}:{line}:{col}. Empty uses $VISUAL/$EDITOR.",
+                        );
+                });
+                ui.weak("Empty uses $VISUAL/$EDITOR, then code --goto, then xdg-open.");
+
+                ui.separator();
                 ui.label("Appearance");
                 ui.horizontal(|ui| {
                     ui.label("Theme");
@@ -470,6 +491,8 @@ mod tests {
             opacity: 1.0,
             cursor_style: CursorStyle::Block,
             cursor_blink: true,
+            links_enabled: true,
+            editor_command: String::new(),
         };
         assert_eq!(form.validate(), Err("base_url required"));
         form.base_url = "http://localhost:4000/v1".into();

@@ -1373,6 +1373,10 @@ fn process_button_click(
     }
 }
 
+fn host_link_click(modifiers: Modifiers, terminal_mode: TermMode) -> bool {
+    modifiers.command_only() && !terminal_mode.intersects(TermMode::MOUSE_MODE)
+}
+
 fn primary_route(
     mouse_mode: bool,
     shift: bool,
@@ -1412,6 +1416,15 @@ fn process_left_button(
     selection_requires_shift: bool,
 ) -> InputAction {
     let terminal_mode = backend.last_content().terminal_mode;
+
+    // repterm: the host owns Ctrl/Cmd+Click link handling. Do not start a
+    // selection (which would copy a single cell) or send the click to a normal
+    // shell program. Mouse-capturing TUIs keep receiving it.
+    if host_link_click(*modifiers, terminal_mode) {
+        state.active_route = None;
+        return InputAction::Ignore;
+    }
+
     let route = primary_route(
         terminal_mode.intersects(TermMode::MOUSE_MODE),
         modifiers.contains(Modifiers::SHIFT),
@@ -1566,7 +1579,22 @@ fn process_mouse_move(
 
 #[cfg(test)]
 mod pointer_route_tests {
-    use super::{move_route, primary_route, PointerRoute};
+    use super::{host_link_click, move_route, primary_route, PointerRoute};
+    use crate::TerminalMode;
+    use egui::Modifiers;
+
+    #[test]
+    fn command_click_is_reserved_for_host_links() {
+        assert!(host_link_click(Modifiers::COMMAND, TerminalMode::empty()));
+        assert!(!host_link_click(
+            Modifiers::COMMAND,
+            TerminalMode::MOUSE_MODE
+        ));
+        assert!(!host_link_click(
+            Modifiers::COMMAND | Modifiers::SHIFT,
+            TerminalMode::empty()
+        ));
+    }
 
     #[test]
     fn current_mode_plain_drag_in_mouse_mode_goes_to_app() {

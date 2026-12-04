@@ -5,6 +5,7 @@ mod chat_view;
 mod events;
 mod fonts;
 mod gitinfo;
+mod links;
 mod llm;
 mod notifications;
 mod session;

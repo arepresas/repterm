@@ -13,6 +13,7 @@ A fast, simple terminal emulator built with Rust, egui, and egui_term.
 - Font family/size, line height, ligatures, cursor style and terminal opacity controls with live preview
 - A compact bottom footer with the active directory, shell, tab/pane, CPU/RAM, model, clock and shortcut hints
 - Git and GitHub status in a bar below the tabs
+- Ctrl/Cmd+Click links for `file:line`, URLs, GitHub PRs and `#issue` references in scrollback
 - Clickable branch chip with a searchable local/remote branch picker
 - Clickable changes chip with a staged/unstaged file list and unified diffs
 - AI chat mode backed by a LiteLLM proxy, with streaming answers and repository context
@@ -48,6 +49,7 @@ A fast, simple terminal emulator built with Rust, egui, and egui_term.
 | Newline in the chat | `Shift+Enter` |
 | Cancel a streaming answer | "Cancel" button in the chat |
 | Copy selected text | Drag to select, then release the mouse (`Shift`+drag when "Selection requires Shift" is on), or `Ctrl+Shift+C` |
+| Open file, URL, PR or issue link | `Ctrl+Click` (`Cmd+Click` on macOS) |
 | Paste into terminal or chat | `Ctrl+Shift+V` |
 | Cut in chat | `Ctrl+Shift+X` |
 
@@ -107,6 +109,19 @@ The assistant can list directories and read, write and edit files inside the
 active tab's directory. For any path outside it, a permission dialog asks whether
 to allow it once, always for this session, or reject it. It never executes shell
 commands by itself.
+
+## Clickable links
+
+repterm recognizes these targets in terminal scrollback:
+
+- `path:line` and `path:line:col` locations from Rust, Python and Node stack traces, including Python's `File "path", line N` form
+- `http://` and `https://` URLs, including GitHub pull request and issue URLs
+- `file://` URLs
+- `#123` issue/PR references when the active directory is inside a Git repository
+
+Hover a link to see its target and underline it, then `Ctrl+Click` (`Cmd+Click` on macOS) to open it. Files are opened at the requested line in your editor; URLs open in the default browser; `#123` opens with `gh browse`. Link opening is always explicit, never triggered by hover.
+
+Configure the editor under **Settings → Clickable links**. An empty editor command uses `$VISUAL`, then `$EDITOR`, then `code --goto <file>:<line>:<col>`, then the desktop opener. Set a command with `{file}`, `{line}` and `{col}` placeholders, for example `code --goto {file}:{line}:{col}`; paths with spaces are passed as a single argument. The settings are stored as `links_enabled` and `editor_command` in `settings.json`.
 
 ## Copying text
 
