@@ -272,6 +272,7 @@ Use the same update-then-revoke sequence. The agent model runs through
 | Large PR review is partial | Diff cap or truncated file | Use per-file/hunk review and note it in the summary |
 | `/fix-review` does nothing | Author association or fork PR | Use `workflow_dispatch` on a same-repo PR, or ask a maintainer |
 | Review skipped entirely | `TINYFISH_API_KEY` unset, Dependabot actor, or fork PR | Set the secret; Dependabot and fork PRs intentionally skip automatic review, use `/review` as a collaborator |
+| Review does not run after a push | PR has a merge conflict | Resolve the conflict; `pull_request` runs need a merge commit, or post `/review` as a collaborator |
 
 When in doubt, prefer leaving the lock in place and asking a human over
 stealing active work. A released lock only removes the compare-and-swap guard;

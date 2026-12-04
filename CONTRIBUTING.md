@@ -70,7 +70,20 @@ itself gets no shell access, and the review comment posts from a separate step
 without the key.
 Dependabot PRs skip the job (`github.actor != 'dependabot[bot]'`) because Dependabot
 runs never receive Actions secrets. Automatic review runs on same-repo PRs only;
-fork PRs need an exact `/review` from a collaborator.
+fork PRs need an exact `/review` from a collaborator, which runs from the default
+branch with secrets. PRs with merge conflicts do not produce `pull_request` runs,
+so resolve the conflict to retrigger automatic review.
+
+Security tradeoff: `agent-review` uses the `pull_request` event, so GitHub runs the
+workflow definition from the PR merge commit. A same-repo PR can therefore change
+the review steps and run them with `TINYFISH_API_KEY`, `OPENCODE_API_KEY`, and the
+write-scoped `GITHUB_TOKEN`; the same-repo check is not a security boundary against
+writers. We explicitly trust users who can push same-repo branches with these
+secrets. If that trust changes, move the secret-bearing review into a trusted
+`workflow_run` workflow or restore `pull_request_target` where policy allows. To
+roll back, revert the workflow change; automatic review then stops until a trusted
+trigger is restored. The blast radius is limited to `agent-review`; CI and release
+workflows do not receive these secrets.
 Do not commit the key.
 
 ## Agent fix-review loop
