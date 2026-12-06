@@ -48,7 +48,8 @@ Environment:
                       read-only bloat agent.
 
 Thresholds:
-  perf:regression     size, build or startup growth >10%, or size >5 MB.
+  perf:regression     size, build or startup growth >10%, size >5 MB, or a
+                      hard failure.
   hard job failure    size, build or startup growth >20%, or startup growth >100 ms.
   budgets             binary <25 MB, startup <800 ms Linux, frame <=16.7 ms.
 
@@ -238,7 +239,7 @@ measure_startup() {
 
 detect_loc() {
   if command -v tokei >/dev/null 2>&1; then
-    tokei --output json 2>/dev/null | jq -r '.Rust.code // empty'
+    tokei --output json 2>/dev/null | jq -r '.Rust.code // empty' || true
   fi
 }
 
@@ -456,7 +457,7 @@ ${PERF_SUMMARY}.
 | LOC | $(fmt_int "$L_BASE") | $(fmt_int "$L_CUR") | $(fmt_delta_int "$L_DELTA") ($(fmt_delta_pct "$L_PCT")) | n/a |
 | Vendor | $(fmt_mb "$V_BASE") | $(fmt_mb "$V_CUR") | $(fmt_delta_mb "$V_DELTA") ($(fmt_delta_pct "$V_PCT")) | n/a |
 
-$(if [ "$PERF_REGRESSION" -eq 1 ] || [ "$PERF_HARD_FAIL" -eq 1 ]; then printf 'Regression: `perf:regression` label (growth >10%% or size >5 MB).'; else printf 'No regression: below the 10%% / 5 MB advisory threshold.'; fi)
+$(if [ "$PERF_REGRESSION" -eq 1 ] || [ "$PERF_HARD_FAIL" -eq 1 ]; then printf 'Regression: `perf:regression` label (growth >10%%, size >5 MB, or a hard failure).'; else printf 'No regression: below the 10%% / 5 MB advisory threshold.'; fi)
 
 $(if [ "$PERF_HARD_FAIL" -eq 1 ]; then printf 'Gate: **FAIL** (growth >20%% or startup >100 ms).'; else printf 'Gate: pass (advisory).'; fi)
 EOF

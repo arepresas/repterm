@@ -23,7 +23,7 @@ guard below so a noisy runner does not turn every PR red.
 
 | Signal | Threshold | Effect |
 | --- | --- | --- |
-| `perf:regression` label | size, build or startup growth **> 10%**, or size **> 5 MB** | Adds the label and the delta/bloat comment. |
+| `perf:regression` label | size, build or startup growth **> 10%**, size **> 5 MB**, or any hard failure | Adds the label and the delta/bloat comment. |
 | Hard job failure | size, build or startup growth **> 20%**, or startup **growth > 100 ms** | Posts the same comment, then fails the perf job. |
 | Noise floor | **< 10%** and **< 5 MB** | Advisory only; the job stays green. |
 
@@ -190,7 +190,9 @@ jobs:
             --bloat measured/bloat.txt
 
   trend:
-    if: github.event_name != 'pull_request'
+    if: >-
+      github.event_name == 'schedule' ||
+      (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')
     needs: measure
     runs-on: ubuntu-latest
     permissions:
@@ -200,6 +202,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
+          ref: ${{ github.event.repository.default_branch }}
       - name: Download measurements
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -226,9 +229,11 @@ is skipped for fork PRs, whose `GITHUB_TOKEN` is read-only, and it checks out th
 base SHA so it runs the trusted helper. The PR step publishes the comment before
 returning the hard-gate status, so a red job still leaves the delta and bloat
 evidence on the pull request. Nightly `main` refreshes the baseline artifact and
-the `gh-pages` trend page. The base lookup is best-effort: when no baseline is
-present the comment step is skipped, and the next successful `main` run
-provides the baseline.
+the `gh-pages` trend page; the `trend` job only runs for scheduled or
+`main`-dispatched workflows and checks out the default branch, so
+branch-controlled code never receives the write token. The base lookup is
+best-effort: when no baseline is present the comment step is skipped, and the
+next successful `main` run provides the baseline.
 
 ## Regression triage
 

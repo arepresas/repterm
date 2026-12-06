@@ -105,14 +105,14 @@ cat > "$TMP/startup-hard.json" <<'EOF'
 }
 EOF
 
-# Startup grows by 110 ms (+10.0%) on a >1 s baseline: below the 10% label
+# Startup grows by 110 ms (+5.5%) on a 2 s baseline: below the 10% label
 # threshold but over the 100 ms hard-fail delta, so the label must still apply.
 cat > "$TMP/slow-base.json" <<'EOF'
 {
   "schema": 1,
   "binary_bytes": 20971520,
   "build_seconds": 100,
-  "startup_ms": 1100,
+  "startup_ms": 2000,
   "memory_kb": 102400,
   "frame_ms": 10,
   "loc": 10000,
@@ -125,7 +125,7 @@ cat > "$TMP/slow-hard.json" <<'EOF'
   "schema": 1,
   "binary_bytes": 20971520,
   "build_seconds": 100,
-  "startup_ms": 1210,
+  "startup_ms": 2110,
   "memory_kb": 102400,
   "frame_ms": 10,
   "loc": 10000,

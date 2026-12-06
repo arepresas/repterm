@@ -108,9 +108,10 @@ with empty gate timings usually means the model run itself is slow.
 `scripts/perf/perf.sh` measures release binary size, build time, startup,
 optional RSS/frame time, LOC, and vendor size into `perf.json`. On a PR it
 compares against the latest `main` artifact, posts a delta comment, and applies
-`perf:regression` when size, build or startup grows more than 10% (or size by
-more than 5 MB). Growth over 20%, or startup growth over 100 ms, fails the perf
-job after the comment is posted; smaller changes stay advisory. Budgets and the
+`perf:regression` when size, build or startup grows more than 10%, size grows
+by more than 5 MB, or the hard guard fails. Growth over 20%, or startup growth
+over 100 ms, fails the perf job after the comment is posted; smaller changes
+stay advisory. Budgets and the
 workflow snippet live in [PERF.md](PERF.md).
 
 ```bash
