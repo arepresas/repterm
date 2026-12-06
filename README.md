@@ -256,6 +256,17 @@ cargo test
 cargo build
 ```
 
+## Performance
+
+Binary size, release build time, startup, and optional 10k-line scrollback
+frame time are tracked by `scripts/perf/perf.sh`. Budgets, regression
+thresholds, and the CI wiring live in [docs/PERF.md](docs/PERF.md).
+
+```bash
+scripts/perf/perf.sh measure --output perf.json
+scripts/perf/perf.sh compare --base base-perf.json --current perf.json
+```
+
 ## Contributing
 
 See [CONTRIBUTING.md](CONTRIBUTING.md).

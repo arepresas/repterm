@@ -6,3 +6,7 @@
 .idea
 /agent-metrics.json*
 /.agent-prompt.*
+/perf/
+/perf.json
+/base-perf.json
+/benchmark.json

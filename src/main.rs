@@ -18,6 +18,16 @@ mod theme;
 mod tools;
 
 fn main() -> eframe::Result {
+    // Keep the perf workflow's headless smoke test (`repterm --help`) from
+    // starting a window on CI runners that have no display.
+    if std::env::args()
+        .skip(1)
+        .any(|arg| arg == "--help" || arg == "-h")
+    {
+        print_usage();
+        return Ok(());
+    }
+
     env_logger::init();
 
     // GUI launchers such as Nautilus provide no TERM. Shells need one to emit
@@ -46,6 +56,15 @@ fn main() -> eframe::Result {
         options,
         Box::new(|cc| Ok(Box::new(app::App::new(cc)?))),
     )
+}
+
+fn print_usage() {
+    println!(
+        "repterm {}\n\nUsage: repterm [--help]\n\n\
+         A fast terminal emulator built with Rust, egui, and egui_term.\n\
+         Set SHELL to choose the shell used by new tabs.",
+        env!("CARGO_PKG_VERSION")
+    );
 }
 
 /// Use GL on Linux unless `WGPU_BACKEND` already selects a backend.

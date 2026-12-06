@@ -1,0 +1,219 @@
+# Performance budgets and tracking
+
+repterm tracks release-artifact performance on every pull request and nightly
+on `main`. The helper that measures, compares, and reports is
+[`scripts/perf/perf.sh`](../scripts/perf/perf.sh); the maintainer-owned
+workflow file calls it because agents cannot edit `.github/workflows/*`.
+
+## Budgets
+
+| Metric | Budget | Why |
+| --- | --- | --- |
+| Release binary size | **< 25 MB** | Keeps the `.deb`/archive download small and catches dependency bloat. |
+| Startup on Linux | **< 800 ms** | Process smoke (`repterm --help`) plus first-frame probes on CI. |
+| Frame time with 10k lines | **<= 16.7 ms** | 60 fps while scrolling a 10,000-line scrollback. |
+| Build time | advisory | Catches a large new crate or generated code, but CI hardware varies. |
+| Peak RSS | advisory | `/proc/self` sampling reports resident memory once per second. |
+| LOC and vendor size | advisory | A large jump is a signal, not a failure on its own. |
+
+Budgets are documented targets. CI fails the perf job only for the regression
+guard below so a noisy runner does not turn every PR red.
+
+## Thresholds
+
+| Signal | Threshold | Effect |
+| --- | --- | --- |
+| `perf:regression` label | size, build or startup growth **> 10%**, or size **> 5 MB** | Adds the label and the delta/bloat comment. |
+| Hard job failure | size, build or startup growth **> 20%**, or startup **> 100 ms** | Posts the same comment, then fails the perf job. |
+| Noise floor | **< 10%** and **< 5 MB** | Advisory only; the job stays green. |
+
+A regression below 20% is intentionally advisory. The comment and label make it
+visible without blocking on ordinary jitter. A budget overrun is reported as a
+warning even when the delta from the base is small.
+
+## Local usage
+
+```bash
+# Build release, measure, and write perf.json.
+scripts/perf/perf.sh measure --output perf.json
+
+# Reuse an existing binary or override a measurement (handy in tests/CI).
+scripts/perf/perf.sh measure --skip-build --binary target/release/repterm \
+  --build-seconds 42 --startup-ms 180 --memory-kb 120000 --frame-ms 12.5
+
+# Compare the current run with a saved base. Exits non-zero only on a hard
+# regression; print the Markdown comment to stdout or a file.
+scripts/perf/perf.sh compare --base base-perf.json --current perf.json
+scripts/perf/perf.sh compare --base base-perf.json --current perf.json \
+  --bloat bloat.txt --output perf-comment.md
+
+# Turn perf.json into github-action-benchmark customSmallerIsBetter input.
+scripts/perf/perf.sh trend --input perf.json --output benchmark.json
+
+# Render the read-only culprit prompt for an agent.
+scripts/perf/perf.sh prompt --base base-perf.json --current perf.json \
+  --output perf-prompt.md
+```
+
+`publish` posts the same comment and applies/removes the `perf:regression`
+label with `gh`:
+
+```bash
+scripts/perf/perf.sh publish --pr 83 --base base-perf.json \
+  --current perf.json --bloat bloat.txt
+```
+
+Use `--dry-run` to inspect the comment, label decision, and gate without
+network access. Artifacts and local measurements are git-ignored (`perf/`,
+`perf.json`, `base-perf.json`, `benchmark.json`).
+
+The comment summary follows the issue format, for example:
+
+```text
+Size +2.3MB (+4.0%), build +18.0 s, startup +40ms.
+```
+
+## `perf.json`
+
+`measure` writes one JSON object with the following fields. Missing values are
+`null`, so a partial run still compares and a new metric can be added without
+rewriting old artifacts.
+
+| Field | Meaning |
+| --- | --- |
+| `binary_bytes` | `target/release/repterm` size. |
+| `build_seconds` | Wall-clock `cargo build --release --timings` duration. |
+| `startup_ms` | Headless `repterm --help` process startup. |
+| `memory_kb` | Optional `/proc/self` RSS sample. |
+| `frame_ms` | Optional 10k-line scrollback frame time from a harness. |
+| `loc` | Rust code lines from `tokei`, when installed. |
+| `vendor_bytes` | Total size of `vendor/`. |
+| `cargo_timings` | Path to the generated Cargo timing HTML report. |
+| `commit`, `ref`, `timestamp`, `platform`, `profile` | Provenance. |
+
+Cargo's `--timings` report is HTML, not JSON. The helper records the report path
+as an artifact and the measured wall-clock build time in `build_seconds`; CI can
+upload the HTML next to `perf.json`.
+
+## Workflow wiring
+
+`.github/workflows/*` is maintainer-owned and out of scope for agent changes.
+Add `agent-perf.yml` (or call the same commands from an existing trusted
+workflow) with this shape:
+
+```yaml
+name: agent-perf
+
+on:
+  pull_request:
+  schedule:
+    - cron: '17 4 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+  issues: write
+
+concurrency:
+  group: agent-perf-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  perf:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: 1.99.1
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - name: Measure
+        run: |
+          cargo install tokei cargo-bloat --locked || true
+          scripts/perf/perf.sh measure --output perf.json
+      - name: Fetch latest main baseline
+        if: github.event_name == 'pull_request'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          mkdir -p base
+          run_id="$(gh run list --workflow agent-perf.yml --branch main \
+            --status success --limit 1 --json databaseId --jq '.[0].databaseId')"
+          if [ -n "$run_id" ]; then
+            gh run download "$run_id" -n perf -D base || true
+          fi
+      - name: Bloat symbols
+        if: github.event_name == 'pull_request' && hashFiles('base/perf.json') != ''
+        run: cargo bloat --release -n 5 > bloat.txt 2>/dev/null || true
+      - name: Comment and label
+        if: github.event_name == 'pull_request' && hashFiles('base/perf.json') != ''
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          scripts/perf/perf.sh publish \
+            --pr "${{ github.event.pull_request.number }}" \
+            --base base/perf.json --current perf.json --bloat bloat.txt
+      - name: Upload perf artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: perf
+          path: |
+            perf.json
+            target/cargo-timings/*.html
+          if-no-files-found: ignore
+      - name: Trend input
+        if: github.event_name != 'pull_request'
+        run: scripts/perf/perf.sh trend --input perf.json --output benchmark.json
+      - name: Update gh-pages trend
+        if: github.event_name != 'pull_request'
+        uses: benchmark-action/github-action-benchmark@v1
+        with:
+          tool: customSmallerIsBetter
+          output-file-path: benchmark.json
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          auto-push: true
+          gh-pages-branch: gh-pages
+          benchmark-data-dir-path: perf
+```
+
+The PR step publishes the comment before returning the hard-gate status, so a
+red job still leaves the delta and bloat evidence on the pull request. Nightly
+`main` refreshes the baseline artifact and the `gh-pages` trend page. The base
+lookup is best-effort: the first PR after this lands reports "no baseline yet"
+and starts the trend on the next `main` run.
+
+## Regression triage
+
+When the label appears, start with the largest crate and the largest symbol,
+then confirm the dependency or vendor change:
+
+```bash
+cargo bloat --release --crates -n 20
+cargo bloat --release -n 5
+cargo tree -i <new-or-large-crate>
+git diff --stat Cargo.toml Cargo.lock vendor/
+du -sh vendor/*
+```
+
+The read-only agent prompt in
+[`scripts/perf/perf-prompt.md`](../scripts/perf/perf-prompt.md) asks for the
+likely culprit, evidence, the top five symbols, and one next step. Keep the
+agent read-only: it must not edit files, push, use `gh`, or install packages.
+`perf.sh bloat --input bloat.txt` renders the same top-five section for the PR
+comment without an agent.
+
+## Assumptions
+
+- `startup_ms` is the process smoke from the issue (`timeout 10s ./repterm
+  --help`). It catches dynamic-link and initialization growth; a dedicated egui
+  harness can pass a richer first-frame number through `--frame-ms` or
+  `--startup-ms` without changing the comparison logic.
+- `memory_kb` and `frame_ms` are optional because sampling `/proc/self` and
+  driving a 10k-line scrollback need a GUI harness. Missing values do not fail
+  a comparison.
+- Budgets are Linux targets. Other platforms can still record `perf.json` and
+  compare deltas without enforcing the Linux absolute numbers.
