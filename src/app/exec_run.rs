@@ -514,7 +514,8 @@ mod tests {
             "__REPTERM_EXEC_BEGIN_n__".to_owned(),
             "$  cargo test".to_owned(),
             "running 1 test".to_owned(),
-            "user@host:~/repo$ printf '\\n__REPTERM_EXEC_END_n__:%s\\n' \"$__repterm_status\"".to_owned(),
+            "user@host:~/repo$ printf '\\n__REPTERM_EXEC_END_n__:%s\\n' \"$__repterm_status\""
+                .to_owned(),
             "__REPTERM_EXEC_END_n__:0".to_owned(),
             "user@host:~/repo$ ".to_owned(),
         ];
