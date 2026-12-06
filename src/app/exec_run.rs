@@ -40,6 +40,9 @@ fn validate_exec_target(tabs: &mut Tabs, pane_id: u64) -> Result<(), String> {
     if !tabs.has_pane(pane_id) {
         return Err("No active pane to run the command".to_owned());
     }
+    if !tabs.pane_running(pane_id) {
+        return Err("The shell process has exited; open a new tab".to_owned());
+    }
     let shell = tabs
         .pane_shell(pane_id)
         .ok_or_else(|| "No active pane to run the command".to_owned())?;
@@ -48,7 +51,7 @@ fn validate_exec_target(tabs: &mut Tabs, pane_id: u64) -> Result<(), String> {
     }
     if !tabs.pane_at_prompt(pane_id) {
         return Err(
-            "The shell is busy or has a partly typed command; wait for an empty prompt before running a command"
+            "The shell is busy, has a partly typed command, or was opened before execute mode; open a new tab and wait for an empty prompt"
                 .to_owned(),
         );
     }
@@ -67,12 +70,16 @@ impl App {
         if self.tabs.tab_for_pane(pane_id) != self.tabs.active() {
             return Err("The active tab changed; request the command again".to_owned());
         }
+        if self.tabs.active_pane_id() != Some(pane_id) {
+            return Err("The active pane changed; request the command again".to_owned());
+        }
         // The OSC title is advisory and may lag behind `cd`; there is no
         // in-band PWD verification here, so a stale title can only cause a
         // refusal ("directory changed, request again"), never a misplaced run.
-        // Do not trust the OSC title: it can lag behind `cd` or be spoofed.
-        // The wrapper re-enters the approved directory itself, so a stale or
-        // hostile title can only cause a refusal here, never a misplaced run.
+        // The OSC title is advisory and can lag behind `cd` or be spoofed.
+        // `cwd` and `shell_cwd` both come from that title, so this check is
+        // only a best-effort guard; the wrapper re-enters the approved
+        // directory, so the command runs in the directory shown on the card.
         let shell_cwd = self
             .tabs
             .pane_title(pane_id)
@@ -94,9 +101,9 @@ impl App {
         // space so HIST_IGNORE_SPACE keeps it out of the shell history.
         // Force the approved directory in-band: even a stale or spoofed
         // title cannot move the command elsewhere.
-        let cd_prefix = format!("cd -- {} && ", super::shell_quote(cwd));
+        let cd_prefix = format!("builtin cd -- {} && ", super::shell_quote(cwd));
         let script = format!(
-            " printf '\\n{begin}\\n'\n {cd_prefix}{command}\n __repterm_status=$?\n printf '\\n{end}:%s\\n' \"$__repterm_status\"\n (exit \"$__repterm_status\")\n"
+            " builtin printf '\\n{begin}\\n'\n {cd_prefix}{command}\n __repterm_status=$?\n builtin printf '\\n{end}:%s\\n' \"$__repterm_status\"\n (exit \"$__repterm_status\")\n"
         );
         // Clear the readline buffer before writing. The prompt check above
         // should already have refused a partial line, but this guarantees a
@@ -130,6 +137,12 @@ impl App {
         decision: exec::ExecDecision,
         ctx: &egui::Context,
     ) -> Result<(), String> {
+        let command = if decision == exec::ExecDecision::Allow {
+            format!("command {}", pending.command)
+        } else {
+            pending.command.clone()
+        };
+        let pending = PendingExec { command, ..pending };
         if !self.settings.agent_exec {
             return Err("Agent execute mode is disabled".to_owned());
         }
@@ -138,6 +151,9 @@ impl App {
         }
         if self.tabs.tab_for_pane(pending.pane_id) != self.tabs.active() {
             return Err("The active tab changed; request the command again".to_owned());
+        }
+        if self.tabs.active_pane_id() != Some(pending.pane_id) {
+            return Err("The active pane changed; request the command again".to_owned());
         }
         let call = ToolCall {
             id: format!("code-block-{}", exec::unique_nonce()),
@@ -162,6 +178,13 @@ impl App {
             self.poll_pending_advance(ctx);
             return;
         };
+        if !self.tabs.pane_running(run.pane_id) {
+            return self.finish_exec(
+                run,
+                "The shell process exited before the command finished.".to_owned(),
+                ctx,
+            );
+        }
         let lines = self.tabs.pane_mut(run.pane_id).map(|pane| {
             let content = pane.backend.sync();
             collect_terminal_lines(content)
@@ -250,6 +273,13 @@ impl App {
             self.chat.pending_advance = false;
             self.chat.pending_advance_since = None;
             if let Some(mut turn) = self.chat.turn.take() {
+                // Push first so the assistant tool_calls message never lacks
+                // tool results, then enforce the round cap like advance_tools.
+                super::tools_turn::push_tool_results(
+                    &mut self.chat,
+                    &turn,
+                    "Terminal did not return to a prompt.",
+                );
                 if turn.round >= super::chat::MAX_TOOL_ROUNDS {
                     self.chat
                         .messages
@@ -259,13 +289,6 @@ impl App {
                         )));
                     return;
                 }
-                // The exec outcome was already recorded; mark the rest of the
-                // round as not run and hand the transcript back to the model.
-                super::tools_turn::push_tool_results(
-                    &mut self.chat,
-                    &turn,
-                    "Terminal did not return to a prompt.",
-                );
                 turn.round += 1;
                 turn.calls.clear();
                 turn.outcomes.clear();
@@ -349,7 +372,7 @@ pub(super) fn extract_exec_output(
     // prefix in front. Drop those echoes, and the echoed command itself, so
     // prompt/user/host text never reaches the model as command output.
     let begin_echo = format!("printf '\\n{begin}\\n'");
-    let end_echo = format!("printf '\\n{end}%s\\n' \"$__repterm_status\"");
+    let end_echo = format!("builtin printf '\\n{end}%s\\n' \"$__repterm_status\"");
     let mut output_lines: Vec<String> = lines[from.min(end_index)..end_index]
         .iter()
         .filter(|line| !line.trim().ends_with(&begin_echo))
@@ -402,7 +425,10 @@ fn find_end_marker(lines: &[String], marker: &str) -> Option<(usize, Option<i32>
             continue;
         }
         let mut joined = String::new();
-        for line in lines[index..].iter().take(MARKER_WRAP_LINES) {
+        for line in lines[index..]
+            .iter()
+            .take(marker_line_count(lines, index, marker))
+        {
             joined.push_str(line);
         }
         let rest = &joined[marker.len()..];
@@ -533,10 +559,11 @@ mod tests {
     fn extraction_ignores_wrapper_echoes_after_the_begin_marker() {
         let lines = vec![
             "__REPTERM_EXEC_BEGIN_n__".to_owned(),
-            "printf '\\n__REPTERM_EXEC_BEGIN_n__\\n'".to_owned(),
+            " builtin printf '\\n__REPTERM_EXEC_BEGIN_n__\\n'".to_owned(),
             "running 1 test".to_owned(),
             "__repterm_status=$?".to_owned(),
-            "printf '\\n__REPTERM_EXEC_END_n__:%s\\n' \"$__repterm_status\"".to_owned(),
+            "printf builtin printf '\\n__REPTERM_EXEC_END_n__:%s\\n' \"$__repterm_status\""
+                .to_owned(),
             "__REPTERM_EXEC_END_n__:0".to_owned(),
         ];
         let (output, code) = extract_exec_output(&lines, "n", "$ ", "cargo test").unwrap();
@@ -552,7 +579,7 @@ mod tests {
             "__REPTERM_EXEC_BEGIN_n__".to_owned(),
             "$  cargo test".to_owned(),
             "running 1 test".to_owned(),
-            "user@host:~/repo$ printf '\\n__REPTERM_EXEC_END_n__:%s\\n' \"$__repterm_status\""
+            "user@host:~/repo$ builtin printf '\\n__REPTERM_EXEC_END_n__:%s\\n' \"$__repterm_status\""
                 .to_owned(),
             "__REPTERM_EXEC_END_n__:0".to_owned(),
             "user@host:~/repo$ ".to_owned(),
@@ -597,7 +624,7 @@ mod tests {
         let lines = vec![
             "__REPTERM_EXEC_BEGIN_n__".to_owned(),
             "out".to_owned(),
-            "$ printf '\\n__REPTERM_EXEC_END".to_owned(),
+            "$ builtin printf '\\n__REPTERM_EXEC_END".to_owned(),
             "_n__:%s\\n' \"$__repterm_status\"".to_owned(),
             "__REPTERM_EXEC_END_n__:0".to_owned(),
         ];

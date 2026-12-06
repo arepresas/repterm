@@ -136,9 +136,16 @@ impl App {
             ui.set_width(420.0);
             ui.strong("Run command?");
             ui.add_space(6.0);
+            let pane_label = self
+                .tabs
+                .tab_for_pane(pending.pane_id)
+                .and_then(|tab| self.tabs.title(tab))
+                .unwrap_or("terminal")
+                .to_owned();
             for (label, value) in [
                 ("Command", pending.command.clone()),
                 ("Directory", pending.cwd.display().to_string()),
+                ("Pane", pane_label),
                 ("Risk", risk.label().to_owned()),
                 (
                     "Reason",

@@ -1116,6 +1116,7 @@ impl eframe::App for App {
         let pending_exec_orphaned = self.chat.pending_exec.as_ref().is_some_and(|pending| {
             !self.tabs.has_pane(pending.pane_id)
                 || self.tabs.tab_for_pane(pending.pane_id) != self.tabs.active()
+                || self.tabs.active_pane_id() != Some(pending.pane_id)
         });
         if pending_exec_orphaned {
             self.deny_pending_exec(ctx);

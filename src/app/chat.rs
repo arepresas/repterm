@@ -91,6 +91,7 @@ impl App {
         }
         // A permission dialog can leave a turn pending with no receiver. Settle
         // it before starting another question so no tool call is left unanswered.
+        self.audit_pending_approval();
         settle_tool_turn(
             &mut self.chat,
             "The user started another question, so it was not run.",
@@ -268,16 +269,24 @@ impl App {
                             turn.next += 1;
                             continue;
                         };
-                        match self.start_exec(&call, &command, turn.pane_id, &turn.cwd) {
+                        // Auto-approved commands run with the `command`
+                        // prefix so shell aliases or functions cannot shadow
+                        // the allowlisted name. Approved commands run exactly
+                        // as shown on the card.
+                        let exec_text = if policy.evaluate(&command) == ExecDecision::Allow {
+                            format!("command {command}")
+                        } else {
+                            command.clone()
+                        };
+                        match self.start_exec(&call, &exec_text, turn.pane_id, &turn.cwd) {
                             Ok(run) => {
-                                let decision =
-                                    if policy.evaluate(&run.command) == ExecDecision::Allow {
-                                        ExecDecision::Allow
-                                    } else if grant == Grant::Session {
-                                        ExecDecision::SessionAllow
-                                    } else {
-                                        ExecDecision::Approve
-                                    };
+                                let decision = if policy.evaluate(&command) == ExecDecision::Allow {
+                                    ExecDecision::Allow
+                                } else if grant == Grant::Session {
+                                    ExecDecision::SessionAllow
+                                } else {
+                                    ExecDecision::Approve
+                                };
                                 exec::audit(
                                     &run.command,
                                     &run.cwd,
@@ -385,9 +394,30 @@ impl App {
         self.advance_tools(ctx);
     }
 
+    /// A pending approval card dropped without a decision (chat closed,
+    /// new question, disconnect) is an implicit Deny and must be audited.
+    fn audit_pending_approval(&mut self) {
+        if let Some(turn) = self.chat.turn.as_ref() {
+            if let Some(request) = turn.permission.as_ref() {
+                if is_exec_call(&request.call) {
+                    if let Some(command) = call_command(&request.call) {
+                        let policy = ExecPolicy::from_config(&self.settings.exec_allowlist);
+                        exec::audit(
+                            &command,
+                            &turn.cwd,
+                            ExecDecision::Deny,
+                            policy.risk(&command),
+                        );
+                    }
+                }
+            }
+        }
+    }
+
     pub(super) fn cancel_chat(&mut self, ctx: &egui::Context) {
         self.chat.pending_advance = false;
         self.chat.pending_advance_since = None;
+        self.audit_pending_approval();
         if let Some(pending) = self.chat.pending_exec.take() {
             let policy = ExecPolicy::from_config(&self.settings.exec_allowlist);
             exec::audit(
@@ -472,7 +502,7 @@ impl App {
             || self.chat.running_exec.is_some()
             || self.chat.pending_exec.is_some()
         {
-            self.chat.error = Some("Ya hay una respuesta del agente en curso".to_owned());
+            self.chat.error = Some("An agent response is already in progress".to_owned());
             return;
         }
         self.inline_agent_open = true;
