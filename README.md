@@ -18,7 +18,7 @@ A fast, simple terminal emulator built with Rust, egui, and egui_term.
 - Clickable branch chip with a searchable local/remote branch picker
 - Clickable changes chip with a staged/unstaged file list and unified diffs
 - AI chat mode backed by a LiteLLM proxy, with streaming answers and repository context
-- Proposed commands are inserted into the terminal by hand — nothing is executed automatically
+- Optional agent execute mode with per-command approval cards and a conservative command policy
 - OSC 52 clipboard support
 - Desktop notifications and red/green tab badges for long-running background commands
 - Configurable shell via the `SHELL` environment variable (Oh My Zsh recommended — see [Shell setup](#shell-setup-oh-my-zsh))
@@ -115,8 +115,25 @@ terminal, or type `!command` in the composer to write and run it there.
 
 The assistant can list directories and read, write and edit files inside the
 active tab's directory. For any path outside it, a permission dialog asks whether
-to allow it once, always for this session, or reject it. It never executes shell
-commands by itself.
+to allow it once, always for this session, or reject it.
+
+Agent execute mode is **off by default**. Enable **Agent execute mode** in
+Settings to let the assistant propose the `exec` tool with a single command. The
+command card shows the command, directory, risk level and reason, with **Run**,
+**Always allow this command in this directory**, and **Deny** actions. Read-only
+commands in the editable allowlist (`cargo fmt --check`, `cargo test --no-run`,
+`git status`, `git diff`, `ls` by default) run without a prompt. Other commands
+ask first, and destructive commands such as `rm -rf`, `sudo`, `mkfs`, `dd`, shell
+downloads piped to `sh`, and environment dumps are always denied. Chained commands
+never inherit an allowlist entry.
+
+Approved commands run in the visible tab PTY, not a hidden subshell. Their output
+returns to the model in a trusted `<exec-output>` block for the next tool round,
+up to the existing eight-round limit. **Cancel** interrupts the foreground process
+before closing the turn. Decisions are recorded in
+`$XDG_STATE_HOME/repterm/audit.jsonl` (or `~/.local/share/repterm/audit.jsonl`).
+See [docs/SECURITY-AGENT.md](docs/SECURITY-AGENT.md) for the threat model and
+limitations.
 
 ## Clickable links
 

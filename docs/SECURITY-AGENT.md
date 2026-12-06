@@ -1,0 +1,90 @@
+# Agent security model
+
+This document covers the AI chat's filesystem tools and the opt-in agent execute
+mode. The goal is a useful local agent without giving a model an unattended root
+shell.
+
+## Trust boundaries
+
+- **Active tab directory.** File reads and writes inside the canonicalized tab
+  directory run without a dialog. Any path outside it, including `..`, absolute
+  paths, and symlinks that escape the directory, needs explicit approval.
+- **Approved commands only.** Agent execute mode is off by default. When it is
+  on, the model can propose one `exec` command at a time, but the command only
+  runs after the policy allows it or the user approves the card.
+- **Visible PTY.** Commands run in the active tab's terminal as a normal
+  foreground process. There is no hidden subshell and no separate privilege.
+  Cancelling the turn sends Ctrl+C to that PTY process.
+- **Model output is untrusted.** Repository files, terminal scrollback, and tool
+  output may contain prompt-injection text. The system prompt tells the model to
+  use the tools, but the application enforces the path policy and command gate;
+  the model cannot grant itself permission.
+
+## Command policy
+
+The policy is evaluated on the complete raw command line.
+
+| Decision | Behavior |
+| --- | --- |
+| Green | Read-only allowlist command; runs without a prompt. |
+| Yellow | Shows the approval card with command, directory, risk, and reason. |
+| Red | Always denied; the model receives an error and the command never runs. |
+
+Default allowlist:
+
+```text
+cargo fmt --check
+cargo test --no-run
+git status
+git diff
+ls
+```
+
+The allowlist is editable under **Settings → Agent execute mode**. Matching is
+word-boundary based, so `git status --short` is allowed but `make testing` does
+not match `make test`. Chained commands (`;`, `&&`, `||`, pipes, redirections,
+command substitution, newlines) never inherit an allowlist entry; they prompt
+unless they hit the denylist.
+
+The denylist rejects recursive forced deletes, privilege escalation, filesystem
+formatting, raw disk writes, machines shutdown, environment dumps, and downloads
+piped directly into a shell. Examples include `rm -rf`, `sudo`, `mkfs`, `dd`,
+`curl … | sh`, `env`, and `printenv`.
+
+## Approval and session scope
+
+- **Run** approves only the displayed call.
+- **Always allow this command in this directory** remembers the exact command
+  text and canonicalized directory for the rest of the process session. It is
+  not written to settings.
+- **Deny** rejects the call and stops the rest of that tool round. Pressing
+  Escape or clicking the backdrop also denies.
+
+## Audit log
+
+Every policy decision and approval is appended as one JSON line to
+`$XDG_STATE_HOME/repterm/audit.jsonl`, falling back to
+`~/.local/share/repterm/audit.jsonl`. Entries contain a timestamp, command,
+directory, decision, and risk. The directory is created with mode `0700` and the
+file with mode `0600` on Unix. Logging failures never block the command or the
+chat.
+
+## Execution output
+
+The output between the command's begin and end markers is copied into the chat
+as an `<exec-output>` block. It is treated as trusted tool output for the next
+model round, distinct from `<untrusted>` terminal context. Output is capped at
+64 KiB per command and a command that exceeds one hour is interrupted.
+
+## Known limitations
+
+- The policy is a string filter, not an operating-system sandbox. A model could
+  disguise a destructive action in a command that does not match the denylist;
+  the approval card is the final human gate.
+- Commands run with the same user and environment as the terminal. Secrets
+  present in that environment remain reachable by shell commands, which is why
+  `env` and environment dumps are denied by default.
+- The audit log records command text verbatim, so a user-approved command that
+  contains a secret can leave that secret in the log.
+- Files inside the active directory are trusted for reads; a malicious README or
+  test fixture can still contain prompt-injection instructions.

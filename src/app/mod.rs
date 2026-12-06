@@ -1,6 +1,7 @@
 mod chat;
 mod chat_ui;
 mod context;
+mod exec_run;
 mod footer;
 mod git_panel;
 mod keymap;
@@ -1078,6 +1079,7 @@ impl eframe::App for App {
         self.show_crash_banner(ui);
         self.show_lock_notice(ui);
 
+        self.poll_exec(ctx);
         self.poll_chat(ctx);
         self.commit_agent_output();
 

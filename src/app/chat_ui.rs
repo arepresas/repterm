@@ -1,5 +1,5 @@
 use super::chat::chat_composer_id;
-use super::tools_turn::{permission_rows, PermissionDecision};
+use super::tools_turn::{permission_is_exec, permission_rows, PermissionDecision};
 use super::App;
 use crate::chat_view;
 use crate::llm::{ChatMessage, Role};
@@ -57,19 +57,31 @@ impl App {
             return;
         };
         let cwd = turn.cwd.display().to_string();
+        let is_exec = permission_is_exec(&request);
         let mut rows = permission_rows(&request);
-        rows[2].1 = cwd;
+        if is_exec {
+            rows[1].1 = cwd;
+        } else {
+            rows[2].1 = cwd;
+        }
         let mut decision = None;
 
         let modal = egui::Modal::new(egui::Id::unique("repterm-tool-permission")).show(ctx, |ui| {
             ui.set_width(420.0);
-            ui.strong(format!(
-                "Permission requested: {} (tab {}, {} of {})",
-                request.key.tool.as_str(),
-                turn.tab_id,
-                request.index,
-                request.total
-            ));
+            ui.strong(if is_exec {
+                format!(
+                    "Approve command (tab {}, {} of {})",
+                    turn.tab_id, request.index, request.total
+                )
+            } else {
+                format!(
+                    "Permission requested: {} (tab {}, {} of {})",
+                    request.key.tool.as_str(),
+                    turn.tab_id,
+                    request.index,
+                    request.total
+                )
+            });
             ui.add_space(6.0);
             for (label, value) in &rows {
                 ui.horizontal(|ui| {
@@ -79,13 +91,23 @@ impl App {
             }
             ui.separator();
             ui.horizontal(|ui| {
-                if ui.button("Allow once").clicked() {
+                if ui
+                    .button(if is_exec { "Run" } else { "Allow once" })
+                    .clicked()
+                {
                     decision = Some(PermissionDecision::AllowOnce);
                 }
-                if ui.button("Always allow this path").clicked() {
+                if ui
+                    .button(if is_exec {
+                        "Always allow this command in this directory"
+                    } else {
+                        "Always allow this path"
+                    })
+                    .clicked()
+                {
                     decision = Some(PermissionDecision::AllowAlways);
                 }
-                if ui.button("Reject").clicked() {
+                if ui.button(if is_exec { "Deny" } else { "Reject" }).clicked() {
                     decision = Some(PermissionDecision::Deny);
                 }
             });

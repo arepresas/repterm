@@ -3,6 +3,8 @@
 mod app;
 mod chat_view;
 mod events;
+mod exec;
+mod exec_policy;
 mod fonts;
 mod gitinfo;
 mod links;

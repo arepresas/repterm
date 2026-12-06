@@ -13,6 +13,7 @@ pub enum ToolName {
     ReadFile,
     WriteFile,
     EditFile,
+    Exec,
 }
 
 impl ToolName {
@@ -22,15 +23,18 @@ impl ToolName {
             Self::ReadFile => "read_file",
             Self::WriteFile => "write_file",
             Self::EditFile => "edit_file",
+            Self::Exec => "exec",
         }
     }
 
+    #[allow(clippy::should_implement_trait)]
     pub fn from_str(name: &str) -> Option<Self> {
         match name {
             "list_dir" => Some(Self::ListDir),
             "read_file" => Some(Self::ReadFile),
             "write_file" => Some(Self::WriteFile),
             "edit_file" => Some(Self::EditFile),
+            "exec" => Some(Self::Exec),
             _ => None,
         }
     }
@@ -108,6 +112,24 @@ pub fn tool_definitions() -> Vec<Value> {
             &["path", "old", "new", "reason"],
         ),
     ]
+}
+
+/// The `exec` tool is only offered when agent execute mode is enabled.
+pub fn exec_tool_definition() -> Value {
+    json!({
+        "type": "function",
+        "function": {
+            "name": "exec",
+            "description": "Propose one shell command to run in the active terminal; the user approves it per command",
+            "parameters": parameters(
+                json!({
+                    "cmd": {"type": "string", "description": "Single shell command to run"},
+                    "reason": {"type": "string", "description": "Brief reason for the command"},
+                }),
+                &["cmd", "reason"],
+            ),
+        },
+    })
 }
 
 fn normalize(path: &Path) -> PathBuf {
@@ -258,7 +280,13 @@ pub fn execute(call: &ToolCall, cwd: &Path, home: Option<&str>) -> Result<ToolOu
     let args: Value = serde_json::from_str(&call.arguments)
         .map_err(|e| format!("Invalid JSON arguments: {e}"))?;
     string_field(&args, "reason")?;
-    ToolName::from_str(&call.name).ok_or_else(|| format!("Unknown tool: {}", call.name))?;
+    let name =
+        ToolName::from_str(&call.name).ok_or_else(|| format!("Unknown tool: {}", call.name))?;
+    if name == ToolName::Exec {
+        // Exec is intentionally handled by the app turn loop so it runs in the
+        // visible tab PTY after the per-command approval gate.
+        return Err("exec commands run through the active terminal".into());
+    }
     let raw = string_field(&args, "path")?;
     let path = resolve_path(&raw, cwd, home)?;
     let (content, changed_path) = match call.name.as_str() {

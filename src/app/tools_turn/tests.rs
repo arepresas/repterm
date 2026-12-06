@@ -1,9 +1,10 @@
 use super::{
-    apply_permission, clear_tool_turn, new_tool_turn, next_tool_action, permission_pending,
-    permission_rows, push_tool_results, PermissionDecision, PermissionRequest, ToolAction,
-    ToolTurn,
+    apply_permission, clear_tool_turn, new_tool_turn, next_tool_action,
+    next_tool_action_with_policy, permission_pending, permission_rows, push_tool_results,
+    PermissionDecision, PermissionRequest, ToolAction, ToolTurn,
 };
 use crate::app::ChatState;
+use crate::exec::ExecPolicy;
 use crate::llm::{ChatMessage, Role};
 use crate::tools::{PermissionKey, ToolCall, ToolName, ToolOutcome};
 use std::collections::HashSet;
@@ -111,6 +112,44 @@ fn next_tool_action_asks_outside_and_executes_allowed() {
     assert!(matches!(
         next_tool_action(&turn, &allowed),
         ToolAction::Execute(_)
+    ));
+    std::fs::remove_dir_all(&root).ok();
+}
+
+#[test]
+fn exec_policy_allows_prompts_and_denies_per_command() {
+    let root = std::env::temp_dir().join(format!("repterm-exec-{}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    let cwd = std::fs::canonicalize(&root).unwrap();
+    let call = |command: &str| ToolCall {
+        id: "c1".into(),
+        name: "exec".into(),
+        arguments: format!(r#"{{"cmd":"{command}","reason":"test"}}"#),
+    };
+    let turn = |command: &str| ToolTurn {
+        tab_id: 1,
+        cwd: cwd.clone(),
+        round: 1,
+        calls: vec![call(command)],
+        outcomes: vec![],
+        next: 0,
+        permission: None,
+        once_allowed: HashSet::new(),
+        stopped: false,
+    };
+    let allowed = HashSet::new();
+    let policy = ExecPolicy::default();
+    assert!(matches!(
+        next_tool_action_with_policy(&turn("git status"), &allowed, &policy),
+        ToolAction::Execute(_)
+    ));
+    assert!(matches!(
+        next_tool_action_with_policy(&turn("cargo test"), &allowed, &policy),
+        ToolAction::Ask(_)
+    ));
+    assert!(matches!(
+        next_tool_action_with_policy(&turn("rm -rf /"), &allowed, &policy),
+        ToolAction::Deny { .. }
     ));
     std::fs::remove_dir_all(&root).ok();
 }
