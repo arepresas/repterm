@@ -318,7 +318,7 @@ impl App {
                                 &command,
                                 &turn.cwd,
                                 ExecDecision::Deny,
-                                exec::ExecRisk::Red,
+                                policy.risk(&command),
                             );
                         }
                     }

@@ -110,7 +110,7 @@ impl App {
         cc: &eframe::CreationContext<'_>,
     ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
         let settings = crate::settings::load();
-        let notifications_enabled = settings.agent_exec
+        let prompt_hooks = settings.agent_exec
             || (settings.notify_threshold_secs.is_some() && notifications::supported());
         let cli_workspace = persistence::workspace_from_args(
             std::env::args_os()
@@ -157,7 +157,7 @@ impl App {
         let mut restore_failed = false;
         if crash_snapshot.is_none() {
             if let Some(snapshot) = session.workspaces.get(&workspace).cloned() {
-                if let Err(err) = tabs.restore(&cc.egui_ctx, &snapshot, notifications_enabled) {
+                if let Err(err) = tabs.restore(&cc.egui_ctx, &snapshot, prompt_hooks) {
                     log::error!("failed to restore session: {err}");
                     restore_failed = true;
                 }
@@ -170,7 +170,7 @@ impl App {
             crash_snapshot = Some(session.clone());
         }
         if tabs.is_empty() {
-            tabs.add(&cc.egui_ctx, notifications_enabled)?;
+            tabs.add(&cc.egui_ctx, prompt_hooks)?;
         }
         let (probe_tx, probe_rx) = std::sync::mpsc::channel();
         let (branch_tx, branch_rx) = std::sync::mpsc::channel();
@@ -277,9 +277,8 @@ impl App {
         (style, self.settings.cursor_blink)
     }
     fn add_tab(&mut self, ctx: &egui::Context) {
-        let notifications_enabled = self.settings.agent_exec
-            || (self.settings.notify_threshold_secs.is_some() && notifications::supported());
-        if let Err(err) = self.tabs.add(ctx, notifications_enabled) {
+        let prompt_hooks = self.prompt_hooks_enabled();
+        if let Err(err) = self.tabs.add(ctx, prompt_hooks) {
             log::error!("failed to add tab: {err}");
         }
     }
@@ -291,8 +290,13 @@ impl App {
     }
 
     fn notifications_enabled(&self) -> bool {
-        self.settings.agent_exec
-            || (self.settings.notify_threshold_secs.is_some() && notifications::supported())
+        self.settings.notify_threshold_secs.is_some() && notifications::supported()
+    }
+
+    /// Prompt OSC 633 hooks feed both exec capture and notifications. Exec
+    /// mode needs them even when desktop notifications are off.
+    fn prompt_hooks_enabled(&self) -> bool {
+        self.settings.agent_exec || self.notifications_enabled()
     }
 
     fn snapshot_workspace(&self) -> Workspace {
@@ -432,8 +436,8 @@ impl App {
             .get(name)
             .cloned()
             .unwrap_or_default();
-        let notifications_enabled = self.notifications_enabled();
-        if let Err(err) = self.tabs.restore(ctx, &target, notifications_enabled) {
+        let prompt_hooks = self.prompt_hooks_enabled();
+        if let Err(err) = self.tabs.restore(ctx, &target, prompt_hooks) {
             log::error!("failed to restore workspace {name}: {err}");
             ctx.request_repaint();
             return false;
@@ -445,7 +449,11 @@ impl App {
                 log::warn!("failed to save active workspace: {err}");
             }
         }
-        if self.chat.rx.is_some() || self.chat.turn.is_some() {
+        if self.chat.rx.is_some()
+            || self.chat.turn.is_some()
+            || self.chat.running_exec.is_some()
+            || self.chat.pending_exec.is_some()
+        {
             self.cancel_chat(ctx);
         }
         self.chat.turn = None;
@@ -1015,6 +1023,14 @@ fn text_format(ui: &egui::Ui, color: egui::Color32) -> egui::TextFormat {
         color,
         ..Default::default()
     }
+}
+
+/// Single-quote a path for `sh -c`/`bash -c` injection.
+pub(super) fn shell_quote(path: &std::path::Path) -> String {
+    format!(
+        "'{}'",
+        path.as_os_str().to_string_lossy().replace('\'', "'\\''")
+    )
 }
 
 fn pane_cwd_from_title(title: &str, home: Option<&str>) -> Option<std::path::PathBuf> {

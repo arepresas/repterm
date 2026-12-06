@@ -70,6 +70,9 @@ impl App {
         // The OSC title is advisory and may lag behind `cd`; there is no
         // in-band PWD verification here, so a stale title can only cause a
         // refusal ("directory changed, request again"), never a misplaced run.
+        // Do not trust the OSC title: it can lag behind `cd` or be spoofed.
+        // The wrapper re-enters the approved directory itself, so a stale or
+        // hostile title can only cause a refusal here, never a misplaced run.
         let shell_cwd = self
             .tabs
             .pane_title(pane_id)
@@ -89,8 +92,11 @@ impl App {
         // the output of this command while it remains a real foreground PTY
         // process, not a hidden subshell. Every injected line starts with a
         // space so HIST_IGNORE_SPACE keeps it out of the shell history.
+        // Force the approved directory in-band: even a stale or spoofed
+        // title cannot move the command elsewhere.
+        let cd_prefix = format!("cd -- {} && ", super::shell_quote(cwd));
         let script = format!(
-            " printf '\\n{begin}\\n'\n {command}\n __repterm_status=$?\n printf '\\n{end}:%s\\n' \"$__repterm_status\"\n (exit \"$__repterm_status\")\n"
+            " printf '\\n{begin}\\n'\n {cd_prefix}{command}\n __repterm_status=$?\n printf '\\n{end}:%s\\n' \"$__repterm_status\"\n (exit \"$__repterm_status\")\n"
         );
         // Clear the readline buffer before writing. The prompt check above
         // should already have refused a partial line, but this guarantees a
@@ -124,6 +130,9 @@ impl App {
         decision: exec::ExecDecision,
         ctx: &egui::Context,
     ) -> Result<(), String> {
+        if !self.settings.agent_exec {
+            return Err("Agent execute mode is disabled".to_owned());
+        }
         if self.chat.running_exec.is_some() {
             return Err("An agent command is already running".to_owned());
         }
@@ -240,8 +249,26 @@ impl App {
         if expired {
             self.chat.pending_advance = false;
             self.chat.pending_advance_since = None;
-            self.chat.error =
-                Some("Terminal did not return to a prompt; the turn was stopped.".to_owned());
+            if let Some(mut turn) = self.chat.turn.take() {
+                // The exec outcome was already recorded; mark the rest of the
+                // round as not run and hand the transcript back to the model.
+                super::tools_turn::push_tool_results(
+                    &mut self.chat,
+                    &turn,
+                    "Terminal did not return to a prompt.",
+                );
+                turn.round += 1;
+                turn.calls.clear();
+                turn.outcomes.clear();
+                turn.next = 0;
+                turn.permission = None;
+                turn.once_allowed.clear();
+                turn.stopped = false;
+                self.chat.turn = Some(turn);
+                self.spawn_chat_request(ctx);
+            } else {
+                self.chat.error = Some("Terminal did not return to a prompt.".to_owned());
+            }
             return;
         }
         if ready {

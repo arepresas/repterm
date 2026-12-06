@@ -96,7 +96,7 @@ impl Tabs {
         &mut self,
         ctx: &egui::Context,
         working_directory: Option<PathBuf>,
-        notifications_enabled: bool,
+        prompt_hooks: bool,
     ) -> Result<Pane, Box<dyn std::error::Error + Send + Sync>> {
         let id = self.next_id;
         let shell = resolve_shell(std::env::var("SHELL").ok().as_deref());
@@ -122,7 +122,7 @@ impl Tabs {
         })?;
 
         self.next_id += 1;
-        let event_path = if notifications_enabled {
+        let event_path = if prompt_hooks {
             prepare_event_file(id)
         } else {
             None
@@ -160,18 +160,18 @@ impl Tabs {
     pub fn add(
         &mut self,
         ctx: &egui::Context,
-        notifications_enabled: bool,
+        prompt_hooks: bool,
     ) -> Result<u64, Box<dyn std::error::Error + Send + Sync>> {
-        self.add_at(ctx, None, notifications_enabled)
+        self.add_at(ctx, None, prompt_hooks)
     }
 
     pub fn add_at(
         &mut self,
         ctx: &egui::Context,
         working_directory: Option<PathBuf>,
-        notifications_enabled: bool,
+        prompt_hooks: bool,
     ) -> Result<u64, Box<dyn std::error::Error + Send + Sync>> {
-        let pane = self.spawn_pane(ctx, working_directory, notifications_enabled)?;
+        let pane = self.spawn_pane(ctx, working_directory, prompt_hooks)?;
         let id = pane.backend.id;
         self.entries.insert(
             id,
@@ -195,14 +195,11 @@ impl Tabs {
         &mut self,
         ctx: &egui::Context,
         workspace: &Workspace,
-        notifications_enabled: bool,
+        prompt_hooks: bool,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        restore_transactional(
-            self,
-            workspace,
-            notifications_enabled,
-            |tabs, cwd, notify| tabs.spawn_pane(ctx, cwd, notify),
-        )
+        restore_transactional(self, workspace, prompt_hooks, |tabs, cwd, notify| {
+            tabs.spawn_pane(ctx, cwd, notify)
+        })
     }
 
     /// Adds a pane to the active tab. The new pane starts in the active pane's
@@ -212,7 +209,7 @@ impl Tabs {
         ctx: &egui::Context,
         axis: SplitAxis,
         working_directory: Option<PathBuf>,
-        notifications_enabled: bool,
+        prompt_hooks: bool,
     ) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
         let Some(tab_id) = self.active else {
             return Ok(false);
@@ -229,7 +226,7 @@ impl Tabs {
             .map(|pane| pane.title.clone())
             .unwrap_or_else(|| format!("shell {}", self.next_id));
 
-        let mut pane = self.spawn_pane(ctx, working_directory, notifications_enabled)?;
+        let mut pane = self.spawn_pane(ctx, working_directory, prompt_hooks)?;
         pane.title = title;
         let Some(tab) = self.entries.get_mut(&tab_id) else {
             return Ok(false);
@@ -793,7 +790,7 @@ fn restore_plan(workspace: &Workspace) -> Vec<RestoredTab> {
 fn restore_transactional(
     tabs: &mut Tabs,
     workspace: &Workspace,
-    notifications_enabled: bool,
+    prompt_hooks: bool,
     mut spawn: impl FnMut(&mut Tabs, Option<PathBuf>, bool) -> Result<Pane, BoxError>,
 ) -> Result<(), BoxError> {
     let mut pending: Vec<(u64, Tab)> = Vec::new();
@@ -806,7 +803,7 @@ fn restore_transactional(
             let Some(first) = panes.next() else {
                 continue;
             };
-            let mut pane = spawn(tabs, first.cwd, notifications_enabled)?;
+            let mut pane = spawn(tabs, first.cwd, prompt_hooks)?;
             if let Some(path) = pane.event_path.clone() {
                 staged_events.push(path);
             }
@@ -821,7 +818,7 @@ fn restore_transactional(
                 chat_open: false,
             };
             for restored_pane in panes {
-                let mut pane = spawn(tabs, restored_pane.cwd, notifications_enabled)?;
+                let mut pane = spawn(tabs, restored_pane.cwd, prompt_hooks)?;
                 if let Some(path) = pane.event_path.clone() {
                     staged_events.push(path);
                 }
@@ -835,7 +832,7 @@ fn restore_transactional(
             pending.push((id, tab));
         }
         if pending.is_empty() {
-            let pane = spawn(tabs, None, notifications_enabled)?;
+            let pane = spawn(tabs, None, prompt_hooks)?;
             if let Some(path) = pane.event_path.clone() {
                 staged_events.push(path);
             }
