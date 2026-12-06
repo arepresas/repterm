@@ -10,3 +10,8 @@
 /perf.json
 /base-perf.json
 /benchmark.json
+/perf-comment.md
+/perf-prompt.md
+/bloat.txt
+/measured/
+/baseline/

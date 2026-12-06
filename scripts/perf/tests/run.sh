@@ -2,7 +2,6 @@
 # shellcheck disable=SC2016
 # Exercise the perf helper without building the GUI or touching the network.
 command -v jq >/dev/null 2>&1 || { echo "jq not installed; skipping perf helper tests"; exit 0; }
-command -v timeout >/dev/null 2>&1 || { echo "timeout not installed; skipping perf helper tests"; exit 0; }
 set -euo pipefail
 
 ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../../.." && pwd)"
@@ -210,6 +209,21 @@ else
   fail "reports budget overruns without a hard failure"
 fi
 
+: > "$TMP/empty.json"
+printf '{"binary_bytes": }\n' > "$TMP/malformed.json"
+set +e
+"$PERF" compare --base "$TMP/empty.json" --current "$TMP/base.json" > "$TMP/empty.md" 2>&1
+RC_EMPTY=$?
+"$PERF" compare --base "$TMP/malformed.json" --current "$TMP/base.json" > "$TMP/malformed.md" 2>&1
+RC_MALFORMED=$?
+set -e
+if [ "$RC_EMPTY" -eq 2 ] && [ "$RC_MALFORMED" -eq 2 ] \
+  && contains "$(cat "$TMP/empty.md")" "must be JSON objects"; then
+  pass "rejects empty and malformed perf JSON"
+else
+  fail "rejects empty and malformed perf JSON (rc=$RC_EMPTY/$RC_MALFORMED)"
+fi
+
 cat > "$TMP/bloat.txt" <<'EOF'
  File  .text Size Crate
  2.3%  10.1% 1.2MiB repterm
@@ -290,6 +304,57 @@ if "$PERF" publish --pr 83 --base "$TMP/base.json" --current "$TMP/hard.json" --
   pass "dry-run publish shows the hard gate"
 else
   fail "dry-run publish shows the hard gate"
+fi
+
+# Stub gh so the non-dry-run publish path is exercised without network access.
+cat > "$TMP/gh" <<'EOF'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >> "${GH_LOG:?}"
+for arg in "$@"; do
+  case "$arg" in
+    body=@*) cat "${arg#body=@}" >> "${GH_LOG}.body" ;;
+  esac
+done
+exit 0
+EOF
+chmod +x "$TMP/gh"
+
+: > "$TMP/gh.log"
+: > "$TMP/gh.log.body"
+if GH_LOG="$TMP/gh.log" PATH="$TMP:$PATH" "$PERF" publish --repo arepresas/repterm --pr 83 \
+  --base "$TMP/base.json" --current "$TMP/advisory.json" > "$TMP/publish-live.md" 2>&1 \
+  && grep -Fq 'repos/arepresas/repterm/issues/83/comments' "$TMP/gh.log" \
+  && grep -Fq -- '-X POST' "$TMP/gh.log" \
+  && grep -Fq 'labels[]=perf:regression' "$TMP/gh.log" \
+  && grep -Fq '## Performance report' "$TMP/gh.log.body" \
+  && grep -Fq 'perf:regression' "$TMP/gh.log.body"; then
+  pass "publish posts the comment and adds the regression label"
+else
+  fail "publish posts the comment and adds the regression label"
+fi
+
+: > "$TMP/gh.log"
+if GH_LOG="$TMP/gh.log" PATH="$TMP:$PATH" "$PERF" publish --repo arepresas/repterm --pr 83 \
+  --base "$TMP/base.json" --current "$TMP/jitter.json" > "$TMP/publish-jitter.md" 2>&1 \
+  && grep -Fq 'repos/arepresas/repterm/issues/83/labels/perf%3Aregression' "$TMP/gh.log" \
+  && grep -Fq -- '-X DELETE' "$TMP/gh.log"; then
+  pass "publish removes the regression label when under threshold"
+else
+  fail "publish removes the regression label when under threshold"
+fi
+
+: > "$TMP/gh.log"
+set +e
+GH_LOG="$TMP/gh.log" PATH="$TMP:$PATH" "$PERF" publish --repo arepresas/repterm --pr 83 \
+  --base "$TMP/base.json" --current "$TMP/hard.json" > "$TMP/publish-hard-live.md" 2>&1
+RC=$?
+set -e
+if [ "$RC" -eq 1 ] \
+  && grep -Fq 'repos/arepresas/repterm/issues/83/comments' "$TMP/gh.log" \
+  && grep -Fq -- '-X POST' "$TMP/gh.log"; then
+  pass "publish reports and exits non-zero on a hard regression"
+else
+  fail "publish reports and exits non-zero on a hard regression (rc=$RC)"
 fi
 
 if [ "$FAIL" -ne 0 ]; then

@@ -1,9 +1,10 @@
 # Performance budgets and tracking
 
-repterm tracks release-artifact performance on every pull request and nightly
-on `main`. The helper that measures, compares, and reports is
-[`scripts/perf/perf.sh`](../scripts/perf/perf.sh); the maintainer-owned
-workflow file calls it because agents cannot edit `.github/workflows/*`.
+This change adds the helper that measures, compares, and reports release
+artifact performance: [`scripts/perf/perf.sh`](../scripts/perf/perf.sh). It is
+**part of #83**; the maintainer-owned workflow that calls it on every pull
+request and nightly on `main` is not part of this change because agents cannot
+edit `.github/workflows/*`.
 
 ## Budgets
 
@@ -65,7 +66,8 @@ scripts/perf/perf.sh publish --repo arepresas/repterm --pr 83 --base base-perf.j
 
 Use `--dry-run` to inspect the comment, label decision, and gate without
 network access. Artifacts and local measurements are git-ignored (`perf/`,
-`perf.json`, `base-perf.json`, `benchmark.json`).
+`perf.json`, `base-perf.json`, `benchmark.json`, `perf-comment.md`,
+`perf-prompt.md`, `bloat.txt`, `measured/`, `baseline/`).
 
 The comment summary follows the issue format, for example:
 
@@ -100,6 +102,11 @@ upload the HTML next to `perf.json`.
 `.github/workflows/*` is maintainer-owned and out of scope for agent changes.
 Add `agent-perf.yml` (or call the same commands from an existing trusted
 workflow) with this shape:
+
+> This helper and the runbook are **part of #83**, not a complete fix. Until a
+> maintainer lands `agent-perf.yml` (or wires the same commands into an
+> existing trusted workflow), no PR comment, `perf:regression` label, nightly
+> measurement, or trend page runs.
 
 ```yaml
 name: agent-perf

@@ -374,7 +374,8 @@ evaluate() {
 
   [ -f "$base" ] || die "base perf file is missing: $base"
   [ -f "$current" ] || die "current perf file is missing: $current"
-  jq empty "$base" "$current" >/dev/null 2>&1 || die "base and current perf files must be valid JSON"
+  jq -e -s 'length == 2 and all(.[]; type == "object")' "$base" "$current" \
+    >/dev/null 2>&1 || die "base and current perf files must be JSON objects"
 
   tsv="$(
     jq -nr --slurpfile b "$base" --slurpfile c "$current" '

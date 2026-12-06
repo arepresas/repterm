@@ -16,8 +16,9 @@ service.
 > with tokens in env, so the workflow restores tracked `scripts/agent/` helpers
 > from the pre-agent base SHA, removes untracked helpers with `git clean`, and
 > fails closed when restore fails, to discard prompt-injected edits. Before
-> relying on `scripts/perf/`, add it to the protected-path regex and restore
-> step in `.github/workflows/agent-todo.yml` (maintainer-owned). The lock
+> enabling the write-scoped `publish`/`trend` jobs, a maintainer must add
+> `scripts/perf/` to the protected-path regex and both restore blocks in
+> `.github/workflows/agent-todo.yml` (maintainer-owned). The lock
 > janitor requires `contents: write` because it deletes stale refs. Helper
 > calls stay best-effort and never block an agent run.
 
