@@ -474,7 +474,12 @@ impl App {
                     if let Some(saved) = self.settings_snapshot.as_mut() {
                         saved.remember_session = false;
                     }
-                    if let Err(err) = self.settings.save() {
+                    let mut to_save = self
+                        .settings_snapshot
+                        .clone()
+                        .unwrap_or_else(|| self.settings.clone());
+                    to_save.remember_session = false;
+                    if let Err(err) = to_save.save() {
                         self.settings_save_error = Some(err.to_string());
                     }
                 }
@@ -503,6 +508,7 @@ impl App {
                             .as_ref()
                             .is_some_and(|saved| saved.remember_session);
                         if was_enabled && !self.settings.remember_session {
+                            self.write_session(true);
                             self.crash_snapshot = None;
                             self.restore_failed = false;
                             self.instance_lock = None;

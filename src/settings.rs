@@ -104,7 +104,7 @@ impl Default for Settings {
             cursor_blink: true,
             links_enabled: false,
             editor_command: String::new(),
-            remember_session: true,
+            remember_session: false,
         }
     }
 }
@@ -192,7 +192,7 @@ mod tests {
         assert!(s.focus_on_notification_click);
         assert!(!s.links_enabled);
         assert!(s.editor_command.is_empty());
-        assert!(s.remember_session);
+        assert!(!s.remember_session);
     }
 
     #[test]

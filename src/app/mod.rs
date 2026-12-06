@@ -133,9 +133,13 @@ impl App {
         // live workspace from a crashed one and so two `--workspace` instances
         // never mark each other's autosaves as crashes. A busy lock suppresses
         // crash detection and autosave because another instance owns the file.
+        let mut another_instance = false;
         let instance_lock = if settings.remember_session {
             match persistence::lock_workspace(&workspace) {
-                Ok(lock) => lock,
+                Ok(lock) => {
+                    another_instance = lock.is_none();
+                    lock
+                }
                 Err(err) => {
                     log::warn!("failed to lock session workspace: {err}");
                     None
@@ -144,7 +148,6 @@ impl App {
         } else {
             None
         };
-        let another_instance = settings.remember_session && instance_lock.is_none();
         let mut crash_snapshot = loaded
             .as_ref()
             .filter(|state| !another_instance && persistence::needs_recovery(state, &workspace))
@@ -1334,6 +1337,7 @@ impl eframe::App for App {
             let chat_open = self.tabs.chat_open();
             let settings_open = self.settings_open;
             let picker_open = self.picker.is_some();
+            let palette_open = self.palette.open;
             let links_enabled = self.settings.links_enabled;
             let editor_command = self.settings.editor_command.clone();
             let home = std::env::var("HOME").ok();
@@ -1382,6 +1386,7 @@ impl eframe::App for App {
                                     && !chat_open
                                     && !settings_open
                                     && !picker_open
+                                    && !palette_open
                                     && !permission_pending
                                     && !pending_close
                                     && !search_open,
