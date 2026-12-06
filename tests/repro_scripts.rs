@@ -1,6 +1,6 @@
 //! Runs the repro helper shell tests as part of `cargo test`.
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 #[test]
 fn repro_helper_scripts() {
     use std::path::PathBuf;

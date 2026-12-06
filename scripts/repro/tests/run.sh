@@ -41,6 +41,20 @@ args="$*"
 case "$args" in
   label\ create*)
     ;;
+  *"-X POST"*"git/commits"*)
+    printf 'lock-sha\n'
+    ;;
+  *"git/commits/"*)
+    printf 'tree-sha\n'
+    ;;
+  *"-X POST"*"git/refs"*)
+    if [ "${GH_LOCK_HELD:-0}" = "1" ]; then
+      echo "gh: reference already exists" >&2
+      exit 1
+    fi
+    ;;
+  *"-X DELETE"*"git/refs/"*)
+    ;;
   *"-X PATCH"*"issues/"*)
     if [ "${GH_PATCH_MODE:-ok}" = "fail" ]; then
       echo "gh: status update failed" >&2
@@ -77,13 +91,14 @@ GH_TOKEN_VALUE="${GH_PREFIX}$(printf 'x%.0s' {1..30})"
 PAT_PREFIX="github_"; PAT_PREFIX+="pat_"
 PAT_TOKEN_VALUE="${PAT_PREFIX}$(printf 'y%.0s' {1..30})"
 
-SECRET_LOG="$(printf 'GH_TOKEN=%s\npassword=hunter2\npassword="correct horse"\nOPENCODE_API_KEY=%s\ngithub=%s\nAuthorization: Bearer abc.def.ghi\nhttps://user:pass@example.com/path\nRUST_LOG=debug\n' \
+SECRET_LOG="$(printf 'GH_TOKEN=%s\npassword=hunter2\npassword="correct horse"\nOPENCODE_API_KEY=%s\ngithub=%s\n{"token":"json-secret"}\nAuthorization: Bearer abc.def.ghi\nhttps://user:pass@example.com/path\nRUST_LOG=debug\n' \
   "$GH_TOKEN_VALUE" "$PAT_TOKEN_VALUE" "$PAT_TOKEN_VALUE")"
 REDACTED="$(printf '%s\n' "$SECRET_LOG" | "$REPRO" redact)"
 if ! contains "$REDACTED" "$GH_TOKEN_VALUE" \
   && ! contains "$REDACTED" "$PAT_TOKEN_VALUE" \
   && ! contains "$REDACTED" "hunter2" \
   && ! contains "$REDACTED" "correct horse" \
+  && ! contains "$REDACTED" "json-secret" \
   && ! contains "$REDACTED" "user:pass" \
   && contains "$REDACTED" "[REDACTED]" \
   && contains "$REDACTED" "RUST_LOG=debug"; then
@@ -271,6 +286,8 @@ mkdir -p "$RUN_DIR"
 printf 'CONFIRMED\n' > "$RUN_DIR/verdict.txt"
 printf '#!/usr/bin/env bash\nset -euo pipefail\necho repro\nexit 1\n' > "$RUN_DIR/repro.sh"
 chmod +x "$RUN_DIR/repro.sh"
+printf 'command succeeds\n' > "$RUN_DIR/expected.txt"
+printf 'command fails\n' > "$RUN_DIR/actual.txt"
 export GH_LOG="$TMP/run-confirmed.gh.log"
 : > "$GH_LOG"
 set +e
@@ -308,6 +325,49 @@ if [ "$ZERO_RC" -eq 0 ] \
   pass "an exiting-0 repro keeps CONFIRMED out of Todo"
 else
   fail "an exiting-0 repro keeps CONFIRMED out of Todo (rc=$ZERO_RC): $ZERO_OUT"
+fi
+
+printf '#!/usr/bin/env bash\nset -euo pipefail\nexit 124\n' > "$RUN_DIR/repro.sh"
+printf 'CONFIRMED\n' > "$RUN_DIR/verdict.txt"
+export GH_LOG="$TMP/run-timeout.gh.log"
+: > "$GH_LOG"
+set +e
+TIMEOUT_OUT="$(PATH="$TMP/bin:$PATH" \
+  GITHUB_REPOSITORY="owner/repo" \
+  GH_STATUS="needs-info" \
+  DISPLAY=:0 \
+  bash "$CONFIRMED_REPO/scripts/repro/repro.sh" run --issue 84 --body-file "$TMP/body.md" --dir "$RUN_DIR" --skip-agent 2>&1)"
+TIMEOUT_RC=$?
+set -e
+if [ "$TIMEOUT_RC" -eq 0 ] \
+  && [ "$(cat "$RUN_DIR/verdict.txt")" = "NEEDS-INFO" ] \
+  && ! logged "status=Todo"; then
+  pass "a timed-out repro keeps CONFIRMED out of Todo"
+else
+  fail "a timed-out repro keeps CONFIRMED out of Todo (rc=$TIMEOUT_RC): $TIMEOUT_OUT"
+fi
+
+LOCKED_DIR="$TMP/run-locked"
+mkdir -p "$LOCKED_DIR"
+printf 'NEEDS-INFO\n' > "$LOCKED_DIR/verdict.txt"
+printf '#!/usr/bin/env bash\nset -euo pipefail\necho repro\n' > "$LOCKED_DIR/repro.sh"
+export GH_LOG="$TMP/run-locked.gh.log"
+: > "$GH_LOG"
+set +e
+LOCKED_OUT="$(PATH="$TMP/bin:$PATH" \
+  GITHUB_REPOSITORY="owner/repo" \
+  GH_STATUS="Todo" \
+  GH_LOCK_HELD=1 \
+  DISPLAY=:0 \
+  bash "$REPRO" run --issue 84 --body-file "$TMP/body.md" --dir "$LOCKED_DIR" --skip-agent 2>&1)"
+LOCKED_RC=$?
+set -e
+if [ "$LOCKED_RC" -eq 0 ] \
+  && ! logged "-X PATCH" \
+  && ! logged "comments"; then
+  pass "run skips an issue whose agent lock is held"
+else
+  fail "run skips an issue whose agent lock is held (rc=$LOCKED_RC): $LOCKED_OUT"
 fi
 
 FAIL_DIR="$TMP/publish-fail"

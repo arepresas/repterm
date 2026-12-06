@@ -136,26 +136,32 @@ the agent into an arbitrary-code runner. The helper checks `git status` after
 the agent and after the repro script, restores protected paths from the base
 commit, and downgrades any attempt that touched tracked or protected files to
 `NEEDS-INFO`. It parks only issues in `Todo` or an empty status and skips an
-issue already claimed as `In progress`/`In review`. The repro script runs in a
-throwaway checkout at `HEAD` under a bubblewrap (or user-namespace) sandbox
-that hides the helper process table and has no network; if no sandbox is
-available while credentials are set, collection fails closed. The shared
-`--timeout` budget covers the agent and collection together, per-file growth
-and the total sandbox/artifact size are capped, and every file under
+issue already claimed as `In progress`/`In review`. The helper claims the same
+`refs/agent-locks/issue-N` compare-and-swap ref as `agent-todo` before it parks
+or publishes, so a status read followed by a PATCH cannot race a concurrent
+claim. The repro script runs in a throwaway checkout at `HEAD` under a
+bubblewrap sandbox that hides the helper process table, mounts the checkout
+read-only, and has no network; if bubblewrap is unavailable while credentials
+are set, collection fails closed instead of treating user namespaces as a
+filesystem sandbox. The shared `--timeout` budget covers the agent and
+collection together, per-file growth and the total sandbox/artifact size are
+capped, the captured log is capped while the script runs, and every file under
 `repro/<issue>/` passes through credential redaction before the comment or
 upload, including early failure paths. A `CONFIRMED` verdict only reaches
-`Todo` when the collected script actually exits non-zero. The repro agent
-cannot edit `scripts/repro/`; the helper only adds or removes its own
+`Todo` when the collected script exits non-zero and is not a timeout, kill, or
+missing-tool exit, and includes expected/actual evidence. The repro agent can
+only edit `repro/<issue>/`, and the helper only adds or removes its own
 `agent:needs-info` label, so it cannot erase a concurrent agent-todo claim. It
 never pushes, commits, or opens a PR.
 
 Workflow files are maintainer-owned because `agent-todo` cannot edit
 `.github/workflows/*`. The gate starts only after a maintainer adds
 `agent-repro.yml` (or calls the same command from an existing trusted
-workflow); this helper does not create workflow files. Before enabling it,
-create the `needs-info` issue status option (the helper PATCHes it) and add
-`scripts/repro/` to `agent-todo`'s protected-path regex and its restore/clean
-paths. Add the workflow with this shape:
+workflow); this helper does not create workflow files, so #84 stays open until
+that protected workflow exists. Before enabling it, create the `needs-info`
+issue status option (the helper PATCHes it) and add `scripts/repro/` to
+`agent-todo`'s protected-path regex and its restore/clean paths. Add the
+workflow with this shape:
 
 ```yaml
 name: agent-repro
@@ -180,7 +186,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
-      contents: read
+      contents: write
       issues: write
     env:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -197,9 +203,12 @@ jobs:
           persist-credentials: false
       - run: |
           set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install --yes bubblewrap
           npm install --global @opencode/cli@2.4.2
           ISSUE="${{ github.event.issue.number || inputs.issue }}"
-          STATUS="$(gh api "repos/$GITHUB_REPOSITORY/issues/$ISSUE" --jq '.status.name')"
+          STATUS="$(gh api -H "X-GitHub-Api-Version: 2026-03-10" \
+            "repos/$GITHUB_REPOSITORY/issues/$ISSUE" --jq '.status.name')"
           if [ "$STATUS" != "Todo" ]; then
             echo "#$ISSUE status is $STATUS; repro is not needed"
             exit 0
@@ -215,12 +224,11 @@ jobs:
           if-no-files-found: ignore
 ```
 
-The workflow needs `issues: write` for the comment and status transition,
-`contents: read` for checkout, and no `pull-requests: write` or push token in
-the agent step. Keep `OPENCODE_API_KEY` scoped to the repro step and never pass
-`GH_TOKEN` into the agent process. The runner must provide `bubblewrap` or
-permit unprivileged user namespaces; collection fails closed when credentials
-are set and neither sandbox is available.
+The workflow needs `issues: write` for the comment and status transition and
+`contents: write` for the agent-lock compare-and-swap ref; the agent step still
+gets no push token. Keep `OPENCODE_API_KEY` scoped to the repro step and never
+pass `GH_TOKEN` into the agent process. The runner must install `bubblewrap`;
+collection fails closed when credentials are set and bubblewrap is unavailable.
 
 Status changes do not emit an `issues` event, so also dispatch the workflow
 from the same scheduled poll that drives `agent-todo` (or ask the status

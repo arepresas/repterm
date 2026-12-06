@@ -54,9 +54,10 @@ Verdicts:
 
 Artifacts stay in repro/<issue>/. The workflow should upload that directory as
 an artifact; this helper never commits, pushes, or opens a pull request.
-The repro script runs in a throwaway checkout under a PID/mount/network
-namespace (bubblewrap or unshare); collection refuses to run with credentials
-set when no sandbox is available.
+The repro script runs in a throwaway checkout under bubblewrap, which hides
+the helper environment and mounts the checkout read-only. Collection refuses to
+run with credentials set when bubblewrap is unavailable; it never treats a
+user-namespace-only fallback as a filesystem sandbox.
 EOF
 }
 
@@ -96,11 +97,6 @@ bwrap_works() {
     && bwrap --unshare-all --die-with-parent --clearenv --ro-bind / / true >/dev/null 2>&1
 }
 
-unshare_works() {
-  command -v unshare >/dev/null 2>&1 \
-    && unshare --user --map-root-user --pid --fork --mount-proc --net true >/dev/null 2>&1
-}
-
 normalize_verdict() {
   case "$(printf '%s' "${1:-}" | tr '[:lower:]' '[:upper:]' | tr '_' '-' | sed -E 's/^[[:space:]*`_]+//; s/[[:space:]*`_]+$//')" in
     CONFIRMED) printf 'CONFIRMED\n' ;;
@@ -127,6 +123,7 @@ redact_stream() {
     -e 's/(sk-(ant-)?)[A-Za-z0-9_-]{16,}/\1[REDACTED]/g' \
     -e 's/AKIA[0-9A-Z]{16}/[REDACTED]/g' \
     -e 's/([Bb][Ee][Aa][Rr][Ee][Rr][[:space:]]+)[A-Za-z0-9._~+\/=-]+/\1[REDACTED]/g' \
+    -e 's/("[^"]*([Pp][Aa][Ss][Ss][Ww][Oo][Rr][Dd]|[Tt][Oo][Kk][Ee][Nn]|[Ss][Ee][Cc][Rr][Ee][Tt]|[Aa][Pp][Ii][_-]?[Kk][Ee][Yy])[^"]*"[[:space:]]*:[[:space:]]*)"[^"]*"/\1"[REDACTED]"/g' \
     -e "s/(([Pp][Aa][Ss][Ss][Ww][Oo][Rr][Dd]|[Pp][Aa][Ss][Ss][Ww][Dd]|[Ss][Ee][Cc][Rr][Ee][Tt]|[Tt][Oo][Kk][Ee][Nn]|[Aa][Pp][Ii][_-]?[Kk][Ee][Yy]|[Aa][Cc][Cc][Ee][Ss][Ss][_-]?[Kk][Ee][Yy])[[:space:]]*[:=][[:space:]]*)(\"[^\"]*\"|'[^']*')/\1[REDACTED]/g" \
     -e 's/(([Pp][Aa][Ss][Ss][Ww][Oo][Rr][Dd]|[Pp][Aa][Ss][Ss][Ww][Dd]|[Ss][Ee][Cc][Rr][Ee][Tt]|[Tt][Oo][Kk][Ee][Nn]|[Aa][Pp][Ii][_-]?[Kk][Ee][Yy]|[Aa][Cc][Cc][Ee][Ss][Ss][_-]?[Kk][Ee][Yy])[[:space:]]*[:=][[:space:]]*)[^[:space:]]+/\1[REDACTED]/g' \
     -e 's/([A-Z0-9_]*(KEY|TOKEN|SECRET|PASSWORD|PASSWD)[A-Z0-9_]*=)[^[:space:]]+/\1[REDACTED]/g' \
@@ -245,9 +242,37 @@ default_questions() {
 EOF
 }
 
+# Read the repro output continuously but keep only the first `limit` bytes.
+# Draining the pipe avoids SIGPIPE changing the script exit status, and the
+# cap applies while the script runs instead of after it has filled the disk.
+capture_stream() {
+  local limit="$1" output="$2"
+  local total=0 take chunk truncated=0
+  : > "$output"
+  while IFS= read -r -N 65536 chunk || [ -n "$chunk" ]; do
+    if (( total < limit )); then
+      take=$(( limit - total ))
+      if (( ${#chunk} > take )); then
+        chunk="${chunk:0:take}"
+        truncated=1
+      fi
+      printf '%s' "$chunk" >> "$output"
+      total=$(( total + ${#chunk} ))
+    else
+      truncated=1
+    fi
+  done
+  if [ "$truncated" -eq 1 ]; then
+    : > "${output}.truncated"
+  fi
+}
+
 collect_repro() {
   local issue="$1" script="$2" dir="$3" timeout_s="$4"
-  [ -s "$script" ] || die "repro script is missing: $script"
+  if [ ! -s "$script" ]; then
+    echo "repro: repro script is missing: $script" >&2
+    return 1
+  fi
   mkdir -p "$dir"
 
   local raw="${dir}/.raw.log"
@@ -264,13 +289,19 @@ collect_repro() {
     prefix=(xvfb-run -a)
   fi
 
-  [[ "$max_sandbox_bytes" =~ ^[0-9]+$ ]] || die "REPRO_MAX_SANDBOX_BYTES must be numeric"
-  [[ "$tmpfs_bytes" =~ ^[0-9]+$ ]] || die "REPRO_MAX_TMP_BYTES must be numeric"
+  if ! [[ "$max_bytes" =~ ^[0-9]+$ ]] \
+    || ! [[ "$max_artifact_bytes" =~ ^[0-9]+$ ]] \
+    || ! [[ "$max_sandbox_bytes" =~ ^[0-9]+$ ]] \
+    || ! [[ "$tmpfs_bytes" =~ ^[0-9]+$ ]]; then
+    echo "repro: REPRO_MAX_* values must be numeric" >&2
+    return 1
+  fi
 
   local artifact_bytes
   artifact_bytes="$(du -sb "$dir" 2>/dev/null | cut -f1 || true)"
   if [ "${artifact_bytes:-0}" -gt "$max_artifact_bytes" ]; then
-    die "repro artifacts exceed ${max_artifact_bytes} bytes"
+    echo "repro: repro artifacts exceed ${max_artifact_bytes} bytes" >&2
+    return 1
   fi
 
   # Run the agent/issue-controlled script in a throwaway checkout. Namespaces
@@ -280,7 +311,8 @@ collect_repro() {
   sandbox="$(mktemp -d "${TMPDIR:-/tmp}/repro-sandbox.XXXXXX")"
   if ! git -C "$REPO_ROOT" archive --format=tar HEAD | tar -x -C "$sandbox"; then
     rm -rf -- "$sandbox"
-    die "could not create a throwaway checkout for the repro"
+    echo "repro: could not create a throwaway checkout for the repro" >&2
+    return 1
   fi
   local sandbox_dir="${sandbox}/repro/${issue}"
   mkdir -p "$sandbox_dir"
@@ -334,27 +366,29 @@ collect_repro() {
       --setenv PATH "/mnt/.cargo/bin:$PATH" --setenv HOME /tmp --setenv TMPDIR /tmp
       --setenv CARGO_HOME /mnt/.cargo --setenv RUSTUP_HOME /mnt/.rustup
       --setenv RUST_LOG "${RUST_LOG:-debug}")
-  elif unshare_works; then
-    sandbox_mode="unshare"
-    isolate=(unshare --user --map-root-user --pid --fork --mount-proc --net)
   elif has_credentials; then
     rm -rf -- "$sandbox"
-    die "no PID/network sandbox available while credentials are set (install bubblewrap or allow user namespaces)"
+    echo "repro: bubblewrap is unavailable while credentials are set; install bubblewrap or run collection in a secretless job" >&2
+    return 1
   else
-    echo "::warning::Running the repro without namespaces because no credentials are set" >&2
+    echo "::warning::Running the repro without bubblewrap because no credentials are set" >&2
   fi
 
   local full
   full="$(mktemp "${TMPDIR:-/tmp}/repro-output.XXXXXX")"
+  local fifo_dir
+  fifo_dir="$(mktemp -d "${TMPDIR:-/tmp}/repro-fifo.XXXXXX")"
+  local fifo="${fifo_dir}/capture"
+  mkfifo "$fifo"
 
-  local rc=0 run_pid watchdog_pid="" size
+  local rc=0 run_pid watchdog_pid="" reader_pid size
   set +e
-  # Write to a file instead of piping through head so the repro script's real
-  # exit status survives; ulimit caps each file and the watchdog caps the total.
+  capture_stream "$max_bytes" "$full" < "$fifo" &
+  reader_pid=$!
   ( ulimit -f "$file_blocks" 2>/dev/null || true
     cd "$sandbox" || exit 1
     if [ "$sandbox_mode" = "bwrap" ]; then
-      timeout "$timeout_s" "${isolate[@]}" "${prefix[@]}" \
+      timeout "$timeout_s" "${isolate[@]}" ${prefix[@]+"${prefix[@]}"} \
         bash -c 'touch /mnt/.sandbox-started; exec bash "$1"' _ "$run_script"
     else
       env -u GH_TOKEN -u GITHUB_TOKEN -u AGENT_PAT \
@@ -365,9 +399,9 @@ collect_repro() {
         -u ACTIONS_RUNTIME_TOKEN -u ACTIONS_ID_TOKEN_REQUEST_TOKEN \
         -u ACTIONS_ID_TOKEN_REQUEST_URL \
         RUST_LOG="${RUST_LOG:-debug}" \
-        timeout "$timeout_s" "${isolate[@]}" "${prefix[@]}" bash "$run_script"
+        timeout "$timeout_s" ${isolate[@]+"${isolate[@]}"} ${prefix[@]+"${prefix[@]}"} bash "$run_script"
     fi
-  ) > "$full" &
+  ) > "$fifo" &
   run_pid=$!
   (
     while kill -0 "$run_pid" 2>/dev/null; do
@@ -390,23 +424,40 @@ collect_repro() {
     kill "$watchdog_pid" 2>/dev/null || true
     wait "$watchdog_pid" 2>/dev/null || true
   fi
+  # A background child can inherit the pipe and delay EOF. Give the reader a
+  # short grace period to drain, then stop it so a stray process cannot hang
+  # collection past the timeout.
+  local wait_left=10
+  while [ "$wait_left" -gt 0 ] && kill -0 "$reader_pid" 2>/dev/null; do
+    sleep 0.2
+    wait_left=$((wait_left - 1))
+  done
+  if kill -0 "$reader_pid" 2>/dev/null; then
+    kill -TERM "$reader_pid" 2>/dev/null || true
+  fi
+  wait "$reader_pid" 2>/dev/null || true
+  rm -rf -- "$fifo_dir"
   set -e
   [ -n "$rc" ] || rc=0
   if [ "$sandbox_mode" = "bwrap" ] && [ ! -e "${sandbox}/.sandbox-started" ]; then
     rm -rf -- "$sandbox"
-    die "the bubblewrap sandbox failed to start; refusing to treat its exit as a repro"
+    rm -f -- "$full" "${full}.truncated"
+    echo "repro: the bubblewrap sandbox failed to start; refusing to treat its exit as a repro" >&2
+    return 1
   fi
   if [ -e "${sandbox}/.oversize" ]; then
     rm -rf -- "$sandbox"
-    die "the repro sandbox exceeded ${max_sandbox_bytes} bytes"
+    rm -f -- "$full" "${full}.truncated"
+    echo "repro: the repro sandbox exceeded ${max_sandbox_bytes} bytes" >&2
+    return 1
   fi
   rm -rf -- "$sandbox"
 
-  if [ "$(wc -c < "$full" | tr -d ' ')" -ge "$max_bytes" ]; then
+  if [ -e "${full}.truncated" ]; then
     truncated=" (truncated at ${max_bytes} bytes)"
   fi
   head -c "$max_bytes" "$full" > "$raw"
-  rm -f -- "$full"
+  rm -f -- "$full" "${full}.truncated"
 
   printf '%s\n' "$rc" > "$exit_file"
   redact_file "$raw" > "$log"
@@ -415,7 +466,8 @@ collect_repro() {
 
   artifact_bytes="$(du -sb "$dir" 2>/dev/null | cut -f1 || true)"
   if [ "${artifact_bytes:-0}" -gt "$max_artifact_bytes" ]; then
-    die "repro artifacts exceed ${max_artifact_bytes} bytes"
+    echo "repro: repro artifacts exceed ${max_artifact_bytes} bytes" >&2
+    return 1
   fi
   printf 'Captured %s log lines (exit %s) in %s%s\n' "$(wc -l < "$log" | tr -d ' ')" "$rc" "$log" "$truncated"
 }
@@ -594,27 +646,70 @@ restore_protected_paths() {
   git -C "$REPO_ROOT" clean -fdq -- scripts/agent scripts/repro .github || return 1
 }
 
+# Claim the same compare-and-swap ref agent-todo uses so a status read followed
+# by a PATCH cannot race a concurrent claim. The lock commit is fresh so
+# agent-todo's stale-lock threshold measures when we claimed, not the base
+# commit date.
+lock_issue() {
+  local issue="$1" base_sha="$2"
+  [ -n "$REPO" ] || return 0
+  local tree lock_sha
+  if ! tree="$(gh_api "repos/${REPO}/git/commits/${base_sha}" --jq '.tree.sha' 2>/dev/null)"; then
+    return 1
+  fi
+  if ! lock_sha="$(gh_api -X POST "repos/${REPO}/git/commits" \
+      -f message="agent-repro-lock issue ${issue} run ${GITHUB_RUN_ID:-0}" \
+      -f tree="$tree" --jq '.sha' 2>/dev/null)"; then
+    return 1
+  fi
+  if ! gh_api -X POST "repos/${REPO}/git/refs" \
+      -f ref="refs/agent-locks/issue-${issue}" \
+      -f sha="$lock_sha" >/dev/null 2>&1; then
+    return 1
+  fi
+  LOCK_ISSUE="$issue"
+  LOCK_HELD=1
+  return 0
+}
+
+release_lock() {
+  [ "${LOCK_HELD:-0}" -eq 1 ] || return 0
+  local issue="$LOCK_ISSUE"
+  LOCK_HELD=0
+  LOCK_ISSUE=""
+  [ -n "$REPO" ] || return 0
+  gh_api -X DELETE "repos/${REPO}/git/refs/agent-locks/issue-${issue}" >/dev/null 2>&1 || true
+}
+
 park_issue() {
-  local issue="$1" dry_run="$2"
+  local issue="$1" dry_run="$2" base_sha="$3"
   [ "$dry_run" -eq 0 ] || return 0
   [ -n "$REPO" ] || return 0
+  if ! lock_issue "$issue" "$base_sha"; then
+    echo "::warning::Could not claim the agent lock for #${issue}; skipping repro" >&2
+    return 1
+  fi
   local current
   if ! current="$(gh_api "repos/${REPO}/issues/${issue}" --jq '.status.name // ""' 2>/dev/null)"; then
+    release_lock
     die "could not read the status of #${issue}; refusing to park it"
   fi
   case "$current" in
     ""|Todo)
       # Park the issue outside Todo before the agent/repro starts so agent-todo
       # cannot claim it concurrently. CONFIRMED moves it back to Todo at publish.
-      gh_api -X PATCH "repos/${REPO}/issues/${issue}" \
-        -f status=needs-info --jq '.status.name' >/dev/null \
-        || die "could not park issue #${issue} outside Todo before the repro run"
+      if ! gh_api -X PATCH "repos/${REPO}/issues/${issue}" \
+          -f status=needs-info --jq '.status.name' >/dev/null; then
+        release_lock
+        die "could not park issue #${issue} outside Todo before the repro run"
+      fi
       ;;
     needs-info)
-      # Already parked; do not overwrite a concurrent claim.
+      # Already parked; the lock still prevents a concurrent claim.
       ;;
     *)
       echo "::warning::Issue #${issue} is ${current}; skipping repro" >&2
+      release_lock
       return 1
       ;;
   esac
@@ -630,11 +725,21 @@ run_repro() {
   base_sha="$(git -C "$REPO_ROOT" rev-parse HEAD 2>/dev/null || true)"
   [ -n "$base_sha" ] || die "repro requires a git checkout"
 
+  local rel_dir=""
+  if [ "$skip_agent" -eq 0 ]; then
+    rel_dir="$(realpath -m --relative-to="$REPO_ROOT" -- "$dir" 2>/dev/null || true)"
+    if [ "$rel_dir" != "repro/${issue}" ]; then
+      die "--dir must be repro/${issue} when the repro agent runs"
+    fi
+  fi
+
   mkdir -p "$issue_dir"
   local deadline=$((SECONDS + timeout_s))
-  # Redact on every exit path, including failures before publish.
+  LOCK_HELD=0
+  LOCK_ISSUE=""
+  # Redact and release the claim on every exit path, including early failures.
   ARTIFACT_DIR="$issue_dir"
-  trap 'redact_dir "${ARTIFACT_DIR:-}" || true' EXIT
+  trap 'redact_dir "${ARTIFACT_DIR:-}" || true; release_lock || true' EXIT
 
   if [ -z "$body_file" ]; then
     [ -n "$REPO" ] || die "set GITHUB_REPOSITORY or pass --body-file"
@@ -654,7 +759,7 @@ run_repro() {
 
   # Park only after the body, prompt, and tool checks succeed so a failure in
   # that window cannot leave the issue stranded in needs-info.
-  if ! park_issue "$issue" "$dry_run"; then
+  if ! park_issue "$issue" "$dry_run" "$base_sha"; then
     return 0
   fi
 
@@ -747,19 +852,41 @@ run_repro() {
         default_questions
       } > "${issue_dir}/questions.md"
     else
-      collect_repro "$issue" "${issue_dir}/repro.sh" "$issue_dir" "$remaining"
-      # A reproduction must demonstrate the failure. An exit 0 script proves
-      # nothing, so a CONFIRMED verdict alone cannot unlock Todo.
-      if [ "$verdict" = "CONFIRMED" ] \
-        && [ "$(file_text "${issue_dir}/exit_code" '0')" = "0" ]; then
+      if ! collect_repro "$issue" "${issue_dir}/repro.sh" "$issue_dir" "$remaining"; then
         verdict="NEEDS-INFO"
         printf '%s\n' "$verdict" > "${issue_dir}/verdict.txt"
         {
-          echo "The repro script exited 0, so it did not reproduce a failure."
-          echo "Make repro/$(printf '%s' "$issue")/repro.sh fail (non-zero) when the bug is present."
+          echo "The helper could not run the repro script, so the attempt was not confirmed."
           echo
           default_questions
         } > "${issue_dir}/questions.md"
+      else
+        local exit_code reason=""
+        exit_code="$(file_text "${issue_dir}/exit_code" '0')"
+        case "$exit_code" in
+          0)
+            reason="The repro script exited 0, so it did not reproduce a failure. Make repro/$(printf '%s' "$issue")/repro.sh fail (non-zero) when the bug is present."
+            ;;
+          124|137|143)
+            reason="The repro script timed out or was killed (exit ${exit_code}) before it produced a usable failure."
+            ;;
+          125|126|127)
+            reason="The repro script could not start one of its commands (exit ${exit_code}); install the toolchain in the sandbox or provide simpler steps."
+            ;;
+        esac
+        if [ -z "$reason" ] \
+          && { [ ! -s "${issue_dir}/expected.txt" ] || [ ! -s "${issue_dir}/actual.txt" ]; }; then
+          reason="The attempt has no expected.txt/actual.txt evidence, so it cannot be confirmed."
+        fi
+        if [ -n "$reason" ]; then
+          verdict="NEEDS-INFO"
+          printf '%s\n' "$verdict" > "${issue_dir}/verdict.txt"
+          {
+            echo "$reason"
+            echo
+            default_questions
+          } > "${issue_dir}/questions.md"
+        fi
       fi
     fi
     if ! restore_protected_paths "$base_sha"; then
