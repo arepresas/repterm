@@ -12,7 +12,6 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant};
 
 const TASK_POLL_INTERVAL: Duration = Duration::from_millis(200);
-const HISTORY_LIMIT: usize = 20;
 
 struct RunningTask {
     started: Instant,
@@ -42,9 +41,6 @@ pub struct Pane {
     /// Directory the PTY was started in. Used by session snapshots when the
     /// shell never emits a path-shaped OSC title.
     pub cwd: Option<PathBuf>,
-    /// Recent commands seen by the shell hooks. Kept in memory only; session
-    /// snapshots never write commands to disk.
-    pub history_tail: Vec<String>,
     notification_hooks: bool,
     task: Option<RunningTask>,
     badge: Option<TaskBadge>,
@@ -120,7 +116,6 @@ impl Tabs {
             title: format!("shell {id}"),
             running: true,
             cwd: cwd.filter(|path| path.is_dir()),
-            history_tail: Vec::new(),
             task: None,
             badge: None,
             notification_hooks: false,
@@ -392,14 +387,10 @@ impl Tabs {
     }
 
     pub fn start_task(&mut self, id: u64, command: impl Into<String>, from_chat: bool) {
-        let command = command.into();
         if let Some(pane) = self.resolve_pane_mut(id) {
-            pane.history_tail.push(command.clone());
-            let excess = pane.history_tail.len().saturating_sub(HISTORY_LIMIT);
-            pane.history_tail.drain(..excess);
             pane.task = Some(RunningTask {
                 started: Instant::now(),
-                command,
+                command: command.into(),
                 from_chat,
             });
         }
@@ -642,6 +633,9 @@ fn restore_transactional(
     mut spawn: impl FnMut(&mut Tabs, Option<PathBuf>, bool) -> Result<Pane, BoxError>,
 ) -> Result<(), BoxError> {
     let mut pending: Vec<(u64, Tab)> = Vec::new();
+    // Every pane spawned during staging, including panes of a tab that is
+    // still being built when a later spawn fails.
+    let mut staged_events: Vec<PathBuf> = Vec::new();
     let mut stage = || -> Result<(), BoxError> {
         for snapshot in &workspace.tabs {
             let Some(first) = snapshot.panes.first() else {
@@ -652,10 +646,12 @@ fn restore_transactional(
                 snapshot_cwd(first.cwd.as_deref()),
                 notifications_enabled,
             )?;
+            if let Some(path) = pane.event_path.clone() {
+                staged_events.push(path);
+            }
             if let Some(title) = first.title.clone().filter(|title| !title.is_empty()) {
                 pane.title = title;
             }
-            pane.history_tail = crate::persistence::sanitize_history(&snapshot.history_tail);
             let mut tab = Tab {
                 panes: vec![pane],
                 active_pane: 0,
@@ -672,6 +668,9 @@ fn restore_transactional(
                     snapshot_cwd(pane_snapshot.cwd.as_deref()),
                     notifications_enabled,
                 )?;
+                if let Some(path) = pane.event_path.clone() {
+                    staged_events.push(path);
+                }
                 if let Some(title) = pane_snapshot
                     .title
                     .clone()
@@ -687,6 +686,9 @@ fn restore_transactional(
         }
         if pending.is_empty() {
             let pane = spawn(tabs, None, notifications_enabled)?;
+            if let Some(path) = pane.event_path.clone() {
+                staged_events.push(path);
+            }
             let id = pane.backend.id;
             pending.push((
                 id,
@@ -702,8 +704,8 @@ fn restore_transactional(
         Ok(())
     };
     if let Err(err) = stage() {
-        for (_, tab) in &pending {
-            remove_tab_event_files(tab);
+        for path in &staged_events {
+            remove_event_file(path);
         }
         return Err(err);
     }
@@ -715,14 +717,6 @@ fn restore_transactional(
     }
     tabs.active = restored_active_tab(workspace.active_tab, ids.len()).map(|index| ids[index]);
     Ok(())
-}
-
-fn remove_tab_event_files(tab: &Tab) {
-    for pane in &tab.panes {
-        if let Some(path) = pane.event_path.as_deref() {
-            remove_event_file(path);
-        }
-    }
 }
 
 impl Tab {

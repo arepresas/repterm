@@ -97,6 +97,8 @@ pub struct App {
     session: SessionState,
     workspace: String,
     crash_snapshot: Option<SessionState>,
+    restore_failed: bool,
+    instance_lock: Option<std::fs::File>,
     last_autosave: Option<std::time::Instant>,
     exit_saved: bool,
     palette: PaletteState,
@@ -110,18 +112,39 @@ impl App {
             settings.notify_threshold_secs.is_some() && notifications::supported();
         let cli_workspace = persistence::workspace_from_args(std::env::args().skip(1));
         let loaded = settings.remember_session.then(persistence::load).flatten();
-        let mut crash_snapshot = loaded
-            .as_ref()
-            .filter(|state| persistence::needs_recovery(state))
-            .cloned();
-        let mut session = loaded.unwrap_or_else(SessionState::new);
+        let mut session = loaded.clone().unwrap_or_else(SessionState::new);
         let workspace = cli_workspace
             .or_else(|| Some(session.active_workspace.clone()))
-            .filter(|name| !name.trim().is_empty() && !persistence::contains_secret(name))
+            .filter(|name| !name.trim().is_empty())
             .unwrap_or_else(|| persistence::DEFAULT_WORKSPACE.to_owned());
         session.active_workspace = workspace.clone();
+        if settings.remember_session {
+            if let Err(err) = persistence::set_active_workspace(&workspace) {
+                log::warn!("failed to save active workspace: {err}");
+            }
+        }
 
         let mut tabs = Tabs::new();
+        // Hold a lock for the whole process so a second instance can tell a
+        // live workspace from a crashed one and so two `--workspace` instances
+        // never mark each other's autosaves as crashes. A busy lock suppresses
+        // crash detection and autosave because another instance owns the file.
+        let instance_lock = if settings.remember_session {
+            match persistence::lock_workspace(&workspace) {
+                Ok(lock) => lock,
+                Err(err) => {
+                    log::warn!("failed to lock session workspace: {err}");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        let another_instance = settings.remember_session && instance_lock.is_none();
+        let mut crash_snapshot = loaded
+            .as_ref()
+            .filter(|state| !another_instance && persistence::needs_recovery(state, &workspace))
+            .cloned();
         let mut restore_failed = false;
         if crash_snapshot.is_none() {
             if let Some(snapshot) = session.workspaces.get(&workspace).cloned() {
@@ -200,6 +223,8 @@ impl App {
             session,
             workspace,
             crash_snapshot,
+            restore_failed,
+            instance_lock,
             last_autosave: None,
             exit_saved: false,
             palette: PaletteState::default(),
@@ -293,17 +318,12 @@ impl App {
                 panes,
                 split: tab.split,
                 active_pane: tab.active_pane,
-                // History is not used by the UI, so never write commands to disk.
-                history_tail: Vec::new(),
             });
         }
         Workspace { tabs, active_tab }
     }
 
     fn store_current_workspace(&mut self) {
-        if persistence::contains_secret(&self.workspace) {
-            return;
-        }
         let workspace = self.snapshot_workspace();
         self.session
             .workspaces
@@ -311,13 +331,39 @@ impl App {
         self.session.active_workspace = self.workspace.clone();
     }
 
+    /// Acquires the lifetime lock lazily so enabling "Remember session" in the
+    /// settings dialog also starts persisting. A busy lock means another
+    /// instance owns this workspace, so autosave stays paused.
+    fn acquire_instance_lock(&mut self) {
+        if self.instance_lock.is_some() || !self.settings.remember_session {
+            return;
+        }
+        match persistence::lock_workspace(&self.workspace) {
+            Ok(Some(lock)) => self.instance_lock = Some(lock),
+            Ok(None) => log::warn!(
+                "workspace {} is open in another repterm instance; session autosave is paused",
+                self.workspace
+            ),
+            Err(err) => log::warn!("failed to lock session workspace: {err}"),
+        }
+    }
+
     fn write_session(&mut self, clean_exit: bool) {
         if !self.settings.remember_session {
             return;
         }
+        self.acquire_instance_lock();
+        if self.instance_lock.is_none() {
+            return;
+        }
         self.store_current_workspace();
-        self.session.clean_exit = clean_exit;
-        if let Err(err) = self.session.save() {
+        self.session
+            .clean
+            .insert(self.workspace.clone(), clean_exit);
+        let Some(workspace) = self.session.workspaces.get(&self.workspace) else {
+            return;
+        };
+        if let Err(err) = persistence::save_workspace(&self.workspace, workspace, clean_exit) {
             log::warn!("failed to save session: {err}");
         }
     }
@@ -354,6 +400,11 @@ impl App {
         }
         self.workspace = name.to_owned();
         self.session.active_workspace = name.to_owned();
+        if self.settings.remember_session {
+            if let Err(err) = persistence::set_active_workspace(name) {
+                log::warn!("failed to save active workspace: {err}");
+            }
+        }
         if self.chat.rx.is_some() || self.chat.turn.is_some() {
             self.cancel_chat(ctx);
         }
@@ -372,13 +423,17 @@ impl App {
 
     pub(super) fn switch_workspace(&mut self, ctx: &egui::Context, name: &str) {
         let name = name.trim();
-        if name.is_empty() || name == self.workspace || persistence::contains_secret(name) {
+        if name.is_empty() || name == self.workspace {
             return;
         }
         if self.crash_snapshot.is_none() {
-            self.store_current_workspace();
+            // Persist the workspace being left as a clean snapshot before
+            // moving the lock to the target workspace file.
+            self.write_session(true);
         }
+        self.instance_lock = None;
         self.restore_workspace(ctx, name);
+        self.acquire_instance_lock();
     }
 
     fn show_crash_banner(&mut self, ui: &mut egui::Ui) {
@@ -393,12 +448,23 @@ impl App {
             .sum();
         let mut restore = false;
         let mut discard = false;
+        let restore_failed = self.restore_failed;
         egui::Panel::top("crash-recovery").show(ui, |ui| {
             ui.horizontal(|ui| {
-                ui.colored_label(self.theme.warn(), "Previous session crashed.");
-                ui.label(format!(
-                    "{tab_count} tab(s) in {workspace_count} workspace(s). Saved commands are not re-run."
-                ));
+                if restore_failed {
+                    ui.colored_label(
+                        self.theme.warn(),
+                        "Previous session could not be restored.",
+                    );
+                    ui.label(format!(
+                        "{tab_count} tab(s) in {workspace_count} workspace(s). The saved layout was kept; retry or discard it."
+                    ));
+                } else {
+                    ui.colored_label(self.theme.warn(), "Previous session crashed.");
+                    ui.label(format!(
+                        "{tab_count} tab(s) in {workspace_count} workspace(s). Saved commands are not re-run."
+                    ));
+                }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui.button("Discard").clicked() {
                         discard = true;
@@ -416,16 +482,20 @@ impl App {
                 } else {
                     state.active_workspace.clone()
                 };
+                self.instance_lock = None;
                 let previous = std::mem::replace(&mut self.session, state);
                 if self.restore_workspace(ui.ctx(), &name) {
                     self.crash_snapshot = None;
+                    self.restore_failed = false;
                 } else {
                     // Leave the crash snapshot in place so the user can retry.
                     self.session = previous;
                 }
+                self.acquire_instance_lock();
             }
         } else if discard {
             self.crash_snapshot = None;
+            self.restore_failed = false;
             self.session = SessionState::default();
             self.session.active_workspace = self.workspace.clone();
             self.write_session(false);
@@ -893,7 +963,7 @@ fn pane_cwd_from_title(title: &str, home: Option<&str>) -> Option<std::path::Pat
 }
 
 /// Some shells put the current command in the title, so titles get the same
-/// credential filter as the history tail before they reach disk.
+/// credential filter before they reach disk.
 fn safe_title(title: &str) -> Option<String> {
     let title = title.trim();
     (!title.is_empty() && !persistence::contains_secret(title)).then(|| title.to_owned())

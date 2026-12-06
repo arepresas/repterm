@@ -301,7 +301,7 @@ impl App {
                     );
                 if ui
                     .button("Clear session")
-                    .on_hover_text("Deletes the saved session file.")
+                    .on_hover_text("Deletes all saved workspaces.")
                     .clicked()
                 {
                     clear_session = true;
@@ -457,18 +457,25 @@ impl App {
             Some(save_error)
         };
         if clear_session {
+            // Drop the workspace lock before deleting the files so Windows can
+            // remove the lock file too.
+            self.instance_lock = None;
             match crate::persistence::clear() {
                 Ok(()) => {
                     self.session = crate::persistence::SessionState::default();
                     self.session.active_workspace = self.workspace.clone();
                     self.crash_snapshot = None;
+                    self.restore_failed = false;
                     self.last_autosave = Some(std::time::Instant::now());
-                    // Do not let the next autosave recreate the file the user
-                    // just deleted. Cancel must not silently re-enable it either.
+                    // Persist the opt-out immediately; Cancel must not
+                    // re-enable autosave and recreate the file we just deleted.
                     self.settings_form.remember_session = false;
                     self.settings.remember_session = false;
                     if let Some(saved) = self.settings_snapshot.as_mut() {
                         saved.remember_session = false;
+                    }
+                    if let Err(err) = self.settings.save() {
+                        self.settings_save_error = Some(err.to_string());
                     }
                 }
                 Err(err) => self.settings_save_error = Some(err.to_string()),
@@ -493,6 +500,8 @@ impl App {
                     Ok(()) => {
                         if !self.settings.remember_session {
                             self.crash_snapshot = None;
+                            self.restore_failed = false;
+                            self.instance_lock = None;
                             if let Err(err) = crate::persistence::clear() {
                                 log::warn!("failed to clear session: {err}");
                             }
