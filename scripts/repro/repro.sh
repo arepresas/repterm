@@ -1,0 +1,632 @@
+#!/usr/bin/env bash
+# Build, run, and publish a minimal reproduction for a bug issue.
+#
+# A maintainer-owned workflow calls `repro.sh run --issue N` on `bug` issues
+# that are in Todo. The helper keeps the agent read-only (it may only write
+# under repro/N/), captures a bounded RUST_LOG=debug slice, redacts credentials,
+# posts a Repro attempt comment, and moves only CONFIRMED issues to Todo.
+#
+# Low-level commands are available for tests and for wiring a workflow in
+# pieces: prompt, collect, redact, classify, comment, and publish.
+set -euo pipefail
+
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd -- "${SCRIPT_DIR}/../.." && pwd)"
+REPO="${GITHUB_REPOSITORY:-}"
+API_VERSION="2026-03-10"
+MODEL="${MODEL_SELECTOR:-opencode-go/deepseek-v4.1-flash}"
+TIMEOUT_SECONDS=600
+PROMPT_TEMPLATE="${SCRIPT_DIR}/repro-prompt.md"
+
+usage() {
+  cat <<'EOF'
+Usage:
+  scripts/repro/repro.sh run     --issue N [--body-file FILE] [--dir DIR]
+                                  [--skip-agent] [--dry-run]
+                                  [--artifacts-url URL] [--timeout S]
+  scripts/repro/repro.sh prompt  --issue N [--body-file FILE] [--output FILE]
+  scripts/repro/repro.sh collect --issue N [--script PATH] [--dir DIR]
+                                  [--timeout S]
+  scripts/repro/repro.sh redact  [--input FILE] [--output FILE]
+  scripts/repro/repro.sh classify [--input FILE]
+  scripts/repro/repro.sh comment --issue N [--verdict V] [--dir DIR]
+                                  [--artifacts-url URL] [--output FILE]
+  scripts/repro/repro.sh publish --issue N [--verdict V] [--dir DIR]
+                                  [--artifacts-url URL] [--dry-run]
+
+Environment:
+  GITHUB_REPOSITORY   Owner/repo used for gh calls (required for run/publish
+                      unless a body file/dry run makes it unnecessary).
+  GH_TOKEN            Token used by trusted gh calls, never passed to opencode.
+  MODEL_SELECTOR      OpenCode model selector (default: opencode-go/deepseek-v4.1-flash).
+  RUST_LOG            Log level used by repro.sh (default: debug).
+
+Verdicts:
+  CONFIRMED           Move the issue to Todo for agent-todo.
+  NEEDS-INFO          Keep the issue in needs-info and ask specific questions.
+  DUPLICATE           Keep the issue in needs-info and link the existing issue.
+
+Artifacts stay in repro/<issue>/. The workflow should upload that directory as
+an artifact; this helper never commits, pushes, or opens a pull request.
+EOF
+}
+
+die() {
+  echo "repro: $*" >&2
+  exit 2
+}
+
+need_value() {
+  [ -n "${2:-}" ] || die "$1 needs a value"
+}
+
+gh_api() {
+  gh api -H "X-GitHub-Api-Version: ${API_VERSION}" "$@"
+}
+
+require_issue() {
+  [[ "${1:-}" =~ ^[0-9]+$ ]] || die "--issue must be numeric"
+}
+
+normalize_verdict() {
+  case "$(printf '%s' "${1:-}" | tr '[:lower:]' '[:upper:]' | tr '_' '-')" in
+    CONFIRMED*) printf 'CONFIRMED\n' ;;
+    NEEDS-INFO*|NEEDSINFO*|NEEDS*) printf 'NEEDS-INFO\n' ;;
+    DUPLICATE*) printf 'DUPLICATE\n' ;;
+    *) printf 'NEEDS-INFO\n' ;;
+  esac
+}
+
+status_for_verdict() {
+  case "$1" in
+    CONFIRMED) printf 'Todo\n' ;;
+    *) printf 'needs-info\n' ;;
+  esac
+}
+
+# Redact common credential shapes from stdin. Repro logs are attacker-influenced
+# (the issue body comes from the reporter), so the comment and artifacts must
+# never contain a live token even if the agent pasted one by mistake.
+redact_stream() {
+  sed -E \
+    -e 's/github[_]pat_[A-Za-z0-9_]{20,}/[REDACTED]/g' \
+    -e 's/gh[pousr]_[A-Za-z0-9]{20,}/[REDACTED]/g' \
+    -e 's/(sk-(ant-)?)[A-Za-z0-9_-]{16,}/\1[REDACTED]/g' \
+    -e 's/AKIA[0-9A-Z]{16}/[REDACTED]/g' \
+    -e 's/([Bb][Ee][Aa][Rr][Ee][Rr][[:space:]]+)[A-Za-z0-9._~+\/=-]+/\1[REDACTED]/g' \
+    -e 's/(([Pp][Aa][Ss][Ss][Ww][Oo][Rr][Dd]|[Pp][Aa][Ss][Ss][Ww][Dd]|[Ss][Ee][Cc][Rr][Ee][Tt]|[Tt][Oo][Kk][Ee][Nn]|[Aa][Pp][Ii][_-]?[Kk][Ee][Yy]|[Aa][Cc][Cc][Ee][Ss][Ss][_-]?[Kk][Ee][Yy])[[:space:]]*[:=][[:space:]]*)[^[:space:]]+/\1[REDACTED]/g' \
+    -e 's/([A-Z0-9_]*(KEY|TOKEN|SECRET|PASSWORD|PASSWD)[A-Z0-9_]*=)[^[:space:]]+/\1[REDACTED]/g' \
+    -e 's#(https?://)[^/@[:space:]]+@#\1[REDACTED]@#g' \
+    -e 's/(--(token|password|api-key)[ =]+)[^[:space:]]+/\1[REDACTED]/g'
+}
+
+redact_file() {
+  local file="${1:--}"
+  if [ "$file" = "-" ] || [ -z "$file" ]; then
+    redact_stream
+  else
+    redact_stream < "$file"
+  fi
+}
+
+redact_in_place() {
+  local file="$1"
+  [ -s "$file" ] || return 0
+  local tmp="${file}.redact.$$"
+  redact_file "$file" > "$tmp"
+  mv "$tmp" "$file"
+}
+
+write_prompt() {
+  local issue="$1" body_file="$2" output="$3"
+  [ -f "$body_file" ] || die "issue body file is missing: $body_file"
+  [ -s "$PROMPT_TEMPLATE" ] || die "missing prompt template: $PROMPT_TEMPLATE"
+  jq -nr \
+    --arg repo "${REPO:-arepresas/repterm}" \
+    --arg issue "$issue" \
+    --rawfile body "$body_file" \
+    --rawfile template "$PROMPT_TEMPLATE" \
+    '$template
+      | gsub("\\{\\{REPO\\}\\}"; $repo)
+      | gsub("\\{\\{ISSUE\\}\\}"; $issue)
+      | gsub("\\{\\{BODY\\}\\}"; $body)' > "$output"
+}
+
+parse_verdict_file() {
+  local file="$1"
+  local line token
+  if [ ! -s "$file" ]; then
+    printf 'NEEDS-INFO\n'
+    return
+  fi
+  line="$(grep -Ei '^[[:space:]]*(#+[[:space:]]*)?verdict[[:space:]]*:?' "$file" | head -n 1 || true)"
+  if [ -z "$line" ]; then
+    line="$(cat "$file")"
+  fi
+  token="$(printf '%s' "$line" | grep -Eio 'CONFIRMED|NEEDS[-_]INFO|DUPLICATE' | head -n 1 || true)"
+  normalize_verdict "$token"
+}
+
+file_text() {
+  local file="$1" fallback="$2"
+  if [ -s "$file" ]; then
+    cat "$file"
+  else
+    printf '%s\n' "$fallback"
+  fi
+}
+
+default_questions() {
+  cat <<'EOF'
+1. Which repterm version or commit are you running (`repterm --version` or `git rev-parse --short HEAD`)?
+2. Which operating system and host terminal emulator/version are you using?
+3. What is `$SHELL` (including Oh My Zsh/plugins), and can you attach a short recording or the exact keystrokes?
+EOF
+}
+
+collect_repro() {
+  local issue="$1" script="$2" dir="$3" timeout_s="$4"
+  [ -s "$script" ] || die "repro script is missing: $script"
+  local script_abs
+  script_abs="$(cd -- "$(dirname -- "$script")" && pwd)/$(basename -- "$script")"
+  mkdir -p "$dir"
+
+  local raw="${dir}/.raw.log"
+  local log="${dir}/log.txt"
+  local tail_file="${dir}/log-tail.txt"
+  local exit_file="${dir}/exit_code"
+  local -a prefix=()
+  if [ -z "${DISPLAY:-}" ] && command -v xvfb-run >/dev/null 2>&1; then
+    prefix=(xvfb-run -a)
+  fi
+
+  local rc=0
+  set +e
+  ( cd "$REPO_ROOT" \
+      && "${prefix[@]}" env RUST_LOG="${RUST_LOG:-debug}" \
+        timeout "$timeout_s" bash "$script_abs" ) > "$raw" 2>&1
+  rc=$?
+  set -e
+
+  printf '%s\n' "$rc" > "$exit_file"
+  redact_file "$raw" > "$log"
+  tail -n 200 "$log" > "$tail_file"
+  rm -f -- "$raw"
+  printf 'Captured %s log lines (exit %s) in %s\n' "$(wc -l < "$log" | tr -d ' ')" "$rc" "$log"
+}
+
+build_comment() {
+  local issue="$1" verdict="$2" dir="$3" artifacts_url="$4" output="$5"
+  local expected actual script log questions duplicate status_note
+
+  expected="$(file_text "${dir}/expected.txt" '_Not captured._')"
+  actual="$(file_text "${dir}/actual.txt" '_Not captured._')"
+  script="$(file_text "${dir}/repro.sh" '# No repro script was produced.')"
+  log="$(file_text "${dir}/log-tail.txt" '_No log captured._')"
+  questions="$(file_text "${dir}/questions.md" "$(default_questions)")"
+  duplicate="$(file_text "${dir}/duplicate.txt" '_No duplicate issue was identified._')"
+
+  case "$verdict" in
+    CONFIRMED) status_note="\`Todo\` (agent-todo may now claim this issue)" ;;
+    DUPLICATE) status_note="\`needs-info\` (tracked at the duplicate issue)" ;;
+    *) status_note="\`needs-info\` (answer the questions to unlock \`Todo\`)" ;;
+  esac
+
+  jq -nr \
+    --arg issue "$issue" \
+    --arg verdict "$verdict" \
+    --arg artifacts "$artifacts_url" \
+    --arg status_note "$status_note" \
+    --arg expected "$expected" \
+    --arg actual "$actual" \
+    --arg script "$script" \
+    --arg log "$log" \
+    --arg questions "$questions" \
+    --arg duplicate "$duplicate" \
+    '"## Repro attempt\n\n" +
+     "Verdict: **\($verdict)**\n\n" +
+     (if $artifacts != "" then
+        "Artifacts: [repro/\($issue)/](\($artifacts))\n\n"
+      else
+        "Artifacts: `repro/\($issue)/`\n\n"
+      end) +
+     "### Expected vs actual\n\n**Expected**\n\n\($expected)\n\n**Actual**\n\n\($actual)\n\n" +
+     (if $verdict == "NEEDS-INFO" then
+        "### Questions\n\n\($questions)\n\n"
+      else
+        ""
+      end) +
+     (if $verdict == "DUPLICATE" then
+        "### Duplicate\n\n\($duplicate)\n\n"
+      else
+        ""
+      end) +
+     "### repro.sh\n\n```bash\n\($script)\n```\n\n" +
+     "### Log (last 200 lines, RUST_LOG=debug)\n\n```text\n\($log)\n```\n\n" +
+     "---\nStatus: \($status_note)."' > "$output"
+}
+
+apply_verdict_label() {
+  local issue="$1" verdict="$2"
+  local label="agent:needs-info"
+  local labels name
+
+  gh label create "$label" --force \
+    --color 'D4C5F9' --description 'Repro needs more information before Todo' \
+    >/dev/null 2>&1 || true
+
+  labels="$(gh_api --paginate --jq '.[] | .name | select(startswith("agent:"))' \
+    "repos/${REPO}/issues/${issue}/labels" || true)"
+  while IFS= read -r name; do
+    [ -n "$name" ] || continue
+    gh_api -X DELETE "repos/${REPO}/issues/${issue}/labels/${name}" >/dev/null \
+      || echo "::warning::Could not remove ${name} from #${issue}" >&2
+  done <<< "$labels"
+
+  if [ "$verdict" != "CONFIRMED" ]; then
+    gh_api -X POST "repos/${REPO}/issues/${issue}/labels" \
+      -f "labels[]=${label}" >/dev/null \
+      || echo "::warning::Could not apply the ${label} label to #${issue}" >&2
+  fi
+}
+
+publish_result() {
+  local issue="$1" verdict="$2" dir="$3" artifacts_url="$4" dry_run="$5"
+  local status comment
+  status="$(status_for_verdict "$verdict")"
+  comment="$(mktemp "${TMPDIR:-/tmp}/repro-comment.XXXXXX")"
+
+  build_comment "$issue" "$verdict" "$dir" "$artifacts_url" "$comment"
+
+  if [ "$dry_run" -eq 1 ]; then
+    cat "$comment"
+    printf '\nStatus: %s\n' "$status"
+    rm -f -- "$comment"
+    return 0
+  fi
+
+  [ -n "$REPO" ] || die "set GITHUB_REPOSITORY or pass --repo through the workflow"
+  gh_api "repos/${REPO}/issues/${issue}/comments" -F body=@"$comment" >/dev/null
+  gh_api -X PATCH "repos/${REPO}/issues/${issue}" \
+    -f status="$status" --jq '.status.name' >/dev/null
+
+  apply_verdict_label "$issue" "$verdict"
+
+  rm -f -- "$comment"
+  echo "Posted repro attempt for #${issue}: ${verdict} (status ${status})."
+}
+
+agent_config() {
+  local issue="$1"
+  jq -nc \
+    --arg model "$MODEL" \
+    --arg sid "ses_agent_repro_${issue}" \
+    '{
+      "$schema": "https://opencode.ai/config.json",
+      "model": $model,
+      "providers": {
+        "opencode-go": {
+          "headers": {
+            "x-opencode-session": $sid
+          }
+        }
+      },
+      "permissions": {
+        "edit": {
+          ".env*": "deny",
+          ".github/workflows/*": "deny",
+          "scripts/agent/*": "deny"
+        },
+        "external_directory": "deny",
+        "webfetch": "deny",
+        "websearch": "deny",
+        "subagent": "deny",
+        "shell": {
+          "git push": "deny",
+          "git commit": "deny",
+          "git merge": "deny",
+          "git pull": "deny",
+          "gh": "deny",
+          "curl": "deny",
+          "wget": "deny",
+          "npm": "deny",
+          "npx": "deny",
+          "pnpm": "deny",
+          "yarn": "deny",
+          "bun": "deny",
+          "sudo": "deny",
+          "rm": "deny",
+          "dd": "deny",
+          "mkfs": "deny",
+          "shutdown": "deny",
+          "reboot": "deny",
+          "poweroff": "deny",
+          "halt": "deny",
+          "> /dev/": "deny"
+        }
+      }
+    }'
+}
+
+tracked_changes() {
+  ( cd "$REPO_ROOT" && git status --porcelain --untracked-files=all ) \
+    | grep -vE '^\?\? repro/' || true
+}
+
+run_repro() {
+  local issue="$1" body_file="$2" dir="$3" skip_agent="$4" dry_run="$5"
+  local artifacts_url="$6" timeout_s="$7"
+  local issue_dir="$dir"
+  local agent_rc=0
+
+  mkdir -p "$issue_dir"
+
+  if [ -z "$body_file" ]; then
+    [ -n "$REPO" ] || die "set GITHUB_REPOSITORY or pass --body-file"
+    gh_api "repos/${REPO}/issues/${issue}" > "${issue_dir}/issue.json"
+    jq -r '.body // ""' "${issue_dir}/issue.json" > "${issue_dir}/issue.md"
+    body_file="${issue_dir}/issue.md"
+  else
+    cp "$body_file" "${issue_dir}/issue.md"
+    body_file="${issue_dir}/issue.md"
+  fi
+
+  write_prompt "$issue" "$body_file" "${issue_dir}/prompt.md"
+
+  if [ "$skip_agent" -eq 0 ]; then
+    command -v opencode >/dev/null 2>&1 || die "opencode is not installed"
+    if [ -z "${OPENCODE_CONFIG_CONTENT:-}" ]; then
+      OPENCODE_CONFIG_CONTENT="$(agent_config "$issue")"
+      export OPENCODE_CONFIG_CONTENT
+    fi
+
+    set +e
+    env -u GH_TOKEN -u GITHUB_TOKEN opencode --standalone run \
+      --model "$MODEL" \
+      --auto \
+      --session "ses_agent_repro_${issue}" \
+      --archived \
+      -f "${issue_dir}/prompt.md" \
+      "Build a minimal reproduction for issue #${issue} following the attached prompt file." \
+      > "${issue_dir}/agent.raw.md" 2>&1
+    agent_rc=$?
+    set -e
+
+    redact_file "${issue_dir}/agent.raw.md" > "${issue_dir}/agent.md"
+    rm -f -- "${issue_dir}/agent.raw.md"
+    if [ "$agent_rc" -ne 0 ]; then
+      printf 'NEEDS-INFO\n' > "${issue_dir}/verdict.txt"
+      {
+        echo "The repro agent exited with status ${agent_rc}."
+        default_questions
+      } > "${issue_dir}/questions.md"
+    fi
+
+    local changed
+    changed="$(tracked_changes)"
+    if [ -n "$changed" ]; then
+      printf 'NEEDS-INFO\n' > "${issue_dir}/verdict.txt"
+      {
+        echo "The repro agent modified tracked or protected files, so the attempt was not confirmed:"
+        echo
+        printf '%s\n' "$changed"
+        echo
+        default_questions
+      } > "${issue_dir}/questions.md"
+    fi
+  fi
+
+  local f
+  for f in repro.sh expected.txt actual.txt verdict.txt questions.md duplicate.txt agent.md; do
+    [ -f "${issue_dir}/${f}" ] && redact_in_place "${issue_dir}/${f}"
+  done
+
+  local verdict
+  if [ -s "${issue_dir}/verdict.txt" ]; then
+    verdict="$(parse_verdict_file "${issue_dir}/verdict.txt")"
+  elif [ -s "${issue_dir}/agent.md" ]; then
+    verdict="$(parse_verdict_file "${issue_dir}/agent.md")"
+    printf '%s\n' "$verdict" > "${issue_dir}/verdict.txt"
+  else
+    verdict="NEEDS-INFO"
+    printf '%s\n' "$verdict" > "${issue_dir}/verdict.txt"
+  fi
+
+  if [ ! -s "${issue_dir}/repro.sh" ]; then
+    verdict="NEEDS-INFO"
+    printf '%s\n' "$verdict" > "${issue_dir}/verdict.txt"
+    [ -s "${issue_dir}/questions.md" ] || default_questions > "${issue_dir}/questions.md"
+  fi
+
+  if [ "$verdict" = "CONFIRMED" ]; then
+    collect_repro "$issue" "${issue_dir}/repro.sh" "$issue_dir" "$timeout_s"
+  fi
+
+  publish_result "$issue" "$verdict" "$issue_dir" "$artifacts_url" "$dry_run"
+}
+
+if (($# < 1)); then
+  usage
+  exit 2
+fi
+
+COMMAND="$1"
+shift
+
+case "$COMMAND" in
+  run)
+    ISSUE=""
+    BODY_FILE=""
+    DIR=""
+    SKIP_AGENT=0
+    DRY_RUN=0
+    ARTIFACTS_URL=""
+    TIMEOUT="$TIMEOUT_SECONDS"
+    while (($#)); do
+      case "$1" in
+        --issue) need_value "$1" "${2:-}"; ISSUE="$2"; shift 2 ;;
+        --body-file) need_value "$1" "${2:-}"; BODY_FILE="$2"; shift 2 ;;
+        --dir) need_value "$1" "${2:-}"; DIR="$2"; shift 2 ;;
+        --skip-agent) SKIP_AGENT=1; shift ;;
+        --dry-run) DRY_RUN=1; shift ;;
+        --artifacts-url) need_value "$1" "${2:-}"; ARTIFACTS_URL="$2"; shift 2 ;;
+        --timeout) need_value "$1" "${2:-}"; TIMEOUT="$2"; shift 2 ;;
+        -h|--help) usage; exit 0 ;;
+        *) die "unknown run argument: $1" ;;
+      esac
+    done
+    require_issue "$ISSUE"
+    [[ "$TIMEOUT" =~ ^[0-9]+$ ]] || die "--timeout must be an integer"
+    ((TIMEOUT > 0)) || die "--timeout must be greater than zero"
+    [ -n "$DIR" ] || DIR="repro/${ISSUE}"
+    run_repro "$ISSUE" "$BODY_FILE" "$DIR" "$SKIP_AGENT" "$DRY_RUN" "$ARTIFACTS_URL" "$TIMEOUT"
+    ;;
+  prompt)
+    ISSUE=""
+    BODY_FILE=""
+    OUTPUT=""
+    while (($#)); do
+      case "$1" in
+        --issue) need_value "$1" "${2:-}"; ISSUE="$2"; shift 2 ;;
+        --body-file) need_value "$1" "${2:-}"; BODY_FILE="$2"; shift 2 ;;
+        --output) need_value "$1" "${2:-}"; OUTPUT="$2"; shift 2 ;;
+        -h|--help) usage; exit 0 ;;
+        *) die "unknown prompt argument: $1" ;;
+      esac
+    done
+    require_issue "$ISSUE"
+    [ -n "$BODY_FILE" ] || die "--body-file is required for prompt"
+    if [ -n "$OUTPUT" ]; then
+      write_prompt "$ISSUE" "$BODY_FILE" "$OUTPUT"
+      echo "Wrote repro prompt to ${OUTPUT}."
+    else
+      TMP_PROMPT="$(mktemp "${TMPDIR:-/tmp}/repro-prompt.XXXXXX")"
+      write_prompt "$ISSUE" "$BODY_FILE" "$TMP_PROMPT"
+      cat "$TMP_PROMPT"
+      rm -f -- "$TMP_PROMPT"
+    fi
+    ;;
+  collect)
+    ISSUE=""
+    SCRIPT=""
+    DIR=""
+    TIMEOUT="$TIMEOUT_SECONDS"
+    while (($#)); do
+      case "$1" in
+        --issue) need_value "$1" "${2:-}"; ISSUE="$2"; shift 2 ;;
+        --script) need_value "$1" "${2:-}"; SCRIPT="$2"; shift 2 ;;
+        --dir) need_value "$1" "${2:-}"; DIR="$2"; shift 2 ;;
+        --timeout) need_value "$1" "${2:-}"; TIMEOUT="$2"; shift 2 ;;
+        -h|--help) usage; exit 0 ;;
+        *) die "unknown collect argument: $1" ;;
+      esac
+    done
+    [ -n "$ISSUE$DIR" ] || die "collect needs --issue or --dir"
+    [ -n "$DIR" ] || DIR="repro/${ISSUE}"
+    if [ -n "$ISSUE" ]; then
+      require_issue "$ISSUE"
+    fi
+    [ -n "$SCRIPT" ] || SCRIPT="${DIR}/repro.sh"
+    [[ "$TIMEOUT" =~ ^[0-9]+$ ]] || die "--timeout must be an integer"
+    ((TIMEOUT > 0)) || die "--timeout must be greater than zero"
+    collect_repro "${ISSUE:-0}" "$SCRIPT" "$DIR" "$TIMEOUT"
+    ;;
+  redact)
+    INPUT=""
+    OUTPUT=""
+    while (($#)); do
+      case "$1" in
+        --input) need_value "$1" "${2:-}"; INPUT="$2"; shift 2 ;;
+        --output) need_value "$1" "${2:-}"; OUTPUT="$2"; shift 2 ;;
+        -h|--help) usage; exit 0 ;;
+        *) die "unknown redact argument: $1" ;;
+      esac
+    done
+    if [ -n "$OUTPUT" ]; then
+      redact_file "${INPUT:--}" > "$OUTPUT"
+    else
+      redact_file "${INPUT:--}"
+    fi
+    ;;
+  classify)
+    INPUT=""
+    while (($#)); do
+      case "$1" in
+        --input) need_value "$1" "${2:-}"; INPUT="$2"; shift 2 ;;
+        -h|--help) usage; exit 0 ;;
+        *) die "unknown classify argument: $1" ;;
+      esac
+    done
+    if [ -n "$INPUT" ]; then
+      parse_verdict_file "$INPUT"
+    else
+      TMP_INPUT="$(mktemp "${TMPDIR:-/tmp}/repro-verdict.XXXXXX")"
+      cat > "$TMP_INPUT"
+      parse_verdict_file "$TMP_INPUT"
+      rm -f -- "$TMP_INPUT"
+    fi
+    ;;
+  comment)
+    ISSUE=""
+    VERDICT=""
+    DIR=""
+    ARTIFACTS_URL=""
+    OUTPUT=""
+    while (($#)); do
+      case "$1" in
+        --issue) need_value "$1" "${2:-}"; ISSUE="$2"; shift 2 ;;
+        --verdict) need_value "$1" "${2:-}"; VERDICT="$2"; shift 2 ;;
+        --dir) need_value "$1" "${2:-}"; DIR="$2"; shift 2 ;;
+        --artifacts-url) need_value "$1" "${2:-}"; ARTIFACTS_URL="$2"; shift 2 ;;
+        --output) need_value "$1" "${2:-}"; OUTPUT="$2"; shift 2 ;;
+        -h|--help) usage; exit 0 ;;
+        *) die "unknown comment argument: $1" ;;
+      esac
+    done
+    require_issue "$ISSUE"
+    [ -n "$DIR" ] || DIR="repro/${ISSUE}"
+    if [ -z "$VERDICT" ]; then
+      VERDICT="$(parse_verdict_file "${DIR}/verdict.txt")"
+    fi
+    VERDICT="$(normalize_verdict "$VERDICT")"
+    if [ -n "$OUTPUT" ]; then
+      build_comment "$ISSUE" "$VERDICT" "$DIR" "$ARTIFACTS_URL" "$OUTPUT"
+    else
+      TMP_COMMENT="$(mktemp "${TMPDIR:-/tmp}/repro-comment.XXXXXX")"
+      build_comment "$ISSUE" "$VERDICT" "$DIR" "$ARTIFACTS_URL" "$TMP_COMMENT"
+      cat "$TMP_COMMENT"
+      rm -f -- "$TMP_COMMENT"
+    fi
+    ;;
+  publish)
+    ISSUE=""
+    VERDICT=""
+    DIR=""
+    ARTIFACTS_URL=""
+    DRY_RUN=0
+    while (($#)); do
+      case "$1" in
+        --issue) need_value "$1" "${2:-}"; ISSUE="$2"; shift 2 ;;
+        --verdict) need_value "$1" "${2:-}"; VERDICT="$2"; shift 2 ;;
+        --dir) need_value "$1" "${2:-}"; DIR="$2"; shift 2 ;;
+        --artifacts-url) need_value "$1" "${2:-}"; ARTIFACTS_URL="$2"; shift 2 ;;
+        --dry-run) DRY_RUN=1; shift ;;
+        -h|--help) usage; exit 0 ;;
+        *) die "unknown publish argument: $1" ;;
+      esac
+    done
+    require_issue "$ISSUE"
+    [ -n "$DIR" ] || DIR="repro/${ISSUE}"
+    if [ -z "$VERDICT" ]; then
+      VERDICT="$(parse_verdict_file "${DIR}/verdict.txt")"
+    fi
+    VERDICT="$(normalize_verdict "$VERDICT")"
+    publish_result "$ISSUE" "$VERDICT" "$DIR" "$ARTIFACTS_URL" "$DRY_RUN"
+    ;;
+  -h|--help)
+    usage
+    ;;
+  *)
+    die "unknown command: $COMMAND"
+    ;;
+esac

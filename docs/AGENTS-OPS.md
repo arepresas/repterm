@@ -1,12 +1,13 @@
 # Agent CI operations runbook
 
 This runbook covers the GitHub-native automation around `agent-perf`,
-`agent-todo`, `agent-review`, and `agent-fix-review`: performance budgets,
-status labels, timing metrics, commit titles, lock hygiene, retriggering, and
-secret rotation.
+`agent-repro`, `agent-todo`, `agent-review`, and `agent-fix-review`:
+performance budgets, repro gating, status labels, timing metrics, commit
+titles, lock hygiene, retriggering, and secret rotation.
 
-Helper scripts live in [`scripts/agent/`](../scripts/agent/) and
-[`scripts/perf/`](../scripts/perf/). They use the same `gh api` and `jq`
+Helper scripts live in [`scripts/agent/`](../scripts/agent/),
+[`scripts/perf/`](../scripts/perf/), and
+[`scripts/repro/`](../scripts/repro/). They use the same `gh api` and `jq`
 tooling as the workflows and do not require a local checkout of any other
 service.
 
@@ -29,6 +30,7 @@ These labels mirror the issue status and make queue depth visible:
 | --- | --- | --- |
 | `agent:in-progress` | A worker claims a Todo issue | The run fails, is skipped, or reaches review |
 | `agent:in-review` | An agent PR is open | The PR is closed or merged |
+| `agent:needs-info` | A repro attempt needs reporter details or is a duplicate | The repro is confirmed and the issue reaches Todo |
 | `agent:failed` | A run cannot resolve the issue | A later run claims it again |
 | `agent:stuck` | A stale lock or blocked run needs attention | The issue is claimed or closed |
 
@@ -127,6 +129,109 @@ suggesting a culprit. The read-only prompt is
 [`scripts/perf/perf-prompt.md`](../scripts/perf/perf-prompt.md). The workflow
 file is maintainer-owned because agents cannot edit `.github/workflows/*`; add
 `agent-perf.yml` on PR and nightly `main` as shown in [PERF.md](PERF.md).
+
+## Repro builder
+
+Bug reports often arrive with a failing `cargo test` log but no version, OS,
+`$SHELL`, or minimal steps. `scripts/repro/repro.sh` gates the Todo transition:
+it builds `repro/<issue>/repro.sh`, runs it headlessly with `RUST_LOG=debug`,
+keeps only the last 200 redacted log lines, and posts a `Repro attempt`
+comment. Only `CONFIRMED` moves the issue to `Todo`; `NEEDS-INFO` and
+`DUPLICATE` move it to `needs-info` and apply `agent:needs-info`.
+
+Run the pieces directly while tuning a repro:
+
+```bash
+scripts/repro/repro.sh prompt --issue 84 --body-file /tmp/issue-84.md
+scripts/repro/repro.sh collect --issue 84 --script repro/84/repro.sh
+scripts/repro/repro.sh comment --issue 84 --dir repro/84 --output /tmp/repro-comment.md
+scripts/repro/repro.sh publish --issue 84 --dir repro/84 --dry-run
+```
+
+`run` wraps fetch, prompt, read-only agent, classification, collection, and
+publish:
+
+```bash
+scripts/repro/repro.sh run --issue 84 --artifacts-url "$RUN_URL"
+```
+
+The agent may write only under `repro/<issue>/`; the helper checks
+`git status` after it finishes and downgrades any attempt that touched tracked
+or protected files to `NEEDS-INFO`. It never pushes, commits, or opens a PR.
+Logs and artifact text pass through credential redaction before they reach the
+comment, and the agent runs without `GH_TOKEN` or `OPENCODE_API_KEY` in env.
+The helper lives under `scripts/repro/` and, like `scripts/agent/` and
+`scripts/perf/`, is a protected path for `agent-todo`: a token-bearing helper
+must not be writable by the agent process it publishes. It creates and applies
+the `agent:needs-info` label itself.
+
+Workflow files are maintainer-owned because `agent-todo` cannot edit
+`.github/workflows/*`. Add `agent-repro.yml` (or call the same command from an
+existing trusted workflow) with this shape:
+
+```yaml
+name: agent-repro
+on:
+  issues:
+    types: [opened, reopened, labeled]
+  workflow_dispatch:
+    inputs:
+      issue:
+        description: Bug issue number
+        required: true
+        type: string
+permissions: {}
+jobs:
+  repro:
+    if: >
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.issue && contains(github.event.issue.labels.*.name, 'bug'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      issues: write
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
+      MODEL_SELECTOR: opencode-go/deepseek-v4.1-flash
+      HOME: /tmp
+      XDG_CONFIG_HOME: /tmp/opencode-config
+      OPENCODE_DISABLE_PROJECT_CONFIG: "1"
+      OPENCODE_DISABLE_EXTERNAL_SKILLS: "1"
+      OPENCODE_DISABLE_CLAUDE_CODE_SKILLS: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - run: |
+          set -euo pipefail
+          npm install --global @opencode/cli@2.4.2
+          ISSUE="${{ github.event.issue.number || inputs.issue }}"
+          STATUS="$(gh api "repos/$GITHUB_REPOSITORY/issues/$ISSUE" --jq '.status.name')"
+          if [ "$STATUS" != "Todo" ]; then
+            echo "#$ISSUE status is $STATUS; repro is not needed"
+            exit 0
+          fi
+          scripts/repro/repro.sh run \
+            --issue "$ISSUE" \
+            --artifacts-url "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+      - if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: repro-${{ github.event.issue.number || inputs.issue }}
+          path: repro/
+          if-no-files-found: ignore
+```
+
+The workflow needs `issues: write` for the comment and status transition,
+`contents: read` for checkout, and no `pull-requests: write` or push token in
+the agent step. Keep `OPENCODE_API_KEY` scoped to the repro step and never pass
+`GH_TOKEN` into the agent process.
+
+Status changes do not emit an `issues` event, so also dispatch the workflow
+from the same scheduled poll that drives `agent-todo` (or ask the status
+automation to call it) when a bug issue enters `Todo` later.
 
 ## Commit titles
 
@@ -243,6 +348,10 @@ output format.
 - `agent-perf`: use **Actions → agent-perf → Run workflow**, or re-run the
   `scripts/perf/perf.sh measure` and `publish` commands locally with the latest
   `main` artifact as `--base`. Nightly `main` refreshes the trend.
+- `agent-repro`: use **Actions → agent-repro → Run workflow** with the issue
+  number, or dispatch it from the same poll that watches `Todo` bugs. Re-run
+  `scripts/repro/repro.sh run --issue N --artifacts-url URL` directly to test
+  prompt or redaction changes.
 - `agent-todo`: use **Actions → agent-todo → Run workflow**
   (`workflow_dispatch`). It also runs every 15 minutes, fires on newly opened
   or reopened issues, and polls `Todo` status each run. To retry one issue, set
@@ -324,6 +433,8 @@ activity.
 | --- | --- | --- |
 | Perf job is red | `perf:regression` comment and `perf.json` artifact | Fix growth over 20% or startup growth over 100 ms, or document an accepted budget change |
 | No perf baseline on a PR | Latest successful `main` run and `perf` artifact | Land one nightly run, then re-run the PR job |
+| Bug stays in `needs-info` | `Repro attempt` comment and `agent:needs-info` label | Answer the questions or mark the duplicate, then set status `Todo` |
+| Repro comment contains a secret | Artifact log and redaction patterns | Rotate the credential, remove the artifact, and extend `redact_stream` |
 | Issue stays `In progress` | `refs/agent-locks/issue-N`, workflow run log | Run the janitor dry-run; if the run is gone, release and set `Todo` |
 | Issue keeps being skipped | Lock age and `agent:stuck` label | Wait for TTL or release the stale lock manually |
 | Agent PR has no labels | Bookkeeping step did not run | Run `scripts/agent/labels.sh apply N "In review"` |
