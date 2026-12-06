@@ -172,6 +172,13 @@ else
   fail "captures a bounded, redacted log with the exit code"
 fi
 
+"$REPRO" comment --issue 84 --dir "$COLLECT" > "$TMP/collect-comment.md"
+if contains "$(cat "$TMP/collect-comment.md")" "exit 3"; then
+  pass "shows the repro exit code in the comment"
+else
+  fail "shows the repro exit code in the comment"
+fi
+
 RUN_DIR="$TMP/run-needs-info"
 mkdir -p "$RUN_DIR"
 printf 'NEEDS-INFO\n' > "$RUN_DIR/verdict.txt"

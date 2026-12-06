@@ -126,12 +126,10 @@ redact_in_place() {
 redact_dir() {
   local dir="$1"
   [ -d "$dir" ] || return 0
-  local -a files=()
-  mapfile -d '' -t files < <(find "$dir" -type f -print0)
   local file
-  for file in "${files[@]}"; do
+  while IFS= read -r -d '' file; do
     redact_in_place "$file"
-  done
+  done < <(find "$dir" -type f -print0)
 }
 
 write_prompt() {
@@ -181,6 +179,16 @@ file_text() {
     cat "$file"
   else
     printf '%s\n' "$fallback"
+  fi
+}
+
+cap_text() {
+  local text="$1" limit="$2" label="$3"
+  if ((${#text} > limit)); then
+    printf '%s\n\n_Truncated after %s characters; see the artifact for the full %s._\n' \
+      "${text:0:limit}" "$limit" "$label"
+  else
+    printf '%s\n' "$text"
   fi
 }
 
@@ -234,10 +242,15 @@ collect_repro() {
   local file_blocks=$(( max_artifact_bytes / 1024 ))
   [ "$file_blocks" -gt 0 ] || file_blocks=1
 
+  local full
+  full="$(mktemp "${TMPDIR:-/tmp}/repro-output.XXXXXX")"
+
   local rc=0
   set +e
-  ( cd "$sandbox" || exit 1
-    ulimit -f "$file_blocks" 2>/dev/null || true
+  # Write to a file instead of piping through head so the repro script's real
+  # exit status survives; ulimit caps the file as well as the sandbox.
+  ( ulimit -f "$file_blocks" 2>/dev/null || true
+    cd "$sandbox" || exit 1
     env -u GH_TOKEN -u GITHUB_TOKEN -u AGENT_PAT \
       -u OPENCODE_API_KEY -u TINYFISH_API_KEY \
       -u GITHUB_WORKSPACE -u RUNNER_WORKSPACE -u OLDPWD \
@@ -247,15 +260,17 @@ collect_repro() {
       -u ACTIONS_ID_TOKEN_REQUEST_URL \
       RUST_LOG="${RUST_LOG:-debug}" \
       "${prefix[@]}" timeout "$timeout_s" bash "$sandbox_script" 2>&1 ) \
-    | head -c "$max_bytes" > "$raw"
-  rc=${PIPESTATUS[0]}
+    > "$full"
+  rc=$?
   set -e
   [ -n "$rc" ] || rc=0
   rm -rf -- "$sandbox"
 
-  if [ "$(wc -c < "$raw" | tr -d ' ')" -ge "$max_bytes" ]; then
+  if [ "$(wc -c < "$full" | tr -d ' ')" -ge "$max_bytes" ]; then
     truncated=" (truncated at ${max_bytes} bytes)"
   fi
+  head -c "$max_bytes" "$full" > "$raw"
+  rm -f -- "$full"
 
   printf '%s\n' "$rc" > "$exit_file"
   redact_file "$raw" > "$log"
@@ -271,14 +286,15 @@ collect_repro() {
 
 build_comment() {
   local issue="$1" verdict="$2" dir="$3" artifacts_url="$4" output="$5"
-  local expected actual script log questions duplicate status_note
+  local expected actual script log questions duplicate status_note exit_code
 
-  expected="$(file_text "${dir}/expected.txt" '_Not captured._')"
-  actual="$(file_text "${dir}/actual.txt" '_Not captured._')"
-  script="$(file_text "${dir}/repro.sh" '# No repro script was produced.')"
-  log="$(file_text "${dir}/log-tail.txt" '_No log captured._')"
-  questions="$(file_text "${dir}/questions.md" "$(default_questions)")"
-  duplicate="$(file_text "${dir}/duplicate.txt" '_No duplicate issue was identified._')"
+  expected="$(cap_text "$(file_text "${dir}/expected.txt" '_Not captured._')" 4000 'expected output')"
+  actual="$(cap_text "$(file_text "${dir}/actual.txt" '_Not captured._')" 4000 'actual output')"
+  script="$(cap_text "$(file_text "${dir}/repro.sh" '# No repro script was produced.')" 12000 'repro script')"
+  log="$(cap_text "$(file_text "${dir}/log-tail.txt" '_No log captured._')" 20000 'log')"
+  questions="$(cap_text "$(file_text "${dir}/questions.md" "$(default_questions)")" 4000 'questions')"
+  duplicate="$(cap_text "$(file_text "${dir}/duplicate.txt" '_No duplicate issue was identified._')" 4000 'duplicate evidence')"
+  exit_code="$(file_text "${dir}/exit_code" 'not run')"
 
   case "$verdict" in
     CONFIRMED) status_note="\`Todo\` (agent-todo may now claim this issue)" ;;
@@ -295,6 +311,7 @@ build_comment() {
     --arg actual "$actual" \
     --arg script "$script" \
     --arg log "$log" \
+    --arg exit_code "$exit_code" \
     --arg questions "$questions" \
     --arg duplicate "$duplicate" \
     '"## Repro attempt\n\n" +
@@ -316,7 +333,7 @@ build_comment() {
         ""
       end) +
      "### repro.sh\n\n```bash\n\($script)\n```\n\n" +
-     "### Log (last 200 lines, RUST_LOG=debug)\n\n```text\n\($log)\n```\n\n" +
+     "### Log (exit \($exit_code); last 200 lines, RUST_LOG=debug)\n\n```text\n\($log)\n```\n\n" +
      "---\nStatus: \($status_note)."' > "$output"
 }
 
@@ -325,7 +342,7 @@ apply_verdict_label() {
   local label="agent:needs-info"
   local labels name
 
-  gh label create "$label" --force \
+  gh label create "$label" --force --repo "$REPO" \
     --color 'D4C5F9' --description 'Repro needs more information before Todo' \
     >/dev/null 2>&1 || true
 
@@ -411,8 +428,10 @@ agent_config() {
       },
       "permissions": [
         {"action": "*", "resource": "*", "effect": "deny"},
+        {"action": "external_directory", "resource": "*", "effect": "deny"},
         {"action": "read", "resource": "*", "effect": "allow"},
         {"action": "read", "resource": ".env*", "effect": "deny"},
+        {"action": "read", "resource": "*.env*", "effect": "deny"},
         {"action": "glob", "resource": "*", "effect": "allow"},
         {"action": "grep", "resource": "*", "effect": "allow"},
         {"action": "edit", "resource": ("repro/" + $issue + "/*"), "effect": "allow"},
@@ -481,9 +500,6 @@ run_repro() {
   [ -n "$base_sha" ] || die "repro requires a git checkout"
 
   mkdir -p "$issue_dir"
-  if ! park_issue "$issue" "$dry_run"; then
-    return 0
-  fi
 
   if [ -z "$body_file" ]; then
     [ -n "$REPO" ] || die "set GITHUB_REPOSITORY or pass --body-file"
@@ -499,13 +515,21 @@ run_repro() {
 
   if [ "$skip_agent" -eq 0 ]; then
     command -v opencode >/dev/null 2>&1 || die "opencode is not installed"
-    if [ -z "${OPENCODE_CONFIG_CONTENT:-}" ]; then
-      OPENCODE_CONFIG_CONTENT="$(agent_config "$issue")"
-      export OPENCODE_CONFIG_CONTENT
-    fi
+  fi
+
+  # Park only after the body, prompt, and tool checks succeed so a failure in
+  # that window cannot leave the issue stranded in needs-info.
+  if ! park_issue "$issue" "$dry_run"; then
+    return 0
+  fi
+
+  if [ "$skip_agent" -eq 0 ]; then
+    OPENCODE_CONFIG_CONTENT="$(agent_config "$issue")"
+    export OPENCODE_CONFIG_CONTENT
 
     set +e
     env -u GH_TOKEN -u GITHUB_TOKEN -u AGENT_PAT \
+      OPENCODE_DISABLE_PROJECT_CONFIG=1 \
       timeout "$timeout_s" opencode --standalone run \
       --model "$MODEL" \
       --auto \

@@ -130,7 +130,8 @@ scripts/repro/repro.sh run --issue 84 --artifacts-url "$RUN_URL"
 The repro agent uses a default-deny permission list: it may read, glob, and
 grep; it may edit only `repro/<issue>/`; and it may run only `cargo
 test`/`build`/`check`, headless `cargo test`, and `git status`. Everything else,
-including network tools, subagents, and other shell commands, is denied. The helper checks `git status`
+including network tools, subagents, other shell commands, external
+directories, and nested `.env*` files, is denied. The helper checks `git status`
 after the agent and after the repro script, restores protected paths from the
 base commit, and downgrades any attempt that touched tracked or protected files
 to `NEEDS-INFO`. It parks only issues in `Todo` or an empty status and skips an
@@ -144,7 +145,10 @@ agent cannot edit `scripts/repro/`; the helper creates and applies the
 Workflow files are maintainer-owned because `agent-todo` cannot edit
 `.github/workflows/*`. The gate starts only after a maintainer adds
 `agent-repro.yml` (or calls the same command from an existing trusted
-workflow); this helper does not create workflow files. Add it with this shape:
+workflow); this helper does not create workflow files. Before enabling it,
+create the `needs-info` issue status option (the helper PATCHes it) and add
+`scripts/repro/` to `agent-todo`'s protected-path regex and its restore/clean
+paths. Add the workflow with this shape:
 
 ```yaml
 name: agent-repro
