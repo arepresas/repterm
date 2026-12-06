@@ -98,7 +98,9 @@ printf 'Verdict: DUPLICATE 42\n' > "$TMP/duplicate.txt"
 if [ "$("$REPRO" classify --input "$TMP/confirmed.txt")" = "CONFIRMED" ] \
   && [ "$("$REPRO" classify --input "$TMP/needs-info.txt")" = "NEEDS-INFO" ] \
   && [ "$("$REPRO" classify --input "$TMP/duplicate.txt")" = "DUPLICATE" ] \
-  && [ "$(printf 'unexpected\n' | "$REPRO" classify)" = "NEEDS-INFO" ]; then
+  && [ "$(printf 'unexpected\n' | "$REPRO" classify)" = "NEEDS-INFO" ] \
+  && [ "$(printf 'not CONFIRMED; NEEDS-INFO\n' | "$REPRO" classify)" = "NEEDS-INFO" ] \
+  && [ "$(printf 'CONFIRMED\nNEEDS-INFO\n' | "$REPRO" classify)" = "NEEDS-INFO" ]; then
   pass "classifies verdicts and fails closed"
 else
   fail "classifies verdicts and fails closed"
@@ -181,21 +183,42 @@ export GH_LOG="$TMP/run-needs-info.gh.log"
 set +e
 RUN_OUT="$(PATH="$TMP/bin:$PATH" \
   GITHUB_REPOSITORY="owner/repo" \
-  GH_STATUS="needs-info" \
+  GH_STATUS="Todo" \
   DISPLAY=:0 \
   bash "$REPRO" run --issue 84 --body-file "$TMP/body.md" --dir "$RUN_DIR" --skip-agent 2>&1)"
 RUN_RC=$?
 set -e
-FIRST_CALL="$(head -n 1 "$GH_LOG")"
 if [ "$RUN_RC" -eq 0 ] \
-  && contains "$FIRST_CALL" "-X PATCH" \
-  && contains "$FIRST_CALL" "status=needs-info" \
+  && logged "-X PATCH" \
+  && logged "status=needs-info" \
   && logged "comments" \
   && ! logged "status=Todo" \
   && ! contains "$(cat "$RUN_DIR/notes.txt")" "correct horse"; then
   pass "run parks the issue before the agent and NEEDS-INFO stays out of Todo"
 else
   fail "run parks the issue before the agent and NEEDS-INFO stays out of Todo (rc=$RUN_RC): $RUN_OUT"
+fi
+
+CLAIMED_DIR="$TMP/run-claimed"
+mkdir -p "$CLAIMED_DIR"
+printf 'NEEDS-INFO\n' > "$CLAIMED_DIR/verdict.txt"
+printf '#!/usr/bin/env bash\nset -euo pipefail\necho repro\n' > "$CLAIMED_DIR/repro.sh"
+export GH_LOG="$TMP/run-claimed.gh.log"
+: > "$GH_LOG"
+set +e
+CLAIMED_OUT="$(PATH="$TMP/bin:$PATH" \
+  GITHUB_REPOSITORY="owner/repo" \
+  GH_STATUS="In progress" \
+  DISPLAY=:0 \
+  bash "$REPRO" run --issue 84 --body-file "$TMP/body.md" --dir "$CLAIMED_DIR" --skip-agent 2>&1)"
+CLAIMED_RC=$?
+set -e
+if [ "$CLAIMED_RC" -eq 0 ] \
+  && ! logged "-X PATCH" \
+  && ! logged "comments"; then
+  pass "run skips an issue that is already claimed"
+else
+  fail "run skips an issue that is already claimed (rc=$CLAIMED_RC): $CLAIMED_OUT"
 fi
 
 CONFIRMED_REPO="$TMP/confirmed-repo"
@@ -216,14 +239,13 @@ export GH_LOG="$TMP/run-confirmed.gh.log"
 set +e
 RUN_OUT="$(PATH="$TMP/bin:$PATH" \
   GITHUB_REPOSITORY="owner/repo" \
-  GH_STATUS="needs-info" \
+  GH_STATUS="Todo" \
   DISPLAY=:0 \
   bash "$CONFIRMED_REPO/scripts/repro/repro.sh" run --issue 84 --body-file "$TMP/body.md" --dir "$RUN_DIR" --skip-agent 2>&1)"
 RUN_RC=$?
 set -e
-FIRST_CALL="$(head -n 1 "$GH_LOG")"
 if [ "$RUN_RC" -eq 0 ] \
-  && contains "$FIRST_CALL" "status=needs-info" \
+  && logged "status=needs-info" \
   && logged "status=Todo" \
   && logged "comments"; then
   pass "run parks the issue and publishes CONFIRMED as Todo"

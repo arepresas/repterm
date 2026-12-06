@@ -41,6 +41,8 @@ Environment:
   MODEL_SELECTOR      OpenCode model selector (default: opencode-go/deepseek-v4.1-flash).
   RUST_LOG            Log level used by repro.sh (default: debug).
   REPRO_MAX_LOG_BYTES Maximum captured log size in bytes (default: 1048576).
+  REPRO_MAX_ARTIFACT_BYTES
+                      Maximum total artifact size in bytes (default: 10485760).
 
 Verdicts:
   CONFIRMED           Move the issue to Todo for agent-todo.
@@ -115,6 +117,8 @@ redact_in_place() {
   local file="$1"
   [ -s "$file" ] || return 0
   local tmp="${file}.redact.$$"
+  # Keep the executable bit on repro.sh and other agent-produced scripts.
+  cp -p "$file" "$tmp"
   redact_file "$file" > "$tmp"
   mv "$tmp" "$file"
 }
@@ -147,17 +151,28 @@ write_prompt() {
 
 parse_verdict_file() {
   local file="$1"
-  local line token
+  local line token content
   if [ ! -s "$file" ]; then
     printf 'NEEDS-INFO\n'
     return
   fi
-  line="$(grep -Ei '^[[:space:]]*(#+[[:space:]]*)?verdict[[:space:]]*:?' "$file" | head -n 1 || true)"
-  if [ -z "$line" ]; then
-    line="$(cat "$file")"
+  line="$(grep -Ei '^[[:space:]]*(#+[[:space:]]*)?verdict[[:space:]]*:' "$file" | head -n 1 || true)"
+  if [ -n "$line" ]; then
+    token="$(printf '%s' "$line" | grep -Eio 'CONFIRMED|NEEDS[-_]INFO|DUPLICATE' | head -n 1 || true)"
+    normalize_verdict "$token"
+    return
   fi
-  token="$(printf '%s' "$line" | grep -Eio 'CONFIRMED|NEEDS[-_]INFO|DUPLICATE' | head -n 1 || true)"
-  normalize_verdict "$token"
+  # Accept a bare verdict file only when it contains exactly one verdict.
+  content="$(tr -d '\r' < "$file" | sed -E 's/^[[:space:]]+//; s/[[:space:]]+$//')"
+  if [[ "$content" =~ ^[Cc][Oo][Nn][Ff][Ii][Rr][Mm][Ee][Dd]$ ]]; then
+    printf 'CONFIRMED\n'
+  elif [[ "$content" =~ ^[Nn][Ee][Ee][Dd][Ss][-_]?[Ii][Nn][Ff][Oo]$ ]]; then
+    printf 'NEEDS-INFO\n'
+  elif [[ "$content" =~ ^[Dd][Uu][Pp][Ll][Ii][Cc][Aa][Tt][Ee]([[:space:]]+#?[0-9]+)?$ ]]; then
+    printf 'DUPLICATE\n'
+  else
+    printf 'NEEDS-INFO\n'
+  fi
 }
 
 file_text() {
@@ -180,8 +195,6 @@ EOF
 collect_repro() {
   local issue="$1" script="$2" dir="$3" timeout_s="$4"
   [ -s "$script" ] || die "repro script is missing: $script"
-  local script_abs
-  script_abs="$(cd -- "$(dirname -- "$script")" && pwd)/$(basename -- "$script")"
   mkdir -p "$dir"
 
   local raw="${dir}/.raw.log"
@@ -189,26 +202,56 @@ collect_repro() {
   local tail_file="${dir}/log-tail.txt"
   local exit_file="${dir}/exit_code"
   local max_bytes="${REPRO_MAX_LOG_BYTES:-1048576}"
+  local max_artifact_bytes="${REPRO_MAX_ARTIFACT_BYTES:-10485760}"
   local truncated=""
   local -a prefix=()
   if [ -z "${DISPLAY:-}" ] && command -v xvfb-run >/dev/null 2>&1; then
     prefix=(xvfb-run -a)
   fi
 
-  # The repro script is agent/issue controlled. Run it without the workflow
-  # credentials and cap its output so it cannot exfiltrate a token or fill the
-  # runner disk before publish.
+  local artifact_bytes
+  artifact_bytes="$(du -sb "$dir" 2>/dev/null | cut -f1 || true)"
+  if [ "${artifact_bytes:-0}" -gt "$max_artifact_bytes" ]; then
+    die "repro artifacts exceed ${max_artifact_bytes} bytes"
+  fi
+
+  # Run the agent/issue-controlled script in a throwaway checkout, without the
+  # workflow credentials. The script gets its own copy of repro/<issue>/ and
+  # cannot modify tracked files in REPO_ROOT through relative paths.
+  local sandbox
+  sandbox="$(mktemp -d "${TMPDIR:-/tmp}/repro-sandbox.XXXXXX")"
+  if ! git -C "$REPO_ROOT" archive --format=tar HEAD | tar -x -C "$sandbox"; then
+    rm -rf -- "$sandbox"
+    die "could not create a throwaway checkout for the repro"
+  fi
+  local sandbox_dir="${sandbox}/repro/${issue}"
+  mkdir -p "$sandbox_dir"
+  cp -a "$dir/." "$sandbox_dir/"
+  local sandbox_script="${sandbox_dir}/repro.sh"
+  cp "$script" "$sandbox_script"
+
+  # Cap file growth inside the sandbox so a bad script cannot fill the runner.
+  local file_blocks=$(( max_artifact_bytes / 1024 ))
+  [ "$file_blocks" -gt 0 ] || file_blocks=1
+
   local rc=0
   set +e
-  ( cd "$REPO_ROOT" \
-      && env -u GH_TOKEN -u GITHUB_TOKEN -u AGENT_PAT \
-        -u OPENCODE_API_KEY -u TINYFISH_API_KEY \
-        RUST_LOG="${RUST_LOG:-debug}" \
-        "${prefix[@]}" timeout "$timeout_s" bash "$script_abs" 2>&1 ) \
+  ( cd "$sandbox" || exit 1
+    ulimit -f "$file_blocks" 2>/dev/null || true
+    env -u GH_TOKEN -u GITHUB_TOKEN -u AGENT_PAT \
+      -u OPENCODE_API_KEY -u TINYFISH_API_KEY \
+      -u GITHUB_WORKSPACE -u RUNNER_WORKSPACE -u OLDPWD \
+      -u GITHUB_ENV -u GITHUB_OUTPUT -u GITHUB_PATH \
+      -u GITHUB_STEP_SUMMARY -u GITHUB_STATE \
+      -u ACTIONS_RUNTIME_TOKEN -u ACTIONS_ID_TOKEN_REQUEST_TOKEN \
+      -u ACTIONS_ID_TOKEN_REQUEST_URL \
+      RUST_LOG="${RUST_LOG:-debug}" \
+      "${prefix[@]}" timeout "$timeout_s" bash "$sandbox_script" 2>&1 ) \
     | head -c "$max_bytes" > "$raw"
   rc=${PIPESTATUS[0]}
   set -e
   [ -n "$rc" ] || rc=0
+  rm -rf -- "$sandbox"
 
   if [ "$(wc -c < "$raw" | tr -d ' ')" -ge "$max_bytes" ]; then
     truncated=" (truncated at ${max_bytes} bytes)"
@@ -218,6 +261,11 @@ collect_repro() {
   redact_file "$raw" > "$log"
   tail -n 200 "$log" > "$tail_file"
   rm -f -- "$raw"
+
+  artifact_bytes="$(du -sb "$dir" 2>/dev/null | cut -f1 || true)"
+  if [ "${artifact_bytes:-0}" -gt "$max_artifact_bytes" ]; then
+    die "repro artifacts exceed ${max_artifact_bytes} bytes"
+  fi
   printf 'Captured %s log lines (exit %s) in %s%s\n' "$(wc -l < "$log" | tr -d ' ')" "$rc" "$log" "$truncated"
 }
 
@@ -350,6 +398,7 @@ agent_config() {
   jq -nc \
     --arg model "$MODEL" \
     --arg sid "ses_agent_repro_${issue}" \
+    --arg issue "$issue" \
     '{
       "$schema": "https://opencode.ai/config.json",
       "model": $model,
@@ -360,58 +409,65 @@ agent_config() {
           }
         }
       },
-      "permissions": {
-        "edit": {
-          ".env*": "deny",
-          ".github/workflows/*": "deny",
-          "scripts/agent/*": "deny",
-          "scripts/repro/*": "deny"
-        },
-        "external_directory": "deny",
-        "webfetch": "deny",
-        "websearch": "deny",
-        "subagent": "deny",
-        "shell": {
-          "git push": "deny",
-          "git commit": "deny",
-          "git merge": "deny",
-          "git pull": "deny",
-          "gh": "deny",
-          "curl": "deny",
-          "wget": "deny",
-          "npm": "deny",
-          "npx": "deny",
-          "pnpm": "deny",
-          "yarn": "deny",
-          "bun": "deny",
-          "sudo": "deny",
-          "rm": "deny",
-          "dd": "deny",
-          "mkfs": "deny",
-          "shutdown": "deny",
-          "reboot": "deny",
-          "poweroff": "deny",
-          "halt": "deny",
-          "> /dev/": "deny"
-        }
-      }
+      "permissions": [
+        {"action": "*", "resource": "*", "effect": "deny"},
+        {"action": "read", "resource": "*", "effect": "allow"},
+        {"action": "read", "resource": ".env*", "effect": "deny"},
+        {"action": "glob", "resource": "*", "effect": "allow"},
+        {"action": "grep", "resource": "*", "effect": "allow"},
+        {"action": "edit", "resource": ("repro/" + $issue + "/*"), "effect": "allow"},
+        {"action": "shell", "resource": "cargo test *", "effect": "allow"},
+        {"action": "shell", "resource": "cargo build *", "effect": "allow"},
+        {"action": "shell", "resource": "cargo check *", "effect": "allow"},
+        {"action": "shell", "resource": "xvfb-run -a cargo test *", "effect": "allow"},
+        {"action": "shell", "resource": "xvfb-run cargo test *", "effect": "allow"},
+        {"action": "shell", "resource": "git status *", "effect": "allow"}
+      ]
     }'
 }
 
 tracked_changes() {
-  ( cd "$REPO_ROOT" && git status --porcelain --untracked-files=all ) \
-    | grep -vE '^\?\? repro/' || true
+  local status
+  if ! status="$( cd "$REPO_ROOT" && git status --porcelain --untracked-files=all )"; then
+    echo "repro: git status failed" >&2
+    return 1
+  fi
+  printf '%s\n' "$status" | grep -vE '^\?\? repro/' || true
+}
+
+restore_protected_paths() {
+  local base_sha="$1"
+  [ -n "$base_sha" ] || return 1
+  local path
+  for path in scripts/agent scripts/repro .github AGENTS.md commitlint.config.js; do
+    [ -e "$REPO_ROOT/$path" ] || continue
+    git -C "$REPO_ROOT" checkout "$base_sha" -- "$path" || return 1
+  done
+  git -C "$REPO_ROOT" clean -fdq -- scripts/agent scripts/repro .github || return 1
 }
 
 park_issue() {
   local issue="$1" dry_run="$2"
   [ "$dry_run" -eq 0 ] || return 0
   [ -n "$REPO" ] || return 0
-  # Park the issue outside Todo before the agent/repro starts so agent-todo
-  # cannot claim it concurrently. CONFIRMED moves it back to Todo at publish.
-  gh_api -X PATCH "repos/${REPO}/issues/${issue}" \
-    -f status=needs-info --jq '.status.name' >/dev/null \
-    || die "could not park issue #${issue} outside Todo before the repro run"
+  local current
+  current="$(gh_api "repos/${REPO}/issues/${issue}" --jq '.status.name // ""' 2>/dev/null || true)"
+  case "$current" in
+    ""|Todo)
+      # Park the issue outside Todo before the agent/repro starts so agent-todo
+      # cannot claim it concurrently. CONFIRMED moves it back to Todo at publish.
+      gh_api -X PATCH "repos/${REPO}/issues/${issue}" \
+        -f status=needs-info --jq '.status.name' >/dev/null \
+        || die "could not park issue #${issue} outside Todo before the repro run"
+      ;;
+    needs-info)
+      # Already parked; do not overwrite a concurrent claim.
+      ;;
+    *)
+      echo "::warning::Issue #${issue} is ${current}; skipping repro" >&2
+      return 1
+      ;;
+  esac
 }
 
 run_repro() {
@@ -420,9 +476,14 @@ run_repro() {
   local issue_dir="$dir"
   local agent_rc=0
   local changed=""
+  local base_sha
+  base_sha="$(git -C "$REPO_ROOT" rev-parse HEAD 2>/dev/null || true)"
+  [ -n "$base_sha" ] || die "repro requires a git checkout"
 
   mkdir -p "$issue_dir"
-  park_issue "$issue" "$dry_run"
+  if ! park_issue "$issue" "$dry_run"; then
+    return 0
+  fi
 
   if [ -z "$body_file" ]; then
     [ -n "$REPO" ] || die "set GITHUB_REPOSITORY or pass --body-file"
@@ -466,13 +527,27 @@ run_repro() {
       } > "${issue_dir}/questions.md"
     fi
 
-    changed="$(tracked_changes)"
-    if [ -n "$changed" ]; then
+    if ! changed="$(tracked_changes)"; then
+      printf 'NEEDS-INFO\n' > "${issue_dir}/verdict.txt"
+      {
+        echo "The helper could not verify the checkout after the repro agent ran."
+        echo
+        default_questions
+      } > "${issue_dir}/questions.md"
+    elif [ -n "$changed" ]; then
       printf 'NEEDS-INFO\n' > "${issue_dir}/verdict.txt"
       {
         echo "The repro agent modified tracked or protected files, so the attempt was not confirmed:"
         echo
         printf '%s\n' "$changed"
+        echo
+        default_questions
+      } > "${issue_dir}/questions.md"
+    fi
+    if ! restore_protected_paths "$base_sha"; then
+      printf 'NEEDS-INFO\n' > "${issue_dir}/verdict.txt"
+      {
+        echo "The helper could not restore protected files after the repro agent ran."
         echo
         default_questions
       } > "${issue_dir}/questions.md"
@@ -498,8 +573,23 @@ run_repro() {
 
   if [ "$verdict" = "CONFIRMED" ]; then
     collect_repro "$issue" "${issue_dir}/repro.sh" "$issue_dir" "$timeout_s"
-    changed="$(tracked_changes)"
-    if [ -n "$changed" ]; then
+    if ! restore_protected_paths "$base_sha"; then
+      verdict="NEEDS-INFO"
+      printf '%s\n' "$verdict" > "${issue_dir}/verdict.txt"
+      {
+        echo "The helper could not restore protected files after the repro script ran."
+        echo
+        default_questions
+      } > "${issue_dir}/questions.md"
+    elif ! changed="$(tracked_changes)"; then
+      verdict="NEEDS-INFO"
+      printf '%s\n' "$verdict" > "${issue_dir}/verdict.txt"
+      {
+        echo "The helper could not verify the checkout after the repro script ran."
+        echo
+        default_questions
+      } > "${issue_dir}/questions.md"
+    elif [ -n "$changed" ]; then
       verdict="NEEDS-INFO"
       printf '%s\n' "$verdict" > "${issue_dir}/verdict.txt"
       {

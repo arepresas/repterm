@@ -12,11 +12,12 @@ service.
 
 > **Scope note:** `agent-todo` rejects agent changes under `.github/`,
 > `.env*`, `scripts/agent/`, `AGENTS.md`, and `commitlint.config.js`, so
-> maintainers wire the helpers from the protected workflow YAML. Helpers run
-> with tokens in env, so the workflow restores tracked `scripts/agent/`
-> helpers from the pre-agent base SHA, removes untracked helpers with
-> `git clean`, and fails closed when restore fails, to discard
-> prompt-injected edits. The lock
+> maintainers wire the helpers from the protected workflow YAML. Add
+> `scripts/repro/` to the same protected list before enabling the repro
+> workflow, because the repro helper runs with `GH_TOKEN`. Helpers run with
+> tokens in env, so the workflow restores tracked `scripts/agent/` helpers
+> from the pre-agent base SHA, removes untracked helpers with `git clean`, and
+> fails closed when restore fails, to discard prompt-injected edits. The lock
 > janitor requires `contents: write` because it deletes stale refs. Helper
 > calls stay best-effort and never block an agent run.
 
@@ -126,18 +127,24 @@ publish:
 scripts/repro/repro.sh run --issue 84 --artifacts-url "$RUN_URL"
 ```
 
-The agent may write only under `repro/<issue>/`; the helper checks `git status`
-after the agent and after the repro script, and downgrades any attempt that
-touched tracked or protected files to `NEEDS-INFO`. The repro script runs
-without workflow credentials, its output is capped, and every file under
-`repro/<issue>/` passes through credential redaction before the comment or
-upload. The repro agent cannot edit `scripts/repro/`; the helper creates and
-applies the `agent:needs-info` label itself. It never pushes, commits, or opens
-a PR.
+The repro agent uses a default-deny permission list: it may read, glob, and
+grep; it may edit only `repro/<issue>/`; and it may run only `cargo
+test`/`build`/`check`, headless `cargo test`, and `git status`. Everything else,
+including network tools, subagents, and other shell commands, is denied. The helper checks `git status`
+after the agent and after the repro script, restores protected paths from the
+base commit, and downgrades any attempt that touched tracked or protected files
+to `NEEDS-INFO`. It parks only issues in `Todo` or an empty status and skips an
+issue already claimed as `In progress`/`In review`. The repro script runs in a
+throwaway checkout at `HEAD` without workflow credentials; per-file growth and
+the total artifact size are capped, and every file under `repro/<issue>/`
+passes through credential redaction before the comment or upload. The repro
+agent cannot edit `scripts/repro/`; the helper creates and applies the
+`agent:needs-info` label itself. It never pushes, commits, or opens a PR.
 
 Workflow files are maintainer-owned because `agent-todo` cannot edit
-`.github/workflows/*`. Add `agent-repro.yml` (or call the same command from an
-existing trusted workflow) with this shape:
+`.github/workflows/*`. The gate starts only after a maintainer adds
+`agent-repro.yml` (or calls the same command from an existing trusted
+workflow); this helper does not create workflow files. Add it with this shape:
 
 ```yaml
 name: agent-repro
@@ -151,6 +158,9 @@ on:
         required: true
         type: string
 permissions: {}
+concurrency:
+  group: agent-repro-${{ github.event.issue.number || inputs.issue }}
+  cancel-in-progress: false
 jobs:
   repro:
     if: >
