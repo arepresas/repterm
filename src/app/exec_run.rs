@@ -64,6 +64,9 @@ impl App {
         cwd: &std::path::Path,
     ) -> Result<ExecRun, String> {
         validate_exec_target(&mut self.tabs, pane_id)?;
+        // The OSC title is advisory and may lag behind `cd`; there is no
+        // in-band PWD verification here, so a stale title can only cause a
+        // refusal ("directory changed, request again"), never a misplaced run.
         let shell_cwd = self
             .tabs
             .pane_title(pane_id)
@@ -84,7 +87,7 @@ impl App {
         // process, not a hidden subshell. Every injected line starts with a
         // space so HIST_IGNORE_SPACE keeps it out of the shell history.
         let script = format!(
-            "printf '\\n{begin}\\n'\n {command}\n __repterm_status=$?\n printf '\\n{end}:%s\\n' \"$__repterm_status\"\n (exit \"$__repterm_status\")\n"
+            " printf '\\n{begin}\\n'\n {command}\n __repterm_status=$?\n printf '\\n{end}:%s\\n' \"$__repterm_status\"\n (exit \"$__repterm_status\")\n"
         );
         // Clear the readline buffer before writing. The prompt check above
         // should already have refused a partial line, but this guarantees a
@@ -210,6 +213,7 @@ impl App {
         // "The shell is busy", so wait until the pane is idle again.
         if self.tabs.has_pane(run.pane_id) && !self.tabs.pane_at_prompt(run.pane_id) {
             self.chat.pending_advance = true;
+            self.chat.pending_advance_since = Some(std::time::Instant::now());
             ctx.request_repaint_after(Duration::from_millis(100));
             return;
         }
@@ -225,8 +229,21 @@ impl App {
             Some(pane_id) => !self.tabs.has_pane(pane_id) || self.tabs.pane_at_prompt(pane_id),
             None => true,
         };
+        const PENDING_ADVANCE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+        let expired = self
+            .chat
+            .pending_advance_since
+            .is_some_and(|since| since.elapsed() >= PENDING_ADVANCE_TIMEOUT);
+        if expired {
+            self.chat.pending_advance = false;
+            self.chat.pending_advance_since = None;
+            self.chat.error =
+                Some("Terminal did not return to a prompt; the turn was stopped.".to_owned());
+            return;
+        }
         if ready {
             self.chat.pending_advance = false;
+            self.chat.pending_advance_since = None;
             self.advance_tools(ctx);
         } else {
             ctx.request_repaint_after(Duration::from_millis(100));
@@ -288,7 +305,7 @@ pub(super) fn extract_exec_output(
         .find(|&index| marker_starts_at(lines, index, &begin));
     let from = start_index
         .map(|index| index + marker_line_count(lines, index, &begin))
-        .unwrap_or_else(|| end_index.saturating_sub(200));
+        .unwrap_or_else(|| end_index.saturating_sub(20));
     // Some shells echo the wrapper source around the markers, with the prompt
     // prefix in front. Drop those echoes, and the echoed command itself, so
     // prompt/user/host text never reaches the model as command output.
@@ -300,8 +317,12 @@ pub(super) fn extract_exec_output(
         .cloned()
         .collect();
     remove_trailing_wrapper(&mut output_lines, &end_echo);
-    if start_index.is_some() {
-        remove_command_echo(&mut output_lines, prompt, command.trim());
+    remove_command_echo(&mut output_lines, prompt, command.trim());
+    if start_index.is_none() {
+        output_lines.insert(
+            0,
+            "[output truncated: begin marker lost, showing recent lines]".to_owned(),
+        );
     }
     let output = output_lines.join("\n").trim_matches('\n').to_owned();
     Some((truncate_exec_output(output), code))

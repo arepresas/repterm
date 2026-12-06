@@ -249,6 +249,7 @@ pub(super) fn apply_permission(
 pub(super) fn clear_tool_turn(chat: &mut ChatState) {
     chat.turn = None;
     chat.pending_advance = false;
+    chat.pending_advance_since = None;
 }
 
 /// Answers every tool call already announced to the model, keeping all

@@ -1081,6 +1081,16 @@ impl eframe::App for App {
         self.show_crash_banner(ui);
         self.show_lock_notice(ui);
 
+        // Invalidate the idle-prompt snapshot before the tool loop runs: a key
+        // pressed in the same frame must mark the active pane busy before
+        // start_exec can inject the wrapper. Over-marking (e.g. keys typed
+        // into the chat box) only pauses exec until the prompt screen matches
+        // again, while under-marking would corrupt a foreground process.
+        if user_input_event(ctx) {
+            if let Some(pane_id) = self.tabs.active_pane_id() {
+                self.tabs.note_user_input(pane_id);
+            }
+        }
         self.poll_chat(ctx);
         self.commit_agent_output();
 

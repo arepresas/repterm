@@ -28,6 +28,7 @@ pub struct ChatState {
     pub running_exec: Option<ExecRun>,
     pub pending_exec: Option<PendingExec>,
     pub pending_advance: bool,
+    pub pending_advance_since: Option<std::time::Instant>,
 }
 
 impl ChatState {
@@ -44,6 +45,7 @@ impl ChatState {
             running_exec: None,
             pending_exec: None,
             pending_advance: false,
+            pending_advance_since: None,
         }
     }
 }
@@ -83,6 +85,7 @@ impl App {
         if self.chat.input.trim().is_empty()
             || self.chat.rx.is_some()
             || self.chat.running_exec.is_some()
+            || self.chat.pending_exec.is_some()
         {
             return;
         }
@@ -117,6 +120,7 @@ impl App {
         self.chat.error = None;
         self.chat.cancelled = false;
         self.chat.pending_advance = false;
+        self.chat.pending_advance_since = None;
         self.chat.turn = Some(turn);
         self.spawn_chat_request(ctx);
         if focus_composer {
@@ -383,6 +387,7 @@ impl App {
 
     pub(super) fn cancel_chat(&mut self, ctx: &egui::Context) {
         self.chat.pending_advance = false;
+        self.chat.pending_advance_since = None;
         if let Some(pending) = self.chat.pending_exec.take() {
             let policy = ExecPolicy::from_config(&self.settings.exec_allowlist);
             exec::audit(
@@ -463,7 +468,10 @@ impl App {
         if question.is_empty() {
             return;
         }
-        if self.chat.rx.is_some() {
+        if self.chat.rx.is_some()
+            || self.chat.running_exec.is_some()
+            || self.chat.pending_exec.is_some()
+        {
             self.chat.error = Some("Ya hay una respuesta del agente en curso".to_owned());
             return;
         }
