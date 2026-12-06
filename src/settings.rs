@@ -49,6 +49,7 @@ pub struct Settings {
     pub cursor_blink: bool,
     pub links_enabled: bool,
     pub editor_command: String,
+    pub remember_session: bool,
 }
 
 impl std::fmt::Debug for Settings {
@@ -76,6 +77,7 @@ impl std::fmt::Debug for Settings {
             .field("cursor_blink", &self.cursor_blink)
             .field("links_enabled", &self.links_enabled)
             .field("editor_command", &self.editor_command)
+            .field("remember_session", &self.remember_session)
             .finish()
     }
 }
@@ -102,6 +104,7 @@ impl Default for Settings {
             cursor_blink: true,
             links_enabled: false,
             editor_command: String::new(),
+            remember_session: false,
         }
     }
 }
@@ -189,6 +192,7 @@ mod tests {
         assert!(s.focus_on_notification_click);
         assert!(!s.links_enabled);
         assert!(s.editor_command.is_empty());
+        assert!(!s.remember_session);
     }
 
     #[test]
@@ -228,6 +232,7 @@ mod tests {
             cursor_blink: false,
             links_enabled: false,
             editor_command: "code --goto {file}:{line}:{col}".into(),
+            remember_session: false,
         };
         s.save_to(&path).unwrap();
         assert_eq!(load_from(&path).api_key, "secret");
@@ -250,6 +255,7 @@ mod tests {
             load_from(&path).editor_command,
             "code --goto {file}:{line}:{col}"
         );
+        assert!(!load_from(&path).remember_session);
         std::fs::remove_dir_all(&dir).ok();
     }
 

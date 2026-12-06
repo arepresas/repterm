@@ -9,6 +9,7 @@ A fast, simple terminal emulator built with Rust, egui, and egui_term.
 
 - Multiple tabs with keyboard and mouse controls
 - Up to four split panes per tab with independent PTYs and optional broadcast input
+- Session restore with named workspaces, autosave every 10 seconds and crash recovery
 - Built-in Dark, Light, Solarized, Dracula, Catppuccin and Warp themes, plus custom JSON themes
 - Font family/size, line height, ligatures, cursor style and terminal opacity controls with live preview
 - A compact bottom footer with the active directory, shell, tab/pane, CPU/RAM, model, clock and shortcut hints
@@ -36,6 +37,7 @@ A fast, simple terminal emulator built with Rust, egui, and egui_term.
 | Close pane | `Ctrl+D`, `X` |
 | Focus previous / next pane | `Ctrl+D`, `←`/`↑` / `→`/`↓` |
 | Toggle broadcast input | `Ctrl+D`, `B` |
+| Workspace palette | `Ctrl+Shift+P` |
 | Cancel pane prefix | `Esc` |
 | Find in active pane scrollback | `Ctrl+F` |
 | Find with regex | `Ctrl+Shift+F` |
@@ -55,7 +57,13 @@ A fast, simple terminal emulator built with Rust, egui, and egui_term.
 
 `Ctrl+C`, `Ctrl+V` and `Ctrl+X` are sent to the running program, so shortcuts inside TUIs such as nano keep working.
 
-Split panes are equal-sized and share the tab's directory and git bar; switching focus updates both to the focused pane. A new pane starts in the active pane's directory. Up to four panes are supported per tab, and layouts are not persisted across restarts yet. Broadcast mode sends keyboard input to every pane in the tab and is shown in the tab bar and footer; press `Esc` or `Ctrl+D`, `B` to leave it. Closing a pane whose process is still running asks for confirmation. `Ctrl+D` is the pane prefix, so run `exit` in the shell instead of using it as end-of-file.
+Split panes are equal-sized and share the tab's directory and git bar; switching focus updates both to the focused pane. A new pane starts in the active pane's directory. Up to four panes are supported per tab. Broadcast mode sends keyboard input to every pane in the tab and is shown in the tab bar and footer; press `Esc` or `Ctrl+D`, `B` to leave it. Closing a pane whose process is still running asks for confirmation. `Ctrl+D` is the pane prefix, so run `exit` in the shell instead of using it as end-of-file.
+
+## Sessions and workspaces
+
+repterm autosaves the open tabs, pane splits, directories and titles every 10 seconds and on a normal exit to per-workspace files under `$XDG_DATA_HOME/repterm/workspaces/` (or `~/.local/share/repterm/workspaces/`). Each workspace has its own file and a process lock, so instances started with different `--workspace` names never overwrite each other. The next launch restores the layout and starts each shell in its saved directory when the shell reports a path-shaped title. Shell command history is never saved or replayed, and titles or paths containing common credential names or token prefixes such as `AWS_SECRET`, `*_TOKEN`, `*_KEY`, `ghp_*`, `github_pat_*`, `sk-*` and `DATABASE_URL` are filtered before anything is written.
+
+Named workspaces keep separate tab sets. Press `Ctrl+Shift+P` to open the palette, type a name to create it or select an existing one, or start directly with `repterm --workspace backend`. If repterm exits unexpectedly, the next launch shows a **Previous session crashed** banner with **Restore** and **Discard** buttons. Enable persistence with **Settings → Session → Remember session**, and delete the saved workspaces immediately with **Clear session** (which also disables **Remember session**).
 
 Click the branch chip to switch branches (writes `git checkout <branch>` into the active terminal), or the changes chip to open the diff panel. In the branch picker, type to filter, use `↑`/`↓` to navigate, `Enter` to select and `Esc` to cancel.
 

@@ -1,0 +1,633 @@
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::fs::{File, OpenOptions};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+use crate::tabs::SplitAxis;
+
+pub const DEFAULT_WORKSPACE: &str = "default";
+pub const SESSION_VERSION: u32 = 1;
+
+/// In-memory view of the saved workspaces. Each workspace is stored in its own
+/// file so two instances started with different `--workspace` names never
+/// overwrite each other. `clean` records the per-workspace normal-exit marker
+/// used for crash detection.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SessionState {
+    pub version: u32,
+    pub active_workspace: String,
+    pub workspaces: BTreeMap<String, Workspace>,
+    pub clean: BTreeMap<String, bool>,
+}
+
+impl Default for SessionState {
+    fn default() -> Self {
+        Self {
+            version: SESSION_VERSION,
+            active_workspace: DEFAULT_WORKSPACE.to_owned(),
+            workspaces: BTreeMap::new(),
+            clean: BTreeMap::new(),
+        }
+    }
+}
+
+impl SessionState {
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct Workspace {
+    pub tabs: Vec<TabSnapshot>,
+    pub active_tab: usize,
+}
+
+impl Workspace {
+    /// Drops titles and directories that look like they may carry credentials.
+    /// Applied on save as well as in `App::snapshot_workspace` so any caller
+    /// writing a workspace file gets the same filtering.
+    fn sanitize(&mut self) {
+        for tab in &mut self.tabs {
+            tab.cwd = tab.cwd.take().filter(|cwd| !contains_secret(cwd));
+            tab.title = tab.title.take().filter(|title| !contains_secret(title));
+            for pane in &mut tab.panes {
+                pane.cwd = pane.cwd.take().filter(|cwd| !contains_secret(cwd));
+                pane.title = pane.title.take().filter(|title| !contains_secret(title));
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct TabSnapshot {
+    pub cwd: Option<String>,
+    pub title: Option<String>,
+    pub panes: Vec<PaneSnapshot>,
+    pub split: SplitAxis,
+    pub active_pane: usize,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct PaneSnapshot {
+    pub cwd: Option<String>,
+    pub title: Option<String>,
+}
+
+/// On-disk format for a single workspace. The name is stored next to the
+/// layout so the encoded file name never has to be decoded.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+struct WorkspaceFile {
+    version: u32,
+    name: String,
+    clean_exit: bool,
+    workspace: Workspace,
+}
+
+/// `$XDG_DATA_HOME/repterm`, falling back to `~/.local/share/repterm`.
+pub fn data_dir() -> PathBuf {
+    let base = std::env::var_os("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .filter(|path| !path.as_os_str().is_empty())
+        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/share")))
+        .unwrap_or_else(|| PathBuf::from("."));
+    base.join("repterm")
+}
+
+fn workspaces_dir_in(dir: &Path) -> PathBuf {
+    dir.join("workspaces")
+}
+
+fn workspace_file_in(dir: &Path, name: &str) -> PathBuf {
+    workspaces_dir_in(dir).join(format!("{}.json", workspace_key(name)))
+}
+
+fn workspace_lock_in(dir: &Path, name: &str) -> PathBuf {
+    workspaces_dir_in(dir).join(format!("{}.lock", workspace_key(name)))
+}
+
+/// Keeps file names distinct even on case-insensitive filesystems. The encoded
+/// name stays readable, while the hash makes `Backend` and `backend` separate
+/// files.
+fn workspace_key(name: &str) -> String {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for byte in name.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("{}-{hash:016x}", encode_name(name))
+}
+
+fn active_file_in(dir: &Path) -> PathBuf {
+    dir.join("active_workspace")
+}
+
+fn legacy_session_file_in(dir: &Path) -> PathBuf {
+    dir.join("sessions.json")
+}
+
+/// Encodes a workspace name into a single safe path segment. Percent-encoding
+/// keeps distinct names distinct without relying on lossy slugification.
+fn encode_name(name: &str) -> String {
+    let mut encoded = String::with_capacity(name.len());
+    for byte in name.as_bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_') {
+            encoded.push(*byte as char);
+        } else {
+            encoded.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    if encoded.is_empty() {
+        encoded.push_str("%00");
+    }
+    encoded
+}
+
+/// Loads every saved workspace. Returns `None` when nothing has been saved yet.
+pub fn load() -> Option<SessionState> {
+    load_in(&data_dir())
+}
+
+fn load_in(dir: &Path) -> Option<SessionState> {
+    let mut workspaces = BTreeMap::new();
+    let mut clean = BTreeMap::new();
+    let entries = std::fs::read_dir(workspaces_dir_in(dir)).ok()?;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|extension| extension.to_str()) != Some("json") {
+            continue;
+        }
+        let Ok(file) = File::open(&path) else {
+            continue;
+        };
+        let Ok(stored) = serde_json::from_reader::<_, WorkspaceFile>(file) else {
+            continue;
+        };
+        let name = stored.name.trim();
+        if name.is_empty() {
+            continue;
+        }
+        clean.insert(name.to_owned(), stored.clean_exit);
+        workspaces.insert(name.to_owned(), stored.workspace);
+    }
+    if workspaces.is_empty() {
+        return None;
+    }
+
+    let marked = std::fs::read_to_string(active_file_in(dir))
+        .ok()
+        .map(|name| name.trim().to_owned())
+        .filter(|name| !name.is_empty());
+    let active_workspace = marked
+        .filter(|name| workspaces.contains_key(name))
+        .or_else(|| workspaces.keys().next().cloned())
+        .unwrap_or_else(|| DEFAULT_WORKSPACE.to_owned());
+    Some(SessionState {
+        version: SESSION_VERSION,
+        active_workspace,
+        workspaces,
+        clean,
+    })
+}
+
+/// Writes one workspace file atomically. Autosaves pass `clean_exit = false`;
+/// a normal quit passes `true`.
+pub fn save_workspace(name: &str, workspace: &Workspace, clean_exit: bool) -> std::io::Result<()> {
+    save_workspace_in(&data_dir(), name, workspace, clean_exit)
+}
+
+fn save_workspace_in(
+    dir: &Path,
+    name: &str,
+    workspace: &Workspace,
+    clean_exit: bool,
+) -> std::io::Result<()> {
+    let path = workspace_file_in(dir, name);
+    if let Some(parent) = path.parent() {
+        create_private_dir(parent)?;
+    }
+    let mut workspace = workspace.clone();
+    workspace.sanitize();
+    let stored = WorkspaceFile {
+        version: SESSION_VERSION,
+        name: name.to_owned(),
+        clean_exit,
+        workspace,
+    };
+    write_json(&path, &stored)?;
+    Ok(())
+}
+
+/// Remembers which workspace a plain `repterm` launch should restore.
+pub fn set_active_workspace(name: &str) -> std::io::Result<()> {
+    set_active_workspace_in(&data_dir(), name)
+}
+
+fn set_active_workspace_in(dir: &Path, name: &str) -> std::io::Result<()> {
+    create_private_dir(dir)?;
+    let path = active_file_in(dir);
+    let sequence = TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_extension(format!("tmp.{}.{}", std::process::id(), sequence));
+    std::fs::write(&tmp, name)?;
+    std::fs::rename(tmp, path)
+}
+
+/// Takes an advisory lock held for as long as this instance owns the
+/// workspace. `Ok(None)` means another live repterm instance already holds it,
+/// which suppresses crash detection and autosave for this workspace.
+pub fn lock_workspace(name: &str) -> std::io::Result<Option<File>> {
+    lock_workspace_in(&data_dir(), name)
+}
+
+fn lock_workspace_in(dir: &Path, name: &str) -> std::io::Result<Option<File>> {
+    let path = workspace_lock_in(dir, name);
+    if let Some(parent) = path.parent() {
+        create_private_dir(parent)?;
+    }
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&path)?;
+    match file.try_lock() {
+        Ok(()) => Ok(Some(file)),
+        Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+        Err(std::fs::TryLockError::Error(err)) => Err(err),
+    }
+}
+
+/// Deletes every saved workspace and the active-workspace marker.
+pub fn clear() -> std::io::Result<()> {
+    clear_in(&data_dir())
+}
+
+fn clear_in(dir: &Path) -> std::io::Result<()> {
+    // Keep lock files: they may belong to live instances in other workspaces.
+    // Removing a held lock on Windows fails, and on Unix it would let a new
+    // instance lock a different inode for the same workspace.
+    match std::fs::read_dir(workspaces_dir_in(dir)) {
+        Ok(entries) => {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.extension().and_then(|extension| extension.to_str()) != Some("json") {
+                    continue;
+                }
+                match std::fs::remove_file(&path) {
+                    Ok(()) => {}
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(err) => return Err(err),
+                }
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err),
+    }
+    for path in [active_file_in(dir), legacy_session_file_in(dir)] {
+        match std::fs::remove_file(path) {
+            Ok(()) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(())
+}
+
+/// A crash is an autosaved workspace that never got its normal-exit marker and
+/// that still has at least one tab worth restoring. The check is scoped to the
+/// workspace being launched so a live instance in another workspace cannot
+/// trigger a false crash banner.
+pub fn needs_recovery(state: &SessionState, workspace: &str) -> bool {
+    !state.clean.get(workspace).copied().unwrap_or(true)
+        && state
+            .workspaces
+            .get(workspace)
+            .is_some_and(|workspace| !workspace.tabs.is_empty())
+}
+
+/// Parses `--workspace NAME` and `--workspace=NAME`, ignoring empty or flag-like
+/// values. Unknown flags are left to the platform launcher.
+pub fn workspace_from_args<I, S>(args: I) -> Option<String>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    let mut args = args.into_iter();
+    while let Some(arg) = args.next() {
+        let arg = arg.as_ref();
+        if let Some(value) = arg.strip_prefix("--workspace=") {
+            return valid_workspace(value);
+        }
+        if arg == "--workspace" {
+            return args
+                .next()
+                .and_then(|value| valid_workspace(value.as_ref()));
+        }
+    }
+    None
+}
+
+fn valid_workspace(value: &str) -> Option<String> {
+    let value = value.trim();
+    (!value.is_empty() && !value.starts_with('-') && value.len() <= 64 && !contains_secret(value))
+        .then(|| value.to_owned())
+}
+
+/// Shared workspace-name validation for `--workspace` and the palette.
+pub fn valid_workspace_name(value: &str) -> Option<String> {
+    valid_workspace(value)
+}
+
+/// Matches whole credential names and common token prefixes. This errs on the
+/// side of dropping a harmless line such as `monkey` rather than saving a key.
+/// Only persisted command/title text and paths go through this; workspace
+/// labels are validated separately.
+pub fn contains_secret(text: &str) -> bool {
+    let upper = text.to_ascii_uppercase();
+    let lower = text.to_ascii_lowercase();
+    upper.contains("_TOKEN")
+        || upper.contains("TOKEN=")
+        || upper.contains("_SECRET")
+        || upper.contains("SECRET=")
+        || upper.contains("_KEY")
+        || upper.contains("KEY=")
+        || upper.contains("_PASSWORD")
+        || upper.contains("PASSWORD=")
+        || upper.contains("_PASSWD")
+        || upper.contains("PASSWD=")
+        || lower
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|word| word == "sk")
+        || lower.contains("akia")
+        || lower.contains("xox")
+        || lower.contains("glpat-")
+        || lower.contains("npm_")
+        || lower.contains("bearer ")
+        || lower.contains("database_url")
+        || lower.contains("ghp_")
+        || lower.contains("github_pat_")
+}
+
+fn write_json<T: Serialize>(path: &Path, value: &T) -> std::io::Result<()> {
+    // Write next to the target and rename so a crash mid-write never leaves a
+    // truncated file behind. The temp name includes the process id and a
+    // sequence so concurrent instances never share the same temp file.
+    let sequence = TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_extension(format!("json.tmp.{}.{}", std::process::id(), sequence));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let file = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&tmp)?;
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        let mut file = file;
+        serde_json::to_writer_pretty(&mut file, value).map_err(std::io::Error::other)?;
+        file.sync_all()?;
+    }
+    #[cfg(not(unix))]
+    {
+        let file = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&tmp)?;
+        let mut file = file;
+        serde_json::to_writer_pretty(&mut file, value).map_err(std::io::Error::other)?;
+        file.sync_all()?;
+    }
+    std::fs::rename(tmp, path)
+}
+
+fn create_private_dir(dir: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_path(name: &str) -> PathBuf {
+        let path = std::env::temp_dir().join(format!(
+            "repterm-session-test-{}-{}",
+            name,
+            std::process::id()
+        ));
+        std::fs::remove_dir_all(&path).ok();
+        path
+    }
+
+    #[test]
+    fn workspace_roundtrip_keeps_layout() {
+        let dir = temp_path("roundtrip");
+        let workspace = Workspace {
+            tabs: vec![TabSnapshot {
+                cwd: Some("/tmp/backend".to_owned()),
+                title: Some("backend".to_owned()),
+                panes: vec![PaneSnapshot {
+                    cwd: Some("/tmp/backend".to_owned()),
+                    title: Some("~/backend".to_owned()),
+                }],
+                split: SplitAxis::Horizontal,
+                active_pane: 0,
+            }],
+            active_tab: 0,
+        };
+        save_workspace_in(&dir, "backend", &workspace, true).unwrap();
+        set_active_workspace_in(&dir, "backend").unwrap();
+
+        let loaded = load_in(&dir).unwrap();
+        assert_eq!(loaded.active_workspace, "backend");
+        assert_eq!(loaded.clean.get("backend"), Some(&true));
+        assert_eq!(loaded.workspaces["backend"], workspace);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn workspaces_are_stored_in_separate_files() {
+        let dir = temp_path("split");
+        let backend = Workspace {
+            tabs: vec![TabSnapshot::default()],
+            active_tab: 0,
+        };
+        let frontend = Workspace::default();
+        save_workspace_in(&dir, "backend", &backend, false).unwrap();
+        save_workspace_in(&dir, "frontend", &frontend, true).unwrap();
+        set_active_workspace_in(&dir, "frontend").unwrap();
+
+        let loaded = load_in(&dir).unwrap();
+        assert_eq!(loaded.active_workspace, "frontend");
+        assert_eq!(loaded.workspaces["backend"], backend);
+        assert_eq!(loaded.workspaces["frontend"], frontend);
+        assert_eq!(loaded.clean.get("backend"), Some(&false));
+        assert_eq!(loaded.clean.get("frontend"), Some(&true));
+        assert!(needs_recovery(&loaded, "backend"));
+        assert!(!needs_recovery(&loaded, "frontend"));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn malformed_workspace_is_treated_as_missing() {
+        let dir = temp_path("malformed");
+        let workspaces = workspaces_dir_in(&dir);
+        std::fs::create_dir_all(&workspaces).unwrap();
+        std::fs::write(workspaces.join("broken.json"), "{not json").unwrap();
+        assert_eq!(load_in(&dir), None);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn secrets_are_never_written_to_disk() {
+        let dir = temp_path("secrets");
+        let workspace = Workspace {
+            tabs: vec![TabSnapshot {
+                cwd: Some("/tmp/ghp_cwd".to_owned()),
+                title: Some("AWS_SECRET=xxx".to_owned()),
+                panes: vec![PaneSnapshot {
+                    cwd: Some("/tmp/ghp_abc".to_owned()),
+                    title: Some("GITHUB_TOKEN=abc".to_owned()),
+                }],
+                ..TabSnapshot::default()
+            }],
+            active_tab: 0,
+        };
+        save_workspace_in(&dir, "default", &workspace, true).unwrap();
+        let path = workspace_file_in(&dir, "default");
+        let json = std::fs::read_to_string(&path).unwrap();
+
+        assert!(!json.contains("AWS_SECRET"));
+        assert!(!json.contains("GITHUB_TOKEN"));
+        assert!(!json.contains("ghp_"));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn secret_filter_catches_common_credential_names() {
+        for line in [
+            "AWS_SECRET=xxx",
+            "GITHUB_TOKEN=abc",
+            "ghp_abcdef",
+            "password=hunter2",
+            "my_api_key=1",
+            "SSH_KEY=1",
+            "PRIVATE_KEY",
+            "github_pat_123",
+            "curl -H \"Authorization: Bearer sk-proj-abc\"",
+            "AKIAIOSFODNN7EXAMPLE",
+            "xoxb-1234567890",
+            "glpat-abcdef",
+            "npm_abcdef",
+            "DATABASE_URL=postgres://user:pass@host/db",
+        ] {
+            assert!(contains_secret(line), "{line} should be filtered");
+        }
+        assert!(!contains_secret("cargo build --release"));
+        assert!(!contains_secret("git commit -m fix"));
+        assert!(!contains_secret("task-runner"));
+        assert!(!contains_secret("keyboard"));
+        assert!(!contains_secret("tokenizer"));
+        assert!(contains_secret("API_KEY=1"));
+        assert!(contains_secret("AUTH_TOKEN=abc"));
+    }
+
+    #[test]
+    fn only_unclean_snapshots_with_tabs_need_recovery() {
+        let mut state = SessionState::new();
+        assert!(!needs_recovery(&state, DEFAULT_WORKSPACE));
+        state.workspaces.insert(
+            DEFAULT_WORKSPACE.to_owned(),
+            Workspace {
+                tabs: vec![TabSnapshot::default()],
+                active_tab: 0,
+            },
+        );
+        state.clean.insert(DEFAULT_WORKSPACE.to_owned(), false);
+        assert!(needs_recovery(&state, DEFAULT_WORKSPACE));
+        state.clean.insert(DEFAULT_WORKSPACE.to_owned(), true);
+        assert!(!needs_recovery(&state, DEFAULT_WORKSPACE));
+        state.clean.insert("backend".to_owned(), false);
+        state.workspaces.insert(
+            "backend".to_owned(),
+            Workspace {
+                tabs: vec![TabSnapshot::default()],
+                active_tab: 0,
+            },
+        );
+        assert!(!needs_recovery(&state, DEFAULT_WORKSPACE));
+        assert!(needs_recovery(&state, "backend"));
+    }
+
+    #[test]
+    fn workspace_flag_accepts_both_forms() {
+        assert_eq!(
+            workspace_from_args(["--workspace", "backend"]),
+            Some("backend".to_owned())
+        );
+        assert_eq!(
+            workspace_from_args(["--workspace=frontend"]),
+            Some("frontend".to_owned())
+        );
+        assert_eq!(
+            workspace_from_args(["ignored", "--workspace", " backend "]),
+            Some("backend".to_owned())
+        );
+        assert_eq!(workspace_from_args(["--workspace", "--help"]), None);
+        assert_eq!(workspace_from_args(["--workspace="]), None);
+        assert_eq!(workspace_from_args(Vec::<String>::new()), None);
+    }
+
+    #[test]
+    fn workspace_names_are_encoded_without_collisions() {
+        assert_eq!(encode_name("backend"), "backend");
+        assert_ne!(encode_name("a/b"), encode_name("a%2Fb"));
+        assert_ne!(encode_name("a b"), encode_name("a_b"));
+        assert_eq!(encode_name(""), "%00");
+        assert_ne!(workspace_key("Backend"), workspace_key("backend"));
+    }
+
+    #[test]
+    fn clear_removes_workspaces_but_keeps_locks() {
+        let dir = temp_path("clear");
+        clear_in(&dir).unwrap();
+        let lock = lock_workspace_in(&dir, "backend").unwrap();
+        assert!(lock.is_some());
+        let workspace = Workspace {
+            tabs: vec![TabSnapshot::default()],
+            active_tab: 0,
+        };
+        save_workspace_in(&dir, "backend", &workspace, true).unwrap();
+        clear_in(&dir).unwrap();
+        assert!(!workspace_file_in(&dir, "backend").exists());
+        assert!(workspace_lock_in(&dir, "backend").exists());
+        assert!(!active_file_in(&dir).exists());
+        drop(lock);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn second_instance_cannot_lock_a_live_workspace() {
+        let dir = temp_path("lock");
+        let held = lock_workspace_in(&dir, "backend").unwrap();
+        assert!(held.is_some());
+        assert!(lock_workspace_in(&dir, "backend").unwrap().is_none());
+        drop(held);
+        assert!(lock_workspace_in(&dir, "backend").unwrap().is_some());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+}

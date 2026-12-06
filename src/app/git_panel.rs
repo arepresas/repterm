@@ -72,6 +72,7 @@ impl App {
         let Some(path) = self.repo_path.clone() else {
             return;
         };
+        self.palette.open = false;
         self.picker = Some(Picker {
             query: String::new(),
             branches: None,

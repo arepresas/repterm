@@ -1,8 +1,10 @@
 use crate::notifications::{
     first_error_line, CommandMarker, MarkerBuffer, TaskBadge, TaskFinished,
 };
+use crate::persistence::Workspace;
 use crate::shell::{history_setup_command, notification_setup_command, resolve_shell, shell_args};
 use egui_term::{BackendCommand, BackendSettings, PtyEvent, TerminalBackend};
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -18,13 +20,15 @@ struct RunningTask {
 }
 
 /// v1 keeps one split direction per tab and divides it into equal panes.
-/// Mixed vertical/horizontal trees and drag-resizing are deferred. Layouts are
-/// process-local until the separate workspace/session-restore work lands.
+/// Mixed vertical/horizontal trees and drag-resizing are deferred; the
+/// direction and pane count are persisted by session restore.
 pub const MAX_PANES: usize = 4;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum SplitAxis {
     /// Panes side by side, with a vertical divider.
+    #[default]
     Vertical,
     /// Panes stacked, with a horizontal divider.
     Horizontal,
@@ -34,6 +38,9 @@ pub struct Pane {
     pub backend: TerminalBackend,
     pub title: String,
     pub running: bool,
+    /// Directory the PTY was started in. Used by session snapshots when the
+    /// shell never emits a path-shaped OSC title.
+    pub cwd: Option<PathBuf>,
     notification_hooks: bool,
     task: Option<RunningTask>,
     badge: Option<TaskBadge>,
@@ -80,6 +87,10 @@ impl Tabs {
     ) -> Result<Pane, Box<dyn std::error::Error + Send + Sync>> {
         let id = self.next_id;
         let shell = resolve_shell(std::env::var("SHELL").ok().as_deref());
+        let cwd = working_directory
+            .clone()
+            .filter(|path| path.is_dir())
+            .or_else(|| std::env::current_dir().ok());
         let backend = TerminalBackend::new(
             id,
             ctx.clone(),
@@ -107,6 +118,7 @@ impl Tabs {
             backend,
             title: format!("shell {id}"),
             running: true,
+            cwd,
             task: None,
             badge: None,
             notification_hooks: false,
@@ -133,7 +145,16 @@ impl Tabs {
         ctx: &egui::Context,
         notifications_enabled: bool,
     ) -> Result<u64, Box<dyn std::error::Error + Send + Sync>> {
-        let pane = self.spawn_pane(ctx, None, notifications_enabled)?;
+        self.add_at(ctx, None, notifications_enabled)
+    }
+
+    pub fn add_at(
+        &mut self,
+        ctx: &egui::Context,
+        working_directory: Option<PathBuf>,
+        notifications_enabled: bool,
+    ) -> Result<u64, Box<dyn std::error::Error + Send + Sync>> {
+        let pane = self.spawn_pane(ctx, working_directory, notifications_enabled)?;
         let id = pane.backend.id;
         self.entries.insert(
             id,
@@ -147,6 +168,24 @@ impl Tabs {
         );
         self.active = Some(id);
         Ok(id)
+    }
+
+    /// Rebuilds tabs from a saved workspace. Directories are passed to the
+    /// shell at spawn time, which restores cwd without echoing a `cd` command.
+    /// Saved commands are deliberately not replayed. Spawns are staged first so
+    /// a failure leaves the existing tabs untouched.
+    pub fn restore(
+        &mut self,
+        ctx: &egui::Context,
+        workspace: &Workspace,
+        notifications_enabled: bool,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        restore_transactional(
+            self,
+            workspace,
+            notifications_enabled,
+            |tabs, cwd, notify| tabs.spawn_pane(ctx, cwd, notify),
+        )
     }
 
     /// Adds a pane to the active tab. The new pane starts in the active pane's
@@ -256,6 +295,10 @@ impl Tabs {
 
     pub fn active(&self) -> Option<u64> {
         self.active
+    }
+
+    pub fn tab(&self, id: u64) -> Option<&Tab> {
+        self.entries.get(&id)
     }
 
     pub fn set_active(&mut self, id: u64) {
@@ -581,6 +624,136 @@ impl Tabs {
     }
 }
 
+type BoxError = Box<dyn std::error::Error + Send + Sync>;
+
+#[derive(Debug, PartialEq, Eq)]
+struct RestoredPane {
+    cwd: Option<PathBuf>,
+    title: Option<String>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct RestoredTab {
+    panes: Vec<RestoredPane>,
+    split: SplitAxis,
+    active_pane: usize,
+}
+
+/// Builds the layout to restore without touching the live tabs. Besides making
+/// the success path testable, this clamps saved indices and keeps a tab without
+/// panes from creating an empty tab.
+fn restore_plan(workspace: &Workspace) -> Vec<RestoredTab> {
+    let mut tabs = Vec::new();
+    for snapshot in &workspace.tabs {
+        let Some(first) = snapshot.panes.first() else {
+            continue;
+        };
+        let mut panes = vec![RestoredPane {
+            // Older snapshots may only have the tab-level directory.
+            cwd: snapshot_cwd(first.cwd.as_deref())
+                .or_else(|| snapshot_cwd(snapshot.cwd.as_deref())),
+            title: first.title.clone().filter(|title| !title.is_empty()),
+        }];
+        for pane_snapshot in snapshot.panes.iter().skip(1).take(MAX_PANES - 1) {
+            panes.push(RestoredPane {
+                cwd: snapshot_cwd(pane_snapshot.cwd.as_deref()),
+                title: pane_snapshot
+                    .title
+                    .clone()
+                    .filter(|title| !title.is_empty()),
+            });
+        }
+        tabs.push(RestoredTab {
+            active_pane: restored_active_pane(snapshot.active_pane, panes.len()),
+            split: snapshot.split,
+            panes,
+        });
+    }
+    tabs
+}
+
+/// Stages every spawn in `pending` and only swaps it into `tabs` once all of
+/// them succeed. A transient PTY failure therefore cannot destroy the current
+/// layout or leave a partially restored workspace behind.
+fn restore_transactional(
+    tabs: &mut Tabs,
+    workspace: &Workspace,
+    notifications_enabled: bool,
+    mut spawn: impl FnMut(&mut Tabs, Option<PathBuf>, bool) -> Result<Pane, BoxError>,
+) -> Result<(), BoxError> {
+    let mut pending: Vec<(u64, Tab)> = Vec::new();
+    // Every pane spawned during staging, including panes of a tab that is
+    // still being built when a later spawn fails.
+    let mut staged_events: Vec<PathBuf> = Vec::new();
+    let mut stage = || -> Result<(), BoxError> {
+        for restored in restore_plan(workspace) {
+            let mut panes = restored.panes.into_iter();
+            let Some(first) = panes.next() else {
+                continue;
+            };
+            let mut pane = spawn(tabs, first.cwd, notifications_enabled)?;
+            if let Some(path) = pane.event_path.clone() {
+                staged_events.push(path);
+            }
+            if let Some(title) = first.title {
+                pane.title = title;
+            }
+            let mut tab = Tab {
+                panes: vec![pane],
+                active_pane: 0,
+                split: restored.split,
+                broadcast: false,
+                chat_open: false,
+            };
+            for restored_pane in panes {
+                let mut pane = spawn(tabs, restored_pane.cwd, notifications_enabled)?;
+                if let Some(path) = pane.event_path.clone() {
+                    staged_events.push(path);
+                }
+                if let Some(title) = restored_pane.title {
+                    pane.title = title;
+                }
+                tab.panes.push(pane);
+            }
+            tab.active_pane = restored.active_pane;
+            let id = tab.panes[0].backend.id;
+            pending.push((id, tab));
+        }
+        if pending.is_empty() {
+            let pane = spawn(tabs, None, notifications_enabled)?;
+            if let Some(path) = pane.event_path.clone() {
+                staged_events.push(path);
+            }
+            let id = pane.backend.id;
+            pending.push((
+                id,
+                Tab {
+                    panes: vec![pane],
+                    active_pane: 0,
+                    split: SplitAxis::Vertical,
+                    broadcast: false,
+                    chat_open: false,
+                },
+            ));
+        }
+        Ok(())
+    };
+    if let Err(err) = stage() {
+        for path in &staged_events {
+            remove_event_file(path);
+        }
+        return Err(err);
+    }
+    tabs.clear();
+    let mut ids = Vec::with_capacity(pending.len());
+    for (id, tab) in pending {
+        ids.push(id);
+        tabs.entries.insert(id, tab);
+    }
+    tabs.active = restored_active_tab(workspace.active_tab, ids.len()).map(|index| ids[index]);
+    Ok(())
+}
+
 impl Tab {
     pub fn backend_mut(&mut self) -> &mut TerminalBackend {
         &mut self.panes[self.active_pane].backend
@@ -592,6 +765,10 @@ impl Tab {
             .map(|pane| pane.title.as_str())
             .unwrap_or("shell")
     }
+}
+
+fn snapshot_cwd(cwd: Option<&str>) -> Option<PathBuf> {
+    cwd.map(PathBuf::from).filter(|path| path.is_dir())
 }
 
 fn evaluate_finished_task(
@@ -814,6 +991,14 @@ fn can_add_pane(count: usize) -> bool {
     count < MAX_PANES
 }
 
+fn restored_active_tab(active_tab: usize, tab_count: usize) -> Option<usize> {
+    (tab_count > 0).then(|| active_tab.min(tab_count - 1))
+}
+
+fn restored_active_pane(active_pane: usize, pane_count: usize) -> usize {
+    active_pane.min(pane_count.saturating_sub(1))
+}
+
 fn pane_close_removes_tab(count: usize) -> bool {
     count <= 1
 }
@@ -829,6 +1014,88 @@ mod tests {
     #[test]
     fn no_tabs_left_means_no_active_tab() {
         assert_eq!(select_active_after_removal(&[], 0, Some(0)), None);
+    }
+
+    #[test]
+    fn restore_clamps_saved_tab_and_pane_indices() {
+        assert_eq!(restored_active_tab(5, 3), Some(2));
+        assert_eq!(restored_active_tab(0, 0), None);
+        assert_eq!(restored_active_pane(9, 4), 3);
+        assert_eq!(restored_active_pane(0, 0), 0);
+        assert!(can_add_pane(MAX_PANES - 1));
+        assert!(!can_add_pane(MAX_PANES));
+    }
+
+    #[test]
+    fn restore_plan_keeps_saved_layout() {
+        let cwd = std::env::temp_dir();
+        let cwd_text = cwd.to_string_lossy().into_owned();
+        let workspace = Workspace {
+            tabs: vec![crate::persistence::TabSnapshot {
+                cwd: Some(cwd_text.clone()),
+                title: Some("backend".to_owned()),
+                panes: vec![
+                    crate::persistence::PaneSnapshot {
+                        cwd: None,
+                        title: Some("editor".to_owned()),
+                    },
+                    crate::persistence::PaneSnapshot {
+                        cwd: Some(cwd_text),
+                        title: None,
+                    },
+                ],
+                split: SplitAxis::Horizontal,
+                active_pane: 9,
+            }],
+            active_tab: 4,
+        };
+
+        let plan = restore_plan(&workspace);
+        assert_eq!(plan.len(), 1);
+        assert_eq!(plan[0].panes.len(), 2);
+        assert_eq!(plan[0].panes[0].cwd.as_ref(), Some(&cwd));
+        assert_eq!(plan[0].panes[0].title.as_deref(), Some("editor"));
+        assert_eq!(plan[0].panes[1].cwd.as_ref(), Some(&cwd));
+        assert_eq!(plan[0].active_pane, 1);
+        assert_eq!(plan[0].split, SplitAxis::Horizontal);
+        assert_eq!(
+            restored_active_tab(workspace.active_tab, plan.len()),
+            Some(0)
+        );
+    }
+
+    #[test]
+    fn failed_restore_keeps_the_existing_tabs() {
+        let mut tabs = Tabs::new();
+        tabs.entries.insert(
+            7,
+            Tab {
+                panes: Vec::new(),
+                active_pane: 0,
+                split: SplitAxis::Vertical,
+                broadcast: false,
+                chat_open: false,
+            },
+        );
+        tabs.active = Some(7);
+
+        let workspace = Workspace {
+            tabs: vec![crate::persistence::TabSnapshot {
+                panes: vec![crate::persistence::PaneSnapshot {
+                    cwd: None,
+                    title: Some("restored".to_owned()),
+                }],
+                ..crate::persistence::TabSnapshot::default()
+            }],
+            active_tab: 0,
+        };
+        let result = restore_transactional(&mut tabs, &workspace, false, |_, _, _| {
+            Err("spawn failed".into())
+        });
+
+        assert!(result.is_err());
+        assert_eq!(tabs.ids(), vec![7]);
+        assert_eq!(tabs.active(), Some(7));
     }
 
     #[test]
