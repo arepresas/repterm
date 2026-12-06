@@ -202,6 +202,64 @@ fn is_wrapper_command(word: &str) -> bool {
     )
 }
 
+/// Words that start a new command position instead of naming a command:
+/// conditionals, loops, grouping, and negation.
+fn is_shell_keyword(word: &str) -> bool {
+    matches!(
+        word,
+        "if" | "then"
+            | "else"
+            | "elif"
+            | "fi"
+            | "for"
+            | "while"
+            | "until"
+            | "do"
+            | "done"
+            | "select"
+            | "case"
+            | "esac"
+            | "in"
+            | "function"
+            | "{"
+            | "}"
+            | "("
+            | ")"
+            | "!"
+    )
+}
+
+/// Interactive shells run in commands like `sh`/`bash` (also after `-c`).
+fn is_shell_command(word: &str) -> bool {
+    matches!(word, "sh" | "bash" | "dash" | "zsh" | "ksh")
+}
+
+/// The payload of `sh -c '<payload>'`: strip one layer of quoting and judge
+/// the inner command for a recursive forced delete.
+fn payload_denies(words: &[&str]) -> bool {
+    let payload: String = words.join(" ");
+    let stripped: String = payload
+        .chars()
+        .filter(|ch| *ch != '\'' && *ch != '"' && *ch != '\\')
+        .collect();
+    let tokens: Vec<&str> = stripped.split_whitespace().collect();
+    let mut index = 0;
+    while index < tokens.len() {
+        let token = tokens[index];
+        // Skip flags and their values the same way the main walk does.
+        if token.starts_with('-') || token.parse::<f64>().is_ok() {
+            index += 1;
+            continue;
+        }
+        let base = token.rsplit('/').next().unwrap_or(token);
+        if base == "rm" && is_recursive_force_delete(tokens[index + 1..].iter().copied()) {
+            return true;
+        }
+        index += 1;
+    }
+    false
+}
+
 /// Explains why a command is always rejected, if it matches the denylist.
 pub fn deny_reason(command: &str) -> Option<&'static str> {
     let command = command.trim();
@@ -210,54 +268,55 @@ pub fn deny_reason(command: &str) -> Option<&'static str> {
     }
     let lower = command.to_ascii_lowercase();
 
-    // Only inspect the command position of each pipeline/chain segment. A path,
-    // flag, or commit message that merely contains `env`, `dd`, or `sudo` must
-    // not be rejected as if it were the command being run.
+    // Inspect every command position of each pipeline/chain segment: the
+    // first word plus anything after shell keywords, grouping, launchers, or
+    // `eval`. A path, flag, or commit message that merely contains `env`,
+    // `dd`, or `sudo` must not be rejected as if it were the command being run.
     for segment in lower.split([';', '\n', '&', '|']) {
         let mut words = segment.split_whitespace().filter(|word| !word.is_empty());
-        let mut command_word = loop {
-            match words.next() {
-                Some(word) if is_env_assignment(word) => continue,
-                Some(word) => break word,
-                None => break "",
+        let mut expect_command = true;
+        while let Some(word) = words.next() {
+            if expect_command && is_env_assignment(word) {
+                continue;
             }
-        };
-        // Unwrap launcher prefixes so `time rm -rf .` is judged as `rm -rf .`.
-        while is_wrapper_command(command_word) {
-            command_word = loop {
-                match words.next() {
-                    // Skip the wrapper's own flags and values (timeout
-                    // durations like `5`/`5s`, nice levels); they are not commands.
-                    Some(word) if word.starts_with('-') => continue,
-                    Some(word)
-                        if word.parse::<f64>().is_ok()
-                            || word
-                                .trim_end_matches(['s', 'm', 'h', 'd'])
-                                .parse::<f64>()
-                                .is_ok() =>
-                    {
-                        continue
-                    }
-                    Some(word) => break word,
-                    None => break "",
+            let normalized = word.trim_matches(['\'', '"']).replace('\\', "");
+            let stripped = normalized.trim_start_matches(['(', '{']);
+            let base = stripped.rsplit('/').next().unwrap_or(&stripped);
+            if expect_command
+                && (is_wrapper_command(word)
+                    || is_shell_keyword(base)
+                    || base == "eval"
+                    || base == "command"
+                    || base == "builtin")
+            {
+                continue;
+            }
+            if expect_command && is_shell_command(base) {
+                // `sh -c '<payload>'` hides the real command in a string.
+                // Judge the payload, not the launcher.
+                let payload: Vec<&str> = words.by_ref().collect();
+                if payload_denies(&payload) {
+                    return Some("recursive forced delete");
                 }
-            };
-        }
-        if command_word.is_empty() {
-            continue;
-        }
-        let normalized = command_word.trim_matches(['\'', '"']).replace('\\', "");
-        let base = normalized.rsplit('/').next().unwrap_or(&normalized);
-        match base {
-            "sudo" => return Some("privilege escalation"),
-            "dd" => return Some("raw disk write"),
-            "shutdown" | "reboot" | "poweroff" | "halt" => return Some("would stop the machine"),
-            "env" | "printenv" => return Some("could expose environment secrets"),
-            _ if base.starts_with("mkfs") => return Some("filesystem formatting"),
-            _ => {}
-        }
-        if base == "rm" && is_recursive_force_delete(words) {
-            return Some("recursive forced delete");
+                break;
+            }
+            if !expect_command {
+                continue;
+            }
+            match base {
+                "sudo" => return Some("privilege escalation"),
+                "dd" => return Some("raw disk write"),
+                "shutdown" | "reboot" | "poweroff" | "halt" => {
+                    return Some("would stop the machine")
+                }
+                "env" | "printenv" => return Some("could expose environment secrets"),
+                _ if base.starts_with("mkfs") => return Some("filesystem formatting"),
+                _ => {}
+            }
+            if base == "rm" && is_recursive_force_delete(words.by_ref()) {
+                return Some("recursive forced delete");
+            }
+            expect_command = false;
         }
     }
 
@@ -334,9 +393,45 @@ pub fn command_error(command: &str) -> Option<&'static str> {
     if command.contains('!') {
         return Some("command contains history expansion");
     }
+    if command.matches('`').count() % 2 == 1 {
+        return Some("command has an unmatched backtick");
+    }
+    if !balanced_braces(command) {
+        return Some("command has unbalanced braces");
+    }
+    {
+        let first = command.split_whitespace().next().unwrap_or("");
+        // A compound opener without its terminator (or a bare closer) leaves
+        // the shell at a continuation prompt instead of printing the marker.
+        let needs_closer = match first {
+            "if" => Some("fi"),
+            "while" | "until" | "for" | "select" => Some("done"),
+            "case" => Some("esac"),
+            _ => None,
+        };
+        if let Some(closer) = needs_closer {
+            let has_closer = command
+                .split_whitespace()
+                .any(|word| word.trim_matches([';', '(', ')', '{', '}']) == closer);
+            if !has_closer {
+                return Some("incomplete compound command");
+            }
+        }
+        if matches!(
+            first,
+            "then" | "do" | "else" | "elif" | "done" | "fi" | "esac"
+        ) || (first == "{" && !command.contains('}'))
+            || (first == "function" && !(command.contains('{') && command.contains('}')))
+        {
+            return Some("incomplete compound command");
+        }
+    }
+    // Case patterns legitimately contain unmatched `)` (e.g. `a)`), so the
+    // paren check is skipped for `case` (the closer check above still runs).
+    let first_word = command.split_whitespace().next().unwrap_or("");
     if command.contains("<<")
         || command.trim_end().ends_with(['|', '&', ';', '>', '<'])
-        || balanced_parens(command) == Some(false)
+        || (first_word != "case" && balanced_parens(command) == Some(false))
         || command.split_whitespace().last().is_some_and(|word| {
             matches!(
                 word,
@@ -361,6 +456,49 @@ pub fn command_error(command: &str) -> Option<&'static str> {
         return Some("command has an unbalanced quote");
     }
     None
+}
+
+/// `true` when every unquoted `{` (including `${`) has a matching `}`.
+fn balanced_braces(command: &str) -> bool {
+    let mut depth = 0i32;
+    let mut quote = None;
+    let mut escaped = false;
+    let mut chars = command.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match quote {
+            Some('\'') => {
+                if ch == '\'' {
+                    quote = None;
+                }
+            }
+            Some('"') => {
+                if ch == '\\' {
+                    escaped = true;
+                } else if ch == '"' {
+                    quote = None;
+                }
+            }
+            _ => match ch {
+                '\\' => escaped = true,
+                '\'' => quote = Some('\''),
+                '"' => quote = Some('"'),
+                '{' => depth += 1,
+                '}' => {
+                    depth -= 1;
+                    if depth < 0 {
+                        return false;
+                    }
+                }
+                _ => {}
+            },
+        }
+    }
+    // `$` at end of input starts a `${`-style expansion only with `{`.
+    quote.is_none() && depth == 0 && !command.trim_end().ends_with('$')
 }
 
 fn balanced_quotes(command: &str) -> bool {
@@ -581,6 +719,52 @@ pub fn audit_path() -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compound_positions_are_inspected_for_denied_commands() {
+        for command in [
+            "if true; then rm -rf /; fi",
+            "(rm -rf /)",
+            "eval rm -rf /",
+            "sh -c 'rm -rf /'",
+            "bash -c 'rm -rf /'",
+            "FOO=1 sudo apt install foo",
+            "if true; then sudo reboot; fi",
+            "command rm -rf /",
+        ] {
+            assert_eq!(evaluate(command), ExecDecision::Deny, "{command}");
+        }
+        // Quoted payloads in non-shell commands stay prompts.
+        assert_eq!(evaluate("echo rm -rf /"), ExecDecision::Prompt);
+        assert_eq!(evaluate("echo 'sudo reboot'"), ExecDecision::Prompt);
+    }
+
+    #[test]
+    fn incomplete_compound_commands_are_rejected() {
+        for command in [
+            "if true",
+            "while true",
+            "for x in a b",
+            "case x",
+            "function f",
+            "echo ${foo",
+            "echo `date",
+            "then echo",
+            "{ echo hi",
+        ] {
+            assert!(command_error(command).is_some(), "{command}");
+        }
+        for command in [
+            "if true; then echo hi; fi",
+            "while true; do echo hi; done < /dev/null",
+            "for x in a b; do echo done",
+            "case x in a) echo hi;; esac",
+            "function f { echo hi; }",
+            "echo ok",
+        ] {
+            assert!(command_error(command).is_none(), "{command}");
+        }
+    }
 
     #[test]
     fn recursive_delete_is_always_denied() {
