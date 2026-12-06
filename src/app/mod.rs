@@ -110,7 +110,11 @@ impl App {
         let settings = crate::settings::load();
         let notifications_enabled =
             settings.notify_threshold_secs.is_some() && notifications::supported();
-        let cli_workspace = persistence::workspace_from_args(std::env::args().skip(1));
+        let cli_workspace = persistence::workspace_from_args(
+            std::env::args_os()
+                .skip(1)
+                .filter_map(|arg| arg.into_string().ok()),
+        );
         let loaded = settings.remember_session.then(persistence::load).flatten();
         let mut session = loaded.clone().unwrap_or_else(SessionState::new);
         let workspace = cli_workspace
@@ -423,14 +427,12 @@ impl App {
 
     pub(super) fn switch_workspace(&mut self, ctx: &egui::Context, name: &str) {
         let name = name.trim();
-        if name.is_empty() || name == self.workspace {
+        if name.is_empty() || name == self.workspace || self.crash_snapshot.is_some() {
             return;
         }
-        if self.crash_snapshot.is_none() {
-            // Persist the workspace being left as a clean snapshot before
-            // moving the lock to the target workspace file.
-            self.write_session(true);
-        }
+        // Persist the workspace being left as a clean snapshot before moving
+        // the lock to the target workspace file.
+        self.write_session(true);
         self.instance_lock = None;
         self.restore_workspace(ctx, name);
         self.acquire_instance_lock();

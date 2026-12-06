@@ -457,8 +457,8 @@ impl App {
             Some(save_error)
         };
         if clear_session {
-            // Drop the workspace lock before deleting the files so Windows can
-            // remove the lock file too.
+            // Release our lock, but keep the lock file itself so other
+            // instances retain a stable inode to lock.
             self.instance_lock = None;
             match crate::persistence::clear() {
                 Ok(()) => {
@@ -498,10 +498,16 @@ impl App {
                 Err(message) => self.settings_save_error = Some(message.to_owned()),
                 Ok(()) => match self.settings.save() {
                     Ok(()) => {
-                        if !self.settings.remember_session {
+                        let was_enabled = self
+                            .settings_snapshot
+                            .as_ref()
+                            .is_some_and(|saved| saved.remember_session);
+                        if was_enabled && !self.settings.remember_session {
                             self.crash_snapshot = None;
                             self.restore_failed = false;
                             self.instance_lock = None;
+                            self.session = crate::persistence::SessionState::default();
+                            self.session.active_workspace = self.workspace.clone();
                             if let Err(err) = crate::persistence::clear() {
                                 log::warn!("failed to clear session: {err}");
                             }

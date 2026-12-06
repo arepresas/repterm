@@ -9,7 +9,8 @@ pub(super) struct PaletteState {
 
 impl App {
     pub(super) fn open_palette(&mut self, ctx: &egui::Context) {
-        if self.chat.rx.is_some()
+        if self.crash_snapshot.is_some()
+            || self.chat.rx.is_some()
             || self.chat.turn.is_some()
             || self.inline_agent_open
             || self.agent_conversation
@@ -27,6 +28,10 @@ impl App {
     /// for switching; a new name creates an empty workspace on selection.
     pub(super) fn show_palette(&mut self, ctx: &egui::Context) {
         if !self.palette.open {
+            return;
+        }
+        if self.crash_snapshot.is_some() {
+            self.palette.open = false;
             return;
         }
         let (escape, enter) = ctx.input_mut(|input| {

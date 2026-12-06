@@ -106,11 +106,23 @@ fn workspaces_dir_in(dir: &Path) -> PathBuf {
 }
 
 fn workspace_file_in(dir: &Path, name: &str) -> PathBuf {
-    workspaces_dir_in(dir).join(format!("{}.json", encode_name(name)))
+    workspaces_dir_in(dir).join(format!("{}.json", workspace_key(name)))
 }
 
 fn workspace_lock_in(dir: &Path, name: &str) -> PathBuf {
-    workspaces_dir_in(dir).join(format!("{}.lock", encode_name(name)))
+    workspaces_dir_in(dir).join(format!("{}.lock", workspace_key(name)))
+}
+
+/// Keeps file names distinct even on case-insensitive filesystems. The encoded
+/// name stays readable, while the hash makes `Backend` and `backend` separate
+/// files.
+fn workspace_key(name: &str) -> String {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for byte in name.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("{}-{hash:016x}", encode_name(name))
 }
 
 fn active_file_in(dir: &Path) -> PathBuf {
@@ -258,8 +270,23 @@ pub fn clear() -> std::io::Result<()> {
 }
 
 fn clear_in(dir: &Path) -> std::io::Result<()> {
-    match std::fs::remove_dir_all(workspaces_dir_in(dir)) {
-        Ok(()) => {}
+    // Keep lock files: they may belong to live instances in other workspaces.
+    // Removing a held lock on Windows fails, and on Unix it would let a new
+    // instance lock a different inode for the same workspace.
+    match std::fs::read_dir(workspaces_dir_in(dir)) {
+        Ok(entries) => {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.extension().and_then(|extension| extension.to_str()) != Some("json") {
+                    continue;
+                }
+                match std::fs::remove_file(&path) {
+                    Ok(()) => {}
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(err) => return Err(err),
+                }
+            }
+        }
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
         Err(err) => return Err(err),
     }
@@ -429,6 +456,10 @@ mod tests {
         assert_eq!(loaded.active_workspace, "frontend");
         assert_eq!(loaded.workspaces["backend"], backend);
         assert_eq!(loaded.workspaces["frontend"], frontend);
+        assert_eq!(loaded.clean.get("backend"), Some(&false));
+        assert_eq!(loaded.clean.get("frontend"), Some(&true));
+        assert!(needs_recovery(&loaded, "backend"));
+        assert!(!needs_recovery(&loaded, "frontend"));
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -543,20 +574,25 @@ mod tests {
         assert_ne!(encode_name("a/b"), encode_name("a%2Fb"));
         assert_ne!(encode_name("a b"), encode_name("a_b"));
         assert_eq!(encode_name(""), "%00");
+        assert_ne!(workspace_key("Backend"), workspace_key("backend"));
     }
 
     #[test]
-    fn clear_ignores_a_missing_session() {
+    fn clear_removes_workspaces_but_keeps_locks() {
         let dir = temp_path("clear");
         clear_in(&dir).unwrap();
+        let lock = lock_workspace_in(&dir, "backend").unwrap();
+        assert!(lock.is_some());
         let workspace = Workspace {
             tabs: vec![TabSnapshot::default()],
             active_tab: 0,
         };
         save_workspace_in(&dir, "backend", &workspace, true).unwrap();
         clear_in(&dir).unwrap();
-        assert!(!workspaces_dir_in(&dir).exists());
+        assert!(!workspace_file_in(&dir, "backend").exists());
+        assert!(workspace_lock_in(&dir, "backend").exists());
         assert!(!active_file_in(&dir).exists());
+        drop(lock);
         std::fs::remove_dir_all(&dir).ok();
     }
 

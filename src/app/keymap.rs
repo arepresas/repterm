@@ -43,6 +43,14 @@ pub(super) fn apply_action(
             }
         }
         Action::SetTitle(title) => {
+            let home = std::env::var("HOME").ok();
+            if let Some(cwd) =
+                super::pane_cwd_from_title(&title, home.as_deref()).filter(|path| path.is_dir())
+            {
+                if let Some(pane) = tabs.pane_mut(tab_id) {
+                    pane.cwd = Some(cwd);
+                }
+            }
             if tabs.set_pane_title(tab_id, tab_label(&title)) {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Title(title));
             }

@@ -87,7 +87,10 @@ impl Tabs {
     ) -> Result<Pane, Box<dyn std::error::Error + Send + Sync>> {
         let id = self.next_id;
         let shell = resolve_shell(std::env::var("SHELL").ok().as_deref());
-        let cwd = working_directory.clone();
+        let cwd = working_directory
+            .clone()
+            .filter(|path| path.is_dir())
+            .or_else(|| std::env::current_dir().ok());
         let backend = TerminalBackend::new(
             id,
             ctx.clone(),
@@ -115,7 +118,7 @@ impl Tabs {
             backend,
             title: format!("shell {id}"),
             running: true,
-            cwd: cwd.filter(|path| path.is_dir()),
+            cwd,
             task: None,
             badge: None,
             notification_hooks: false,
@@ -623,6 +626,51 @@ impl Tabs {
 
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
+#[derive(Debug, PartialEq, Eq)]
+struct RestoredPane {
+    cwd: Option<PathBuf>,
+    title: Option<String>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct RestoredTab {
+    panes: Vec<RestoredPane>,
+    split: SplitAxis,
+    active_pane: usize,
+}
+
+/// Builds the layout to restore without touching the live tabs. Besides making
+/// the success path testable, this clamps saved indices and keeps a tab without
+/// panes from creating an empty tab.
+fn restore_plan(workspace: &Workspace) -> Vec<RestoredTab> {
+    let mut tabs = Vec::new();
+    for snapshot in &workspace.tabs {
+        let Some(first) = snapshot.panes.first() else {
+            continue;
+        };
+        let mut panes = vec![RestoredPane {
+            // Older snapshots may only have the tab-level directory.
+            cwd: snapshot_cwd(first.cwd.as_deref().or(snapshot.cwd.as_deref())),
+            title: first.title.clone().filter(|title| !title.is_empty()),
+        }];
+        for pane_snapshot in snapshot.panes.iter().skip(1).take(MAX_PANES - 1) {
+            panes.push(RestoredPane {
+                cwd: snapshot_cwd(pane_snapshot.cwd.as_deref()),
+                title: pane_snapshot
+                    .title
+                    .clone()
+                    .filter(|title| !title.is_empty()),
+            });
+        }
+        tabs.push(RestoredTab {
+            active_pane: restored_active_pane(snapshot.active_pane, panes.len()),
+            split: snapshot.split,
+            panes,
+        });
+    }
+    tabs
+}
+
 /// Stages every spawn in `pending` and only swaps it into `tabs` once all of
 /// them succeed. A transient PTY failure therefore cannot destroy the current
 /// layout or leave a partially restored workspace behind.
@@ -637,50 +685,36 @@ fn restore_transactional(
     // still being built when a later spawn fails.
     let mut staged_events: Vec<PathBuf> = Vec::new();
     let mut stage = || -> Result<(), BoxError> {
-        for snapshot in &workspace.tabs {
-            let Some(first) = snapshot.panes.first() else {
+        for restored in restore_plan(workspace) {
+            let mut panes = restored.panes.into_iter();
+            let Some(first) = panes.next() else {
                 continue;
             };
-            let mut pane = spawn(
-                tabs,
-                snapshot_cwd(first.cwd.as_deref()),
-                notifications_enabled,
-            )?;
+            let mut pane = spawn(tabs, first.cwd, notifications_enabled)?;
             if let Some(path) = pane.event_path.clone() {
                 staged_events.push(path);
             }
-            if let Some(title) = first.title.clone().filter(|title| !title.is_empty()) {
+            if let Some(title) = first.title {
                 pane.title = title;
             }
             let mut tab = Tab {
                 panes: vec![pane],
                 active_pane: 0,
-                split: snapshot.split,
+                split: restored.split,
                 broadcast: false,
                 chat_open: false,
             };
-            for pane_snapshot in snapshot.panes.iter().skip(1) {
-                if !can_add_pane(tab.panes.len()) {
-                    break;
-                }
-                let mut pane = spawn(
-                    tabs,
-                    snapshot_cwd(pane_snapshot.cwd.as_deref()),
-                    notifications_enabled,
-                )?;
+            for restored_pane in panes {
+                let mut pane = spawn(tabs, restored_pane.cwd, notifications_enabled)?;
                 if let Some(path) = pane.event_path.clone() {
                     staged_events.push(path);
                 }
-                if let Some(title) = pane_snapshot
-                    .title
-                    .clone()
-                    .filter(|title| !title.is_empty())
-                {
+                if let Some(title) = restored_pane.title {
                     pane.title = title;
                 }
                 tab.panes.push(pane);
             }
-            tab.active_pane = restored_active_pane(snapshot.active_pane, tab.panes.len());
+            tab.active_pane = restored.active_pane;
             let id = tab.panes[0].backend.id;
             pending.push((id, tab));
         }
@@ -989,6 +1023,44 @@ mod tests {
         assert_eq!(restored_active_pane(0, 0), 0);
         assert!(can_add_pane(MAX_PANES - 1));
         assert!(!can_add_pane(MAX_PANES));
+    }
+
+    #[test]
+    fn restore_plan_keeps_saved_layout() {
+        let cwd = std::env::temp_dir();
+        let cwd_text = cwd.to_string_lossy().into_owned();
+        let workspace = Workspace {
+            tabs: vec![crate::persistence::TabSnapshot {
+                cwd: Some(cwd_text.clone()),
+                title: Some("backend".to_owned()),
+                panes: vec![
+                    crate::persistence::PaneSnapshot {
+                        cwd: None,
+                        title: Some("editor".to_owned()),
+                    },
+                    crate::persistence::PaneSnapshot {
+                        cwd: Some(cwd_text),
+                        title: None,
+                    },
+                ],
+                split: SplitAxis::Horizontal,
+                active_pane: 9,
+            }],
+            active_tab: 4,
+        };
+
+        let plan = restore_plan(&workspace);
+        assert_eq!(plan.len(), 1);
+        assert_eq!(plan[0].panes.len(), 2);
+        assert_eq!(plan[0].panes[0].cwd.as_ref(), Some(&cwd));
+        assert_eq!(plan[0].panes[0].title.as_deref(), Some("editor"));
+        assert_eq!(plan[0].panes[1].cwd.as_ref(), Some(&cwd));
+        assert_eq!(plan[0].active_pane, 1);
+        assert_eq!(plan[0].split, SplitAxis::Horizontal);
+        assert_eq!(
+            restored_active_tab(workspace.active_tab, plan.len()),
+            Some(0)
+        );
     }
 
     #[test]
