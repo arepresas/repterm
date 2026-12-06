@@ -104,12 +104,13 @@ with empty gate timings usually means the model run itself is slow.
 ## Repro builder
 
 Bug reports often arrive with a failing `cargo test` log but no version, OS,
-`$SHELL`, or minimal steps. `scripts/repro/repro.sh` gates the Todo transition:
-it parks the issue in `needs-info`, builds `repro/<issue>/repro.sh`, runs it
+`$SHELL`, or minimal steps. `scripts/repro/repro.sh` implements the repro gate
+for #84, but the gate starts only when a maintainer adds the workflow below. It
+parks the issue in `needs-info`, builds `repro/<issue>/repro.sh`, runs it
 headlessly with `RUST_LOG=debug` and a bounded log, redacts every artifact, and
 posts a `Repro attempt` comment with the last 200 log lines. Only `CONFIRMED`
-moves the issue to `Todo`; `NEEDS-INFO` and `DUPLICATE` leave it in
-`needs-info` and apply `agent:needs-info`.
+with a failing collected script moves the issue to `Todo`; `NEEDS-INFO` and
+`DUPLICATE` leave it in `needs-info` and apply `agent:needs-info`.
 
 Run the pieces directly while tuning a repro:
 
@@ -128,19 +129,25 @@ scripts/repro/repro.sh run --issue 84 --artifacts-url "$RUN_URL"
 ```
 
 The repro agent uses a default-deny permission list: it may read, glob, and
-grep; it may edit only `repro/<issue>/`; and it may run only `cargo
-test`/`build`/`check`, headless `cargo test`, and `git status`. Everything else,
-including network tools, subagents, other shell commands, external
-directories, and nested `.env*` files, is denied. The helper checks `git status`
-after the agent and after the repro script, restores protected paths from the
-base commit, and downgrades any attempt that touched tracked or protected files
-to `NEEDS-INFO`. It parks only issues in `Todo` or an empty status and skips an
+grep; it may edit only `repro/<issue>/`; it has no shell permission at all.
+Everything else, including network tools, cargo, subagents, external
+directories, and nested `.env*` files, is denied, so the issue body cannot turn
+the agent into an arbitrary-code runner. The helper checks `git status` after
+the agent and after the repro script, restores protected paths from the base
+commit, and downgrades any attempt that touched tracked or protected files to
+`NEEDS-INFO`. It parks only issues in `Todo` or an empty status and skips an
 issue already claimed as `In progress`/`In review`. The repro script runs in a
-throwaway checkout at `HEAD` without workflow credentials; per-file growth and
-the total artifact size are capped, and every file under `repro/<issue>/`
-passes through credential redaction before the comment or upload. The repro
-agent cannot edit `scripts/repro/`; the helper creates and applies the
-`agent:needs-info` label itself. It never pushes, commits, or opens a PR.
+throwaway checkout at `HEAD` under a bubblewrap (or user-namespace) sandbox
+that hides the helper process table and has no network; if no sandbox is
+available while credentials are set, collection fails closed. The shared
+`--timeout` budget covers the agent and collection together, per-file growth
+and the total sandbox/artifact size are capped, and every file under
+`repro/<issue>/` passes through credential redaction before the comment or
+upload, including early failure paths. A `CONFIRMED` verdict only reaches
+`Todo` when the collected script actually exits non-zero. The repro agent
+cannot edit `scripts/repro/`; the helper only adds or removes its own
+`agent:needs-info` label, so it cannot erase a concurrent agent-todo claim. It
+never pushes, commits, or opens a PR.
 
 Workflow files are maintainer-owned because `agent-todo` cannot edit
 `.github/workflows/*`. The gate starts only after a maintainer adds
@@ -211,7 +218,9 @@ jobs:
 The workflow needs `issues: write` for the comment and status transition,
 `contents: read` for checkout, and no `pull-requests: write` or push token in
 the agent step. Keep `OPENCODE_API_KEY` scoped to the repro step and never pass
-`GH_TOKEN` into the agent process.
+`GH_TOKEN` into the agent process. The runner must provide `bubblewrap` or
+permit unprivileged user namespaces; collection fails closed when credentials
+are set and neither sandbox is available.
 
 Status changes do not emit an `issues` event, so also dispatch the workflow
 from the same scheduled poll that drives `agent-todo` (or ask the status

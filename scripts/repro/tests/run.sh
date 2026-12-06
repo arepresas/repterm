@@ -100,6 +100,8 @@ if [ "$("$REPRO" classify --input "$TMP/confirmed.txt")" = "CONFIRMED" ] \
   && [ "$("$REPRO" classify --input "$TMP/duplicate.txt")" = "DUPLICATE" ] \
   && [ "$(printf 'unexpected\n' | "$REPRO" classify)" = "NEEDS-INFO" ] \
   && [ "$(printf 'not CONFIRMED; NEEDS-INFO\n' | "$REPRO" classify)" = "NEEDS-INFO" ] \
+  && [ "$(printf 'Verdict: not CONFIRMED; NEEDS-INFO\n' | "$REPRO" classify)" = "NEEDS-INFO" ] \
+  && [ "$(printf 'Verdict: CONFIRMED\nVerdict: NEEDS-INFO\n' | "$REPRO" classify)" = "NEEDS-INFO" ] \
   && [ "$(printf 'CONFIRMED\nNEEDS-INFO\n' | "$REPRO" classify)" = "NEEDS-INFO" ]; then
   pass "classifies verdicts and fails closed"
 else
@@ -111,7 +113,7 @@ if "$REPRO" prompt --issue 84 --body-file "$TMP/body.md" > "$TMP/prompt.md" \
   && contains "$(cat "$TMP/prompt.md")" "Issue #84" \
   && contains "$(cat "$TMP/prompt.md")" "the tab keeps stale output" \
   && contains "$(cat "$TMP/prompt.md")" "CONFIRMED" \
-  && contains "$(cat "$TMP/prompt.md")" "Do not use \`curl\`"; then
+  && contains "$(cat "$TMP/prompt.md")" "Do not run shell commands"; then
   pass "renders the issue body and safety rules into the prompt"
 else
   fail "renders the issue body and safety rules into the prompt"
@@ -121,7 +123,7 @@ ART="$TMP/repro/84"
 mkdir -p "$ART"
 printf '#!/usr/bin/env bash\nset -euo pipefail\necho repro\n' > "$ART/repro.sh"
 printf 'no stale output\n' > "$ART/expected.txt"
-printf 'stale output\n' > "$ART/actual.txt"
+printf 'stale output\npassword="correct horse"\n' > "$ART/actual.txt"
 printf 'NEEDS-INFO\n' > "$ART/verdict.txt"
 printf 'RUST_LOG=debug\n' > "$ART/log-tail.txt"
 
@@ -131,8 +133,9 @@ if contains "$(cat "$TMP/comment.md")" "## Repro attempt" \
   && contains "$(cat "$TMP/comment.md")" "### Questions" \
   && contains "$(cat "$TMP/comment.md")" "Which repterm version" \
   && contains "$(cat "$TMP/comment.md")" "https://example.test/artifact" \
-  && contains "$(cat "$TMP/comment.md")" '```bash'; then
-  pass "renders a repro comment with questions and artifacts"
+  && contains "$(cat "$TMP/comment.md")" '```bash' \
+  && ! contains "$(cat "$TMP/comment.md")" "correct horse"; then
+  pass "renders a redacted repro comment with questions and artifacts"
 else
   fail "renders a repro comment with questions and artifacts"
 fi
@@ -177,6 +180,33 @@ if contains "$(cat "$TMP/collect-comment.md")" "exit 3"; then
   pass "shows the repro exit code in the comment"
 else
   fail "shows the repro exit code in the comment"
+fi
+
+if command -v bwrap >/dev/null 2>&1; then
+  SANDBOX_DIR="$TMP/sandbox-leak"
+  mkdir -p "$SANDBOX_DIR"
+  cat > "$SANDBOX_DIR/repro.sh" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+leak=0
+for f in /proc/[0-9]*/environ; do
+  if [ -r "$f" ] && timeout 1 grep -aq 'SANDBOX_TEST_TOKEN' "$f" 2>/dev/null; then
+    echo "LEAK $f"
+    leak=1
+  fi
+done
+[ "$leak" -eq 0 ] && echo sandbox-isolated
+exit 1
+EOF
+  chmod +x "$SANDBOX_DIR/repro.sh"
+  GH_TOKEN="SANDBOX_TEST_TOKEN" DISPLAY=:0 \
+    "$REPRO" collect --dir "$SANDBOX_DIR" --timeout 10 > "$TMP/sandbox.out"
+  if contains "$(cat "$SANDBOX_DIR/log.txt")" "sandbox-isolated" \
+    && ! contains "$(cat "$SANDBOX_DIR/log.txt")" "LEAK"; then
+    pass "the repro sandbox hides the helper environment"
+  else
+    fail "the repro sandbox hides the helper environment"
+  fi
 fi
 
 RUN_DIR="$TMP/run-needs-info"
@@ -239,7 +269,7 @@ git -C "$CONFIRMED_REPO" commit -qm init
 RUN_DIR="$CONFIRMED_REPO/repro/84"
 mkdir -p "$RUN_DIR"
 printf 'CONFIRMED\n' > "$RUN_DIR/verdict.txt"
-printf '#!/usr/bin/env bash\nset -euo pipefail\necho repro\n' > "$RUN_DIR/repro.sh"
+printf '#!/usr/bin/env bash\nset -euo pipefail\necho repro\nexit 1\n' > "$RUN_DIR/repro.sh"
 chmod +x "$RUN_DIR/repro.sh"
 export GH_LOG="$TMP/run-confirmed.gh.log"
 : > "$GH_LOG"
@@ -258,6 +288,26 @@ if [ "$RUN_RC" -eq 0 ] \
   pass "run parks the issue and publishes CONFIRMED as Todo"
 else
   fail "run parks the issue and publishes CONFIRMED as Todo (rc=$RUN_RC): $RUN_OUT"
+fi
+
+printf '#!/usr/bin/env bash\nset -euo pipefail\necho repro\nexit 0\n' > "$RUN_DIR/repro.sh"
+printf 'CONFIRMED\n' > "$RUN_DIR/verdict.txt"
+export GH_LOG="$TMP/run-zero.gh.log"
+: > "$GH_LOG"
+set +e
+ZERO_OUT="$(PATH="$TMP/bin:$PATH" \
+  GITHUB_REPOSITORY="owner/repo" \
+  GH_STATUS="needs-info" \
+  DISPLAY=:0 \
+  bash "$CONFIRMED_REPO/scripts/repro/repro.sh" run --issue 84 --body-file "$TMP/body.md" --dir "$RUN_DIR" --skip-agent 2>&1)"
+ZERO_RC=$?
+set -e
+if [ "$ZERO_RC" -eq 0 ] \
+  && [ "$(cat "$RUN_DIR/verdict.txt")" = "NEEDS-INFO" ] \
+  && ! logged "status=Todo"; then
+  pass "an exiting-0 repro keeps CONFIRMED out of Todo"
+else
+  fail "an exiting-0 repro keeps CONFIRMED out of Todo (rc=$ZERO_RC): $ZERO_OUT"
 fi
 
 FAIL_DIR="$TMP/publish-fail"
