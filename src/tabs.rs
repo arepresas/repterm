@@ -650,7 +650,8 @@ fn restore_plan(workspace: &Workspace) -> Vec<RestoredTab> {
         };
         let mut panes = vec![RestoredPane {
             // Older snapshots may only have the tab-level directory.
-            cwd: snapshot_cwd(first.cwd.as_deref().or(snapshot.cwd.as_deref())),
+            cwd: snapshot_cwd(first.cwd.as_deref())
+                .or_else(|| snapshot_cwd(snapshot.cwd.as_deref())),
             title: first.title.clone().filter(|title| !title.is_empty()),
         }];
         for pane_snapshot in snapshot.panes.iter().skip(1).take(MAX_PANES - 1) {

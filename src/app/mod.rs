@@ -98,6 +98,7 @@ pub struct App {
     workspace: String,
     crash_snapshot: Option<SessionState>,
     restore_failed: bool,
+    lock_notice: Option<String>,
     instance_lock: Option<std::fs::File>,
     last_autosave: Option<std::time::Instant>,
     exit_saved: bool,
@@ -231,6 +232,7 @@ impl App {
             workspace,
             crash_snapshot,
             restore_failed,
+            lock_notice: None,
             instance_lock,
             last_autosave: None,
             exit_saved: false,
@@ -344,17 +346,31 @@ impl App {
     /// Acquires the lifetime lock lazily so enabling "Remember session" in the
     /// settings dialog also starts persisting. A busy lock means another
     /// instance owns this workspace, so autosave stays paused.
-    fn acquire_instance_lock(&mut self) {
-        if self.instance_lock.is_some() || !self.settings.remember_session {
-            return;
+    fn acquire_instance_lock(&mut self) -> bool {
+        if self.instance_lock.is_some() {
+            return true;
+        }
+        if !self.settings.remember_session {
+            return false;
         }
         match persistence::lock_workspace(&self.workspace) {
-            Ok(Some(lock)) => self.instance_lock = Some(lock),
-            Ok(None) => log::warn!(
-                "workspace {} is open in another repterm instance; session autosave is paused",
-                self.workspace
-            ),
-            Err(err) => log::warn!("failed to lock session workspace: {err}"),
+            Ok(Some(lock)) => {
+                self.instance_lock = Some(lock);
+                self.lock_notice = None;
+                true
+            }
+            Ok(None) => {
+                log::warn!(
+                    "workspace {} is open in another repterm instance; session autosave is paused",
+                    self.workspace
+                );
+                self.lock_notice = Some(self.workspace.clone());
+                false
+            }
+            Err(err) => {
+                log::warn!("failed to lock session workspace: {err}");
+                false
+            }
         }
     }
 
@@ -461,6 +477,20 @@ impl App {
         true
     }
 
+    fn show_lock_notice(&mut self, ui: &mut egui::Ui) {
+        let Some(name) = self.lock_notice.clone() else {
+            return;
+        };
+        ui.horizontal(|ui| {
+            ui.weak(format!(
+                "Workspace {name} is open in another instance; changes will not be saved."
+            ));
+            if ui.small_button("Dismiss").clicked() {
+                self.lock_notice = None;
+            }
+        });
+    }
+
     fn show_crash_banner(&mut self, ui: &mut egui::Ui) {
         let Some(snapshot) = self.crash_snapshot.as_ref() else {
             return;
@@ -521,7 +551,8 @@ impl App {
         } else if discard {
             self.crash_snapshot = None;
             self.restore_failed = false;
-            self.session = SessionState::default();
+            self.session.workspaces.remove(&self.workspace);
+            self.session.clean.remove(&self.workspace);
             self.session.active_workspace = self.workspace.clone();
             self.write_session(false);
             self.last_autosave = Some(std::time::Instant::now());
@@ -1045,6 +1076,7 @@ impl eframe::App for App {
             self.tabs.clear();
         }
         self.show_crash_banner(ui);
+        self.show_lock_notice(ui);
 
         self.poll_chat(ctx);
         self.commit_agent_output();
