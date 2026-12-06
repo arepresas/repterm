@@ -250,6 +250,15 @@ impl App {
             self.chat.pending_advance = false;
             self.chat.pending_advance_since = None;
             if let Some(mut turn) = self.chat.turn.take() {
+                if turn.round >= super::chat::MAX_TOOL_ROUNDS {
+                    self.chat
+                        .messages
+                        .push(crate::llm::ChatMessage::assistant(format!(
+                            "Reached the limit of {} tool rounds.",
+                            super::chat::MAX_TOOL_ROUNDS
+                        )));
+                    return;
+                }
                 // The exec outcome was already recorded; mark the rest of the
                 // round as not run and hand the transcript back to the model.
                 super::tools_turn::push_tool_results(
@@ -438,7 +447,10 @@ fn remove_command_echo(lines: &mut Vec<String>, prompt: &str, command: &str) {
     };
     let looks_like_start = |text: &str| {
         let text = text.trim();
-        !text.is_empty() && (command.starts_with(text) || text.starts_with(command))
+        !text.is_empty()
+            && (text.contains(command)
+                || command.starts_with(text)
+                || text.starts_with(command))
     };
     let matches_first = if prompt.is_empty() {
         looks_like_start(first)
@@ -448,13 +460,14 @@ fn remove_command_echo(lines: &mut Vec<String>, prompt: &str, command: &str) {
     if !matches_first {
         return;
     }
-    let expected = prompt.len() + 1 + command.len();
-    let mut seen = 0;
+    let mut echoed = String::new();
+    let mut seen = 0usize;
     let mut count = 0;
     for line in lines.iter() {
+        echoed.push_str(line);
         seen += line.len();
         count += 1;
-        if seen >= expected {
+        if echoed.contains(command) || seen >= prompt.len() + 1 + command.len() {
             break;
         }
     }

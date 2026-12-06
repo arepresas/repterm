@@ -480,6 +480,16 @@ fn session_grant_marks_execute_as_granted() {
     };
     let mut allowed = HashSet::new();
     apply_permission(&mut turn, &mut allowed, PermissionDecision::AllowAlways);
+    // The click that created the grant logs as a one-off approval...
+    assert!(matches!(
+        next_tool_action_with_policy(&turn, &allowed, &ExecPolicy::default()),
+        ToolAction::Execute {
+            grant: Grant::Once,
+            ..
+        }
+    ));
+    // ...later calls under the stored session grant log as session-allow.
+    turn.once_allowed.clear();
     assert!(matches!(
         next_tool_action_with_policy(&turn, &allowed, &ExecPolicy::default()),
         ToolAction::Execute {

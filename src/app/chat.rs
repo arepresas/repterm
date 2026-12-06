@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Receiver;
 use std::sync::Arc;
 
-const MAX_TOOL_ROUNDS: usize = 8;
+pub(super) const MAX_TOOL_ROUNDS: usize = 8;
 
 pub struct ChatState {
     pub messages: Vec<ChatMessage>,

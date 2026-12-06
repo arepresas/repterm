@@ -177,16 +177,16 @@ pub(super) fn next_tool_action_with_policy(
                 grant: Grant::None,
             };
         };
-        if allowed.contains(&key) {
-            return ToolAction::Execute {
-                call: call.clone(),
-                grant: Grant::Session,
-            };
-        }
         if turn.once_allowed.contains(&key) {
             return ToolAction::Execute {
                 call: call.clone(),
                 grant: Grant::Once,
+            };
+        }
+        if allowed.contains(&key) {
+            return ToolAction::Execute {
+                call: call.clone(),
+                grant: Grant::Session,
             };
         }
         return ToolAction::Ask(PermissionRequest {
@@ -203,13 +203,19 @@ pub(super) fn next_tool_action_with_policy(
             grant: Grant::None,
         };
     };
+    if turn.once_allowed.contains(&key) {
+        return ToolAction::Execute {
+            call: call.clone(),
+            grant: Grant::Once,
+        };
+    }
     if allowed.contains(&key) {
         return ToolAction::Execute {
             call: call.clone(),
             grant: Grant::Session,
         };
     }
-    if is_within(&key.path, &turn.cwd) || turn.once_allowed.contains(&key) {
+    if is_within(&key.path, &turn.cwd) {
         ToolAction::Execute {
             call: call.clone(),
             grant: Grant::Once,
@@ -238,6 +244,7 @@ pub(super) fn apply_permission(
             turn.once_allowed.insert(request.key);
         }
         PermissionDecision::AllowAlways => {
+            turn.once_allowed.insert(request.key.clone());
             allowed.insert(request.key);
         }
         PermissionDecision::Deny => {
