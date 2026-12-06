@@ -117,14 +117,17 @@ impl App {
         let mut session = loaded.unwrap_or_else(SessionState::new);
         let workspace = cli_workspace
             .or_else(|| Some(session.active_workspace.clone()))
-            .filter(|name| !name.trim().is_empty())
+            .filter(|name| !name.trim().is_empty() && !persistence::contains_secret(name))
             .unwrap_or_else(|| persistence::DEFAULT_WORKSPACE.to_owned());
         session.active_workspace = workspace.clone();
 
         let mut tabs = Tabs::new();
         if crash_snapshot.is_none() {
             if let Some(snapshot) = session.workspaces.get(&workspace).cloned() {
-                tabs.restore(&cc.egui_ctx, &snapshot, notifications_enabled)?;
+                if let Err(err) = tabs.restore(&cc.egui_ctx, &snapshot, notifications_enabled) {
+                    log::error!("failed to restore session: {err}");
+                    tabs.clear();
+                }
             }
         }
         if tabs.is_empty() {
@@ -291,6 +294,9 @@ impl App {
     }
 
     fn store_current_workspace(&mut self) {
+        if persistence::contains_secret(&self.workspace) {
+            return;
+        }
         let workspace = self.snapshot_workspace();
         self.session
             .workspaces
@@ -335,6 +341,15 @@ impl App {
             .unwrap_or_default();
         self.workspace = name.to_owned();
         self.session.active_workspace = name.to_owned();
+        if self.chat.rx.is_some() || self.chat.turn.is_some() {
+            self.cancel_chat(ctx);
+        }
+        self.chat.turn = None;
+        self.agent_pane = None;
+        self.inline_agent_open = false;
+        self.agent_conversation = false;
+        self.agent_output_committed = false;
+        self.agent_typed.clear();
         let notifications_enabled = self.notifications_enabled();
         if let Err(err) = self.tabs.restore(ctx, &target, notifications_enabled) {
             log::error!("failed to restore workspace {name}: {err}");
@@ -350,7 +365,7 @@ impl App {
 
     pub(super) fn switch_workspace(&mut self, ctx: &egui::Context, name: &str) {
         let name = name.trim();
-        if name.is_empty() || name == self.workspace {
+        if name.is_empty() || name == self.workspace || persistence::contains_secret(name) {
             return;
         }
         if self.crash_snapshot.is_none() {
@@ -389,8 +404,12 @@ impl App {
         });
         if restore {
             if let Some(state) = self.crash_snapshot.take() {
+                let name = if state.workspaces.contains_key(&self.workspace) {
+                    self.workspace.clone()
+                } else {
+                    state.active_workspace.clone()
+                };
                 self.session = state;
-                let name = self.workspace.clone();
                 self.session.active_workspace = name.clone();
                 self.restore_workspace(ui.ctx(), &name);
             }
@@ -398,6 +417,7 @@ impl App {
             self.crash_snapshot = None;
             self.session = SessionState::default();
             self.session.active_workspace = self.workspace.clone();
+            self.write_session(false);
             self.last_autosave = Some(std::time::Instant::now());
             ui.ctx().request_repaint();
         }

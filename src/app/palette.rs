@@ -9,6 +9,13 @@ pub(super) struct PaletteState {
 
 impl App {
     pub(super) fn open_palette(&mut self, ctx: &egui::Context) {
+        if self.chat.rx.is_some()
+            || self.chat.turn.is_some()
+            || self.inline_agent_open
+            || self.agent_conversation
+        {
+            return;
+        }
         self.picker = None;
         self.palette.open = true;
         self.palette.query.clear();

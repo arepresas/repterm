@@ -221,7 +221,7 @@ impl Tabs {
                 }
                 tab.panes.push(pane);
             }
-            tab.active_pane = snapshot.active_pane.min(tab.panes.len().saturating_sub(1));
+            tab.active_pane = restored_active_pane(snapshot.active_pane, tab.panes.len());
             let id = tab.panes[0].backend.id;
             self.entries.insert(id, tab);
             ids.push(id);
@@ -230,9 +230,7 @@ impl Tabs {
             self.add(ctx, notifications_enabled)?;
             return Ok(());
         }
-        self.active = ids
-            .get(workspace.active_tab.min(ids.len().saturating_sub(1)))
-            .copied();
+        self.active = restored_active_tab(workspace.active_tab, ids.len()).map(|index| ids[index]);
         Ok(())
     }
 
@@ -913,6 +911,14 @@ fn can_add_pane(count: usize) -> bool {
     count < MAX_PANES
 }
 
+fn restored_active_tab(active_tab: usize, tab_count: usize) -> Option<usize> {
+    (tab_count > 0).then(|| active_tab.min(tab_count - 1))
+}
+
+fn restored_active_pane(active_pane: usize, pane_count: usize) -> usize {
+    active_pane.min(pane_count.saturating_sub(1))
+}
+
 fn pane_close_removes_tab(count: usize) -> bool {
     count <= 1
 }
@@ -928,6 +934,16 @@ mod tests {
     #[test]
     fn no_tabs_left_means_no_active_tab() {
         assert_eq!(select_active_after_removal(&[], 0, Some(0)), None);
+    }
+
+    #[test]
+    fn restore_clamps_saved_tab_and_pane_indices() {
+        assert_eq!(restored_active_tab(5, 3), Some(2));
+        assert_eq!(restored_active_tab(0, 0), None);
+        assert_eq!(restored_active_pane(9, 4), 3);
+        assert_eq!(restored_active_pane(0, 0), 0);
+        assert!(can_add_pane(MAX_PANES - 1));
+        assert!(!can_add_pane(MAX_PANES));
     }
 
     #[test]

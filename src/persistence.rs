@@ -2,6 +2,9 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs::OpenOptions;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 use crate::tabs::SplitAxis;
 
@@ -47,6 +50,8 @@ pub struct TabSnapshot {
     pub panes: Vec<PaneSnapshot>,
     pub split: SplitAxis,
     pub active_pane: usize,
+    /// Commands are never persisted; kept only so older snapshots still parse.
+    #[serde(skip)]
     pub history_tail: Vec<String>,
 }
 
@@ -72,8 +77,11 @@ impl SessionState {
         }
 
         // Write next to the target and rename so a crash mid-write never leaves
-        // a truncated or malformed sessions.json behind.
-        let tmp = path.with_extension("json.tmp");
+        // a truncated or malformed sessions.json behind. The temp name includes
+        // the process id and a sequence so concurrent instances never share or
+        // interleave the same temp file.
+        let sequence = TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let tmp = path.with_extension(format!("json.tmp.{}.{}", std::process::id(), sequence));
         #[cfg(unix)]
         {
             use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
@@ -273,7 +281,12 @@ mod tests {
         state.save_to(&path).unwrap();
         let loaded = load_from(&path).unwrap();
 
-        assert_eq!(loaded, state);
+        let mut expected = state.clone();
+        expected.workspaces.get_mut("backend").unwrap().tabs[0]
+            .history_tail
+            .clear();
+        assert_eq!(loaded, expected);
+        assert!(loaded.workspaces["backend"].tabs[0].history_tail.is_empty());
         assert_eq!(
             loaded.workspaces["backend"].tabs[0].split,
             SplitAxis::Horizontal
@@ -301,13 +314,13 @@ mod tests {
             DEFAULT_WORKSPACE.to_owned(),
             Workspace {
                 tabs: vec![TabSnapshot {
-                    history_tail: sanitize_history([
-                        "cargo test",
-                        "AWS_SECRET=xxx",
-                        "GITHUB_TOKEN=abc",
-                        "export API_KEY=123",
-                        "ghp_notatoken",
-                    ]),
+                    history_tail: vec![
+                        "cargo test".to_owned(),
+                        "AWS_SECRET=xxx".to_owned(),
+                        "GITHUB_TOKEN=abc".to_owned(),
+                        "export API_KEY=123".to_owned(),
+                        "ghp_notatoken".to_owned(),
+                    ],
                     ..TabSnapshot::default()
                 }],
                 active_tab: 0,
@@ -317,7 +330,8 @@ mod tests {
         state.save_to(&path).unwrap();
         let json = std::fs::read_to_string(&path).unwrap();
 
-        assert!(json.contains("cargo test"));
+        assert!(!json.contains("history_tail"));
+        assert!(!json.contains("cargo test"));
         assert!(!json.contains("AWS_SECRET"));
         assert!(!json.contains("GITHUB_TOKEN"));
         assert!(!json.contains("API_KEY"));
