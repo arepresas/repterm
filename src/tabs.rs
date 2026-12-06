@@ -659,37 +659,6 @@ impl Tabs {
             .and_then(|pane| pane.prompt_line.as_ref().map(|line| line.text.clone()))
     }
 
-    /// Installs the OSC 633 prompt hooks on panes that were created while agent
-    /// execute mode was off. The setting can be enabled after a tab exists.
-    pub fn reinstall_prompt_hooks(&mut self) {
-        for tab in self.entries.values_mut() {
-            for pane in tab.panes.iter_mut() {
-                if pane.notification_hooks {
-                    continue;
-                }
-                let path = pane
-                    .event_path
-                    .clone()
-                    .or_else(|| prepare_event_file(pane.backend.id));
-                let Some(path) = path else {
-                    continue;
-                };
-                let Some(setup) = notification_setup_command(&pane.shell, &path) else {
-                    continue;
-                };
-                pane.event_path = Some(path);
-                pane.prompt_line = None;
-                pane.input_since_finish = false;
-                pane.notification_hooks = true;
-                // Clear any half-typed readline buffer before the setup line,
-                // just as start_exec does before injecting a command.
-                let setup = format!("\u{1}\u{b}{setup}");
-                pane.backend
-                    .process_command(BackendCommand::Write(setup.into_bytes()));
-            }
-        }
-    }
-
     pub fn pane_title(&self, pane_id: u64) -> Option<&str> {
         self.entries
             .values()

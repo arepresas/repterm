@@ -76,8 +76,9 @@ Every policy decision and approval is appended as one JSON line to
 `$XDG_STATE_HOME/repterm/audit.jsonl`, falling back to
 `~/.local/share/repterm/audit.jsonl`. Entries contain a timestamp, command,
 directory, decision, and risk. A policy allowlist match is recorded as `allow`,
-while a command run through the approval card is recorded as `approve`, so an
-auditor can tell automatic runs from human-approved ones. The directory is
+a command auto-run under a previous session grant ("always allow") is recorded
+as `session-allow`, while a command run through the approval card is recorded
+as `approve`, so an auditor can tell automatic runs from human-approved ones. The directory is
 created with mode `0700` and the file with mode `0600` on Unix. Logging failures
 never block the command or the chat.
 

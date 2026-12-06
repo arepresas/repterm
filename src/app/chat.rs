@@ -242,7 +242,7 @@ impl App {
                 break;
             }
             match next_tool_action_with_policy(&turn, &self.allowed_tools, &policy) {
-                ToolAction::Execute(call) => {
+                ToolAction::Execute { call, granted } => {
                     turn.consume_once(&call);
                     if is_exec_call(&call) {
                         if !self.settings.agent_exec {
@@ -266,12 +266,15 @@ impl App {
                         };
                         match self.start_exec(&call, &command, turn.pane_id, &turn.cwd) {
                             Ok(run) => {
-                                let decision =
-                                    if policy.evaluate(&run.command) == ExecDecision::Allow {
-                                        ExecDecision::Allow
-                                    } else {
-                                        ExecDecision::Approve
-                                    };
+                                let decision = if granted
+                                    && policy.evaluate(&run.command) != ExecDecision::Allow
+                                {
+                                    ExecDecision::SessionAllow
+                                } else if policy.evaluate(&run.command) == ExecDecision::Allow {
+                                    ExecDecision::Allow
+                                } else {
+                                    ExecDecision::Approve
+                                };
                                 exec::audit(
                                     &run.command,
                                     &run.cwd,
@@ -590,7 +593,7 @@ impl App {
                 ));
                 ctx.request_repaint();
             }
-            ExecDecision::Cancel | ExecDecision::Approve => {}
+            ExecDecision::Cancel | ExecDecision::Approve | ExecDecision::SessionAllow => {}
         }
     }
 

@@ -60,6 +60,9 @@ pub enum ExecDecision {
     Cancel,
     /// A human approved a command that the policy would only prompt for.
     Approve,
+    /// A command auto-ran under a previous session grant ("always allow"),
+    /// without a fresh approval card.
+    SessionAllow,
 }
 
 impl ExecDecision {
@@ -70,6 +73,7 @@ impl ExecDecision {
             Self::Deny => "deny",
             Self::Cancel => "cancel",
             Self::Approve => "approve",
+            Self::SessionAllow => "session-allow",
         }
     }
 }
@@ -140,7 +144,9 @@ impl ExecPolicy {
     pub fn risk(&self, command: &str) -> ExecRisk {
         match self.evaluate(command) {
             ExecDecision::Allow => ExecRisk::Green,
-            ExecDecision::Prompt | ExecDecision::Approve => ExecRisk::Yellow,
+            ExecDecision::Prompt | ExecDecision::Approve | ExecDecision::SessionAllow => {
+                ExecRisk::Yellow
+            }
             ExecDecision::Deny => ExecRisk::Red,
             // Cancels are audited with the risk evaluated from the command.
             ExecDecision::Cancel => ExecRisk::Yellow,
@@ -273,6 +279,12 @@ pub fn command_error(command: &str) -> Option<&'static str> {
     if command.trim_end().ends_with('\\') {
         return Some("command ends with a line continuation");
     }
+    if command.contains("<<")
+        || command.trim_end().ends_with(['|', '&', ';'])
+        || balanced_parens(command) == Some(false)
+    {
+        return Some("command would continue on the next line");
+    }
     if !balanced_quotes(command) {
         return Some("command has an unbalanced quote");
     }
@@ -311,6 +323,53 @@ fn balanced_quotes(command: &str) -> bool {
     quote.is_none()
 }
 
+/// Returns whether every `(` has a matching `)`, ignoring quoted and escaped
+/// characters. `None` means no parentheses at all.
+fn balanced_parens(command: &str) -> Option<bool> {
+    let mut depth = 0i32;
+    let mut quote = None;
+    let mut escaped = false;
+    let mut seen = false;
+    for ch in command.chars() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match quote {
+            Some('\'') => {
+                if ch == '\'' {
+                    quote = None;
+                }
+            }
+            Some('"') => {
+                if ch == '\\' {
+                    escaped = true;
+                } else if ch == '"' {
+                    quote = None;
+                }
+            }
+            _ => match ch {
+                '\\' => escaped = true,
+                '\'' => quote = Some('\''),
+                '"' => quote = Some('"'),
+                '(' => {
+                    seen = true;
+                    depth += 1;
+                }
+                ')' => {
+                    seen = true;
+                    depth -= 1;
+                    if depth < 0 {
+                        return Some(false);
+                    }
+                }
+                _ => {}
+            },
+        }
+    }
+    seen.then_some(depth == 0)
+}
+
 /// Chained or redirected commands must ask even when their first word is in
 /// the allowlist, otherwise `git status; rm -rf /` would run unattended.
 /// Shell history expansion (`!`), quotes, backslashes, and control characters
@@ -321,7 +380,7 @@ fn is_simple_command(command: &str) -> bool {
         (ch.is_control() && ch != '\t')
             || matches!(
                 ch,
-                ';' | '&' | '|' | '>' | '<' | '`' | '!' | '\'' | '"' | '\\' | '$'
+                ';' | '&' | '|' | '>' | '<' | '`' | '!' | '\'' | '"' | '\\' | '$' | '(' | ')'
             )
     })
 }

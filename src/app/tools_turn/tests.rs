@@ -1,5 +1,5 @@
 use super::{
-    apply_permission, clear_tool_turn, new_tool_turn, next_tool_action,
+    apply_permission, call_permission_key, clear_tool_turn, new_tool_turn, next_tool_action,
     next_tool_action_with_policy, permission_pending, permission_rows, push_tool_results,
     PermissionDecision, PermissionRequest, ToolAction, ToolTurn,
 };
@@ -137,7 +137,7 @@ fn next_tool_action_asks_outside_and_executes_allowed() {
     });
     assert!(matches!(
         next_tool_action(&turn, &allowed),
-        ToolAction::Execute(_)
+        ToolAction::Execute { .. }
     ));
     std::fs::remove_dir_all(&root).ok();
 }
@@ -168,7 +168,7 @@ fn exec_policy_allows_prompts_and_denies_per_command() {
     let policy = ExecPolicy::default();
     assert!(matches!(
         next_tool_action_with_policy(&turn("ls"), &allowed, &policy),
-        ToolAction::Execute(_)
+        ToolAction::Execute { .. }
     ));
     assert!(matches!(
         next_tool_action_with_policy(&turn("git status"), &allowed, &policy),
@@ -221,7 +221,7 @@ fn allow_once_executes_without_joining_the_session_list() {
     assert!(allowed.is_empty());
     assert!(matches!(
         next_tool_action(&turn, &allowed),
-        ToolAction::Execute(_)
+        ToolAction::Execute { .. }
     ));
     turn.consume_once(&call);
     assert!(matches!(
@@ -402,4 +402,85 @@ fn build_messages_keeps_contiguous_results_as_one_unit() {
     assert!(built[1].tool_calls.is_some());
     assert!(built[2..5].iter().all(|message| message.role == Role::Tool));
     assert_eq!(built[5].role, Role::Assistant);
+}
+
+#[test]
+fn exec_policy_rejects_process_substitution_and_globs() {
+    let root = std::env::temp_dir().join(format!("repterm-exec-subst-{}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    let cwd = std::fs::canonicalize(&root).unwrap();
+    let call = |command: &str| ToolCall {
+        id: "c1".into(),
+        name: "exec".into(),
+        arguments: format!(r#"{{"cmd":"{command}","reason":"test"}}"#),
+    };
+    let turn = |command: &str| ToolTurn {
+        tab_id: 1,
+        pane_id: 1,
+        cwd: cwd.clone(),
+        round: 1,
+        calls: vec![call(command)],
+        outcomes: vec![],
+        next: 0,
+        permission: None,
+        once_allowed: HashSet::new(),
+        stopped: false,
+    };
+    let allowed = HashSet::new();
+    let policy = ExecPolicy::default();
+    for command in [
+        "ls =(rm -rf .)",
+        "ls *(+foo)",
+        "echo $(whoami)",
+        "cat <<EOF",
+        "ls |",
+        "make test &&",
+    ] {
+        assert!(
+            !matches!(
+                next_tool_action_with_policy(&turn(command), &allowed, &policy),
+                ToolAction::Execute { .. }
+            ),
+            "{command} must not auto-execute"
+        );
+    }
+    std::fs::remove_dir_all(&root).ok();
+}
+
+#[test]
+fn session_grant_marks_execute_as_granted() {
+    let root = std::env::temp_dir().join(format!("repterm-exec-grant-{}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    let cwd = std::fs::canonicalize(&root).unwrap();
+    let call = ToolCall {
+        id: "c1".into(),
+        name: "exec".into(),
+        arguments: r#"{"cmd":"git status","reason":"test"}"#.into(),
+    };
+    let key = call_permission_key(&call, &cwd).expect("exec call has a key");
+    let mut turn = ToolTurn {
+        tab_id: 1,
+        pane_id: 1,
+        cwd: cwd.clone(),
+        round: 1,
+        calls: vec![call.clone()],
+        outcomes: vec![],
+        next: 0,
+        permission: Some(PermissionRequest {
+            call,
+            key,
+            reason: "test".into(),
+            index: 1,
+            total: 1,
+        }),
+        once_allowed: HashSet::new(),
+        stopped: false,
+    };
+    let mut allowed = HashSet::new();
+    apply_permission(&mut turn, &mut allowed, PermissionDecision::AllowAlways);
+    assert!(matches!(
+        next_tool_action_with_policy(&turn, &allowed, &ExecPolicy::default()),
+        ToolAction::Execute { granted: true, .. }
+    ));
+    std::fs::remove_dir_all(&root).ok();
 }
