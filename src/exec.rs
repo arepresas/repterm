@@ -15,13 +15,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Commands that run without a dialog when agent execute mode is enabled.
 /// The settings file can extend or replace this list.
-pub const DEFAULT_EXEC_ALLOWLIST: &[&str] = &[
-    "cargo fmt --check",
-    "cargo test --no-run",
-    "git status",
-    "git diff",
-    "ls",
-];
+pub const DEFAULT_EXEC_ALLOWLIST: &[&str] = &["cargo fmt --check", "git status", "ls"];
 
 /// Three-level risk shown in the approval card. Green runs without a prompt,
 /// yellow needs approval, and red is always rejected.
@@ -60,6 +54,8 @@ pub enum ExecDecision {
     Prompt,
     /// Reject immediately; the model receives an error instead of running it.
     Deny,
+    /// The user interrupted a command that had already started.
+    Cancel,
 }
 
 impl ExecDecision {
@@ -68,6 +64,7 @@ impl ExecDecision {
             Self::Allow => "allow",
             Self::Prompt => "prompt",
             Self::Deny => "deny",
+            Self::Cancel => "cancel",
         }
     }
 }
@@ -137,6 +134,8 @@ impl ExecPolicy {
             ExecDecision::Allow => ExecRisk::Green,
             ExecDecision::Prompt => ExecRisk::Yellow,
             ExecDecision::Deny => ExecRisk::Red,
+            // Cancels are audited with the risk evaluated from the command.
+            ExecDecision::Cancel => ExecRisk::Yellow,
         }
     }
 
@@ -377,10 +376,8 @@ mod tests {
         for command in [
             "git status",
             "git status --short",
-            "git diff --stat",
             "ls -la",
             "cargo fmt --check",
-            "cargo test --no-run",
         ] {
             assert_eq!(evaluate(command), ExecDecision::Allow, "{command}");
             assert_eq!(risk(command), ExecRisk::Green, "{command}");
@@ -388,8 +385,16 @@ mod tests {
     }
 
     #[test]
-    fn other_commands_prompt_with_yellow_risk() {
-        for command in ["cargo test", "cargo clippy --fix", "git checkout main"] {
+    fn build_test_and_diff_commands_prompt_with_yellow_risk() {
+        for command in [
+            "cargo test",
+            "cargo test --no-run",
+            "git diff",
+            "git diff --stat",
+            "git diff --output=/tmp/out",
+            "cargo clippy --fix",
+            "git checkout main",
+        ] {
             assert_eq!(evaluate(command), ExecDecision::Prompt, "{command}");
             assert_eq!(risk(command), ExecRisk::Yellow, "{command}");
         }

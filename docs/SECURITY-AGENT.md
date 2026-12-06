@@ -34,11 +34,13 @@ Default allowlist:
 
 ```text
 cargo fmt --check
-cargo test --no-run
 git status
-git diff
 ls
 ```
+
+Build/test commands and `git diff` are deliberately not green: they can compile
+project code or write arbitrary files through options such as `--output`. They
+show the approval card instead.
 
 The allowlist is editable under **Settings → Agent execute mode**. Matching is
 word-boundary based, so `git status --short` is allowed but `make testing` does
@@ -74,7 +76,9 @@ chat.
 The output between the command's begin and end markers is copied into the chat
 as an `<exec-output>` block. It is treated as trusted tool output for the next
 model round, distinct from `<untrusted>` terminal context. Output is capped at
-64 KiB per command and a command that exceeds one hour is interrupted.
+64 KiB per command and a command that exceeds one hour is interrupted. A command
+is only written when the shell is at an idle prompt; if a foreground process is
+running, the model receives an error instead of injecting keystrokes into it.
 
 ## Known limitations
 

@@ -1,4 +1,4 @@
-use super::exec_run::ExecRun;
+use super::exec_run::{ExecRun, PendingExec};
 use super::tools_turn::{
     apply_permission, call_command, clear_tool_turn, is_exec_call, new_tool_turn,
     next_tool_action_with_policy, push_tool_results, settle_tool_turn, PermissionDecision,
@@ -26,6 +26,7 @@ pub struct ChatState {
     pub rx: Option<Receiver<StreamUpdate>>,
     pub turn: Option<ToolTurn>,
     pub running_exec: Option<ExecRun>,
+    pub pending_exec: Option<PendingExec>,
 }
 
 impl ChatState {
@@ -40,6 +41,7 @@ impl ChatState {
             rx: None,
             turn: None,
             running_exec: None,
+            pending_exec: None,
         }
     }
 }
@@ -92,7 +94,11 @@ impl App {
             self.chat.error = Some("Configure a model in Settings".to_owned());
             return;
         }
-        let turn = match new_tool_turn(self.tabs.active(), self.active_cwd().as_deref()) {
+        let turn = match new_tool_turn(
+            self.tabs.active(),
+            self.tabs.active_pane_id(),
+            self.active_cwd().as_deref(),
+        ) {
             Ok(turn) => turn,
             Err(err) => {
                 self.chat.error = Some(err);
@@ -251,14 +257,14 @@ impl App {
                             turn.next += 1;
                             continue;
                         };
-                        exec::audit(
-                            &command,
-                            &turn.cwd,
-                            ExecDecision::Allow,
-                            policy.risk(&command),
-                        );
-                        match self.start_exec(&call, &command, turn.tab_id, &turn.cwd) {
+                        match self.start_exec(&call, &command, turn.pane_id, &turn.cwd) {
                             Ok(run) => {
+                                exec::audit(
+                                    &run.command,
+                                    &run.cwd,
+                                    ExecDecision::Allow,
+                                    policy.risk(&run.command),
+                                );
                                 self.chat.running_exec = Some(run);
                                 turn.next += 1;
                                 self.chat.turn = Some(turn);
@@ -340,15 +346,18 @@ impl App {
             let Some(turn) = self.chat.turn.as_mut() else {
                 return;
             };
-            if let Some(request) = turn.permission.as_ref() {
-                if is_exec_call(&request.call) {
-                    if let Some(command) = call_command(&request.call) {
-                        let policy = ExecPolicy::from_config(&self.settings.exec_allowlist);
-                        let exec_decision = match decision {
-                            PermissionDecision::Deny => ExecDecision::Deny,
-                            _ => ExecDecision::Allow,
-                        };
-                        exec::audit(&command, &turn.cwd, exec_decision, policy.risk(&command));
+            if decision == PermissionDecision::Deny {
+                if let Some(request) = turn.permission.as_ref() {
+                    if is_exec_call(&request.call) {
+                        if let Some(command) = call_command(&request.call) {
+                            let policy = ExecPolicy::from_config(&self.settings.exec_allowlist);
+                            exec::audit(
+                                &command,
+                                &turn.cwd,
+                                ExecDecision::Deny,
+                                policy.risk(&command),
+                            );
+                        }
                     }
                 }
             }
@@ -367,8 +376,8 @@ impl App {
             exec::audit(
                 &run.command,
                 &run.cwd,
-                ExecDecision::Deny,
-                exec::ExecRisk::Red,
+                ExecDecision::Cancel,
+                ExecPolicy::from_config(&self.settings.exec_allowlist).risk(&run.command),
             );
             if let Some(turn) = self.chat.turn.as_mut() {
                 turn.outcomes.push(ToolOutcome {
@@ -502,6 +511,38 @@ impl App {
             }
         }
         self.send_chat(ctx, true);
+    }
+
+    /// Runs an assistant code block through the command policy. This keeps the
+    /// code-block Execute button from bypassing the denylist or approval card.
+    pub(super) fn run_after_policy(&mut self, command: &str, ctx: &egui::Context) {
+        let policy = ExecPolicy::from_config(&self.settings.exec_allowlist);
+        let cwd = self
+            .active_cwd()
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
+        match policy.evaluate(command) {
+            ExecDecision::Allow => {
+                exec::audit(command, &cwd, ExecDecision::Allow, policy.risk(command));
+                self.run_bang(command, ctx);
+            }
+            ExecDecision::Prompt => {
+                self.chat.pending_exec = Some(PendingExec {
+                    command: command.to_owned(),
+                    cwd,
+                });
+                ctx.request_repaint();
+            }
+            ExecDecision::Deny => {
+                exec::audit(command, &cwd, ExecDecision::Deny, policy.risk(command));
+                self.chat.error = Some(format!(
+                    "Command blocked: {}",
+                    exec::deny_reason(command).unwrap_or("denied by policy")
+                ));
+                ctx.request_repaint();
+            }
+            ExecDecision::Cancel => {}
+        }
     }
 
     pub(super) fn run_bang(&mut self, command: &str, ctx: &egui::Context) {

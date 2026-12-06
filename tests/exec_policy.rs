@@ -53,10 +53,3 @@ fn execute_mode_is_off_by_default_with_default_allowlist() {
             .collect::<Vec<_>>()
     );
 }
-
-#[test]
-fn exec_policy_module_is_available_for_headless_tests() {
-    use repterm::exec_policy::{evaluate as evaluate_alias, ExecDecision as Decision};
-    assert_eq!(evaluate_alias("git status"), Decision::Allow);
-    assert_eq!(evaluate_alias("rm -rf /"), Decision::Deny);
-}

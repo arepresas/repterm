@@ -13,6 +13,7 @@ use std::path::PathBuf;
 fn permission_pending_only_matches_a_turn_waiting_for_a_decision() {
     let mut turn = ToolTurn {
         tab_id: 1,
+        pane_id: 1,
         cwd: PathBuf::from("/tmp"),
         round: 1,
         calls: Vec::new(),
@@ -56,24 +57,48 @@ fn permission_rows_show_tool_path_cwd_and_reason() {
         index: 1,
         total: 2,
     };
-    let rows = permission_rows(&req);
+    let rows = permission_rows(&req, &ExecPolicy::default());
     assert_eq!(rows[0].0, "Tool");
     assert_eq!(rows[0].1, "read_file");
     assert_eq!(rows[1].1, "/etc/hosts");
     assert_eq!(rows[3].1, "diagnosis");
 }
 #[test]
-fn new_tool_turn_requires_active_cwd() {
-    assert!(new_tool_turn(None, None).is_err());
-    assert!(new_tool_turn(Some(1), None).is_err());
+fn permission_rows_use_the_configured_exec_policy() {
+    let request = PermissionRequest {
+        call: ToolCall {
+            id: "e1".into(),
+            name: "exec".into(),
+            arguments: r#"{"cmd":"make test","reason":"build"}"#.into(),
+        },
+        key: PermissionKey {
+            tool: ToolName::Exec,
+            path: PathBuf::from("/repo/.repterm-exec/key"),
+        },
+        reason: "build".into(),
+        index: 1,
+        total: 1,
+    };
+    let default_rows = permission_rows(&request, &ExecPolicy::default());
+    assert_eq!(default_rows[2].1, "yellow");
+    let custom_rows = permission_rows(&request, &ExecPolicy::new(["make test"]));
+    assert_eq!(custom_rows[2].1, "green");
 }
 
 #[test]
-fn new_tool_turn_snapshots_tab_and_cwd() {
+fn new_tool_turn_requires_active_cwd() {
+    assert!(new_tool_turn(None, None, None).is_err());
+    assert!(new_tool_turn(Some(1), None, None).is_err());
+    assert!(new_tool_turn(Some(1), Some(2), None).is_err());
+}
+
+#[test]
+fn new_tool_turn_snapshots_tab_pane_and_cwd() {
     let root = std::env::temp_dir().join(format!("repterm-turn-{}", std::process::id()));
     std::fs::create_dir_all(&root).unwrap();
-    let turn = new_tool_turn(Some(7), root.to_str()).unwrap();
+    let turn = new_tool_turn(Some(7), Some(9), root.to_str()).unwrap();
     assert_eq!(turn.tab_id, 7);
+    assert_eq!(turn.pane_id, 9);
     assert_eq!(turn.cwd, std::fs::canonicalize(&root).unwrap());
     assert_eq!(turn.round, 1);
     std::fs::remove_dir_all(&root).ok();
@@ -86,6 +111,7 @@ fn next_tool_action_asks_outside_and_executes_allowed() {
     let cwd = std::fs::canonicalize(&root).unwrap();
     let turn = ToolTurn {
         tab_id: 1,
+        pane_id: 1,
         cwd: cwd.clone(),
         round: 1,
         calls: vec![ToolCall {
@@ -128,6 +154,7 @@ fn exec_policy_allows_prompts_and_denies_per_command() {
     };
     let turn = |command: &str| ToolTurn {
         tab_id: 1,
+        pane_id: 1,
         cwd: cwd.clone(),
         round: 1,
         calls: vec![call(command)],
@@ -166,6 +193,7 @@ fn allow_once_executes_without_joining_the_session_list() {
     };
     let mut turn = ToolTurn {
         tab_id: 1,
+        pane_id: 1,
         cwd,
         round: 1,
         calls: vec![call.clone(), call.clone()],
@@ -211,6 +239,7 @@ fn denial_stops_remaining_calls() {
     };
     let mut turn = ToolTurn {
         tab_id: 1,
+        pane_id: 1,
         cwd,
         round: 1,
         calls: vec![call("a"), call("b"), call("c")],
@@ -249,6 +278,7 @@ fn cancel_turn_clears_permission() {
     let cwd = std::fs::canonicalize(&root).unwrap();
     chat.turn = Some(ToolTurn {
         tab_id: 1,
+        pane_id: 1,
         cwd,
         round: 1,
         calls: vec![],
@@ -286,6 +316,7 @@ fn sample_turn() -> (ToolTurn, Vec<ToolCall>) {
         .collect::<Vec<_>>();
     let turn = ToolTurn {
         tab_id: 1,
+        pane_id: 1,
         cwd: PathBuf::from("/tmp"),
         round: 1,
         calls: calls.clone(),

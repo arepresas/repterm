@@ -5,7 +5,6 @@
 //! such as `tests/exec_policy.rs` can exercise them directly.
 
 pub mod exec;
-pub mod exec_policy;
 pub mod gitinfo;
 pub mod notifications;
 pub mod settings;

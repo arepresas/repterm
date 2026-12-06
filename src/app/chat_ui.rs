@@ -2,6 +2,7 @@ use super::chat::chat_composer_id;
 use super::tools_turn::{permission_is_exec, permission_rows, PermissionDecision};
 use super::App;
 use crate::chat_view;
+use crate::exec::{self, ExecDecision, ExecPolicy};
 use crate::llm::{ChatMessage, Role};
 use crate::theme::Theme;
 
@@ -58,7 +59,8 @@ impl App {
         };
         let cwd = turn.cwd.display().to_string();
         let is_exec = permission_is_exec(&request);
-        let mut rows = permission_rows(&request);
+        let policy = ExecPolicy::from_config(&self.settings.exec_allowlist);
+        let mut rows = permission_rows(&request, &policy);
         if is_exec {
             rows[1].1 = cwd;
         } else {
@@ -118,6 +120,61 @@ impl App {
         }
         if let Some(decision) = decision {
             self.resolve_permission(decision, ctx);
+        }
+    }
+
+    /// Approval card for a command started from an assistant code block. Unlike
+    /// agent tool calls it has no tool round, so it is confirmed separately.
+    pub(super) fn show_pending_exec(&mut self, ctx: &egui::Context) {
+        let Some(pending) = self.chat.pending_exec.clone() else {
+            return;
+        };
+        let policy = ExecPolicy::from_config(&self.settings.exec_allowlist);
+        let risk = policy.risk(&pending.command);
+        let mut decision = None;
+        let modal = egui::Modal::new(egui::Id::unique("repterm-exec-confirm")).show(ctx, |ui| {
+            ui.set_width(420.0);
+            ui.strong("Run command?");
+            ui.add_space(6.0);
+            for (label, value) in [
+                ("Command", pending.command.clone()),
+                ("Directory", pending.cwd.display().to_string()),
+                ("Risk", risk.label().to_owned()),
+                (
+                    "Reason",
+                    exec::deny_reason(&pending.command)
+                        .unwrap_or("not in the allowlist")
+                        .to_owned(),
+                ),
+            ] {
+                ui.horizontal(|ui| {
+                    ui.strong(label);
+                    ui.monospace(value);
+                });
+            }
+            ui.separator();
+            ui.horizontal(|ui| {
+                if ui.button("Run").clicked() {
+                    decision = Some(true);
+                }
+                if ui.button("Deny").clicked() {
+                    decision = Some(false);
+                }
+            });
+        });
+        if modal.backdrop_response.clicked() {
+            decision = Some(false);
+        }
+        if let Some(run) = decision {
+            self.chat.pending_exec = None;
+            if run {
+                exec::audit(&pending.command, &pending.cwd, ExecDecision::Allow, risk);
+                self.run_bang(&pending.command, ctx);
+            } else {
+                exec::audit(&pending.command, &pending.cwd, ExecDecision::Deny, risk);
+                self.chat.error = Some("Command denied".to_owned());
+                ctx.request_repaint();
+            }
         }
     }
 
@@ -304,7 +361,11 @@ impl App {
 
         let had_insert = insert.is_some() || run.is_some();
         if let Some(block) = run {
-            self.run_bang(&block, ctx);
+            if self.settings.agent_exec {
+                self.run_after_policy(&block, ctx);
+            } else {
+                self.run_bang(&block, ctx);
+            }
         } else if let Some(block) = insert {
             self.insert_command(&block, ctx);
         }

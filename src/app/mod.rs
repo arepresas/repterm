@@ -1349,6 +1349,7 @@ impl eframe::App for App {
         }
 
         self.show_permission(ctx);
+        self.show_pending_exec(ctx);
         if self.tabs.chat_open() {
             self.show_chat(ui);
         } else {

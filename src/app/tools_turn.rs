@@ -16,6 +16,7 @@ pub struct PermissionRequest {
 
 pub struct ToolTurn {
     pub tab_id: u64,
+    pub pane_id: u64,
     pub cwd: PathBuf,
     pub round: usize,
     pub calls: Vec<ToolCall>,
@@ -50,13 +51,19 @@ pub enum ToolAction {
     Deny { call: ToolCall, reason: String },
     Finish,
 }
-pub(super) fn new_tool_turn(tab_id: Option<u64>, cwd: Option<&str>) -> Result<ToolTurn, String> {
+pub(super) fn new_tool_turn(
+    tab_id: Option<u64>,
+    pane_id: Option<u64>,
+    cwd: Option<&str>,
+) -> Result<ToolTurn, String> {
     let tab_id = tab_id.ok_or_else(|| "No active tab to run tools".to_owned())?;
+    let pane_id = pane_id.ok_or_else(|| "No active pane to run tools".to_owned())?;
     let raw = cwd.ok_or_else(|| "Active tab directory is unknown".to_owned())?;
     let cwd = std::fs::canonicalize(raw)
         .map_err(|err| format!("Could not resolve the active directory: {err}"))?;
     Ok(ToolTurn {
         tab_id,
+        pane_id,
         cwd,
         round: 1,
         calls: Vec::new(),
@@ -150,7 +157,7 @@ pub(super) fn next_tool_action_with_policy(
                         .to_owned(),
                 };
             }
-            ExecDecision::Prompt => {}
+            ExecDecision::Prompt | ExecDecision::Cancel => {}
         }
         let Some(key) = call_permission_key(call, &turn.cwd) else {
             return ToolAction::Execute(call.clone());
@@ -233,10 +240,13 @@ pub(super) fn settle_tool_turn(chat: &mut ChatState, pending: &str) {
     }
 }
 
-pub(super) fn permission_rows(request: &PermissionRequest) -> [(&'static str, String); 4] {
+pub(super) fn permission_rows(
+    request: &PermissionRequest,
+    policy: &ExecPolicy,
+) -> [(&'static str, String); 4] {
     if is_exec_call(&request.call) {
         let command = call_command(&request.call).unwrap_or_default();
-        let risk = ExecPolicy::default().risk(&command);
+        let risk = policy.risk(&command);
         return [
             ("Command", command),
             ("Directory", String::new()),

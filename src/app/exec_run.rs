@@ -2,6 +2,7 @@
 
 use super::App;
 use crate::exec;
+use crate::tabs::Tabs;
 use crate::tools::{ToolCall, ToolOutcome};
 use alacritty_terminal::grid::Dimensions;
 use alacritty_terminal::index::{Column, Point};
@@ -22,20 +23,32 @@ pub struct ExecRun {
     pub started: Instant,
 }
 
+/// Command from an assistant code block waiting for the policy approval card.
+#[derive(Clone)]
+pub struct PendingExec {
+    pub command: String,
+    pub cwd: std::path::PathBuf,
+}
+
+fn validate_exec_target(tabs: &Tabs, pane_id: u64) -> Result<(), String> {
+    if !tabs.has_pane(pane_id) {
+        return Err("No active pane to run the command".to_owned());
+    }
+    if !tabs.pane_at_prompt(pane_id) {
+        return Err("The shell is busy; wait for the prompt before running a command".to_owned());
+    }
+    Ok(())
+}
+
 impl App {
     pub(super) fn start_exec(
         &mut self,
         call: &ToolCall,
         command: &str,
-        tab_id: u64,
+        pane_id: u64,
         cwd: &std::path::Path,
     ) -> Result<ExecRun, String> {
-        let pane_id = self
-            .tabs
-            .tab_mut(tab_id)
-            .and_then(|tab| tab.panes.get(tab.active_pane))
-            .map(|pane| pane.backend.id)
-            .ok_or_else(|| "No active pane to run the command".to_owned())?;
+        validate_exec_target(&self.tabs, pane_id)?;
         let nonce = exec::unique_nonce();
         let begin = format!("__REPTERM_EXEC_BEGIN_{nonce}__");
         let end = format!("__REPTERM_EXEC_END_{nonce}__");
@@ -76,26 +89,28 @@ impl App {
             );
             return;
         };
-        if let Some((output, code)) = extract_exec_output(&lines, &run.nonce) {
-            let code = code
-                .map(|code| code.to_string())
-                .unwrap_or_else(|| "unknown".to_owned());
-            self.finish_exec(
-                run,
-                format!("<exec-output>\n{output}\n</exec-output>\nexit code: {code}"),
-                ctx,
-            );
-        } else if run.started.elapsed() >= EXEC_TIMEOUT {
-            if let Some(pane) = self.tabs.pane_mut(run.pane_id) {
-                pane.backend.process_command(BackendCommand::Write(vec![3]));
+        match poll_state(&lines, &run.nonce, run.started.elapsed()) {
+            ExecPoll::Finished { output, code } => {
+                let code = code
+                    .map(|code| code.to_string())
+                    .unwrap_or_else(|| "unknown".to_owned());
+                self.finish_exec(
+                    run,
+                    format!("<exec-output>\n{output}\n</exec-output>\nexit code: {code}"),
+                    ctx,
+                );
             }
-            self.finish_exec(
-                run,
-                "Command timed out and was interrupted.".to_owned(),
-                ctx,
-            );
-        } else {
-            ctx.request_repaint_after(Duration::from_millis(100));
+            ExecPoll::Timeout => {
+                if let Some(pane) = self.tabs.pane_mut(run.pane_id) {
+                    pane.backend.process_command(BackendCommand::Write(vec![3]));
+                }
+                self.finish_exec(
+                    run,
+                    "Command timed out and was interrupted.".to_owned(),
+                    ctx,
+                );
+            }
+            ExecPoll::Pending => ctx.request_repaint_after(Duration::from_millis(100)),
         }
     }
 
@@ -109,6 +124,22 @@ impl App {
             });
         }
         self.advance_tools(ctx);
+    }
+}
+
+enum ExecPoll {
+    Finished { output: String, code: Option<i32> },
+    Timeout,
+    Pending,
+}
+
+fn poll_state(lines: &[String], nonce: &str, elapsed: Duration) -> ExecPoll {
+    if let Some((output, code)) = extract_exec_output(lines, nonce) {
+        ExecPoll::Finished { output, code }
+    } else if elapsed >= EXEC_TIMEOUT {
+        ExecPoll::Timeout
+    } else {
+        ExecPoll::Pending
     }
 }
 
@@ -150,7 +181,18 @@ pub(super) fn extract_exec_output(lines: &[String], nonce: &str) -> Option<(Stri
     let from = start_index
         .map(|index| index + 1)
         .unwrap_or_else(|| end_index.saturating_sub(200));
+    // Some shells echo the wrapper source after the actual begin marker. Drop
+    // those echoed lines so they do not become model-facing command output.
+    let begin_echo = format!("printf '\\n{begin}\\n'");
+    let end_echo = format!("printf '\\n{end}%s\\n' \"$?\"");
     let output = lines[from..end_index]
+        .iter()
+        .filter(|line| {
+            let line = line.trim();
+            line != begin_echo && line != end_echo
+        })
+        .cloned()
+        .collect::<Vec<_>>()
         .join("\n")
         .trim_matches('\n')
         .to_owned();
@@ -168,4 +210,59 @@ fn truncate_exec_output(mut output: String) -> String {
     output.truncate(end);
     output.push_str("\n[output truncated]");
     output
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn finished_lines() -> Vec<String> {
+        vec![
+            "__REPTERM_EXEC_BEGIN_n__".to_owned(),
+            "running 1 test".to_owned(),
+            "__REPTERM_EXEC_END_n__:0".to_owned(),
+            "$ ".to_owned(),
+        ]
+    }
+
+    #[test]
+    fn start_fails_without_a_live_pane() {
+        let tabs = Tabs::new();
+        assert_eq!(
+            validate_exec_target(&tabs, 42),
+            Err("No active pane to run the command".to_owned())
+        );
+    }
+
+    #[test]
+    fn poll_reports_completion_pending_and_timeout() {
+        assert!(matches!(
+            poll_state(&finished_lines(), "n", Duration::ZERO),
+            ExecPoll::Finished { code: Some(0), .. }
+        ));
+        assert!(matches!(
+            poll_state(&[], "n", EXEC_TIMEOUT - Duration::from_secs(1)),
+            ExecPoll::Pending
+        ));
+        assert!(matches!(
+            poll_state(&[], "n", EXEC_TIMEOUT),
+            ExecPoll::Timeout
+        ));
+    }
+
+    #[test]
+    fn extraction_ignores_wrapper_echoes_after_the_begin_marker() {
+        let lines = vec![
+            "__REPTERM_EXEC_BEGIN_n__".to_owned(),
+            "printf '\\n__REPTERM_EXEC_BEGIN_n__\\n'".to_owned(),
+            "running 1 test".to_owned(),
+            "printf '\\n__REPTERM_EXEC_END_n__:%s\\n' \"$?\"".to_owned(),
+            "__REPTERM_EXEC_END_n__:0".to_owned(),
+        ];
+        let (output, code) = extract_exec_output(&lines, "n").unwrap();
+        assert_eq!(code, Some(0));
+        assert!(output.contains("running 1 test"));
+        assert!(!output.contains("__REPTERM_EXEC"));
+        assert!(!output.contains("printf"));
+    }
 }

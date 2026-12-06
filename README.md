@@ -121,9 +121,10 @@ Agent execute mode is **off by default**. Enable **Agent execute mode** in
 Settings to let the assistant propose the `exec` tool with a single command. The
 command card shows the command, directory, risk level and reason, with **Run**,
 **Always allow this command in this directory**, and **Deny** actions. Read-only
-commands in the editable allowlist (`cargo fmt --check`, `cargo test --no-run`,
-`git status`, `git diff`, `ls` by default) run without a prompt. Other commands
-ask first, and destructive commands such as `rm -rf`, `sudo`, `mkfs`, `dd`, shell
+commands in the editable allowlist (`cargo fmt --check`, `git status`, `ls` by
+default) run without a prompt. Build/test commands and `git diff` always ask
+first because they can compile or write files. Other commands ask first, and
+destructive commands such as `rm -rf`, `sudo`, `mkfs`, `dd`, shell
 downloads piped to `sh`, and environment dumps are always denied. Chained commands
 never inherit an allowlist entry.
 

@@ -546,6 +546,24 @@ impl Tabs {
             .any(|pane| pane.backend.id == pane_id && pane.running)
     }
 
+    pub fn has_pane(&self, pane_id: u64) -> bool {
+        self.entries
+            .values()
+            .flat_map(|tab| tab.panes.iter())
+            .any(|pane| pane.backend.id == pane_id)
+    }
+
+    /// Best-effort idle check from the OSC 633 command markers consumed by
+    /// [`Self::poll_tasks`]. Without notification hooks no markers are emitted,
+    /// so the shell is assumed to be at a prompt.
+    pub fn pane_at_prompt(&self, pane_id: u64) -> bool {
+        self.entries
+            .values()
+            .flat_map(|tab| tab.panes.iter())
+            .find(|pane| pane.backend.id == pane_id)
+            .is_some_and(|pane| !pane.notification_hooks || pane.task.is_none())
+    }
+
     pub fn pane_title(&self, pane_id: u64) -> Option<&str> {
         self.entries
             .values()
