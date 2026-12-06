@@ -222,7 +222,7 @@ fn save_workspace_in(
         workspace,
     };
     write_json(&path, &stored)?;
-    set_active_workspace_in(dir, name)
+    Ok(())
 }
 
 /// Remembers which workspace a plain `repterm` launch should restore.
@@ -346,12 +346,19 @@ fn valid_workspace(value: &str) -> Option<String> {
 pub fn contains_secret(text: &str) -> bool {
     let upper = text.to_ascii_uppercase();
     let lower = text.to_ascii_lowercase();
-    upper.contains("TOKEN")
-        || upper.contains("SECRET")
-        || upper.contains("KEY")
-        || upper.contains("PASSWORD")
-        || upper.contains("PASSWD")
-        || lower.contains("sk-")
+    upper.contains("_TOKEN")
+        || upper.contains("TOKEN=")
+        || upper.contains("_SECRET")
+        || upper.contains("SECRET=")
+        || upper.contains("_KEY")
+        || upper.contains("KEY=")
+        || upper.contains("_PASSWORD")
+        || upper.contains("PASSWORD=")
+        || upper.contains("_PASSWD")
+        || upper.contains("PASSWD=")
+        || lower
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|word| word == "sk")
         || lower.contains("akia")
         || lower.contains("xox")
         || lower.contains("glpat-")
@@ -378,7 +385,9 @@ fn write_json<T: Serialize>(path: &Path, value: &T) -> std::io::Result<()> {
             .mode(0o600)
             .open(&tmp)?;
         file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
-        serde_json::to_writer_pretty(file, value).map_err(std::io::Error::other)?;
+        let mut file = file;
+        serde_json::to_writer_pretty(&mut file, value).map_err(std::io::Error::other)?;
+        file.sync_all()?;
     }
     #[cfg(not(unix))]
     {
@@ -387,7 +396,9 @@ fn write_json<T: Serialize>(path: &Path, value: &T) -> std::io::Result<()> {
             .create(true)
             .truncate(true)
             .open(&tmp)?;
-        serde_json::to_writer_pretty(file, value).map_err(std::io::Error::other)?;
+        let mut file = file;
+        serde_json::to_writer_pretty(&mut file, value).map_err(std::io::Error::other)?;
+        file.sync_all()?;
     }
     std::fs::rename(tmp, path)
 }
@@ -433,6 +444,7 @@ mod tests {
             active_tab: 0,
         };
         save_workspace_in(&dir, "backend", &workspace, true).unwrap();
+        set_active_workspace_in(&dir, "backend").unwrap();
 
         let loaded = load_in(&dir).unwrap();
         assert_eq!(loaded.active_workspace, "backend");
@@ -451,6 +463,7 @@ mod tests {
         let frontend = Workspace::default();
         save_workspace_in(&dir, "backend", &backend, false).unwrap();
         save_workspace_in(&dir, "frontend", &frontend, true).unwrap();
+        set_active_workspace_in(&dir, "frontend").unwrap();
 
         let loaded = load_in(&dir).unwrap();
         assert_eq!(loaded.active_workspace, "frontend");
@@ -520,6 +533,11 @@ mod tests {
         }
         assert!(!contains_secret("cargo build --release"));
         assert!(!contains_secret("git commit -m fix"));
+        assert!(!contains_secret("task-runner"));
+        assert!(!contains_secret("keyboard"));
+        assert!(!contains_secret("tokenizer"));
+        assert!(contains_secret("API_KEY=1"));
+        assert!(contains_secret("AUTH_TOKEN=abc"));
     }
 
     #[test]

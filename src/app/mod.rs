@@ -304,9 +304,12 @@ impl App {
             let mut panes = Vec::new();
             let mut primary_cwd = None;
             for (index, pane) in tab.panes.iter().enumerate() {
+                let safe = |path: &std::path::PathBuf| {
+                    path.is_dir() && !persistence::contains_secret(&path.to_string_lossy())
+                };
                 let cwd = pane_cwd_from_title(&pane.title, home.as_deref())
-                    .or_else(|| pane.cwd.clone())
-                    .filter(|path| !persistence::contains_secret(&path.to_string_lossy()))
+                    .filter(safe)
+                    .or_else(|| pane.cwd.clone().filter(safe))
                     .map(|path| path.to_string_lossy().into_owned());
                 if index == tab.active_pane {
                     primary_cwd = cwd.clone();
@@ -353,7 +356,13 @@ impl App {
     }
 
     fn write_session(&mut self, clean_exit: bool) {
-        if !self.settings.remember_session {
+        let remember = self
+            .settings_snapshot
+            .as_ref()
+            .map_or(self.settings.remember_session, |saved| {
+                saved.remember_session
+            });
+        if !remember {
             return;
         }
         self.acquire_instance_lock();
@@ -373,7 +382,13 @@ impl App {
     }
 
     fn autosave_session(&mut self, ctx: &egui::Context) {
-        if !self.settings.remember_session || self.crash_snapshot.is_some() || self.exit_saved {
+        let remember = self
+            .settings_snapshot
+            .as_ref()
+            .map_or(self.settings.remember_session, |saved| {
+                saved.remember_session
+            });
+        if !remember || self.crash_snapshot.is_some() || self.exit_saved {
             return;
         }
         let now = std::time::Instant::now();
@@ -434,7 +449,9 @@ impl App {
         // the lock to the target workspace file.
         self.write_session(true);
         self.instance_lock = None;
-        self.restore_workspace(ctx, name);
+        if !self.restore_workspace(ctx, name) {
+            log::error!("failed to switch to workspace {name}");
+        }
         self.acquire_instance_lock();
     }
 
