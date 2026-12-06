@@ -10,7 +10,7 @@ workflow file calls it because agents cannot edit `.github/workflows/*`.
 | Metric | Budget | Why |
 | --- | --- | --- |
 | Release binary size | **< 25 MB** | Keeps the `.deb`/archive download small and catches dependency bloat. |
-| Startup on Linux | **< 800 ms** | Process smoke (`repterm --help`) plus first-frame probes on CI. |
+| Startup on Linux | **< 800 ms** | Process smoke (`repterm --help`); first-frame probes are not wired yet. |
 | Frame time with 10k lines | **<= 16.7 ms** | 60 fps while scrolling a 10,000-line scrollback. |
 | Build time | advisory | Catches a large new crate or generated code, but CI hardware varies. |
 | Peak RSS | advisory | `/proc/self` sampling reports resident memory once per second. |
@@ -111,6 +111,7 @@ on:
   workflow_dispatch:
 
 permissions:
+  actions: read
   contents: write
   pull-requests: write
   issues: write
@@ -149,6 +150,10 @@ jobs:
       - name: Bloat symbols
         if: github.event_name == 'pull_request' && hashFiles('base/perf.json') != ''
         run: cargo bloat --release -n 5 > bloat.txt 2>/dev/null || true
+      - name: Restore trusted perf helper
+        if: github.event_name == 'pull_request' && hashFiles('base/perf.json') != ''
+        run: |
+          git checkout "${{ github.event.pull_request.base.sha }}" -- scripts/perf/perf.sh
       - name: Comment and label
         if: github.event_name == 'pull_request' && hashFiles('base/perf.json') != ''
         env:
@@ -158,6 +163,7 @@ jobs:
             --pr "${{ github.event.pull_request.number }}" \
             --base base/perf.json --current perf.json --bloat bloat.txt
       - name: Upload perf artifact
+        if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: perf
@@ -170,7 +176,7 @@ jobs:
         run: scripts/perf/perf.sh trend --input perf.json --output benchmark.json
       - name: Update gh-pages trend
         if: github.event_name != 'pull_request'
-        uses: benchmark-action/github-action-benchmark@v1
+        uses: benchmark-action/github-action-benchmark@4322e5726e6334590d251fc4f92bec0efafc45dc # v1
         with:
           tool: customSmallerIsBetter
           output-file-path: benchmark.json
@@ -183,8 +189,12 @@ jobs:
 The PR step publishes the comment before returning the hard-gate status, so a
 red job still leaves the delta and bloat evidence on the pull request. Nightly
 `main` refreshes the baseline artifact and the `gh-pages` trend page. The base
-lookup is best-effort: the first PR after this lands reports "no baseline yet"
-and starts the trend on the next `main` run.
+lookup is best-effort: when no baseline is present the comment step is skipped,
+and the next successful `main` run provides the baseline.
+
+The `publish` step restores `scripts/perf/perf.sh` from the pull request base
+SHA before running it with a write-scoped token, so a PR cannot replace the
+helper that posts the comment or applies the label.
 
 ## Regression triage
 
@@ -208,10 +218,9 @@ comment without an agent.
 
 ## Assumptions
 
-- `startup_ms` is the process smoke from the issue (`timeout 10s ./repterm
-  --help`). It catches dynamic-link and initialization growth; a dedicated egui
-  harness can pass a richer first-frame number through `--frame-ms` or
-  `--startup-ms` without changing the comparison logic.
+- `startup_ms` is only the process smoke from the issue (`timeout 10s ./repterm
+  --help`); it does not cover egui first-frame startup. Add the harness before
+  documenting first-frame coverage.
 - `memory_kb` and `frame_ms` are optional because sampling `/proc/self` and
   driving a 10k-line scrollback need a GUI harness. Missing values do not fail
   a comparison.
