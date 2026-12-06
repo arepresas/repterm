@@ -2,6 +2,7 @@
 # Exercise the repro helper without network access.
 command -v jq >/dev/null 2>&1 || { echo "jq not installed; skipping repro helper tests"; exit 0; }
 command -v timeout >/dev/null 2>&1 || { echo "timeout not installed; skipping repro helper tests"; exit 0; }
+command -v git >/dev/null 2>&1 || { echo "git not installed; skipping repro helper tests"; exit 0; }
 set -euo pipefail
 
 ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../../.." && pwd)"
@@ -27,6 +28,48 @@ contains() {
   esac
 }
 
+logged() {
+  contains "$(cat "$GH_LOG")" "$1"
+}
+
+mkdir -p "$TMP/bin"
+cat > "$TMP/bin/gh" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+printf '%s\n' "$*" >> "${GH_LOG:?GH_LOG must be set}"
+args="$*"
+case "$args" in
+  label\ create*)
+    ;;
+  *"-X PATCH"*"issues/"*)
+    if [ "${GH_PATCH_MODE:-ok}" = "fail" ]; then
+      echo "gh: status update failed" >&2
+      exit 1
+    fi
+    case "$args" in
+      *"status=Todo"*) printf 'Todo\n' ;;
+      *) printf 'needs-info\n' ;;
+    esac
+    ;;
+  *"issues/"*"comments"*)
+    ;;
+  *"issues/"*"labels"*)
+    case "$args" in
+      *"--paginate"*) printf '%s\n' "${GH_LABELS:-}" ;;
+      *) ;;
+    esac
+    ;;
+  *"repos/"*"issues/"*)
+    printf '%s\n' "${GH_STATUS:-needs-info}"
+    ;;
+  *)
+    echo "unexpected gh call: $args" >&2
+    exit 1
+    ;;
+esac
+EOF
+chmod +x "$TMP/bin/gh"
+
 # Avoid embedding a realistic credential shape in the repository: the todo
 # workflow rejects staged diffs that look like a GitHub token.
 GH_PREFIX="gh"; GH_PREFIX+="p_"
@@ -34,12 +77,13 @@ GH_TOKEN_VALUE="${GH_PREFIX}$(printf 'x%.0s' {1..30})"
 PAT_PREFIX="github_"; PAT_PREFIX+="pat_"
 PAT_TOKEN_VALUE="${PAT_PREFIX}$(printf 'y%.0s' {1..30})"
 
-SECRET_LOG="$(printf 'GH_TOKEN=%s\npassword=hunter2\ngithub=%s\nAuthorization: Bearer abc.def.ghi\nhttps://user:pass@example.com/path\nRUST_LOG=debug\n' \
-  "$GH_TOKEN_VALUE" "$PAT_TOKEN_VALUE")"
+SECRET_LOG="$(printf 'GH_TOKEN=%s\npassword=hunter2\npassword="correct horse"\nOPENCODE_API_KEY=%s\ngithub=%s\nAuthorization: Bearer abc.def.ghi\nhttps://user:pass@example.com/path\nRUST_LOG=debug\n' \
+  "$GH_TOKEN_VALUE" "$PAT_TOKEN_VALUE" "$PAT_TOKEN_VALUE")"
 REDACTED="$(printf '%s\n' "$SECRET_LOG" | "$REPRO" redact)"
 if ! contains "$REDACTED" "$GH_TOKEN_VALUE" \
   && ! contains "$REDACTED" "$PAT_TOKEN_VALUE" \
   && ! contains "$REDACTED" "hunter2" \
+  && ! contains "$REDACTED" "correct horse" \
   && ! contains "$REDACTED" "user:pass" \
   && contains "$REDACTED" "[REDACTED]" \
   && contains "$REDACTED" "RUST_LOG=debug"; then
@@ -124,6 +168,130 @@ if [ "$(cat "$COLLECT/exit_code")" = "3" ] \
   pass "captures a bounded, redacted log with the exit code"
 else
   fail "captures a bounded, redacted log with the exit code"
+fi
+
+RUN_DIR="$TMP/run-needs-info"
+mkdir -p "$RUN_DIR"
+printf 'NEEDS-INFO\n' > "$RUN_DIR/verdict.txt"
+printf '#!/usr/bin/env bash\nset -euo pipefail\necho repro\n' > "$RUN_DIR/repro.sh"
+chmod +x "$RUN_DIR/repro.sh"
+printf 'password="correct horse"\n' > "$RUN_DIR/notes.txt"
+export GH_LOG="$TMP/run-needs-info.gh.log"
+: > "$GH_LOG"
+set +e
+RUN_OUT="$(PATH="$TMP/bin:$PATH" \
+  GITHUB_REPOSITORY="owner/repo" \
+  GH_STATUS="needs-info" \
+  DISPLAY=:0 \
+  bash "$REPRO" run --issue 84 --body-file "$TMP/body.md" --dir "$RUN_DIR" --skip-agent 2>&1)"
+RUN_RC=$?
+set -e
+FIRST_CALL="$(head -n 1 "$GH_LOG")"
+if [ "$RUN_RC" -eq 0 ] \
+  && contains "$FIRST_CALL" "-X PATCH" \
+  && contains "$FIRST_CALL" "status=needs-info" \
+  && logged "comments" \
+  && ! logged "status=Todo" \
+  && ! contains "$(cat "$RUN_DIR/notes.txt")" "correct horse"; then
+  pass "run parks the issue before the agent and NEEDS-INFO stays out of Todo"
+else
+  fail "run parks the issue before the agent and NEEDS-INFO stays out of Todo (rc=$RUN_RC): $RUN_OUT"
+fi
+
+CONFIRMED_REPO="$TMP/confirmed-repo"
+mkdir -p "$CONFIRMED_REPO/scripts"
+cp -R "$ROOT/scripts/repro" "$CONFIRMED_REPO/scripts/repro"
+git -C "$CONFIRMED_REPO" init -q
+git -C "$CONFIRMED_REPO" config user.email "repro-test@example.com"
+git -C "$CONFIRMED_REPO" config user.name "Repro Test"
+git -C "$CONFIRMED_REPO" add scripts/repro
+git -C "$CONFIRMED_REPO" commit -qm init
+RUN_DIR="$CONFIRMED_REPO/repro/84"
+mkdir -p "$RUN_DIR"
+printf 'CONFIRMED\n' > "$RUN_DIR/verdict.txt"
+printf '#!/usr/bin/env bash\nset -euo pipefail\necho repro\n' > "$RUN_DIR/repro.sh"
+chmod +x "$RUN_DIR/repro.sh"
+export GH_LOG="$TMP/run-confirmed.gh.log"
+: > "$GH_LOG"
+set +e
+RUN_OUT="$(PATH="$TMP/bin:$PATH" \
+  GITHUB_REPOSITORY="owner/repo" \
+  GH_STATUS="needs-info" \
+  DISPLAY=:0 \
+  bash "$CONFIRMED_REPO/scripts/repro/repro.sh" run --issue 84 --body-file "$TMP/body.md" --dir "$RUN_DIR" --skip-agent 2>&1)"
+RUN_RC=$?
+set -e
+FIRST_CALL="$(head -n 1 "$GH_LOG")"
+if [ "$RUN_RC" -eq 0 ] \
+  && contains "$FIRST_CALL" "status=needs-info" \
+  && logged "status=Todo" \
+  && logged "comments"; then
+  pass "run parks the issue and publishes CONFIRMED as Todo"
+else
+  fail "run parks the issue and publishes CONFIRMED as Todo (rc=$RUN_RC): $RUN_OUT"
+fi
+
+FAIL_DIR="$TMP/publish-fail"
+mkdir -p "$FAIL_DIR"
+printf 'NEEDS-INFO\n' > "$FAIL_DIR/verdict.txt"
+export GH_LOG="$TMP/publish-fail.gh.log"
+: > "$GH_LOG"
+set +e
+FAIL_OUT="$(PATH="$TMP/bin:$PATH" \
+  GITHUB_REPOSITORY="owner/repo" \
+  GH_STATUS="needs-info" \
+  GH_PATCH_MODE="fail" \
+  bash "$REPRO" publish --issue 84 --dir "$FAIL_DIR" 2>&1)"
+FAIL_RC=$?
+set -e
+if [ "$FAIL_RC" -ne 0 ] && ! logged "comments"; then
+  pass "a failed status update stops before the comment"
+else
+  fail "a failed status update stops before the comment (rc=$FAIL_RC): $FAIL_OUT"
+fi
+
+TRACKED_REPO="$TMP/tracked-repo"
+mkdir -p "$TRACKED_REPO/scripts"
+cp -R "$ROOT/scripts/repro" "$TRACKED_REPO/scripts/repro"
+printf 'original\n' > "$TRACKED_REPO/tracked.txt"
+git -C "$TRACKED_REPO" init -q
+git -C "$TRACKED_REPO" config user.email "repro-test@example.com"
+git -C "$TRACKED_REPO" config user.name "Repro Test"
+git -C "$TRACKED_REPO" add tracked.txt scripts/repro
+git -C "$TRACKED_REPO" commit -qm init
+
+cat > "$TMP/bin/opencode" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+printf '%s\n' "$*" >> "${OPENCODE_LOG:?OPENCODE_LOG must be set}"
+printf 'CONFIRMED\n' > "${STUB_ISSUE_DIR}/verdict.txt"
+printf '#!/usr/bin/env bash\nset -euo pipefail\necho repro\n' > "${STUB_ISSUE_DIR}/repro.sh"
+chmod +x "${STUB_ISSUE_DIR}/repro.sh"
+printf 'modified\n' > "${STUB_REPO}/tracked.txt"
+printf 'agent summary\n'
+EOF
+chmod +x "$TMP/bin/opencode"
+
+TRACKED_DIR="$TRACKED_REPO/repro/84"
+export GH_LOG="$TMP/tracked.gh.log"
+: > "$GH_LOG"
+set +e
+TRACKED_OUT="$(PATH="$TMP/bin:$PATH" \
+  GITHUB_REPOSITORY="owner/repo" \
+  GH_STATUS="needs-info" \
+  DISPLAY=:0 \
+  STUB_ISSUE_DIR="$TRACKED_DIR" \
+  STUB_REPO="$TRACKED_REPO" \
+  OPENCODE_LOG="$TMP/opencode.log" \
+  bash "$TRACKED_REPO/scripts/repro/repro.sh" run --issue 84 --body-file "$TMP/body.md" --dir "$TRACKED_DIR" 2>&1)"
+TRACKED_RC=$?
+set -e
+if [ "$TRACKED_RC" -eq 0 ] \
+  && [ "$(cat "$TRACKED_DIR/verdict.txt")" = "NEEDS-INFO" ] \
+  && ! logged "status=Todo"; then
+  pass "a tracked-file change downgrades an agent CONFIRMED to NEEDS-INFO"
+else
+  fail "a tracked-file change downgrades an agent CONFIRMED to NEEDS-INFO (rc=$TRACKED_RC): $TRACKED_OUT"
 fi
 
 if [ "$FAIL" -ne 0 ]; then

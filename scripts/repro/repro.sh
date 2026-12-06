@@ -40,6 +40,7 @@ Environment:
   GH_TOKEN            Token used by trusted gh calls, never passed to opencode.
   MODEL_SELECTOR      OpenCode model selector (default: opencode-go/deepseek-v4.1-flash).
   RUST_LOG            Log level used by repro.sh (default: debug).
+  REPRO_MAX_LOG_BYTES Maximum captured log size in bytes (default: 1048576).
 
 Verdicts:
   CONFIRMED           Move the issue to Todo for agent-todo.
@@ -94,6 +95,7 @@ redact_stream() {
     -e 's/(sk-(ant-)?)[A-Za-z0-9_-]{16,}/\1[REDACTED]/g' \
     -e 's/AKIA[0-9A-Z]{16}/[REDACTED]/g' \
     -e 's/([Bb][Ee][Aa][Rr][Ee][Rr][[:space:]]+)[A-Za-z0-9._~+\/=-]+/\1[REDACTED]/g' \
+    -e "s/(([Pp][Aa][Ss][Ss][Ww][Oo][Rr][Dd]|[Pp][Aa][Ss][Ss][Ww][Dd]|[Ss][Ee][Cc][Rr][Ee][Tt]|[Tt][Oo][Kk][Ee][Nn]|[Aa][Pp][Ii][_-]?[Kk][Ee][Yy]|[Aa][Cc][Cc][Ee][Ss][Ss][_-]?[Kk][Ee][Yy])[[:space:]]*[:=][[:space:]]*)(\"[^\"]*\"|'[^']*')/\1[REDACTED]/g" \
     -e 's/(([Pp][Aa][Ss][Ss][Ww][Oo][Rr][Dd]|[Pp][Aa][Ss][Ss][Ww][Dd]|[Ss][Ee][Cc][Rr][Ee][Tt]|[Tt][Oo][Kk][Ee][Nn]|[Aa][Pp][Ii][_-]?[Kk][Ee][Yy]|[Aa][Cc][Cc][Ee][Ss][Ss][_-]?[Kk][Ee][Yy])[[:space:]]*[:=][[:space:]]*)[^[:space:]]+/\1[REDACTED]/g' \
     -e 's/([A-Z0-9_]*(KEY|TOKEN|SECRET|PASSWORD|PASSWD)[A-Z0-9_]*=)[^[:space:]]+/\1[REDACTED]/g' \
     -e 's#(https?://)[^/@[:space:]]+@#\1[REDACTED]@#g' \
@@ -115,6 +117,17 @@ redact_in_place() {
   local tmp="${file}.redact.$$"
   redact_file "$file" > "$tmp"
   mv "$tmp" "$file"
+}
+
+redact_dir() {
+  local dir="$1"
+  [ -d "$dir" ] || return 0
+  local -a files=()
+  mapfile -d '' -t files < <(find "$dir" -type f -print0)
+  local file
+  for file in "${files[@]}"; do
+    redact_in_place "$file"
+  done
 }
 
 write_prompt() {
@@ -175,24 +188,37 @@ collect_repro() {
   local log="${dir}/log.txt"
   local tail_file="${dir}/log-tail.txt"
   local exit_file="${dir}/exit_code"
+  local max_bytes="${REPRO_MAX_LOG_BYTES:-1048576}"
+  local truncated=""
   local -a prefix=()
   if [ -z "${DISPLAY:-}" ] && command -v xvfb-run >/dev/null 2>&1; then
     prefix=(xvfb-run -a)
   fi
 
+  # The repro script is agent/issue controlled. Run it without the workflow
+  # credentials and cap its output so it cannot exfiltrate a token or fill the
+  # runner disk before publish.
   local rc=0
   set +e
   ( cd "$REPO_ROOT" \
-      && "${prefix[@]}" env RUST_LOG="${RUST_LOG:-debug}" \
-        timeout "$timeout_s" bash "$script_abs" ) > "$raw" 2>&1
-  rc=$?
+      && env -u GH_TOKEN -u GITHUB_TOKEN -u AGENT_PAT \
+        -u OPENCODE_API_KEY -u TINYFISH_API_KEY \
+        RUST_LOG="${RUST_LOG:-debug}" \
+        "${prefix[@]}" timeout "$timeout_s" bash "$script_abs" 2>&1 ) \
+    | head -c "$max_bytes" > "$raw"
+  rc=${PIPESTATUS[0]}
   set -e
+  [ -n "$rc" ] || rc=0
+
+  if [ "$(wc -c < "$raw" | tr -d ' ')" -ge "$max_bytes" ]; then
+    truncated=" (truncated at ${max_bytes} bytes)"
+  fi
 
   printf '%s\n' "$rc" > "$exit_file"
   redact_file "$raw" > "$log"
   tail -n 200 "$log" > "$tail_file"
   rm -f -- "$raw"
-  printf 'Captured %s log lines (exit %s) in %s\n' "$(wc -l < "$log" | tr -d ' ')" "$rc" "$log"
+  printf 'Captured %s log lines (exit %s) in %s%s\n' "$(wc -l < "$log" | tr -d ' ')" "$rc" "$log" "$truncated"
 }
 
 build_comment() {
@@ -272,7 +298,7 @@ apply_verdict_label() {
 
 publish_result() {
   local issue="$1" verdict="$2" dir="$3" artifacts_url="$4" dry_run="$5"
-  local status comment
+  local status comment current status_skipped=0
   status="$(status_for_verdict "$verdict")"
   comment="$(mktemp "${TMPDIR:-/tmp}/repro-comment.XXXXXX")"
 
@@ -286,11 +312,34 @@ publish_result() {
   fi
 
   [ -n "$REPO" ] || die "set GITHUB_REPOSITORY or pass --repo through the workflow"
-  gh_api "repos/${REPO}/issues/${issue}/comments" -F body=@"$comment" >/dev/null
-  gh_api -X PATCH "repos/${REPO}/issues/${issue}" \
-    -f status="$status" --jq '.status.name' >/dev/null
 
-  apply_verdict_label "$issue" "$verdict"
+  # Update the status before the comment: a failed PATCH must not leave a
+  # comment claiming a transition that did not happen. Do not clobber a
+  # concurrent claim (In progress/In review) that happened while we ran.
+  current="$(gh_api "repos/${REPO}/issues/${issue}" --jq '.status.name // ""' 2>/dev/null || true)"
+  case "$current" in
+    ""|needs-info|Todo)
+      if ! gh_api -X PATCH "repos/${REPO}/issues/${issue}" \
+          -f status="$status" --jq '.status.name' >/dev/null; then
+        rm -f -- "$comment"
+        die "could not update #${issue} status to ${status}"
+      fi
+      ;;
+    *)
+      status_skipped=1
+      echo "::warning::Issue #${issue} status is '${current}'; leaving it unchanged" >&2
+      ;;
+  esac
+
+  if [ "$status_skipped" -eq 1 ]; then
+    printf '\n> Status left unchanged: issue is %s.\n' "$current" >> "$comment"
+  fi
+
+  gh_api "repos/${REPO}/issues/${issue}/comments" -F body=@"$comment" >/dev/null
+
+  if [ "$status_skipped" -eq 0 ]; then
+    apply_verdict_label "$issue" "$verdict"
+  fi
 
   rm -f -- "$comment"
   echo "Posted repro attempt for #${issue}: ${verdict} (status ${status})."
@@ -315,7 +364,8 @@ agent_config() {
         "edit": {
           ".env*": "deny",
           ".github/workflows/*": "deny",
-          "scripts/agent/*": "deny"
+          "scripts/agent/*": "deny",
+          "scripts/repro/*": "deny"
         },
         "external_directory": "deny",
         "webfetch": "deny",
@@ -353,13 +403,26 @@ tracked_changes() {
     | grep -vE '^\?\? repro/' || true
 }
 
+park_issue() {
+  local issue="$1" dry_run="$2"
+  [ "$dry_run" -eq 0 ] || return 0
+  [ -n "$REPO" ] || return 0
+  # Park the issue outside Todo before the agent/repro starts so agent-todo
+  # cannot claim it concurrently. CONFIRMED moves it back to Todo at publish.
+  gh_api -X PATCH "repos/${REPO}/issues/${issue}" \
+    -f status=needs-info --jq '.status.name' >/dev/null \
+    || die "could not park issue #${issue} outside Todo before the repro run"
+}
+
 run_repro() {
   local issue="$1" body_file="$2" dir="$3" skip_agent="$4" dry_run="$5"
   local artifacts_url="$6" timeout_s="$7"
   local issue_dir="$dir"
   local agent_rc=0
+  local changed=""
 
   mkdir -p "$issue_dir"
+  park_issue "$issue" "$dry_run"
 
   if [ -z "$body_file" ]; then
     [ -n "$REPO" ] || die "set GITHUB_REPOSITORY or pass --body-file"
@@ -381,7 +444,8 @@ run_repro() {
     fi
 
     set +e
-    env -u GH_TOKEN -u GITHUB_TOKEN opencode --standalone run \
+    env -u GH_TOKEN -u GITHUB_TOKEN -u AGENT_PAT \
+      timeout "$timeout_s" opencode --standalone run \
       --model "$MODEL" \
       --auto \
       --session "ses_agent_repro_${issue}" \
@@ -402,7 +466,6 @@ run_repro() {
       } > "${issue_dir}/questions.md"
     fi
 
-    local changed
     changed="$(tracked_changes)"
     if [ -n "$changed" ]; then
       printf 'NEEDS-INFO\n' > "${issue_dir}/verdict.txt"
@@ -415,11 +478,6 @@ run_repro() {
       } > "${issue_dir}/questions.md"
     fi
   fi
-
-  local f
-  for f in repro.sh expected.txt actual.txt verdict.txt questions.md duplicate.txt agent.md; do
-    [ -f "${issue_dir}/${f}" ] && redact_in_place "${issue_dir}/${f}"
-  done
 
   local verdict
   if [ -s "${issue_dir}/verdict.txt" ]; then
@@ -440,7 +498,23 @@ run_repro() {
 
   if [ "$verdict" = "CONFIRMED" ]; then
     collect_repro "$issue" "${issue_dir}/repro.sh" "$issue_dir" "$timeout_s"
+    changed="$(tracked_changes)"
+    if [ -n "$changed" ]; then
+      verdict="NEEDS-INFO"
+      printf '%s\n' "$verdict" > "${issue_dir}/verdict.txt"
+      {
+        echo "The repro script modified tracked or protected files, so the attempt was not confirmed:"
+        echo
+        printf '%s\n' "$changed"
+        echo
+        default_questions
+      } > "${issue_dir}/questions.md"
+    fi
   fi
+
+  # Redact every artifact, including issue.json/issue.md/prompt.md and any
+  # files the repro script created, before the comment or artifact upload.
+  redact_dir "$issue_dir"
 
   publish_result "$issue" "$verdict" "$issue_dir" "$artifacts_url" "$dry_run"
 }

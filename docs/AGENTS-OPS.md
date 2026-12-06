@@ -1,12 +1,11 @@
 # Agent CI operations runbook
 
-This runbook covers the GitHub-native automation around `agent-perf`,
-`agent-repro`, `agent-todo`, `agent-review`, and `agent-fix-review`:
-performance budgets, repro gating, status labels, timing metrics, commit
-titles, lock hygiene, retriggering, and secret rotation.
+This runbook covers the GitHub-native automation around `agent-repro`,
+`agent-todo`, `agent-review`, and `agent-fix-review`: repro gating, status
+labels, timing metrics, commit titles, lock hygiene, retriggering, and secret
+rotation.
 
-Helper scripts live in [`scripts/agent/`](../scripts/agent/),
-[`scripts/perf/`](../scripts/perf/), and
+Helper scripts live in [`scripts/agent/`](../scripts/agent/) and
 [`scripts/repro/`](../scripts/repro/). They use the same `gh api` and `jq`
 tooling as the workflows and do not require a local checkout of any other
 service.
@@ -14,11 +13,10 @@ service.
 > **Scope note:** `agent-todo` rejects agent changes under `.github/`,
 > `.env*`, `scripts/agent/`, `AGENTS.md`, and `commitlint.config.js`, so
 > maintainers wire the helpers from the protected workflow YAML. Helpers run
-> with tokens in env, so the workflow restores tracked `scripts/agent/` helpers
-> from the pre-agent base SHA, removes untracked helpers with `git clean`, and
-> fails closed when restore fails, to discard prompt-injected edits.
-> `scripts/perf/` is in the same protected-path regex and restore blocks, so an
-> agent cannot replace the helper that later runs with a write token. The lock
+> with tokens in env, so the workflow restores tracked `scripts/agent/`
+> helpers from the pre-agent base SHA, removes untracked helpers with
+> `git clean`, and fails closed when restore fails, to discard
+> prompt-injected edits. The lock
 > janitor requires `contents: write` because it deletes stale refs. Helper
 > calls stay best-effort and never block an agent run.
 
@@ -38,9 +36,6 @@ These labels mirror the issue status and make queue depth visible:
 skipped run clears all `agent:*` labels. `agent:failed` and `agent:stuck` stay
 until the issue is claimed again or closed. The issue status remains the
 source of truth; labels are for dashboards and on-call triage.
-`perf:regression` is a pull-request label applied by the perf tracker, not an
-issue status label; it is removed when a later measurement is back under the
-advisory threshold.
 
 Create the labels once, then apply or replace them by state:
 
@@ -105,39 +100,15 @@ attempt, status, and the four gate timings. A long `test` time with a short
 `build` usually means the agent is blocked in the Rust test suite; a long total
 with empty gate timings usually means the model run itself is slow.
 
-## Performance tracker
-
-`scripts/perf/perf.sh` measures release binary size, build time, startup,
-optional RSS/frame time, LOC, and vendor size into `perf.json`. On a PR it
-compares against the latest `main` artifact, posts a delta comment, and applies
-`perf:regression` when size, build or startup grows more than 10%, size grows
-by more than 5 MB, or the hard guard fails. Growth over 20%, or startup growth
-over 100 ms, fails the perf job after the comment is posted; smaller changes
-stay advisory. Budgets and the
-workflow snippet live in [PERF.md](PERF.md).
-
-```bash
-scripts/perf/perf.sh compare --base base-perf.json --current perf.json \
-  --bloat bloat.txt --output perf-comment.md
-scripts/perf/perf.sh publish --repo arepresas/repterm --pr 83 --base base-perf.json \
-  --current perf.json --bloat bloat.txt
-```
-
-Run `cargo bloat --release --crates -n 20` and `cargo bloat --release -n 5`,
-then check `cargo tree -i <new-dep>` and `git diff --stat vendor/` before
-suggesting a culprit. The read-only prompt is
-[`scripts/perf/perf-prompt.md`](../scripts/perf/perf-prompt.md). The workflow
-file is maintainer-owned because agents cannot edit `.github/workflows/*`; add
-`agent-perf.yml` on PR and nightly `main` as shown in [PERF.md](PERF.md).
-
 ## Repro builder
 
 Bug reports often arrive with a failing `cargo test` log but no version, OS,
 `$SHELL`, or minimal steps. `scripts/repro/repro.sh` gates the Todo transition:
-it builds `repro/<issue>/repro.sh`, runs it headlessly with `RUST_LOG=debug`,
-keeps only the last 200 redacted log lines, and posts a `Repro attempt`
-comment. Only `CONFIRMED` moves the issue to `Todo`; `NEEDS-INFO` and
-`DUPLICATE` move it to `needs-info` and apply `agent:needs-info`.
+it parks the issue in `needs-info`, builds `repro/<issue>/repro.sh`, runs it
+headlessly with `RUST_LOG=debug` and a bounded log, redacts every artifact, and
+posts a `Repro attempt` comment with the last 200 log lines. Only `CONFIRMED`
+moves the issue to `Todo`; `NEEDS-INFO` and `DUPLICATE` leave it in
+`needs-info` and apply `agent:needs-info`.
 
 Run the pieces directly while tuning a repro:
 
@@ -155,15 +126,14 @@ publish:
 scripts/repro/repro.sh run --issue 84 --artifacts-url "$RUN_URL"
 ```
 
-The agent may write only under `repro/<issue>/`; the helper checks
-`git status` after it finishes and downgrades any attempt that touched tracked
-or protected files to `NEEDS-INFO`. It never pushes, commits, or opens a PR.
-Logs and artifact text pass through credential redaction before they reach the
-comment, and the agent runs without `GH_TOKEN` or `OPENCODE_API_KEY` in env.
-The helper lives under `scripts/repro/` and, like `scripts/agent/` and
-`scripts/perf/`, is a protected path for `agent-todo`: a token-bearing helper
-must not be writable by the agent process it publishes. It creates and applies
-the `agent:needs-info` label itself.
+The agent may write only under `repro/<issue>/`; the helper checks `git status`
+after the agent and after the repro script, and downgrades any attempt that
+touched tracked or protected files to `NEEDS-INFO`. The repro script runs
+without workflow credentials, its output is capped, and every file under
+`repro/<issue>/` passes through credential redaction before the comment or
+upload. The repro agent cannot edit `scripts/repro/`; the helper creates and
+applies the `agent:needs-info` label itself. It never pushes, commits, or opens
+a PR.
 
 Workflow files are maintainer-owned because `agent-todo` cannot edit
 `.github/workflows/*`. Add `agent-repro.yml` (or call the same command from an
@@ -345,9 +315,6 @@ output format.
 
 ## Retriggering
 
-- `agent-perf`: use **Actions → agent-perf → Run workflow**, or re-run the
-  `scripts/perf/perf.sh measure` and `publish` commands locally with the latest
-  `main` artifact as `--base`. Nightly `main` refreshes the trend.
 - `agent-repro`: use **Actions → agent-repro → Run workflow** with the issue
   number, or dispatch it from the same poll that watches `Todo` bugs. Re-run
   `scripts/repro/repro.sh run --issue N --artifacts-url URL` directly to test
@@ -431,8 +398,6 @@ activity.
 
 | Symptom | Check | Action |
 | --- | --- | --- |
-| Perf job is red | `perf:regression` comment and `perf.json` artifact | Fix growth over 20% or startup growth over 100 ms, or document an accepted budget change |
-| No perf baseline on a PR | Latest successful `main` run and `perf` artifact | Land one nightly run, then re-run the PR job |
 | Bug stays in `needs-info` | `Repro attempt` comment and `agent:needs-info` label | Answer the questions or mark the duplicate, then set status `Todo` |
 | Repro comment contains a secret | Artifact log and redaction patterns | Rotate the credential, remove the artifact, and extend `redact_stream` |
 | Issue stays `In progress` | `refs/agent-locks/issue-N`, workflow run log | Run the janitor dry-run; if the run is gone, release and set `Todo` |

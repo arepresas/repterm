@@ -15,8 +15,8 @@ Strict rules:
 - Do not edit tracked source files. Write only inside `repro/{{ISSUE}}/`.
 - Do not push, commit, merge, open a PR, or run `gh`.
 - Do not use `curl`, `wget`, package managers, `sudo`, or destructive commands.
-- Do not modify `.env*`, `.github/`, `scripts/agent/`, `AGENTS.md`, or
-  `commitlint.config.js`.
+- Do not modify `.env*`, `.github/`, `scripts/agent/`, `scripts/repro/`,
+  `AGENTS.md`, or `commitlint.config.js`.
 - Prefer an existing Rust test (`cargo test <filter>`) or a headless smoke
   (`xvfb-run -a cargo test <filter>`) over interactive steps.
 - Keep `repro/{{ISSUE}}/repro.sh` copy-paste runnable from the repository root.
