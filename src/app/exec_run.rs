@@ -300,7 +300,9 @@ pub(super) fn extract_exec_output(
         .cloned()
         .collect();
     remove_trailing_wrapper(&mut output_lines, &end_echo);
-    remove_command_echo(&mut output_lines, prompt, command.trim());
+    if start_index.is_some() {
+        remove_command_echo(&mut output_lines, prompt, command.trim());
+    }
     let output = output_lines.join("\n").trim_matches('\n').to_owned();
     Some((truncate_exec_output(output), code))
 }

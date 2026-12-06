@@ -226,10 +226,18 @@ pub fn deny_reason(command: &str) -> Option<&'static str> {
         while is_wrapper_command(command_word) {
             command_word = loop {
                 match words.next() {
-                    // Skip the wrapper's own flags; a bare value (timeout
-                    // durations, nice levels) is not a command either.
+                    // Skip the wrapper's own flags and values (timeout
+                    // durations like `5`/`5s`, nice levels); they are not commands.
                     Some(word) if word.starts_with('-') => continue,
-                    Some(word) if word.parse::<f64>().is_ok() => continue,
+                    Some(word)
+                        if word.parse::<f64>().is_ok()
+                            || word
+                                .trim_end_matches(['s', 'm', 'h', 'd'])
+                                .parse::<f64>()
+                                .is_ok() =>
+                    {
+                        continue
+                    }
                     Some(word) => break word,
                     None => break "",
                 }
@@ -238,7 +246,8 @@ pub fn deny_reason(command: &str) -> Option<&'static str> {
         if command_word.is_empty() {
             continue;
         }
-        let base = command_word.rsplit('/').next().unwrap_or(command_word);
+        let normalized = command_word.trim_matches(['\'', '"']).replace('\\', "");
+        let base = normalized.rsplit('/').next().unwrap_or(&normalized);
         match base {
             "sudo" => return Some("privilege escalation"),
             "dd" => return Some("raw disk write"),
@@ -326,21 +335,25 @@ pub fn command_error(command: &str) -> Option<&'static str> {
         return Some("command contains history expansion");
     }
     if command.contains("<<")
-        || command.trim_end().ends_with(['|', '&', ';'])
+        || command.trim_end().ends_with(['|', '&', ';', '>', '<'])
         || balanced_parens(command) == Some(false)
-        || command
-            .split_whitespace()
-            .last()
-            .is_some_and(|word| matches!(word, "then" | "do" | "else" | "in" | "{"))
-    {
-        return Some("command would continue on the next line");
-    }
-    if command.contains('!') {
-        return Some("command contains history expansion");
-    }
-    if command.contains("<<")
-        || command.trim_end().ends_with(['|', '&', ';'])
-        || balanced_parens(command) == Some(false)
+        || command.split_whitespace().last().is_some_and(|word| {
+            matches!(
+                word,
+                "then"
+                    | "do"
+                    | "else"
+                    | "in"
+                    | "{"
+                    | "if"
+                    | "while"
+                    | "until"
+                    | "for"
+                    | "select"
+                    | "case"
+                    | "function"
+            )
+        })
     {
         return Some("command would continue on the next line");
     }

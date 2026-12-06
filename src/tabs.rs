@@ -514,13 +514,10 @@ impl Tabs {
                     CommandMarker::Finished(code) => {
                         saw_finish = true;
                         if let Some(pane) = self.pane_mut(pane_id) {
-                            // The prompt has not necessarily been printed when
-                            // the marker is read. Record it on a later poll so
-                            // the snapshot cannot contain the old command line.
-                            pane.prompt_line = None;
-                            // Keep the invalid state when the user typed after
-                            // the marker was written; only a fresh prompt with
-                            // no later input may be snapshotted.
+                            // Keep the last prompt text; the cursor line may
+                            // already contain a user keystroke at the new
+                            // prompt. The match below only snapshots a fresh
+                            // prompt with no later input.
                             pane.input_since_finish = input_after_marker(
                                 pane.last_input,
                                 marker_time,
@@ -542,8 +539,13 @@ impl Tabs {
                             // A stray key pressed and deleted again leaves the
                             // screen at the recorded prompt, so allow exec again
                             // without waiting for another command.
-                            Some(expected) if pane.input_since_finish && current == *expected => {
+                            Some(expected) if current.text == expected.text => {
                                 pane.input_since_finish = false;
+                                pane.prompt_line = Some(current);
+                            }
+                            Some(_) if !pane.input_since_finish => {
+                                // Refresh line/column after resize or background writes.
+                                pane.prompt_line = Some(current);
                             }
                             None if !pane.input_since_finish => {
                                 pane.prompt_line = Some(current);
