@@ -164,6 +164,16 @@ pub fn parse_branch_list(output: &str) -> Vec<BranchInfo> {
         .collect()
 }
 
+/// Current branch for a directory without invoking the heavier status probe.
+/// Used by session autosave, so it stays cheap and returns `None` outside git.
+pub fn current_branch(path: &str) -> Option<String> {
+    let mut command = Command::new("git");
+    command.args(["-C", path, "--no-pager", "branch", "--show-current"]);
+    command_stdout(&mut command)
+        .map(|text| text.trim().to_owned())
+        .filter(|name| !name.is_empty())
+}
+
 pub fn branches(path: &str) -> Vec<BranchInfo> {
     let mut refs_command = Command::new("git");
     refs_command.args([

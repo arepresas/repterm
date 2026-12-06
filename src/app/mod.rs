@@ -4,6 +4,7 @@ mod context;
 mod footer;
 mod git_panel;
 mod keymap;
+mod palette;
 mod search;
 mod settings;
 mod tools_turn;
@@ -17,6 +18,7 @@ use crate::fonts::FontCatalog;
 use crate::gitinfo::{expand_home, BranchInfo, RepoStatus};
 use crate::llm::new_session_id;
 use crate::notifications::{self, TaskBadge};
+use crate::persistence::{self, PaneSnapshot, SessionState, TabSnapshot, Workspace};
 use crate::session::SessionStats;
 use crate::settings::{CursorStyle, Settings};
 use crate::tabs::{SplitAxis, Tabs};
@@ -33,11 +35,13 @@ use keymap::{
     apply_action, clipboard_shortcut_events, close_pane, close_tab, ctrl_backspace_bindings,
     is_clipboard_paste_shortcut, read_clipboard,
 };
+use palette::PaletteState;
 use search::{SearchState, MAX_SEARCH_MATCHES, SEARCH_DEBOUNCE};
 use settings::SettingsForm;
 use tools_turn::permission_pending;
 
 const TAB_TITLE_CHARS: usize = 32;
+const SESSION_AUTOSAVE: std::time::Duration = std::time::Duration::from_secs(10);
 
 pub struct App {
     tabs: Tabs,
@@ -90,17 +94,42 @@ pub struct App {
     pending_close_pane: Option<u64>,
     search: SearchState,
     search_anchor: Option<egui::Rect>,
+    session: SessionState,
+    workspace: String,
+    crash_snapshot: Option<SessionState>,
+    last_autosave: Option<std::time::Instant>,
+    exit_saved: bool,
+    palette: PaletteState,
 }
 impl App {
     pub fn new(
         cc: &eframe::CreationContext<'_>,
     ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
         let settings = crate::settings::load();
+        let notifications_enabled =
+            settings.notify_threshold_secs.is_some() && notifications::supported();
+        let cli_workspace = persistence::workspace_from_args(std::env::args().skip(1));
+        let loaded = settings.remember_session.then(persistence::load).flatten();
+        let crash_snapshot = loaded
+            .as_ref()
+            .filter(|state| persistence::needs_recovery(state))
+            .cloned();
+        let mut session = loaded.unwrap_or_else(SessionState::new);
+        let workspace = cli_workspace
+            .or_else(|| Some(session.active_workspace.clone()))
+            .filter(|name| !name.trim().is_empty())
+            .unwrap_or_else(|| persistence::DEFAULT_WORKSPACE.to_owned());
+        session.active_workspace = workspace.clone();
+
         let mut tabs = Tabs::new();
-        tabs.add(
-            &cc.egui_ctx,
-            settings.notify_threshold_secs.is_some() && notifications::supported(),
-        )?;
+        if crash_snapshot.is_none() {
+            if let Some(snapshot) = session.workspaces.get(&workspace).cloned() {
+                tabs.restore(&cc.egui_ctx, &snapshot, notifications_enabled)?;
+            }
+        }
+        if tabs.is_empty() {
+            tabs.add(&cc.egui_ctx, notifications_enabled)?;
+        }
         let (probe_tx, probe_rx) = std::sync::mpsc::channel();
         let (branch_tx, branch_rx) = std::sync::mpsc::channel();
         let (diff_tx, diff_rx) = std::sync::mpsc::channel();
@@ -158,6 +187,12 @@ impl App {
             pending_close_pane: None,
             search: SearchState::default(),
             search_anchor: None,
+            session,
+            workspace,
+            crash_snapshot,
+            last_autosave: Some(std::time::Instant::now()),
+            exit_saved: false,
+            palette: PaletteState::default(),
         };
         app.apply_appearance(&cc.egui_ctx);
         Ok(app)
@@ -208,6 +243,169 @@ impl App {
         let title = self.tabs.title(id)?;
         pane_cwd_from_title(title, std::env::var("HOME").ok().as_deref())
             .map(|path| path.to_string_lossy().into_owned())
+    }
+
+    fn notifications_enabled(&self) -> bool {
+        self.settings.notify_threshold_secs.is_some() && notifications::supported()
+    }
+
+    fn snapshot_workspace(&self) -> Workspace {
+        let home = std::env::var("HOME").ok();
+        let ids = self.tabs.ids();
+        let active_tab = self
+            .tabs
+            .active()
+            .and_then(|id| ids.iter().position(|candidate| *candidate == id))
+            .unwrap_or(0);
+        let mut tabs = Vec::new();
+        for id in ids {
+            let Some(tab) = self.tabs.tab(id) else {
+                continue;
+            };
+            let mut panes = Vec::new();
+            let mut history = Vec::new();
+            let mut primary_cwd = None;
+            for (index, pane) in tab.panes.iter().enumerate() {
+                let cwd = pane_cwd_from_title(&pane.title, home.as_deref())
+                    .or_else(|| pane.cwd.clone())
+                    .map(|path| path.to_string_lossy().into_owned());
+                if index == tab.active_pane {
+                    primary_cwd = cwd.clone();
+                }
+                history.extend(pane.history_tail.iter().cloned());
+                panes.push(PaneSnapshot {
+                    cwd,
+                    title: safe_title(&pane.title),
+                });
+            }
+            let branch = primary_cwd
+                .as_deref()
+                .and_then(crate::gitinfo::current_branch);
+            tabs.push(TabSnapshot {
+                cwd: primary_cwd,
+                title: safe_title(tab.title()),
+                panes,
+                split: tab.split,
+                active_pane: tab.active_pane,
+                branch,
+                history_tail: persistence::sanitize_history(history),
+            });
+        }
+        Workspace { tabs, active_tab }
+    }
+
+    fn store_current_workspace(&mut self) {
+        let workspace = self.snapshot_workspace();
+        self.session
+            .workspaces
+            .insert(self.workspace.clone(), workspace);
+        self.session.active_workspace = self.workspace.clone();
+    }
+
+    fn write_session(&mut self, clean_exit: bool) {
+        if !self.settings.remember_session {
+            return;
+        }
+        self.store_current_workspace();
+        self.session.clean_exit = clean_exit;
+        if let Err(err) = self.session.save() {
+            log::warn!("failed to save session: {err}");
+        }
+    }
+
+    fn autosave_session(&mut self, ctx: &egui::Context) {
+        if !self.settings.remember_session || self.crash_snapshot.is_some() || self.tabs.is_empty()
+        {
+            return;
+        }
+        let now = std::time::Instant::now();
+        if let Some(last) = self.last_autosave {
+            let elapsed = now.duration_since(last);
+            if elapsed < SESSION_AUTOSAVE {
+                ctx.request_repaint_after(SESSION_AUTOSAVE - elapsed);
+                return;
+            }
+        }
+        self.last_autosave = Some(now);
+        self.write_session(false);
+        ctx.request_repaint_after(SESSION_AUTOSAVE);
+    }
+
+    pub(super) fn restore_workspace(&mut self, ctx: &egui::Context, name: &str) {
+        let target = self
+            .session
+            .workspaces
+            .get(name)
+            .cloned()
+            .unwrap_or_default();
+        self.workspace = name.to_owned();
+        self.session.active_workspace = name.to_owned();
+        let notifications_enabled = self.notifications_enabled();
+        if let Err(err) = self.tabs.restore(ctx, &target, notifications_enabled) {
+            log::error!("failed to restore workspace {name}: {err}");
+            if self.tabs.is_empty() {
+                let _ = self.tabs.add(ctx, notifications_enabled);
+            }
+        }
+        self.last_probe = None;
+        self.changes.clear();
+        self.last_autosave = Some(std::time::Instant::now());
+        ctx.request_repaint();
+    }
+
+    pub(super) fn switch_workspace(&mut self, ctx: &egui::Context, name: &str) {
+        let name = name.trim();
+        if name.is_empty() || name == self.workspace {
+            return;
+        }
+        if self.crash_snapshot.is_none() {
+            self.store_current_workspace();
+        }
+        self.restore_workspace(ctx, name);
+    }
+
+    fn show_crash_banner(&mut self, ui: &mut egui::Ui) {
+        let Some(snapshot) = self.crash_snapshot.as_ref() else {
+            return;
+        };
+        let workspace_count = snapshot.workspaces.len();
+        let tab_count: usize = snapshot
+            .workspaces
+            .values()
+            .map(|workspace| workspace.tabs.len())
+            .sum();
+        let mut restore = false;
+        let mut discard = false;
+        egui::Panel::top("crash-recovery").show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.colored_label(self.theme.warn(), "Previous session crashed.");
+                ui.label(format!(
+                    "{tab_count} tab(s) in {workspace_count} workspace(s). Saved commands are not re-run."
+                ));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.button("Discard").clicked() {
+                        discard = true;
+                    }
+                    if ui.button("Restore").clicked() {
+                        restore = true;
+                    }
+                });
+            });
+        });
+        if restore {
+            if let Some(state) = self.crash_snapshot.take() {
+                self.session = state;
+                let name = self.workspace.clone();
+                self.session.active_workspace = name.clone();
+                self.restore_workspace(ui.ctx(), &name);
+            }
+        } else if discard {
+            self.crash_snapshot = None;
+            self.session = SessionState::default();
+            self.session.active_workspace = self.workspace.clone();
+            self.last_autosave = Some(std::time::Instant::now());
+            ui.ctx().request_repaint();
+        }
     }
 
     fn split_pane(&mut self, ctx: &egui::Context, axis: SplitAxis) {
@@ -668,6 +866,13 @@ fn pane_cwd_from_title(title: &str, home: Option<&str>) -> Option<std::path::Pat
     expand_home(&tab_label(title), home).map(std::path::PathBuf::from)
 }
 
+/// Some shells put the current command in the title, so titles get the same
+/// credential filter as the history tail before they reach disk.
+fn safe_title(title: &str) -> Option<String> {
+    let title = title.trim();
+    (!title.is_empty() && !persistence::contains_secret(title)).then(|| title.to_owned())
+}
+
 fn tab_label(title: &str) -> String {
     let title = title.trim();
     let Some(host_path) = title.split_once('@').map(|(_, rest)| rest) else {
@@ -710,8 +915,15 @@ impl eframe::App for App {
         let ctx = &ctx;
         self.apply_appearance(ctx);
         if ctx.input(|i| i.viewport().close_requested()) {
+            if !self.exit_saved {
+                if self.crash_snapshot.is_none() {
+                    self.write_session(true);
+                }
+                self.exit_saved = true;
+            }
             self.tabs.clear();
         }
+        self.show_crash_banner(ui);
 
         self.poll_chat(ctx);
         self.commit_agent_output();
@@ -722,6 +934,7 @@ impl eframe::App for App {
         let search_can_open = !self.tabs.chat_open()
             && !self.settings_open
             && self.picker.is_none()
+            && !self.palette.open
             && !permission_pending
             && !pending_close
             && self.tabs.active().is_some();
@@ -729,6 +942,7 @@ impl eframe::App for App {
             && (self.tabs.chat_open()
                 || self.settings_open
                 || self.picker.is_some()
+                || self.palette.open
                 || permission_pending
                 || pending_close)
         {
@@ -738,12 +952,30 @@ impl eframe::App for App {
         self.update_search(ctx);
         let search_open = self.search.open;
 
+        if !self.settings_open
+            && !permission_pending
+            && !pending_close
+            && ctx.input_mut(|i| {
+                i.consume_key(
+                    egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
+                    egui::Key::P,
+                )
+            })
+        {
+            if self.palette.open {
+                self.palette.open = false;
+            } else {
+                self.open_palette(ctx);
+            }
+        }
+
         let terminal_focused = !self.tabs.chat_open()
             && !self.settings_open
             && self.picker.is_none()
             && !permission_pending
             && !pending_close
             && !search_open
+            && !self.palette.open
             && self.tabs.active().is_some();
         let needs_clipboard = ctx.input(|input| {
             input.events.iter().any(is_clipboard_paste_shortcut)
@@ -789,6 +1021,7 @@ impl eframe::App for App {
             && agent_pane_is_active(self.tabs.active_pane_id(), self.agent_pane)
             && !self.tabs.chat_open()
             && !self.settings_open
+            && !self.palette.open
             && !permission_pending
             && !pending_close
             && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
@@ -942,6 +1175,7 @@ impl eframe::App for App {
             self.show_changes(ui);
         }
         self.show_picker(ctx);
+        self.show_palette(ctx);
         self.show_close_pane_confirm(ctx);
 
         if self.settings_open {
@@ -949,6 +1183,7 @@ impl eframe::App for App {
                 .frame(egui::Frame::NONE.fill(self.theme.background()))
                 .show(ui, |_| {});
             self.show_settings(ctx);
+            self.autosave_session(ctx);
             self.take_copy_commands(ctx);
             return;
         }
@@ -1127,6 +1362,7 @@ impl eframe::App for App {
         }
         self.show_search_bar(ctx);
         self.show_copy_toast(ctx);
+        self.autosave_session(ctx);
         self.take_copy_commands(ctx);
     }
 }
@@ -1244,7 +1480,7 @@ fn pane_rect(area: egui::Rect, split: SplitAxis, index: usize, count: usize) -> 
 mod tests {
     use super::{
         agent_pane_is_active, clip_title, is_link_modifier, pane_cwd_from_title,
-        pointer_grid_point, tab_label, GridPoint,
+        pointer_grid_point, safe_title, tab_label, GridPoint,
     };
 
     #[test]
@@ -1342,5 +1578,16 @@ mod tests {
     fn pane_cwd_ignores_shell_and_command_titles() {
         assert_eq!(pane_cwd_from_title("shell 1", Some("/home/user")), None);
         assert_eq!(pane_cwd_from_title("vim", Some("/home/user")), None);
+    }
+
+    #[test]
+    fn saved_titles_drop_credential_like_text() {
+        assert_eq!(
+            safe_title(" ~/Dev/repterm "),
+            Some("~/Dev/repterm".to_owned())
+        );
+        assert_eq!(safe_title("AWS_SECRET=xxx"), None);
+        assert_eq!(safe_title("ghp_abc"), None);
+        assert_eq!(safe_title("   "), None);
     }
 }

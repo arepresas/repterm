@@ -1,8 +1,10 @@
 use crate::notifications::{
     first_error_line, CommandMarker, MarkerBuffer, TaskBadge, TaskFinished,
 };
+use crate::persistence::Workspace;
 use crate::shell::{history_setup_command, notification_setup_command, resolve_shell, shell_args};
 use egui_term::{BackendCommand, BackendSettings, PtyEvent, TerminalBackend};
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -10,6 +12,7 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant};
 
 const TASK_POLL_INTERVAL: Duration = Duration::from_millis(200);
+const HISTORY_LIMIT: usize = 20;
 
 struct RunningTask {
     started: Instant,
@@ -18,13 +21,15 @@ struct RunningTask {
 }
 
 /// v1 keeps one split direction per tab and divides it into equal panes.
-/// Mixed vertical/horizontal trees and drag-resizing are deferred. Layouts are
-/// process-local until the separate workspace/session-restore work lands.
+/// Mixed vertical/horizontal trees and drag-resizing are deferred; the
+/// direction and pane count are persisted by session restore.
 pub const MAX_PANES: usize = 4;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum SplitAxis {
     /// Panes side by side, with a vertical divider.
+    #[default]
     Vertical,
     /// Panes stacked, with a horizontal divider.
     Horizontal,
@@ -34,6 +39,12 @@ pub struct Pane {
     pub backend: TerminalBackend,
     pub title: String,
     pub running: bool,
+    /// Directory the PTY was started in. Used by session snapshots when the
+    /// shell never emits a path-shaped OSC title.
+    pub cwd: Option<PathBuf>,
+    /// Recent commands seen by the shell hooks. Persistence filters these for
+    /// credentials before writing them; they are only shown as context.
+    pub history_tail: Vec<String>,
     notification_hooks: bool,
     task: Option<RunningTask>,
     badge: Option<TaskBadge>,
@@ -80,6 +91,7 @@ impl Tabs {
     ) -> Result<Pane, Box<dyn std::error::Error + Send + Sync>> {
         let id = self.next_id;
         let shell = resolve_shell(std::env::var("SHELL").ok().as_deref());
+        let cwd = working_directory.clone();
         let backend = TerminalBackend::new(
             id,
             ctx.clone(),
@@ -107,6 +119,8 @@ impl Tabs {
             backend,
             title: format!("shell {id}"),
             running: true,
+            cwd: cwd.filter(|path| path.is_dir()),
+            history_tail: Vec::new(),
             task: None,
             badge: None,
             notification_hooks: false,
@@ -133,7 +147,16 @@ impl Tabs {
         ctx: &egui::Context,
         notifications_enabled: bool,
     ) -> Result<u64, Box<dyn std::error::Error + Send + Sync>> {
-        let pane = self.spawn_pane(ctx, None, notifications_enabled)?;
+        self.add_at(ctx, None, notifications_enabled)
+    }
+
+    pub fn add_at(
+        &mut self,
+        ctx: &egui::Context,
+        working_directory: Option<PathBuf>,
+        notifications_enabled: bool,
+    ) -> Result<u64, Box<dyn std::error::Error + Send + Sync>> {
+        let pane = self.spawn_pane(ctx, working_directory, notifications_enabled)?;
         let id = pane.backend.id;
         self.entries.insert(
             id,
@@ -147,6 +170,70 @@ impl Tabs {
         );
         self.active = Some(id);
         Ok(id)
+    }
+
+    /// Rebuilds tabs from a saved workspace. Directories are passed to the
+    /// shell at spawn time, which restores cwd without echoing a `cd` command.
+    /// Saved commands are deliberately not replayed.
+    pub fn restore(
+        &mut self,
+        ctx: &egui::Context,
+        workspace: &Workspace,
+        notifications_enabled: bool,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        self.clear();
+        let mut ids = Vec::new();
+        for snapshot in &workspace.tabs {
+            let Some(first) = snapshot.panes.first() else {
+                continue;
+            };
+            let mut pane = self.spawn_pane(
+                ctx,
+                snapshot_cwd(first.cwd.as_deref()),
+                notifications_enabled,
+            )?;
+            if let Some(title) = first.title.clone().filter(|title| !title.is_empty()) {
+                pane.title = title;
+            }
+            pane.history_tail = crate::persistence::sanitize_history(&snapshot.history_tail);
+            let mut tab = Tab {
+                panes: vec![pane],
+                active_pane: 0,
+                split: snapshot.split,
+                broadcast: false,
+                chat_open: false,
+            };
+            for pane_snapshot in snapshot.panes.iter().skip(1) {
+                if !can_add_pane(tab.panes.len()) {
+                    break;
+                }
+                let mut pane = self.spawn_pane(
+                    ctx,
+                    snapshot_cwd(pane_snapshot.cwd.as_deref()),
+                    notifications_enabled,
+                )?;
+                if let Some(title) = pane_snapshot
+                    .title
+                    .clone()
+                    .filter(|title| !title.is_empty())
+                {
+                    pane.title = title;
+                }
+                tab.panes.push(pane);
+            }
+            tab.active_pane = snapshot.active_pane.min(tab.panes.len().saturating_sub(1));
+            let id = tab.panes[0].backend.id;
+            self.entries.insert(id, tab);
+            ids.push(id);
+        }
+        if ids.is_empty() {
+            self.add(ctx, notifications_enabled)?;
+            return Ok(());
+        }
+        self.active = ids
+            .get(workspace.active_tab.min(ids.len().saturating_sub(1)))
+            .copied();
+        Ok(())
     }
 
     /// Adds a pane to the active tab. The new pane starts in the active pane's
@@ -258,6 +345,10 @@ impl Tabs {
         self.active
     }
 
+    pub fn tab(&self, id: u64) -> Option<&Tab> {
+        self.entries.get(&id)
+    }
+
     pub fn set_active(&mut self, id: u64) {
         if self.entries.contains_key(&id) {
             self.active = Some(id);
@@ -347,10 +438,14 @@ impl Tabs {
     }
 
     pub fn start_task(&mut self, id: u64, command: impl Into<String>, from_chat: bool) {
+        let command = command.into();
         if let Some(pane) = self.resolve_pane_mut(id) {
+            pane.history_tail.push(command.clone());
+            let excess = pane.history_tail.len().saturating_sub(HISTORY_LIMIT);
+            pane.history_tail.drain(..excess);
             pane.task = Some(RunningTask {
                 started: Instant::now(),
-                command: command.into(),
+                command,
                 from_chat,
             });
         }
@@ -592,6 +687,10 @@ impl Tab {
             .map(|pane| pane.title.as_str())
             .unwrap_or("shell")
     }
+}
+
+fn snapshot_cwd(cwd: Option<&str>) -> Option<PathBuf> {
+    cwd.map(PathBuf::from).filter(|path| path.is_dir())
 }
 
 fn evaluate_finished_task(

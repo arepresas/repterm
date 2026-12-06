@@ -8,6 +8,7 @@ mod gitinfo;
 mod links;
 mod llm;
 mod notifications;
+mod persistence;
 mod session;
 mod settings;
 mod shell;

@@ -22,6 +22,7 @@ pub(super) struct SettingsForm {
     pub cursor_blink: bool,
     pub links_enabled: bool,
     pub editor_command: String,
+    pub remember_session: bool,
 }
 
 impl SettingsForm {
@@ -41,6 +42,7 @@ impl SettingsForm {
             cursor_blink: settings.cursor_blink,
             links_enabled: settings.links_enabled,
             editor_command: settings.editor_command.clone(),
+            remember_session: settings.remember_session,
         }
     }
 
@@ -73,6 +75,7 @@ impl SettingsForm {
             cursor_blink: self.cursor_blink,
             links_enabled: self.links_enabled,
             editor_command: self.editor_command.clone(),
+            remember_session: self.remember_session,
         }
     }
 }
@@ -88,6 +91,7 @@ enum SettingsAction {
 impl App {
     pub(super) fn open_settings(&mut self, ctx: &egui::Context) {
         self.picker = None;
+        self.palette.open = false;
         if self.settings_snapshot.is_none() {
             self.settings_snapshot = Some(self.settings.clone());
         }
@@ -177,6 +181,7 @@ impl App {
         let mut show_footer = self.settings_show_footer;
         let mut notify_threshold = self.settings_notify_threshold;
         let mut focus_on_click = self.settings_focus_on_click;
+        let mut clear_session = false;
         let mut action = SettingsAction::None;
         let save_error = self.settings_save_error.clone().unwrap_or_default();
         let models = self.model_list.clone();
@@ -287,6 +292,20 @@ impl App {
 
                 ui.weak("Desktop notifications and tab badges for commands that finish in the background.");
                 ui.checkbox(&mut focus_on_click, "Focus terminal on notification click");
+
+                ui.separator();
+                ui.label("Session");
+                ui.checkbox(&mut form.remember_session, "Remember session")
+                    .on_hover_text(
+                        "Autosaves tabs, panes and directories every 10 seconds and on exit. Command history is filtered for credentials and never replayed.",
+                    );
+                if ui
+                    .button("Clear session")
+                    .on_hover_text("Deletes the saved session file.")
+                    .clicked()
+                {
+                    clear_session = true;
+                }
 
                 ui.separator();
                 ui.label("Clickable links");
@@ -437,6 +456,17 @@ impl App {
         } else {
             Some(save_error)
         };
+        if clear_session {
+            match crate::persistence::clear() {
+                Ok(()) => {
+                    self.session = crate::persistence::SessionState::default();
+                    self.session.active_workspace = self.workspace.clone();
+                    self.crash_snapshot = None;
+                    self.last_autosave = Some(std::time::Instant::now());
+                }
+                Err(err) => self.settings_save_error = Some(err.to_string()),
+            }
+        }
 
         let mut preview = self.settings_form.to_settings();
         preview.include_terminal_context = self.settings_include_terminal;
@@ -454,6 +484,12 @@ impl App {
                 Err(message) => self.settings_save_error = Some(message.to_owned()),
                 Ok(()) => match self.settings.save() {
                     Ok(()) => {
+                        if !self.settings.remember_session {
+                            self.crash_snapshot = None;
+                            if let Err(err) = crate::persistence::clear() {
+                                log::warn!("failed to clear session: {err}");
+                            }
+                        }
                         self.settings_snapshot = None;
                         self.settings_open = false;
                         self.settings_save_error = None;
@@ -493,6 +529,7 @@ mod tests {
             cursor_blink: true,
             links_enabled: true,
             editor_command: String::new(),
+            remember_session: true,
         };
         assert_eq!(form.validate(), Err("base_url required"));
         form.base_url = "http://localhost:4000/v1".into();
