@@ -16,9 +16,9 @@ on:
         required: true
         type: string
       max_attempts:
-        description: Max fix iterations (1-3)
+        description: Max fix iterations (1-5)
         required: false
-        default: "3"
+        default: "5"
         type: string
 
 permissions: {}
@@ -220,10 +220,10 @@ jobs:
           echo "Fixing PR #$PR_NUMBER"
           echo "Reviewed commit: ${REVIEWED_SHA:-unknown}"
 
-          MAX_ATTEMPTS="${DISPATCH_MAX:-3}"
+          MAX_ATTEMPTS="${DISPATCH_MAX:-5}"
           case "$MAX_ATTEMPTS" in
-            1|2|3) ;;
-            *) MAX_ATTEMPTS=3 ;;
+            1|2|3|4|5) ;;
+            *) MAX_ATTEMPTS=5 ;;
           esac
 
           PR_JSON="$(gh_api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER" --jq .)"

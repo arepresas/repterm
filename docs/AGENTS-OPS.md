@@ -228,10 +228,10 @@ output format.
   secret-bearing review runs from the default branch via `workflow_run` and
   resolves the PR from trusted workflow metadata.
 - `agent-fix-review`: use **Actions → agent-fix-review → Run workflow** with a
-  PR number and `max_attempts` (1-3), or comment exactly `/fix-review` on the
+  PR number and `max_attempts` (1-5), or comment exactly `/fix-review` on the
   PR as an owner, member, or collaborator. A read-only resolve job downloads the
   trusted `agent-review-result`, then the fix job runs under a per-PR concurrency
-  group. The global cap is three commits matching
+  group. The global cap is five commits matching
   `fix(ci): code-review pr-N attempt-N`.
 - Post-merge smoke test for the review split: open a fork PR, approve the pending
   `agent-review-request` run if GitHub asks, then confirm `agent-review` resolves
