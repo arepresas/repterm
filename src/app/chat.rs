@@ -543,8 +543,8 @@ impl App {
     /// Runs an assistant code block through the command policy. This keeps the
     /// code-block Execute button from bypassing the denylist or approval card.
     pub(super) fn run_after_policy(&mut self, command: &str, ctx: &egui::Context) {
-        if self.chat.running_exec.is_some() {
-            self.chat.error = Some("An agent command is still running".to_owned());
+        if self.chat.running_exec.is_some() || self.chat.rx.is_some() || self.chat.turn.is_some() {
+            self.chat.error = Some("Wait for the current chat turn to finish".to_owned());
             ctx.request_repaint();
             return;
         }
@@ -611,8 +611,8 @@ impl App {
     }
 
     pub(super) fn run_bang(&mut self, command: &str, ctx: &egui::Context) {
-        if self.chat.running_exec.is_some() {
-            self.chat.error = Some("An agent command is still running".to_owned());
+        if self.chat.running_exec.is_some() || self.chat.rx.is_some() || self.chat.turn.is_some() {
+            self.chat.error = Some("Wait for the current chat turn to finish".to_owned());
             ctx.request_repaint();
             return;
         }

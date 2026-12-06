@@ -126,6 +126,19 @@ impl ExecPolicy {
         if deny_reason(command).is_some() {
             return ExecDecision::Deny;
         }
+        // If the allowlisted first word is a wrapper, force Prompt instead of
+        // Allow; otherwise `time rm -rf .` runs unattended.
+        let first = command
+            .split([';', '\n', '&', '|'])
+            .next()
+            .unwrap_or("")
+            .split_whitespace()
+            .filter(|word| !word.is_empty())
+            .find(|word| !is_env_assignment(word))
+            .unwrap_or("");
+        if is_wrapper_command(first) {
+            return ExecDecision::Prompt;
+        }
         if is_simple_command(command)
             && !mentions_outside_path(command)
             && self.matches_allowlist(command)
@@ -178,6 +191,17 @@ pub fn risk(command: &str) -> ExecRisk {
     ExecPolicy::default().risk(command)
 }
 
+/// Launcher prefixes that do not change what the rest of the line does.
+/// A command starting with one of these must never auto-run: the real command
+/// is the first non-flag word after the wrapper.
+fn is_wrapper_command(word: &str) -> bool {
+    let base = word.rsplit('/').next().unwrap_or(word);
+    matches!(
+        base,
+        "time" | "nice" | "ionice" | "nohup" | "stdbuf" | "timeout" | "xargs" | "command"
+    )
+}
+
 /// Explains why a command is always rejected, if it matches the denylist.
 pub fn deny_reason(command: &str) -> Option<&'static str> {
     let command = command.trim();
@@ -191,13 +215,26 @@ pub fn deny_reason(command: &str) -> Option<&'static str> {
     // not be rejected as if it were the command being run.
     for segment in lower.split([';', '\n', '&', '|']) {
         let mut words = segment.split_whitespace().filter(|word| !word.is_empty());
-        let command_word = loop {
+        let mut command_word = loop {
             match words.next() {
                 Some(word) if is_env_assignment(word) => continue,
                 Some(word) => break word,
                 None => break "",
             }
         };
+        // Unwrap launcher prefixes so `time rm -rf .` is judged as `rm -rf .`.
+        while is_wrapper_command(command_word) {
+            command_word = loop {
+                match words.next() {
+                    // Skip the wrapper's own flags; a bare value (timeout
+                    // durations, nice levels) is not a command either.
+                    Some(word) if word.starts_with('-') => continue,
+                    Some(word) if word.parse::<f64>().is_ok() => continue,
+                    Some(word) => break word,
+                    None => break "",
+                }
+            };
+        }
         if command_word.is_empty() {
             continue;
         }
@@ -247,6 +284,12 @@ fn is_recursive_force_delete<'a>(flags: impl Iterator<Item = &'a str>) -> bool {
     let mut recursive = false;
     let mut force = false;
     for word in flags {
+        if word == "--" {
+            break;
+        }
+        if !word.starts_with('-') {
+            continue;
+        }
         if word.starts_with("--recursive") {
             recursive = true;
         }
@@ -278,6 +321,19 @@ pub fn command_error(command: &str) -> Option<&'static str> {
     }
     if command.trim_end().ends_with('\\') {
         return Some("command ends with a line continuation");
+    }
+    if command.contains('!') {
+        return Some("command contains history expansion");
+    }
+    if command.contains("<<")
+        || command.trim_end().ends_with(['|', '&', ';'])
+        || balanced_parens(command) == Some(false)
+        || command
+            .split_whitespace()
+            .last()
+            .is_some_and(|word| matches!(word, "then" | "do" | "else" | "in" | "{"))
+    {
+        return Some("command would continue on the next line");
     }
     if command.contains('!') {
         return Some("command contains history expansion");
@@ -519,6 +575,29 @@ mod tests {
         assert_eq!(evaluate("rm -fr ./target"), ExecDecision::Deny);
         assert_eq!(evaluate("git status && rm -rf /"), ExecDecision::Deny);
         assert_eq!(risk("rm -rf /"), ExecRisk::Red);
+        assert_eq!(evaluate("time rm -rf /"), ExecDecision::Deny);
+        assert_eq!(evaluate("nice rm -rf /"), ExecDecision::Deny);
+    }
+
+    #[test]
+    fn recursive_delete_flag_parsing_ignores_paths() {
+        for command in [
+            "rm -f src/main.rs",
+            "rm -f error.log",
+            "rm -r foo/bar",
+            "rm -- -rf",
+            "rm --recursive README.md",
+        ] {
+            assert_ne!(evaluate(command), ExecDecision::Deny, "{command}");
+        }
+        assert_eq!(evaluate("rm -rf build"), ExecDecision::Deny);
+    }
+
+    #[test]
+    fn wrapper_prefixed_commands_never_auto_run() {
+        for command in ["time ls", "nice ls -la", "xargs echo", "timeout 5 ls"] {
+            assert_eq!(evaluate(command), ExecDecision::Prompt, "{command}");
+        }
     }
 
     #[test]
@@ -577,7 +656,18 @@ mod tests {
 
     #[test]
     fn malformed_single_line_commands_are_rejected_before_approval() {
-        for command in ["echo '", "echo \"", "echo \\", "echo 'unterminated"] {
+        for command in [
+            "echo '",
+            "echo \"",
+            "echo \\",
+            "echo 'unterminated",
+            "echo !foo",
+            "cat <<EOF",
+            "make test &&",
+            "ls |",
+            "if true; then",
+            "for i in 1 2; do",
+        ] {
             assert!(command_error(command).is_some(), "{command}");
         }
         assert!(command_error("echo 'ok'").is_none());

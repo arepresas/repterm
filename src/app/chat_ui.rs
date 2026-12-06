@@ -143,7 +143,7 @@ impl App {
                 (
                     "Reason",
                     exec::deny_reason(&pending.command)
-                        .unwrap_or("not in the allowlist")
+                        .unwrap_or("requires confirmation")
                         .to_owned(),
                 ),
             ] {

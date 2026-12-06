@@ -120,7 +120,8 @@ to allow it once, always for this session, or reject it.
 Agent execute mode is **off by default**. Enable **Agent execute mode** in
 Settings to let the assistant propose the `exec` tool with a single command. The
 command card shows the command, directory, risk level and reason, with **Run**,
-**Always allow this command in this directory**, and **Deny** actions. Read-only
+**Always allow this command in this directory**, and **Deny** actions. Existing tabs need a new tab before execute mode is active; hooks are installed at shell spawn.
+Read-only
 commands in the editable allowlist (`ls` by default) run without a prompt.
 Allowlisted commands that use an absolute path, `~`, `..`, or shell expansion
 still ask first. Build/test commands, `git status`, and `git diff` ask first by

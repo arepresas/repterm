@@ -83,8 +83,9 @@ impl App {
         // the output of this command while it remains a real foreground PTY
         // process, not a hidden subshell. Every injected line starts with a
         // space so HIST_IGNORE_SPACE keeps it out of the shell history.
-        let script =
-            format!("printf '\\n{begin}\\n'\n {command}\n printf '\\n{end}:%s\\n' \"$?\"\n");
+        let script = format!(
+            "printf '\\n{begin}\\n'\n {command}\n __repterm_status=$?\n printf '\\n{end}:%s\\n' \"$__repterm_status\"\n (exit \"$__repterm_status\")\n"
+        );
         // Clear the readline buffer before writing. The prompt check above
         // should already have refused a partial line, but this guarantees a
         // missed check cannot turn the user's pending keystrokes into a command.
@@ -199,6 +200,10 @@ impl App {
                     changed_path: None,
                 });
             }
+        }
+        if !run.from_tool_call {
+            ctx.request_repaint();
+            return;
         }
         // The end marker's own command still has to finish and print a prompt.
         // Advancing now would race the shell hooks and drop the next exec with

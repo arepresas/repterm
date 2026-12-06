@@ -56,7 +56,7 @@ command substitution, newlines) never inherit an allowlist entry; they prompt
 unless they hit the denylist.
 
 The denylist rejects recursive forced deletes, privilege escalation, filesystem
-formatting, raw disk writes, machines shutdown, environment dumps, and downloads
+formatting, raw disk writes, machine shutdown, environment dumps, and downloads
 piped directly into a shell. Examples include `rm -rf`, `sudo`, `mkfs`, `dd`,
 `curl … | sh`, `env`, and `printenv`; path-qualified variants such as
 `/usr/bin/sudo` and combined flags such as `rm -vrf` are rejected too.
