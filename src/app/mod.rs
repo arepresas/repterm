@@ -362,6 +362,7 @@ impl App {
             .map_or(self.settings.remember_session, |saved| {
                 saved.remember_session
             });
+        self.store_current_workspace();
         if !remember {
             return;
         }
@@ -369,7 +370,6 @@ impl App {
         if self.instance_lock.is_none() {
             return;
         }
-        self.store_current_workspace();
         self.session
             .clean
             .insert(self.workspace.clone(), clean_exit);
@@ -440,10 +440,10 @@ impl App {
         true
     }
 
-    pub(super) fn switch_workspace(&mut self, ctx: &egui::Context, name: &str) {
+    pub(super) fn switch_workspace(&mut self, ctx: &egui::Context, name: &str) -> bool {
         let name = name.trim();
         if name.is_empty() || name == self.workspace || self.crash_snapshot.is_some() {
-            return;
+            return true;
         }
         // Persist the workspace being left as a clean snapshot before moving
         // the lock to the target workspace file.
@@ -451,8 +451,11 @@ impl App {
         self.instance_lock = None;
         if !self.restore_workspace(ctx, name) {
             log::error!("failed to switch to workspace {name}");
+            self.acquire_instance_lock();
+            return false;
         }
         self.acquire_instance_lock();
+        true
     }
 
     fn show_crash_banner(&mut self, ui: &mut egui::Ui) {

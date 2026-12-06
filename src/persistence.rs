@@ -336,7 +336,13 @@ where
 
 fn valid_workspace(value: &str) -> Option<String> {
     let value = value.trim();
-    (!value.is_empty() && !value.starts_with('-')).then(|| value.to_owned())
+    (!value.is_empty() && !value.starts_with('-') && value.len() <= 64 && !contains_secret(value))
+        .then(|| value.to_owned())
+}
+
+/// Shared workspace-name validation for `--workspace` and the palette.
+pub fn valid_workspace_name(value: &str) -> Option<String> {
+    valid_workspace(value)
 }
 
 /// Matches whole credential names and common token prefixes. This errs on the

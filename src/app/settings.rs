@@ -506,11 +506,6 @@ impl App {
                             self.crash_snapshot = None;
                             self.restore_failed = false;
                             self.instance_lock = None;
-                            self.session = crate::persistence::SessionState::default();
-                            self.session.active_workspace = self.workspace.clone();
-                            if let Err(err) = crate::persistence::clear() {
-                                log::warn!("failed to clear session: {err}");
-                            }
                         }
                         self.settings_snapshot = None;
                         self.settings_open = false;

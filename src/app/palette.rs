@@ -17,6 +17,9 @@ impl App {
         {
             return;
         }
+        if self.search.open {
+            self.search.close();
+        }
         self.picker = None;
         self.palette.open = true;
         self.palette.query.clear();
@@ -106,8 +109,11 @@ impl App {
                 .or_else(|| (!typed.is_empty()).then(|| typed.to_owned()));
         }
         if let Some(name) = switch {
-            self.palette.open = false;
-            self.switch_workspace(ctx, &name);
+            if crate::persistence::valid_workspace_name(&name).is_some()
+                && self.switch_workspace(ctx, &name)
+            {
+                self.palette.open = false;
+            }
         }
     }
 }
