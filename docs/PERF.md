@@ -59,7 +59,7 @@ scripts/perf/perf.sh prompt --base base-perf.json --current perf.json \
 label with `gh`:
 
 ```bash
-scripts/perf/perf.sh publish --pr 83 --base base-perf.json \
+scripts/perf/perf.sh publish --repo arepresas/repterm --pr 83 --base base-perf.json \
   --current perf.json --bloat bloat.txt
 ```
 

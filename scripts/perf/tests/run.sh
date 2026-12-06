@@ -193,6 +193,7 @@ fi
 
 if "$PERF" publish --pr 83 --base "$TMP/slow-base.json" --current "$TMP/slow-hard.json" --dry-run > "$TMP/slow-hard.md" \
   && contains "$(cat "$TMP/slow-hard.md")" "Label: perf:regression" \
+  && contains "$(cat "$TMP/slow-hard.md")" 'Regression: `perf:regression`' \
   && contains "$(cat "$TMP/slow-hard.md")" "Gate: fail"; then
   pass "hard startup delta labels below the 10% advisory threshold"
 else

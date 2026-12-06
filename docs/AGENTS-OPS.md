@@ -116,7 +116,7 @@ workflow snippet live in [PERF.md](PERF.md).
 ```bash
 scripts/perf/perf.sh compare --base base-perf.json --current perf.json \
   --bloat bloat.txt --output perf-comment.md
-scripts/perf/perf.sh publish --pr 83 --base base-perf.json \
+scripts/perf/perf.sh publish --repo arepresas/repterm --pr 83 --base base-perf.json \
   --current perf.json --bloat bloat.txt
 ```
 

@@ -20,9 +20,9 @@ mod tools;
 fn main() -> eframe::Result {
     // Keep the perf workflow's headless smoke test (`repterm --help`) from
     // starting a window on CI runners that have no display.
-    if std::env::args()
+    if std::env::args_os()
         .skip(1)
-        .any(|arg| arg == "--help" || arg == "-h")
+        .any(|arg| arg.to_str() == Some("--help") || arg.to_str() == Some("-h"))
     {
         print_usage();
         return Ok(());

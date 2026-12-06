@@ -49,7 +49,7 @@ Environment:
 
 Thresholds:
   perf:regression     size, build or startup growth >10%, or size >5 MB.
-  hard job failure    size, build or startup growth >20%, or startup >100 ms.
+  hard job failure    size, build or startup growth >20%, or startup growth >100 ms.
   budgets             binary <25 MB, startup <800 ms Linux, frame <=16.7 ms.
 
 measure writes perf.json by default. compare prints a Markdown report and exits
@@ -456,7 +456,7 @@ ${PERF_SUMMARY}.
 | LOC | $(fmt_int "$L_BASE") | $(fmt_int "$L_CUR") | $(fmt_delta_int "$L_DELTA") ($(fmt_delta_pct "$L_PCT")) | n/a |
 | Vendor | $(fmt_mb "$V_BASE") | $(fmt_mb "$V_CUR") | $(fmt_delta_mb "$V_DELTA") ($(fmt_delta_pct "$V_PCT")) | n/a |
 
-$(if [ "$PERF_REGRESSION" -eq 1 ]; then printf 'Regression: `perf:regression` label (growth >10%% or size >5 MB).'; else printf 'No regression: below the 10%% / 5 MB advisory threshold.'; fi)
+$(if [ "$PERF_REGRESSION" -eq 1 ] || [ "$PERF_HARD_FAIL" -eq 1 ]; then printf 'Regression: `perf:regression` label (growth >10%% or size >5 MB).'; else printf 'No regression: below the 10%% / 5 MB advisory threshold.'; fi)
 
 $(if [ "$PERF_HARD_FAIL" -eq 1 ]; then printf 'Gate: **FAIL** (growth >20%% or startup >100 ms).'; else printf 'Gate: pass (advisory).'; fi)
 EOF
@@ -556,7 +556,7 @@ publish_report() {
   echo "Posted performance report for #${pr}."
 
   if [ "$PERF_HARD_FAIL" -eq 1 ]; then
-    echo "perf: hard regression (growth >20% or startup >100 ms)" >&2
+    echo "perf: hard regression (growth >20% or startup growth >100 ms)" >&2
     exit 1
   fi
 }
@@ -607,7 +607,7 @@ case "$COMMAND" in
     evaluate "$BASE" "$CURRENT" "$BLOAT"
     print_report "$OUTPUT"
     if [ "$PERF_HARD_FAIL" -eq 1 ]; then
-      echo "perf: hard regression (growth >20% or startup >100 ms)" >&2
+      echo "perf: hard regression (growth >20% or startup growth >100 ms)" >&2
       exit 1
     fi
     ;;
