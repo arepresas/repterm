@@ -259,10 +259,16 @@ impl App {
                         };
                         match self.start_exec(&call, &command, turn.pane_id, &turn.cwd) {
                             Ok(run) => {
+                                let decision =
+                                    if policy.evaluate(&run.command) == ExecDecision::Allow {
+                                        ExecDecision::Allow
+                                    } else {
+                                        ExecDecision::Approve
+                                    };
                                 exec::audit(
                                     &run.command,
                                     &run.cwd,
-                                    ExecDecision::Allow,
+                                    decision,
                                     policy.risk(&run.command),
                                 );
                                 self.chat.running_exec = Some(run);
@@ -516,6 +522,16 @@ impl App {
     /// Runs an assistant code block through the command policy. This keeps the
     /// code-block Execute button from bypassing the denylist or approval card.
     pub(super) fn run_after_policy(&mut self, command: &str, ctx: &egui::Context) {
+        if command.trim().is_empty()
+            || command.chars().any(|ch| ch.is_control() && ch != '\t')
+            || command.trim_end().ends_with('\\')
+        {
+            self.chat.error = Some(
+                "Commands must be a single non-empty line without control characters".to_owned(),
+            );
+            ctx.request_repaint();
+            return;
+        }
         let policy = ExecPolicy::from_config(&self.settings.exec_allowlist);
         let cwd = self
             .active_cwd()
@@ -541,7 +557,7 @@ impl App {
                 ));
                 ctx.request_repaint();
             }
-            ExecDecision::Cancel => {}
+            ExecDecision::Cancel | ExecDecision::Approve => {}
         }
     }
 

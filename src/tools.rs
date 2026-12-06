@@ -418,6 +418,17 @@ mod tests {
     }
 
     #[test]
+    fn execute_rejects_exec_calls() {
+        let call = ToolCall {
+            id: "e".into(),
+            name: "exec".into(),
+            arguments: r#"{"cmd":"git status","reason":"check"}"#.into(),
+        };
+        let err = execute(&call, std::path::Path::new("."), None).unwrap_err();
+        assert!(err.contains("active terminal"));
+    }
+
+    #[test]
     fn tool_definitions_cover_four_names_and_require_reason() {
         let defs = tool_definitions();
         assert_eq!(defs.len(), 4);

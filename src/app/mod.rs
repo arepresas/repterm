@@ -1079,7 +1079,6 @@ impl eframe::App for App {
         self.show_crash_banner(ui);
         self.show_lock_notice(ui);
 
-        self.poll_exec(ctx);
         self.poll_chat(ctx);
         self.commit_agent_output();
 
@@ -1244,6 +1243,7 @@ impl eframe::App for App {
 
         self.poll_repo(ctx);
         self.poll_notifications(ctx);
+        self.poll_exec(ctx);
 
         let events: Vec<_> = self.tabs.try_iter().take(256).collect();
         let theme = self.theme.clone();

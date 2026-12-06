@@ -34,6 +34,12 @@ fn validate_exec_target(tabs: &Tabs, pane_id: u64) -> Result<(), String> {
     if !tabs.has_pane(pane_id) {
         return Err("No active pane to run the command".to_owned());
     }
+    let shell = tabs
+        .pane_shell(pane_id)
+        .ok_or_else(|| "No active pane to run the command".to_owned())?;
+    if !crate::shell::supports_exec_wrapper(shell) {
+        return Err("Agent execute mode requires a POSIX shell (bash, zsh or sh)".to_owned());
+    }
     if !tabs.pane_at_prompt(pane_id) {
         return Err("The shell is busy; wait for the prompt before running a command".to_owned());
     }
@@ -49,6 +55,17 @@ impl App {
         cwd: &std::path::Path,
     ) -> Result<ExecRun, String> {
         validate_exec_target(&self.tabs, pane_id)?;
+        let shell_cwd = self
+            .tabs
+            .pane_title(pane_id)
+            .and_then(|title| {
+                super::pane_cwd_from_title(title, std::env::var("HOME").ok().as_deref())
+            })
+            .ok_or_else(|| "Unknown shell directory; request the command again".to_owned())?;
+        let shell_cwd = std::fs::canonicalize(&shell_cwd).unwrap_or(shell_cwd);
+        if shell_cwd != cwd {
+            return Err("The shell directory changed; request the command again".to_owned());
+        }
         let nonce = exec::unique_nonce();
         let begin = format!("__REPTERM_EXEC_BEGIN_{nonce}__");
         let end = format!("__REPTERM_EXEC_END_{nonce}__");

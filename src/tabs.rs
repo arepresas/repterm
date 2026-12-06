@@ -41,6 +41,7 @@ pub struct Pane {
     /// Directory the PTY was started in. Used by session snapshots when the
     /// shell never emits a path-shaped OSC title.
     pub cwd: Option<PathBuf>,
+    shell: String,
     notification_hooks: bool,
     task: Option<RunningTask>,
     badge: Option<TaskBadge>,
@@ -119,6 +120,7 @@ impl Tabs {
             title: format!("shell {id}"),
             running: true,
             cwd,
+            shell: shell.clone(),
             task: None,
             badge: None,
             notification_hooks: false,
@@ -555,13 +557,21 @@ impl Tabs {
 
     /// Best-effort idle check from the OSC 633 command markers consumed by
     /// [`Self::poll_tasks`]. Without notification hooks no markers are emitted,
-    /// so the shell is assumed to be at a prompt.
+    /// so the shell cannot be proven idle and exec refuses to inject keystrokes.
     pub fn pane_at_prompt(&self, pane_id: u64) -> bool {
         self.entries
             .values()
             .flat_map(|tab| tab.panes.iter())
             .find(|pane| pane.backend.id == pane_id)
-            .is_some_and(|pane| !pane.notification_hooks || pane.task.is_none())
+            .is_some_and(|pane| pane.notification_hooks && pane.task.is_none())
+    }
+
+    pub fn pane_shell(&self, pane_id: u64) -> Option<&str> {
+        self.entries
+            .values()
+            .flat_map(|tab| tab.panes.iter())
+            .find(|pane| pane.backend.id == pane_id)
+            .map(|pane| pane.shell.as_str())
     }
 
     pub fn pane_title(&self, pane_id: u64) -> Option<&str> {

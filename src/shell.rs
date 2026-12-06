@@ -19,6 +19,24 @@ pub fn shell_name(shell: &str) -> &str {
     shell.rsplit('/').next().unwrap_or(shell)
 }
 
+/// The agent execute wrapper uses POSIX `printf` and `$?`. Other shells need
+/// their own wrapper, so exec stays disabled instead of injecting a script that
+/// cannot report completion.
+pub fn supports_exec_wrapper(shell: &str) -> bool {
+    #[cfg(windows)]
+    {
+        let _ = shell;
+        false
+    }
+    #[cfg(not(windows))]
+    {
+        matches!(
+            shell_name(shell),
+            "sh" | "bash" | "zsh" | "dash" | "ksh" | "mksh" | "ash"
+        )
+    }
+}
+
 /// zsh can enable this at spawn time, so no setup line is echoed into the terminal.
 pub fn shell_args(shell: &str) -> Vec<String> {
     match shell_name(shell) {
@@ -144,6 +162,16 @@ mod tests {
         assert!(fish.contains("fish_postexec"));
 
         assert!(notification_setup_command("/bin/sh", path).is_none());
+    }
+
+    #[test]
+    fn exec_wrapper_shells_are_posix_only() {
+        assert!(supports_exec_wrapper("/bin/bash"));
+        assert!(supports_exec_wrapper("/bin/zsh"));
+        assert!(supports_exec_wrapper("/bin/sh"));
+        assert!(!supports_exec_wrapper("/usr/bin/fish"));
+        #[cfg(windows)]
+        assert!(!supports_exec_wrapper("cmd.exe"));
     }
 
     #[test]

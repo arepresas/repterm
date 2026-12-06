@@ -579,6 +579,16 @@ mod tests {
     }
 
     #[test]
+    fn exec_prompt_is_only_added_when_enabled() {
+        assert!(!system_prompt(false).contains("Agent execute mode"));
+        assert!(system_prompt(true).contains("Agent execute mode"));
+        let disabled = build_messages_with_exec("ctx", &[], false);
+        let enabled = build_messages_with_exec("ctx", &[], true);
+        assert!(!disabled[0].content.contains("Agent execute mode"));
+        assert!(enabled[0].content.contains("Agent execute mode"));
+    }
+
+    #[test]
     fn stream_sends_done_after_tool_calls() {
         use std::io::{Read, Write};
         use std::net::TcpListener;

@@ -168,7 +168,7 @@ impl App {
         if let Some(run) = decision {
             self.chat.pending_exec = None;
             if run {
-                exec::audit(&pending.command, &pending.cwd, ExecDecision::Allow, risk);
+                exec::audit(&pending.command, &pending.cwd, ExecDecision::Approve, risk);
                 self.run_bang(&pending.command, ctx);
             } else {
                 exec::audit(&pending.command, &pending.cwd, ExecDecision::Deny, risk);

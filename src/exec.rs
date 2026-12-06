@@ -56,6 +56,8 @@ pub enum ExecDecision {
     Deny,
     /// The user interrupted a command that had already started.
     Cancel,
+    /// A human approved a command that the policy would only prompt for.
+    Approve,
 }
 
 impl ExecDecision {
@@ -65,6 +67,7 @@ impl ExecDecision {
             Self::Prompt => "prompt",
             Self::Deny => "deny",
             Self::Cancel => "cancel",
+            Self::Approve => "approve",
         }
     }
 }
@@ -132,7 +135,7 @@ impl ExecPolicy {
     pub fn risk(&self, command: &str) -> ExecRisk {
         match self.evaluate(command) {
             ExecDecision::Allow => ExecRisk::Green,
-            ExecDecision::Prompt => ExecRisk::Yellow,
+            ExecDecision::Prompt | ExecDecision::Approve => ExecRisk::Yellow,
             ExecDecision::Deny => ExecRisk::Red,
             // Cancels are audited with the risk evaluated from the command.
             ExecDecision::Cancel => ExecRisk::Yellow,
@@ -247,11 +250,12 @@ fn has_recursive_force_delete(words: &[&str]) -> bool {
 
 /// Chained or redirected commands must ask even when their first word is in
 /// the allowlist, otherwise `git status; rm -rf /` would run unattended.
+/// Shell history expansion (`!`) and control characters are rejected too:
+/// they can turn an allowlisted line into a different command after this check.
 fn is_simple_command(command: &str) -> bool {
-    !command
-        .chars()
-        .any(|ch| matches!(ch, ';' | '&' | '|' | '>' | '<' | '`' | '\n' | '\r'))
-        && !command.contains("$(")
+    !command.chars().any(|ch| {
+        (ch.is_control() && ch != '\t') || matches!(ch, ';' | '&' | '|' | '>' | '<' | '`' | '!')
+    }) && !command.contains("$(")
 }
 
 /// Stable, path-sized key for "always allow this command in this directory".
@@ -404,6 +408,13 @@ mod tests {
     fn chained_allowlisted_prefixes_do_not_bypass_the_gate() {
         assert_eq!(evaluate("git status; echo hi"), ExecDecision::Prompt);
         assert_eq!(evaluate("git diff | head"), ExecDecision::Prompt);
+    }
+
+    #[test]
+    fn history_expansion_and_control_characters_prompt() {
+        assert_eq!(evaluate("git status !cmd"), ExecDecision::Prompt);
+        assert_eq!(evaluate("git status\u{1b}[31m"), ExecDecision::Prompt);
+        assert_eq!(evaluate("git status\t--short"), ExecDecision::Allow);
     }
 
     #[test]

@@ -139,12 +139,13 @@ pub(super) fn next_tool_action_with_policy(
             };
         };
         if command.trim().is_empty()
-            || command.contains(['\n', '\r', '\0'])
+            || command.chars().any(|ch| ch.is_control() && ch != '\t')
             || command.trim_end().ends_with('\\')
         {
             return ToolAction::Deny {
                 call: call.clone(),
-                reason: "Exec commands must be a single non-empty line".to_owned(),
+                reason: "Exec commands must be a single non-empty line without control characters"
+                    .to_owned(),
             };
         }
         match policy.evaluate(&command) {
@@ -157,7 +158,7 @@ pub(super) fn next_tool_action_with_policy(
                         .to_owned(),
                 };
             }
-            ExecDecision::Prompt | ExecDecision::Cancel => {}
+            ExecDecision::Prompt | ExecDecision::Cancel | ExecDecision::Approve => {}
         }
         let Some(key) = call_permission_key(call, &turn.cwd) else {
             return ToolAction::Execute(call.clone());
