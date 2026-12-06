@@ -293,7 +293,7 @@ impl App {
                     egui::TextEdit::multiline(&mut form.exec_allowlist)
                         .desired_rows(4)
                         .desired_width(f32::INFINITY)
-                        .hint_text("cargo fmt --check\nls"),
+                        .hint_text("ls\nmake test"),
                 );
                 ui.checkbox(&mut show_footer, "Show session footer")
                     .on_hover_text("Shows directory, shell, tab, CPU/RAM, model and clock at the bottom.");

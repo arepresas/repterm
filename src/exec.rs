@@ -14,8 +14,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Commands that run without a dialog when agent execute mode is enabled.
-/// The settings file can extend or replace this list.
-pub const DEFAULT_EXEC_ALLOWLIST: &[&str] = &["cargo fmt --check", "ls"];
+/// The settings file can extend or replace this list. Cargo commands are not
+/// included: a repository-controlled `.cargo/config.toml` alias can shadow an
+/// external subcommand such as `cargo fmt` and execute project code.
+pub const DEFAULT_EXEC_ALLOWLIST: &[&str] = &["ls"];
 
 /// Three-level risk shown in the approval card. Green runs without a prompt,
 /// yellow needs approval, and red is always rejected.
@@ -253,6 +255,58 @@ fn has_recursive_force_delete(words: &[&str]) -> bool {
     false
 }
 
+/// Validates that a command can be injected into the PTY as one complete
+/// command line. The shell must not enter a continuation prompt, because the
+/// end marker would never be printed and the turn would wait for its timeout.
+pub fn command_error(command: &str) -> Option<&'static str> {
+    let command = command.trim();
+    if command.is_empty() {
+        return Some("empty command");
+    }
+    if command.chars().any(|ch| ch.is_control() && ch != '\t') {
+        return Some("command contains control characters");
+    }
+    if command.trim_end().ends_with('\\') {
+        return Some("command ends with a line continuation");
+    }
+    if !balanced_quotes(command) {
+        return Some("command has an unbalanced quote");
+    }
+    None
+}
+
+fn balanced_quotes(command: &str) -> bool {
+    let mut quote = None;
+    let mut escaped = false;
+    for ch in command.chars() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match quote {
+            Some('\'') => {
+                if ch == '\'' {
+                    quote = None;
+                }
+            }
+            Some('"') => {
+                if ch == '\\' {
+                    escaped = true;
+                } else if ch == '"' {
+                    quote = None;
+                }
+            }
+            _ => match ch {
+                '\\' => escaped = true,
+                '\'' => quote = Some('\''),
+                '"' => quote = Some('"'),
+                _ => {}
+            },
+        }
+    }
+    quote.is_none()
+}
+
 /// Chained or redirected commands must ask even when their first word is in
 /// the allowlist, otherwise `git status; rm -rf /` would run unattended.
 /// Shell history expansion (`!`), quotes, backslashes, and control characters
@@ -274,7 +328,11 @@ fn is_simple_command(command: &str) -> bool {
 fn mentions_outside_path(command: &str) -> bool {
     command.split_whitespace().any(|word| {
         let value = word.rsplit_once('=').map_or(word, |(_, value)| value);
-        value.starts_with('~')
+        // Attached option arguments such as `grep -f/etc/passwd` are treated
+        // as an absolute path even though the leading word is not one.
+        let attached_absolute = value.starts_with('-') && value[1..].contains('/');
+        attached_absolute
+            || value.starts_with('~')
             || value.starts_with('/')
             || value == ".."
             || value.starts_with("../")
@@ -406,10 +464,34 @@ mod tests {
 
     #[test]
     fn allowlisted_read_only_commands_run_without_a_prompt() {
-        for command in ["ls", "ls -la", "ls ./src", "cargo fmt --check"] {
+        for command in ["ls", "ls -la", "ls ./src"] {
             assert_eq!(evaluate(command), ExecDecision::Allow, "{command}");
             assert_eq!(risk(command), ExecRisk::Green, "{command}");
         }
+    }
+
+    #[test]
+    fn cargo_subcommands_are_not_green_by_default() {
+        // `.cargo/config.toml` aliases can redirect `cargo fmt` to arbitrary
+        // repository code, so it must go through the approval card.
+        assert_eq!(evaluate("cargo fmt --check"), ExecDecision::Prompt);
+        assert_eq!(risk("cargo fmt --check"), ExecRisk::Yellow);
+    }
+
+    #[test]
+    fn attached_option_paths_cannot_escape_the_active_directory() {
+        for command in ["ls -f/etc/passwd", "ls --file=/etc/passwd"] {
+            assert_eq!(evaluate(command), ExecDecision::Prompt, "{command}");
+        }
+    }
+
+    #[test]
+    fn malformed_single_line_commands_are_rejected_before_approval() {
+        for command in ["echo '", "echo \"", "echo \\", "echo 'unterminated"] {
+            assert!(command_error(command).is_some(), "{command}");
+        }
+        assert!(command_error("echo 'ok'").is_none());
+        assert!(command_error("echo \"a \\\" b\"").is_none());
     }
 
     #[test]

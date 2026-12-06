@@ -21,6 +21,7 @@ pub struct ExecRun {
     pub cwd: std::path::PathBuf,
     pub nonce: String,
     pub started: Instant,
+    pub from_tool_call: bool,
 }
 
 /// Command from an assistant code block waiting for the policy approval card.
@@ -28,6 +29,7 @@ pub struct ExecRun {
 pub struct PendingExec {
     pub command: String,
     pub cwd: std::path::PathBuf,
+    pub pane_id: u64,
 }
 
 fn validate_exec_target(tabs: &mut Tabs, pane_id: u64) -> Result<(), String> {
@@ -94,7 +96,41 @@ impl App {
             cwd: cwd.to_path_buf(),
             nonce,
             started: Instant::now(),
+            from_tool_call: true,
         })
+    }
+
+    /// Starts a command approved from an assistant code block. It goes through
+    /// the same prompt/cwd/pane validation as a tool call so the card cannot
+    /// outlive a tab change and run somewhere else.
+    pub(super) fn start_code_block_exec(
+        &mut self,
+        pending: PendingExec,
+        decision: exec::ExecDecision,
+        ctx: &egui::Context,
+    ) -> Result<(), String> {
+        if self.chat.running_exec.is_some() {
+            return Err("An agent command is already running".to_owned());
+        }
+        if self.tabs.tab_for_pane(pending.pane_id) != self.tabs.active() {
+            return Err("The active tab changed; request the command again".to_owned());
+        }
+        let call = ToolCall {
+            id: format!("code-block-{}", exec::unique_nonce()),
+            name: "exec".to_owned(),
+            arguments: serde_json::json!({
+                "cmd": &pending.command,
+                "reason": "code block",
+            })
+            .to_string(),
+        };
+        let mut run = self.start_exec(&call, &pending.command, pending.pane_id, &pending.cwd)?;
+        run.from_tool_call = false;
+        let policy = exec::ExecPolicy::from_config(&self.settings.exec_allowlist);
+        exec::audit(&run.command, &run.cwd, decision, policy.risk(&run.command));
+        self.chat.running_exec = Some(run);
+        ctx.request_repaint();
+        Ok(())
     }
 
     pub(super) fn poll_exec(&mut self, ctx: &egui::Context) {
@@ -141,12 +177,14 @@ impl App {
 
     fn finish_exec(&mut self, run: ExecRun, content: String, ctx: &egui::Context) {
         self.chat.running_exec = None;
-        if let Some(turn) = self.chat.turn.as_mut() {
-            turn.outcomes.push(ToolOutcome {
-                call_id: run.call_id,
-                content,
-                changed_path: None,
-            });
+        if run.from_tool_call {
+            if let Some(turn) = self.chat.turn.as_mut() {
+                turn.outcomes.push(ToolOutcome {
+                    call_id: run.call_id,
+                    content,
+                    changed_path: None,
+                });
+            }
         }
         // The end marker's own command still has to finish and print a prompt.
         // Advancing now would race the shell hooks and drop the next exec with

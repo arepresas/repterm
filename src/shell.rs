@@ -163,7 +163,9 @@ mod tests {
 
     #[test]
     fn exec_wrapper_shells_have_prompt_hooks() {
+        #[cfg(not(windows))]
         assert!(supports_exec_wrapper("/bin/bash"));
+        #[cfg(not(windows))]
         assert!(supports_exec_wrapper("/bin/zsh"));
         assert!(!supports_exec_wrapper("/bin/sh"));
         assert!(!supports_exec_wrapper("/bin/dash"));

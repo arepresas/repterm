@@ -138,14 +138,10 @@ pub(super) fn next_tool_action_with_policy(
                 reason: "Missing exec command".to_owned(),
             };
         };
-        if command.trim().is_empty()
-            || command.chars().any(|ch| ch.is_control() && ch != '\t')
-            || command.trim_end().ends_with('\\')
-        {
+        if let Some(reason) = exec::command_error(&command) {
             return ToolAction::Deny {
                 call: call.clone(),
-                reason: "Exec commands must be a single non-empty line without control characters"
-                    .to_owned(),
+                reason: format!("Exec command rejected: {reason}"),
             };
         }
         match policy.evaluate(&command) {

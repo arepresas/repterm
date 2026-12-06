@@ -58,7 +58,11 @@ impl App {
     }
 
     pub(super) fn close_chat(&mut self, ctx: &egui::Context) {
-        if self.chat.turn.is_some() || self.chat.rx.is_some() || self.chat.running_exec.is_some() {
+        if self.chat.turn.is_some()
+            || self.chat.rx.is_some()
+            || self.chat.running_exec.is_some()
+            || self.chat.pending_exec.is_some()
+        {
             self.cancel_chat(ctx);
         }
         self.tabs.set_chat_open(false);
@@ -377,6 +381,15 @@ impl App {
 
     pub(super) fn cancel_chat(&mut self, ctx: &egui::Context) {
         self.chat.pending_advance = false;
+        if let Some(pending) = self.chat.pending_exec.take() {
+            let policy = ExecPolicy::from_config(&self.settings.exec_allowlist);
+            exec::audit(
+                &pending.command,
+                &pending.cwd,
+                ExecDecision::Deny,
+                policy.risk(&pending.command),
+            );
+        }
         if let Some(run) = self.chat.running_exec.take() {
             if let Some(pane) = self.tabs.pane_mut(run.pane_id) {
                 // Ctrl+C interrupts the foreground PTY child so cancelling the
@@ -389,12 +402,14 @@ impl App {
                 ExecDecision::Cancel,
                 ExecPolicy::from_config(&self.settings.exec_allowlist).risk(&run.command),
             );
-            if let Some(turn) = self.chat.turn.as_mut() {
-                turn.outcomes.push(ToolOutcome {
-                    call_id: run.call_id,
-                    content: "Cancelled by the user; the command was interrupted.".to_owned(),
-                    changed_path: None,
-                });
+            if run.from_tool_call {
+                if let Some(turn) = self.chat.turn.as_mut() {
+                    turn.outcomes.push(ToolOutcome {
+                        call_id: run.call_id,
+                        content: "Cancelled by the user; the command was interrupted.".to_owned(),
+                        changed_path: None,
+                    });
+                }
             }
         }
         settle_tool_turn(
@@ -526,30 +541,44 @@ impl App {
     /// Runs an assistant code block through the command policy. This keeps the
     /// code-block Execute button from bypassing the denylist or approval card.
     pub(super) fn run_after_policy(&mut self, command: &str, ctx: &egui::Context) {
-        if command.trim().is_empty()
-            || command.chars().any(|ch| ch.is_control() && ch != '\t')
-            || command.trim_end().ends_with('\\')
-        {
-            self.chat.error = Some(
-                "Commands must be a single non-empty line without control characters".to_owned(),
-            );
+        if self.chat.running_exec.is_some() {
+            self.chat.error = Some("An agent command is still running".to_owned());
             ctx.request_repaint();
             return;
         }
+        if let Some(reason) = exec::command_error(command) {
+            self.chat.error = Some(format!("Commands must be a single line: {reason}"));
+            ctx.request_repaint();
+            return;
+        }
+        let Some(pane_id) = self.tabs.active_pane_id() else {
+            self.chat.error = Some("No active pane to run the command".to_owned());
+            ctx.request_repaint();
+            return;
+        };
         let policy = ExecPolicy::from_config(&self.settings.exec_allowlist);
         let cwd = self
             .active_cwd()
             .map(std::path::PathBuf::from)
             .unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
+        let cwd = std::fs::canonicalize(&cwd).unwrap_or(cwd);
         match policy.evaluate(command) {
             ExecDecision::Allow => {
-                exec::audit(command, &cwd, ExecDecision::Allow, policy.risk(command));
-                self.run_bang(command, ctx);
+                let pending = PendingExec {
+                    command: command.to_owned(),
+                    cwd,
+                    pane_id,
+                };
+                if let Err(err) = self.start_code_block_exec(pending, ExecDecision::Allow, ctx) {
+                    self.chat.error = Some(err);
+                    ctx.request_repaint();
+                }
             }
             ExecDecision::Prompt => {
                 self.chat.pending_exec = Some(PendingExec {
                     command: command.to_owned(),
                     cwd,
+                    pane_id,
                 });
                 ctx.request_repaint();
             }
@@ -565,7 +594,26 @@ impl App {
         }
     }
 
+    pub(super) fn deny_pending_exec(&mut self, ctx: &egui::Context) {
+        if let Some(pending) = self.chat.pending_exec.take() {
+            let policy = ExecPolicy::from_config(&self.settings.exec_allowlist);
+            exec::audit(
+                &pending.command,
+                &pending.cwd,
+                ExecDecision::Deny,
+                policy.risk(&pending.command),
+            );
+            self.chat.error = Some("Command denied".to_owned());
+            ctx.request_repaint();
+        }
+    }
+
     pub(super) fn run_bang(&mut self, command: &str, ctx: &egui::Context) {
+        if self.chat.running_exec.is_some() {
+            self.chat.error = Some("An agent command is still running".to_owned());
+            ctx.request_repaint();
+            return;
+        }
         let Ok(id) = command_target(self.tabs.active()) else {
             self.chat.error = Some("No active tab to run the command".to_owned());
             return;

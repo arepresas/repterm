@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 const TASK_POLL_INTERVAL: Duration = Duration::from_millis(200);
 
@@ -54,6 +54,8 @@ pub struct Pane {
     notification_hooks: bool,
     task: Option<RunningTask>,
     prompt_line: Option<PromptLine>,
+    input_since_finish: bool,
+    last_input: Option<SystemTime>,
     badge: Option<TaskBadge>,
     event_path: Option<PathBuf>,
     event_offset: u64,
@@ -133,6 +135,8 @@ impl Tabs {
             shell: shell.clone(),
             task: None,
             prompt_line: None,
+            input_since_finish: false,
+            last_input: None,
             badge: None,
             notification_hooks: false,
             event_path: event_path.clone(),
@@ -452,20 +456,17 @@ impl Tabs {
     }
 
     /// Reads the shell marker files and turns completed long tasks into events.
+    /// Prompt hooks are also used by agent execute mode, so markers are still
+    /// consumed when notifications are disabled.
     pub fn poll_tasks(&mut self, threshold: Option<Duration>, now: Instant) -> Vec<TaskFinished> {
         if threshold.is_none() {
             for tab in self.entries.values_mut() {
                 for pane in tab.panes.iter_mut() {
-                    pane.task = None;
+                    // Notifications are off, but the prompt hooks may still be
+                    // installed for agent execute mode, so keep marker state.
                     pane.badge = None;
-                    truncate_event_file(
-                        pane.event_path.as_deref(),
-                        &mut pane.event_offset,
-                        &mut pane.event_buffer,
-                    );
                 }
             }
-            return Vec::new();
         }
         if self
             .last_task_poll
@@ -482,6 +483,15 @@ impl Tabs {
             .flat_map(|tab| tab.panes.iter().map(|pane| pane.backend.id))
             .collect::<Vec<_>>()
         {
+            // The shell writes the finish marker before printing the prompt.
+            // Comparing the marker's write time with the last key press tells
+            // whether the user typed at the fresh prompt before we read it.
+            let marker_time = self.pane_mut(pane_id).and_then(|pane| {
+                pane.event_path
+                    .as_deref()
+                    .and_then(|path| std::fs::metadata(path).ok())
+                    .and_then(|metadata| metadata.modified().ok())
+            });
             let markers = self
                 .pane_mut(pane_id)
                 .map(read_task_markers)
@@ -508,6 +518,14 @@ impl Tabs {
                             // the marker is read. Record it on a later poll so
                             // the snapshot cannot contain the old command line.
                             pane.prompt_line = None;
+                            // Keep the invalid state when the user typed after
+                            // the marker was written; only a fresh prompt with
+                            // no later input may be snapshotted.
+                            pane.input_since_finish = input_after_marker(
+                                pane.last_input,
+                                marker_time,
+                                pane.input_since_finish,
+                            );
                         }
                         if let Some(task) = self.finish_task(pane_id, code, now, threshold) {
                             finished.push(task);
@@ -517,7 +535,10 @@ impl Tabs {
             }
             if !saw_finish {
                 if let Some(pane) = self.pane_mut(pane_id) {
-                    if pane.notification_hooks && pane.task.is_none() && pane.prompt_line.is_none()
+                    if pane.notification_hooks
+                        && pane.task.is_none()
+                        && pane.prompt_line.is_none()
+                        && !pane.input_since_finish
                     {
                         let content = pane.backend.sync();
                         pane.prompt_line = Some(prompt_line(content));
@@ -581,6 +602,17 @@ impl Tabs {
             .values()
             .flat_map(|tab| tab.panes.iter())
             .any(|pane| pane.backend.id == pane_id)
+    }
+
+    /// Invalidates the idle-prompt snapshot when the user presses a key. Exec
+    /// then refuses to inject until a fresh `precmd` marker proves the prompt
+    /// is empty again, so a half-typed command can never be overwritten.
+    pub fn note_user_input(&mut self, pane_id: u64) {
+        if let Some(pane) = self.pane_mut(pane_id) {
+            pane.prompt_line = None;
+            pane.input_since_finish = true;
+            pane.last_input = Some(SystemTime::now());
+        }
     }
 
     /// Best-effort idle check from the OSC 633 command markers consumed by
@@ -978,6 +1010,7 @@ fn read_markers_at(path: &Path, offset: &mut u64, buffer: &mut MarkerBuffer) -> 
     buffer.push(&bytes)
 }
 
+#[cfg(test)]
 fn truncate_event_file(path: Option<&Path>, offset: &mut u64, buffer: &mut MarkerBuffer) {
     *offset = 0;
     *buffer = MarkerBuffer::default();
@@ -986,6 +1019,19 @@ fn truncate_event_file(path: Option<&Path>, offset: &mut u64, buffer: &mut Marke
     };
     if let Ok(file) = std::fs::OpenOptions::new().write(true).open(path) {
         let _ = file.set_len(0);
+    }
+}
+
+fn input_after_marker(
+    last_input: Option<SystemTime>,
+    marker_time: Option<SystemTime>,
+    current: bool,
+) -> bool {
+    match (last_input, marker_time) {
+        (Some(input), Some(written)) => input >= written,
+        // If the marker time is unavailable, keep the conservative state.
+        (Some(_), None) => current,
+        (None, _) => false,
     }
 }
 
@@ -1330,6 +1376,20 @@ mod tests {
             command: command.to_owned(),
             from_chat: false,
         }
+    }
+
+    #[test]
+    fn typing_after_the_finish_marker_keeps_the_prompt_invalid() {
+        let marker = SystemTime::UNIX_EPOCH + Duration::from_secs(10);
+        let before = marker - Duration::from_secs(1);
+        let after = marker + Duration::from_secs(1);
+        // Input that happened during the command ends at a fresh prompt.
+        assert!(!input_after_marker(Some(before), Some(marker), true));
+        // Input at the new prompt must not be overwritten by exec.
+        assert!(input_after_marker(Some(after), Some(marker), false));
+        // Missing marker timing stays conservative.
+        assert!(input_after_marker(Some(after), None, true));
+        assert!(!input_after_marker(None, None, true));
     }
 
     #[test]

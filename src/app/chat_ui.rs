@@ -168,8 +168,10 @@ impl App {
         if let Some(run) = decision {
             self.chat.pending_exec = None;
             if run {
-                exec::audit(&pending.command, &pending.cwd, ExecDecision::Approve, risk);
-                self.run_bang(&pending.command, ctx);
+                if let Err(err) = self.start_code_block_exec(pending, ExecDecision::Approve, ctx) {
+                    self.chat.error = Some(err);
+                    ctx.request_repaint();
+                }
             } else {
                 exec::audit(&pending.command, &pending.cwd, ExecDecision::Deny, risk);
                 self.chat.error = Some("Command denied".to_owned());

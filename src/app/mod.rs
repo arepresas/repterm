@@ -172,6 +172,11 @@ impl App {
         if tabs.is_empty() {
             tabs.add(&cc.egui_ctx, notifications_enabled)?;
         }
+        tabs.add(
+            &cc.egui_ctx,
+            settings.agent_exec
+                || (settings.notify_threshold_secs.is_some() && notifications::supported()),
+        )?;
         let (probe_tx, probe_rx) = std::sync::mpsc::channel();
         let (branch_tx, branch_rx) = std::sync::mpsc::channel();
         let (diff_tx, diff_rx) = std::sync::mpsc::channel();
@@ -277,8 +282,8 @@ impl App {
         (style, self.settings.cursor_blink)
     }
     fn add_tab(&mut self, ctx: &egui::Context) {
-        let notifications_enabled =
-            self.settings.notify_threshold_secs.is_some() && notifications::supported();
+        let notifications_enabled = self.settings.agent_exec
+            || (self.settings.notify_threshold_secs.is_some() && notifications::supported());
         if let Err(err) = self.tabs.add(ctx, notifications_enabled) {
             log::error!("failed to add tab: {err}");
         }
@@ -570,7 +575,8 @@ impl App {
             ctx,
             axis,
             cwd,
-            self.settings.notify_threshold_secs.is_some() && notifications::supported(),
+            self.settings.agent_exec
+                || (self.settings.notify_threshold_secs.is_some() && notifications::supported()),
         ) {
             log::error!("failed to split pane: {err}");
         }
@@ -1082,7 +1088,19 @@ impl eframe::App for App {
         self.poll_chat(ctx);
         self.commit_agent_output();
 
-        let permission_pending = permission_pending(self.chat.turn.as_ref());
+        // A code-block approval is bound to the pane it displayed. If the user
+        // changes tabs while the card is open, deny it instead of running the
+        // command in a different directory.
+        let pending_exec_orphaned = self.chat.pending_exec.as_ref().is_some_and(|pending| {
+            !self.tabs.has_pane(pending.pane_id)
+                || self.tabs.tab_for_pane(pending.pane_id) != self.tabs.active()
+        });
+        if pending_exec_orphaned {
+            self.deny_pending_exec(ctx);
+        }
+
+        let pending_exec = self.chat.pending_exec.is_some();
+        let permission_pending = permission_pending(self.chat.turn.as_ref()) || pending_exec;
         let pending_close = self.pending_close_pane.is_some();
 
         let search_can_open = !self.tabs.chat_open()
@@ -1161,6 +1179,11 @@ impl eframe::App for App {
                 clipboard_text,
             );
         });
+        if terminal_focused && user_input_event(ctx) {
+            if let Some(pane_id) = self.tabs.active_pane_id() {
+                self.tabs.note_user_input(pane_id);
+            }
+        }
 
         if !terminal_focused {
             self.pane_prefix = false;
@@ -1203,7 +1226,11 @@ impl eframe::App for App {
             self.tabs.set_broadcast(false);
         }
 
-        if permission_pending {
+        if pending_exec {
+            if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+                self.deny_pending_exec(ctx);
+            }
+        } else if permission_pending {
             if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
                 self.resolve_permission(PermissionDecision::Deny, ctx);
             }
@@ -1531,6 +1558,17 @@ impl eframe::App for App {
 }
 fn agent_pane_is_active(active: Option<u64>, agent_pane: Option<u64>) -> bool {
     active.is_some() && active == agent_pane
+}
+
+/// Any terminal key, text, paste, or cut invalidates the idle prompt snapshot.
+fn user_input_event(ctx: &egui::Context) -> bool {
+    ctx.input(|input| {
+        input.events.iter().any(|event| match event {
+            egui::Event::Key { pressed, .. } => *pressed,
+            egui::Event::Text(_) | egui::Event::Paste(_) | egui::Event::Cut => true,
+            _ => false,
+        })
+    })
 }
 
 fn is_link_modifier(modifiers: egui::Modifiers) -> bool {
