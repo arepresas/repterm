@@ -293,7 +293,7 @@ impl App {
                     egui::TextEdit::multiline(&mut form.exec_allowlist)
                         .desired_rows(4)
                         .desired_width(f32::INFINITY)
-                        .hint_text("cargo fmt --check\ngit status"),
+                        .hint_text("cargo fmt --check\nls"),
                 );
                 ui.checkbox(&mut show_footer, "Show session footer")
                     .on_hover_text("Shows directory, shell, tab, CPU/RAM, model and clock at the bottom.");
@@ -578,7 +578,7 @@ mod tests {
             editor_command: String::new(),
             remember_session: true,
             agent_exec: true,
-            exec_allowlist: "git status\nmake test\n".into(),
+            exec_allowlist: "ls\nmake test\n".into(),
         };
         assert_eq!(form.validate(), Err("base_url required"));
         form.base_url = "http://localhost:4000/v1".into();
@@ -589,7 +589,7 @@ mod tests {
         assert!(settings.agent_exec);
         assert_eq!(
             settings.exec_allowlist,
-            vec!["git status".to_owned(), "make test".to_owned()]
+            vec!["ls".to_owned(), "make test".to_owned()]
         );
     }
 }

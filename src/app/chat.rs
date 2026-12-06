@@ -27,6 +27,7 @@ pub struct ChatState {
     pub turn: Option<ToolTurn>,
     pub running_exec: Option<ExecRun>,
     pub pending_exec: Option<PendingExec>,
+    pub pending_advance: bool,
 }
 
 impl ChatState {
@@ -42,6 +43,7 @@ impl ChatState {
             turn: None,
             running_exec: None,
             pending_exec: None,
+            pending_advance: false,
         }
     }
 }
@@ -110,6 +112,7 @@ impl App {
         self.chat.partial.clear();
         self.chat.error = None;
         self.chat.cancelled = false;
+        self.chat.pending_advance = false;
         self.chat.turn = Some(turn);
         self.spawn_chat_request(ctx);
         if focus_composer {
@@ -373,6 +376,7 @@ impl App {
     }
 
     pub(super) fn cancel_chat(&mut self, ctx: &egui::Context) {
+        self.chat.pending_advance = false;
         if let Some(run) = self.chat.running_exec.take() {
             if let Some(pane) = self.tabs.pane_mut(run.pane_id) {
                 // Ctrl+C interrupts the foreground PTY child so cancelling the

@@ -19,9 +19,9 @@ pub fn shell_name(shell: &str) -> &str {
     shell.rsplit('/').next().unwrap_or(shell)
 }
 
-/// The agent execute wrapper uses POSIX `printf` and `$?`. Other shells need
-/// their own wrapper, so exec stays disabled instead of injecting a script that
-/// cannot report completion.
+/// The agent execute wrapper needs both POSIX `printf`/`$?` and the OSC 633
+/// prompt hooks. Hooks are only installed for bash and zsh, so other shells
+/// stay disabled instead of injecting a script whose completion we cannot track.
 pub fn supports_exec_wrapper(shell: &str) -> bool {
     #[cfg(windows)]
     {
@@ -30,10 +30,7 @@ pub fn supports_exec_wrapper(shell: &str) -> bool {
     }
     #[cfg(not(windows))]
     {
-        matches!(
-            shell_name(shell),
-            "sh" | "bash" | "zsh" | "dash" | "ksh" | "mksh" | "ash"
-        )
+        matches!(shell_name(shell), "bash" | "zsh")
     }
 }
 
@@ -165,10 +162,11 @@ mod tests {
     }
 
     #[test]
-    fn exec_wrapper_shells_are_posix_only() {
+    fn exec_wrapper_shells_have_prompt_hooks() {
         assert!(supports_exec_wrapper("/bin/bash"));
         assert!(supports_exec_wrapper("/bin/zsh"));
-        assert!(supports_exec_wrapper("/bin/sh"));
+        assert!(!supports_exec_wrapper("/bin/sh"));
+        assert!(!supports_exec_wrapper("/bin/dash"));
         assert!(!supports_exec_wrapper("/usr/bin/fish"));
         #[cfg(windows)]
         assert!(!supports_exec_wrapper("cmd.exe"));

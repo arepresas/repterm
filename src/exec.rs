@@ -15,7 +15,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Commands that run without a dialog when agent execute mode is enabled.
 /// The settings file can extend or replace this list.
-pub const DEFAULT_EXEC_ALLOWLIST: &[&str] = &["cargo fmt --check", "git status", "ls"];
+pub const DEFAULT_EXEC_ALLOWLIST: &[&str] = &["cargo fmt --check", "ls"];
 
 /// Three-level risk shown in the approval card. Green runs without a prompt,
 /// yellow needs approval, and red is always rejected.
@@ -120,7 +120,10 @@ impl ExecPolicy {
         if deny_reason(command).is_some() {
             return ExecDecision::Deny;
         }
-        if is_simple_command(command) && self.matches_allowlist(command) {
+        if is_simple_command(command)
+            && !mentions_outside_path(command)
+            && self.matches_allowlist(command)
+        {
             ExecDecision::Allow
         } else {
             ExecDecision::Prompt
@@ -180,12 +183,13 @@ pub fn deny_reason(command: &str) -> Option<&'static str> {
         .collect();
 
     for word in &words {
-        match *word {
+        let base = word.rsplit('/').next().unwrap_or(word);
+        match base {
             "sudo" => return Some("privilege escalation"),
             "dd" => return Some("raw disk write"),
             "shutdown" | "reboot" | "poweroff" | "halt" => return Some("would stop the machine"),
             "env" | "printenv" => return Some("could expose environment secrets"),
-            _ if word.starts_with("mkfs") => return Some("filesystem formatting"),
+            _ if base.starts_with("mkfs") => return Some("filesystem formatting"),
             _ => {}
         }
     }
@@ -221,7 +225,8 @@ fn has_recursive_force_delete(words: &[&str]) -> bool {
     let mut recursive = false;
     let mut force = false;
     for word in words {
-        if *word == "rm" {
+        let base = word.rsplit('/').next().unwrap_or(word);
+        if base == "rm" {
             saw_rm = true;
             recursive = false;
             force = false;
@@ -237,7 +242,7 @@ fn has_recursive_force_delete(words: &[&str]) -> bool {
         if word.starts_with("--force") {
             force = true;
         }
-        if flags.chars().all(|ch| matches!(ch, 'r' | 'R' | 'f')) && !flags.is_empty() {
+        if !flags.is_empty() && !word.starts_with("--") {
             recursive |= flags.contains('r') || flags.contains('R');
             force |= flags.contains('f');
         }
@@ -250,12 +255,32 @@ fn has_recursive_force_delete(words: &[&str]) -> bool {
 
 /// Chained or redirected commands must ask even when their first word is in
 /// the allowlist, otherwise `git status; rm -rf /` would run unattended.
-/// Shell history expansion (`!`) and control characters are rejected too:
-/// they can turn an allowlisted line into a different command after this check.
+/// Shell history expansion (`!`), quotes, backslashes, and control characters
+/// are rejected too: they can turn an allowlisted line into a different command
+/// or leave the shell in continuation after this check.
 fn is_simple_command(command: &str) -> bool {
     !command.chars().any(|ch| {
-        (ch.is_control() && ch != '\t') || matches!(ch, ';' | '&' | '|' | '>' | '<' | '`' | '!')
-    }) && !command.contains("$(")
+        (ch.is_control() && ch != '\t')
+            || matches!(
+                ch,
+                ';' | '&' | '|' | '>' | '<' | '`' | '!' | '\'' | '"' | '\\' | '$'
+            )
+    })
+}
+
+/// Green commands stay inside the active directory. Absolute paths, `~`, and
+/// `..` components ask for approval even when the leading command is
+/// allowlisted, so `ls /` cannot escape the tab boundary without a dialog.
+fn mentions_outside_path(command: &str) -> bool {
+    command.split_whitespace().any(|word| {
+        let value = word.rsplit_once('=').map_or(word, |(_, value)| value);
+        value.starts_with('~')
+            || value.starts_with('/')
+            || value == ".."
+            || value.starts_with("../")
+            || value.contains("/../")
+            || value.ends_with("/..")
+    })
 }
 
 /// Stable, path-sized key for "always allow this command in this directory".
@@ -370,6 +395,10 @@ mod tests {
             "mkfs.vfat /dev/sda1",
             "env",
             "printenv AWS_SECRET_ACCESS_KEY",
+            "/usr/bin/sudo apt install foo",
+            "/usr/bin/env",
+            "/bin/rm --recursive --force build",
+            "rm -vrf build",
         ] {
             assert_eq!(evaluate(command), ExecDecision::Deny, "{command}");
         }
@@ -377,12 +406,7 @@ mod tests {
 
     #[test]
     fn allowlisted_read_only_commands_run_without_a_prompt() {
-        for command in [
-            "git status",
-            "git status --short",
-            "ls -la",
-            "cargo fmt --check",
-        ] {
+        for command in ["ls", "ls -la", "ls ./src", "cargo fmt --check"] {
             assert_eq!(evaluate(command), ExecDecision::Allow, "{command}");
             assert_eq!(risk(command), ExecRisk::Green, "{command}");
         }
@@ -393,6 +417,7 @@ mod tests {
         for command in [
             "cargo test",
             "cargo test --no-run",
+            "git status",
             "git diff",
             "git diff --stat",
             "git diff --output=/tmp/out",
@@ -401,6 +426,29 @@ mod tests {
         ] {
             assert_eq!(evaluate(command), ExecDecision::Prompt, "{command}");
             assert_eq!(risk(command), ExecRisk::Yellow, "{command}");
+        }
+    }
+
+    #[test]
+    fn allowlisted_commands_cannot_escape_the_active_directory() {
+        for command in [
+            "ls /",
+            "ls ..",
+            "ls ../src",
+            "ls src/../..",
+            "ls ~/src",
+            "ls ~root",
+            "ls $HOME",
+            "ls ${HOME}",
+        ] {
+            assert_eq!(evaluate(command), ExecDecision::Prompt, "{command}");
+        }
+    }
+
+    #[test]
+    fn quotes_backslashes_and_unbalanced_input_prompt() {
+        for command in ["ls '", "ls \"", "ls \\", "ls 'src'"] {
+            assert_eq!(evaluate(command), ExecDecision::Prompt, "{command}");
         }
     }
 
@@ -414,7 +462,7 @@ mod tests {
     fn history_expansion_and_control_characters_prompt() {
         assert_eq!(evaluate("git status !cmd"), ExecDecision::Prompt);
         assert_eq!(evaluate("git status\u{1b}[31m"), ExecDecision::Prompt);
-        assert_eq!(evaluate("git status\t--short"), ExecDecision::Allow);
+        assert_eq!(evaluate("ls\t-la"), ExecDecision::Allow);
     }
 
     #[test]

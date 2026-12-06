@@ -23,9 +23,10 @@ const HISTORY_LIMIT: usize = 20;
 /// Extra instructions appended only while agent execute mode is enabled.
 pub const EXEC_PROMPT: &str = "Agent execute mode is enabled. You may call the \
 exec tool with a single shell command and a brief reason when running it would \
-move the task forward. Every command still goes through the user's per-command \
-approval gate; never claim it ran until you receive an exec tool result. Never \
-try to bypass the gate with chained, encoded, or interactive commands.";
+move the task forward. Allowlisted read-only commands may run automatically; \
+other commands still go through the user's per-command approval gate. Never \
+claim it ran until you receive an exec tool result. Never try to bypass the gate \
+with chained, encoded, or interactive commands.";
 
 /// Builds the system prompt for the current execute-mode setting.
 pub fn system_prompt(agent_exec: bool) -> String {

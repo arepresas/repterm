@@ -30,7 +30,7 @@ pub struct PendingExec {
     pub cwd: std::path::PathBuf,
 }
 
-fn validate_exec_target(tabs: &Tabs, pane_id: u64) -> Result<(), String> {
+fn validate_exec_target(tabs: &mut Tabs, pane_id: u64) -> Result<(), String> {
     if !tabs.has_pane(pane_id) {
         return Err("No active pane to run the command".to_owned());
     }
@@ -38,10 +38,13 @@ fn validate_exec_target(tabs: &Tabs, pane_id: u64) -> Result<(), String> {
         .pane_shell(pane_id)
         .ok_or_else(|| "No active pane to run the command".to_owned())?;
     if !crate::shell::supports_exec_wrapper(shell) {
-        return Err("Agent execute mode requires a POSIX shell (bash, zsh or sh)".to_owned());
+        return Err("Agent execute mode requires bash or zsh with prompt hooks".to_owned());
     }
     if !tabs.pane_at_prompt(pane_id) {
-        return Err("The shell is busy; wait for the prompt before running a command".to_owned());
+        return Err(
+            "The shell is busy or has a partly typed command; wait for an empty prompt before running a command"
+                .to_owned(),
+        );
     }
     Ok(())
 }
@@ -54,7 +57,7 @@ impl App {
         pane_id: u64,
         cwd: &std::path::Path,
     ) -> Result<ExecRun, String> {
-        validate_exec_target(&self.tabs, pane_id)?;
+        validate_exec_target(&mut self.tabs, pane_id)?;
         let shell_cwd = self
             .tabs
             .pane_title(pane_id)
@@ -73,6 +76,10 @@ impl App {
         // the output of this command while it remains a real foreground PTY
         // process, not a hidden subshell.
         let script = format!("printf '\\n{begin}\\n'\n{command}\nprintf '\\n{end}:%s\\n' \"$?\"\n");
+        // Clear the readline buffer before writing. The prompt check above
+        // should already have refused a partial line, but this guarantees a
+        // missed check cannot turn the user's pending keystrokes into a command.
+        let script = format!("\u{1}\u{b}{script}");
         let pane = self
             .tabs
             .pane_mut(pane_id)
@@ -92,6 +99,7 @@ impl App {
 
     pub(super) fn poll_exec(&mut self, ctx: &egui::Context) {
         let Some(run) = self.chat.running_exec.clone() else {
+            self.poll_pending_advance(ctx);
             return;
         };
         let lines = self.tabs.pane_mut(run.pane_id).map(|pane| {
@@ -140,7 +148,32 @@ impl App {
                 changed_path: None,
             });
         }
+        // The end marker's own command still has to finish and print a prompt.
+        // Advancing now would race the shell hooks and drop the next exec with
+        // "The shell is busy", so wait until the pane is idle again.
+        if self.tabs.has_pane(run.pane_id) && !self.tabs.pane_at_prompt(run.pane_id) {
+            self.chat.pending_advance = true;
+            ctx.request_repaint_after(Duration::from_millis(100));
+            return;
+        }
         self.advance_tools(ctx);
+    }
+
+    fn poll_pending_advance(&mut self, ctx: &egui::Context) {
+        if !self.chat.pending_advance {
+            return;
+        }
+        let pane_id = self.chat.turn.as_ref().map(|turn| turn.pane_id);
+        let ready = match pane_id {
+            Some(pane_id) => !self.tabs.has_pane(pane_id) || self.tabs.pane_at_prompt(pane_id),
+            None => true,
+        };
+        if ready {
+            self.chat.pending_advance = false;
+            self.advance_tools(ctx);
+        } else {
+            ctx.request_repaint_after(Duration::from_millis(100));
+        }
     }
 }
 
@@ -244,9 +277,9 @@ mod tests {
 
     #[test]
     fn start_fails_without_a_live_pane() {
-        let tabs = Tabs::new();
+        let mut tabs = Tabs::new();
         assert_eq!(
-            validate_exec_target(&tabs, 42),
+            validate_exec_target(&mut tabs, 42),
             Err("No active pane to run the command".to_owned())
         );
     }

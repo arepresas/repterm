@@ -121,13 +121,14 @@ Agent execute mode is **off by default**. Enable **Agent execute mode** in
 Settings to let the assistant propose the `exec` tool with a single command. The
 command card shows the command, directory, risk level and reason, with **Run**,
 **Always allow this command in this directory**, and **Deny** actions. Read-only
-commands in the editable allowlist (`cargo fmt --check`, `git status`, `ls` by
-default) run without a prompt. Build/test commands and `git diff` ask first by
-default because they can compile or write files; adding them to the allowlist
-opts into automatic runs. Other commands ask first, and
-destructive commands such as `rm -rf`, `sudo`, `mkfs`, `dd`, shell
-downloads piped to `sh`, and environment dumps are always denied. Chained commands
-never inherit an allowlist entry.
+commands in the editable allowlist (`cargo fmt --check` and `ls` by default)
+run without a prompt. Allowlisted commands that use an absolute path, `~`, `..`,
+or shell expansion still ask first. Build/test commands, `git status`, and `git diff` ask first
+by default because they can compile, invoke repository configuration, or write
+files; adding them to the allowlist opts into automatic runs. Other commands ask
+first, and destructive commands such as `rm -rf`, `sudo`, `mkfs`, `dd`, shell
+downloads piped to `sh`, and environment dumps are denied by the policy. Chained
+commands never inherit an allowlist entry.
 
 Approved commands run in the visible tab PTY, not a hidden subshell. Their output
 returns to the model in a trusted `<exec-output>` block for the next tool round,

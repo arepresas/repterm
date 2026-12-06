@@ -34,25 +34,28 @@ Default allowlist:
 
 ```text
 cargo fmt --check
-git status
 ls
 ```
 
-Build/test commands and `git diff` are deliberately not green by default: they
-can compile project code or write arbitrary files through options such as
-`--output`. They show the approval card instead unless the user adds them to the
-editable allowlist.
+Build/test commands, `git status`, and `git diff` are deliberately not green by
+default: they can compile project code, invoke repository configuration, or
+write arbitrary files through options such as `--output`. They show the approval
+card instead unless the user adds them to the editable allowlist.
 
 The allowlist is editable under **Settings → Agent execute mode**. Matching is
-word-boundary based, so `git status --short` is allowed but `make testing` does
-not match `make test`. Chained commands (`;`, `&&`, `||`, pipes, redirections,
-command substitution, newlines) never inherit an allowlist entry; they prompt
-unless they hit the denylist.
+word-boundary based, so `ls -la` is allowed but `make testing` does not match
+`make test`. Allowlisted commands that contain an absolute path, `~`, a `..`
+component, quotes, backslashes, or variable expansion prompt instead, so
+`ls /` and `ls $HOME` cannot leave the active directory without a dialog.
+Chained commands (`;`, `&&`, `||`, pipes, redirections, command substitution,
+newlines) never inherit an allowlist entry; they prompt unless they hit the
+denylist.
 
 The denylist rejects recursive forced deletes, privilege escalation, filesystem
 formatting, raw disk writes, machines shutdown, environment dumps, and downloads
 piped directly into a shell. Examples include `rm -rf`, `sudo`, `mkfs`, `dd`,
-`curl … | sh`, `env`, and `printenv`.
+`curl … | sh`, `env`, and `printenv`; path-qualified variants such as
+`/usr/bin/sudo` and combined flags such as `rm -vrf` are rejected too.
 
 ## Approval and session scope
 
@@ -80,11 +83,13 @@ The output between the command's begin and end markers is copied into the chat
 as an `<exec-output>` block. It is treated as trusted tool output for the next
 model round, distinct from `<untrusted>` terminal context. Output is capped at
 64 KiB per command and a command that exceeds one hour is interrupted. A command
-is only written when the shell is at an idle prompt; if a foreground process is
-running, the model receives an error instead of injecting keystrokes into it.
-The marker wrapper needs the OSC 633 prompt hooks and a POSIX shell (bash, zsh,
-sh, dash, ksh, mksh or ash); on Windows or fish the exec tool reports that it is
-unsupported instead of injecting a script it cannot track.
+is only written when the shell is at an idle prompt and the recorded prompt line
+matches the cursor, so a half-typed user command is never executed or
+overwritten; if a foreground process is running, the model receives an error
+instead of injecting keystrokes into it. The marker wrapper needs the OSC 633
+prompt hooks, which are installed for bash and zsh only. Other shells, including
+fish, and Windows report that exec is unsupported instead of injecting a script
+whose completion cannot be tracked.
 
 ## Known limitations
 

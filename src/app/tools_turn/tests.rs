@@ -167,8 +167,12 @@ fn exec_policy_allows_prompts_and_denies_per_command() {
     let allowed = HashSet::new();
     let policy = ExecPolicy::default();
     assert!(matches!(
-        next_tool_action_with_policy(&turn("git status"), &allowed, &policy),
+        next_tool_action_with_policy(&turn("ls"), &allowed, &policy),
         ToolAction::Execute(_)
+    ));
+    assert!(matches!(
+        next_tool_action_with_policy(&turn("git status"), &allowed, &policy),
+        ToolAction::Ask(_)
     ));
     assert!(matches!(
         next_tool_action_with_policy(&turn("cargo test"), &allowed, &policy),

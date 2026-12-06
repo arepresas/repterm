@@ -21,16 +21,23 @@ fn cargo_test_requires_confirmation() {
 }
 
 #[test]
-fn git_status_is_auto_allowed() {
-    assert_eq!(evaluate("git status"), ExecDecision::Allow);
-    assert_eq!(evaluate("git status --short"), ExecDecision::Allow);
-    assert_eq!(risk("git status"), ExecRisk::Green);
+fn read_only_allowlist_commands_run_automatically() {
+    assert_eq!(evaluate("ls"), ExecDecision::Allow);
+    assert_eq!(evaluate("ls -la"), ExecDecision::Allow);
+    assert_eq!(risk("ls"), ExecRisk::Green);
+}
+
+#[test]
+fn git_status_requires_confirmation() {
+    assert_eq!(evaluate("git status"), ExecDecision::Prompt);
+    assert_eq!(evaluate("git status --short"), ExecDecision::Prompt);
+    assert_eq!(risk("git status"), ExecRisk::Yellow);
 }
 
 #[test]
 fn chained_commands_cannot_borrow_an_allowlist_entry() {
-    assert_eq!(evaluate("git status; echo unsafe"), ExecDecision::Prompt);
-    assert_eq!(evaluate("git status && rm -rf /"), ExecDecision::Deny);
+    assert_eq!(evaluate("ls; echo unsafe"), ExecDecision::Prompt);
+    assert_eq!(evaluate("ls && rm -rf /"), ExecDecision::Deny);
 }
 
 #[test]

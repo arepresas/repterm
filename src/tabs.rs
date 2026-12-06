@@ -3,7 +3,7 @@ use crate::notifications::{
 };
 use crate::persistence::Workspace;
 use crate::shell::{history_setup_command, notification_setup_command, resolve_shell, shell_args};
-use egui_term::{BackendCommand, BackendSettings, PtyEvent, TerminalBackend};
+use egui_term::{BackendCommand, BackendSettings, PtyEvent, RenderableContent, TerminalBackend};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::io::{Read, Seek, SeekFrom};
@@ -17,6 +17,15 @@ struct RunningTask {
     started: Instant,
     command: String,
     from_chat: bool,
+}
+
+/// Cursor line recorded after a command finishes. Comparing it before writing
+/// a new command proves the user has not typed a partial line at the prompt.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PromptLine {
+    line: i32,
+    column: usize,
+    text: String,
 }
 
 /// v1 keeps one split direction per tab and divides it into equal panes.
@@ -44,6 +53,7 @@ pub struct Pane {
     shell: String,
     notification_hooks: bool,
     task: Option<RunningTask>,
+    prompt_line: Option<PromptLine>,
     badge: Option<TaskBadge>,
     event_path: Option<PathBuf>,
     event_offset: u64,
@@ -122,6 +132,7 @@ impl Tabs {
             cwd,
             shell: shell.clone(),
             task: None,
+            prompt_line: None,
             badge: None,
             notification_hooks: false,
             event_path: event_path.clone(),
@@ -475,6 +486,7 @@ impl Tabs {
                 .pane_mut(pane_id)
                 .map(read_task_markers)
                 .unwrap_or_default();
+            let mut saw_finish = false;
             for marker in markers {
                 match marker {
                     CommandMarker::Started(command) => {
@@ -490,9 +502,25 @@ impl Tabs {
                         }
                     }
                     CommandMarker::Finished(code) => {
+                        saw_finish = true;
+                        if let Some(pane) = self.pane_mut(pane_id) {
+                            // The prompt has not necessarily been printed when
+                            // the marker is read. Record it on a later poll so
+                            // the snapshot cannot contain the old command line.
+                            pane.prompt_line = None;
+                        }
                         if let Some(task) = self.finish_task(pane_id, code, now, threshold) {
                             finished.push(task);
                         }
+                    }
+                }
+            }
+            if !saw_finish {
+                if let Some(pane) = self.pane_mut(pane_id) {
+                    if pane.notification_hooks && pane.task.is_none() && pane.prompt_line.is_none()
+                    {
+                        let content = pane.backend.sync();
+                        pane.prompt_line = Some(prompt_line(content));
                     }
                 }
             }
@@ -558,12 +586,20 @@ impl Tabs {
     /// Best-effort idle check from the OSC 633 command markers consumed by
     /// [`Self::poll_tasks`]. Without notification hooks no markers are emitted,
     /// so the shell cannot be proven idle and exec refuses to inject keystrokes.
-    pub fn pane_at_prompt(&self, pane_id: u64) -> bool {
-        self.entries
-            .values()
-            .flat_map(|tab| tab.panes.iter())
-            .find(|pane| pane.backend.id == pane_id)
-            .is_some_and(|pane| pane.notification_hooks && pane.task.is_none())
+    /// The recorded prompt line must still match too, so a user's half-typed
+    /// command is never overwritten by an automatically allowed command.
+    pub fn pane_at_prompt(&mut self, pane_id: u64) -> bool {
+        let Some(pane) = self.pane_mut(pane_id) else {
+            return false;
+        };
+        if !pane.notification_hooks || pane.task.is_some() {
+            return false;
+        }
+        let Some(expected) = pane.prompt_line.clone() else {
+            return false;
+        };
+        let content = pane.backend.sync();
+        prompt_line(content) == expected
     }
 
     pub fn pane_shell(&self, pane_id: u64) -> Option<&str> {
@@ -950,6 +986,23 @@ fn truncate_event_file(path: Option<&Path>, offset: &mut u64, buffer: &mut Marke
     };
     if let Ok(file) = std::fs::OpenOptions::new().write(true).open(path) {
         let _ = file.set_len(0);
+    }
+}
+
+fn prompt_line(content: &RenderableContent) -> PromptLine {
+    let point = content.grid.cursor.point;
+    let mut cells = vec![' '; point.column.0 + 1];
+    for indexed in content.grid.display_iter() {
+        if indexed.point.line == point.line {
+            if let Some(cell) = cells.get_mut(indexed.point.column.0) {
+                *cell = indexed.c;
+            }
+        }
+    }
+    PromptLine {
+        line: point.line.0,
+        column: point.column.0,
+        text: cells.into_iter().collect(),
     }
 }
 
