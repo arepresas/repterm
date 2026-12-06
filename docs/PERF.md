@@ -12,7 +12,7 @@ workflow file calls it because agents cannot edit `.github/workflows/*`.
 | Release binary size | **< 25 MB** | Keeps the `.deb`/archive download small and catches dependency bloat. |
 | Startup on Linux | **< 800 ms** | Process smoke (`repterm --help`); first-frame probes are not wired yet. |
 | Frame time with 10k lines | **<= 16.7 ms** | 60 fps while scrolling a 10,000-line scrollback. |
-| Build time | advisory | Catches a large new crate or generated code, but CI hardware varies. |
+| Build time | advisory budget; > 20% growth fails | Catches a large new crate or generated code, but CI hardware varies. |
 | Peak RSS | advisory | `/proc/self` sampling reports resident memory once per second. |
 | LOC and vendor size | advisory | A large jump is a signal, not a failure on its own. |
 
@@ -24,7 +24,7 @@ guard below so a noisy runner does not turn every PR red.
 | Signal | Threshold | Effect |
 | --- | --- | --- |
 | `perf:regression` label | size, build or startup growth **> 10%**, or size **> 5 MB** | Adds the label and the delta/bloat comment. |
-| Hard job failure | size, build or startup growth **> 20%**, or startup **> 100 ms** | Posts the same comment, then fails the perf job. |
+| Hard job failure | size, build or startup growth **> 20%**, or startup **growth > 100 ms** | Posts the same comment, then fails the perf job. |
 | Noise floor | **< 10%** and **< 5 MB** | Advisory only; the job stays green. |
 
 A regression below 20% is intentionally advisory. The comment and label make it
@@ -111,23 +111,24 @@ on:
   workflow_dispatch:
 
 permissions:
-  actions: read
-  contents: write
-  pull-requests: write
-  issues: write
+  contents: read
 
 concurrency:
   group: agent-perf-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
-  perf:
+  measure:
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           fetch-depth: 0
+          persist-credentials: false
+      - name: Restore trusted perf helper
+        if: github.event_name == 'pull_request'
+        run: git checkout "${{ github.event.pull_request.base.sha }}" -- scripts/perf/
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           toolchain: 1.99.1
@@ -136,32 +137,9 @@ jobs:
         run: |
           cargo install tokei cargo-bloat --locked || true
           scripts/perf/perf.sh measure --output perf.json
-      - name: Fetch latest main baseline
-        if: github.event_name == 'pull_request'
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          mkdir -p base
-          run_id="$(gh run list --workflow agent-perf.yml --branch main \
-            --status success --limit 1 --json databaseId --jq '.[0].databaseId')"
-          if [ -n "$run_id" ]; then
-            gh run download "$run_id" -n perf -D base || true
-          fi
       - name: Bloat symbols
-        if: github.event_name == 'pull_request' && hashFiles('base/perf.json') != ''
+        if: github.event_name == 'pull_request'
         run: cargo bloat --release -n 5 > bloat.txt 2>/dev/null || true
-      - name: Restore trusted perf helper
-        if: github.event_name == 'pull_request' && hashFiles('base/perf.json') != ''
-        run: |
-          git checkout "${{ github.event.pull_request.base.sha }}" -- scripts/perf/perf.sh
-      - name: Comment and label
-        if: github.event_name == 'pull_request' && hashFiles('base/perf.json') != ''
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          scripts/perf/perf.sh publish \
-            --pr "${{ github.event.pull_request.number }}" \
-            --base base/perf.json --current perf.json --bloat bloat.txt
       - name: Upload perf artifact
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
@@ -169,13 +147,66 @@ jobs:
           name: perf
           path: |
             perf.json
+            bloat.txt
             target/cargo-timings/*.html
           if-no-files-found: ignore
+
+  publish:
+    if: >-
+      github.event_name == 'pull_request' &&
+      github.event.pull_request.head.repo.full_name == github.repository
+    needs: measure
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: read
+      pull-requests: write
+      issues: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+          ref: ${{ github.event.pull_request.base.sha }}
+      - name: Download measurements and baseline
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          mkdir -p measured baseline
+          gh run download "${{ github.run_id }}" -n perf -D measured
+          run_id="$(gh run list --workflow agent-perf.yml --branch main \
+            --status success --limit 1 --json databaseId --jq '.[0].databaseId')"
+          if [ -n "$run_id" ]; then
+            gh run download "$run_id" -n perf -D baseline || true
+          fi
+      - name: Comment and label
+        if: hashFiles('baseline/perf.json') != ''
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          scripts/perf/perf.sh publish \
+            --pr "${{ github.event.pull_request.number }}" \
+            --base baseline/perf.json --current measured/perf.json \
+            --bloat measured/bloat.txt
+
+  trend:
+    if: github.event_name != 'pull_request'
+    needs: measure
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Download measurements
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh run download "${{ github.run_id }}" -n perf -D .
       - name: Trend input
-        if: github.event_name != 'pull_request'
         run: scripts/perf/perf.sh trend --input perf.json --output benchmark.json
       - name: Update gh-pages trend
-        if: github.event_name != 'pull_request'
         uses: benchmark-action/github-action-benchmark@4322e5726e6334590d251fc4f92bec0efafc45dc # v1
         with:
           tool: customSmallerIsBetter
@@ -186,15 +217,18 @@ jobs:
           benchmark-data-dir-path: perf
 ```
 
-The PR step publishes the comment before returning the hard-gate status, so a
-red job still leaves the delta and bloat evidence on the pull request. Nightly
-`main` refreshes the baseline artifact and the `gh-pages` trend page. The base
-lookup is best-effort: when no baseline is present the comment step is skipped,
-and the next successful `main` run provides the baseline.
-
-The `publish` step restores `scripts/perf/perf.sh` from the pull request base
-SHA before running it with a write-scoped token, so a PR cannot replace the
-helper that posts the comment or applies the label.
+The `measure` job runs PR-controlled code with a read-only token and persisted
+checkout credentials disabled, and it restores the trusted `scripts/perf/`
+helper from the pull request base SHA before measuring. Write-scoped comment,
+label, and `gh-pages` work runs in the separate `publish` and `trend` jobs, so a
+same-repo PR never executes its own helper with a write token. The `publish` job
+is skipped for fork PRs, whose `GITHUB_TOKEN` is read-only, and it checks out the
+base SHA so it runs the trusted helper. The PR step publishes the comment before
+returning the hard-gate status, so a red job still leaves the delta and bloat
+evidence on the pull request. Nightly `main` refreshes the baseline artifact and
+the `gh-pages` trend page. The base lookup is best-effort: when no baseline is
+present the comment step is skipped, and the next successful `main` run
+provides the baseline.
 
 ## Regression triage
 

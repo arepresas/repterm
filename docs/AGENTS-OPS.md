@@ -11,12 +11,13 @@ tooling as the workflows and do not require a local checkout of any other
 service.
 
 > **Scope note:** `agent-todo` rejects agent changes under `.github/`,
-> `.env*`, `scripts/agent/`, `scripts/perf/`, `AGENTS.md`, and
-> `commitlint.config.js`, so maintainers wire the helpers from the protected
-> workflow YAML. Helpers run with tokens in env, so the workflow restores
-> tracked `scripts/agent/` and `scripts/perf/` helpers from the pre-agent base
-> SHA, removes untracked helpers with `git clean`, and fails closed when
-> restore fails, to discard prompt-injected edits. The lock
+> `.env*`, `scripts/agent/`, `AGENTS.md`, and `commitlint.config.js`, so
+> maintainers wire the helpers from the protected workflow YAML. Helpers run
+> with tokens in env, so the workflow restores tracked `scripts/agent/` helpers
+> from the pre-agent base SHA, removes untracked helpers with `git clean`, and
+> fails closed when restore fails, to discard prompt-injected edits. Before
+> relying on `scripts/perf/`, add it to the protected-path regex and restore
+> step in `.github/workflows/agent-todo.yml` (maintainer-owned). The lock
 > janitor requires `contents: write` because it deletes stale refs. Helper
 > calls stay best-effort and never block an agent run.
 
@@ -108,8 +109,8 @@ with empty gate timings usually means the model run itself is slow.
 optional RSS/frame time, LOC, and vendor size into `perf.json`. On a PR it
 compares against the latest `main` artifact, posts a delta comment, and applies
 `perf:regression` when size, build or startup grows more than 10% (or size by
-more than 5 MB). Growth over 20%, or startup over 100 ms, fails the perf job
-after the comment is posted; smaller changes stay advisory. Budgets and the
+more than 5 MB). Growth over 20%, or startup growth over 100 ms, fails the perf
+job after the comment is posted; smaller changes stay advisory. Budgets and the
 workflow snippet live in [PERF.md](PERF.md).
 
 ```bash
@@ -320,7 +321,7 @@ activity.
 
 | Symptom | Check | Action |
 | --- | --- | --- |
-| Perf job is red | `perf:regression` comment and `perf.json` artifact | Fix growth over 20% or startup over 100 ms, or document an accepted budget change |
+| Perf job is red | `perf:regression` comment and `perf.json` artifact | Fix growth over 20% or startup growth over 100 ms, or document an accepted budget change |
 | No perf baseline on a PR | Latest successful `main` run and `perf` artifact | Land one nightly run, then re-run the PR job |
 | Issue stays `In progress` | `refs/agent-locks/issue-N`, workflow run log | Run the janitor dry-run; if the run is gone, release and set `Todo` |
 | Issue keeps being skipped | Lock age and `agent:stuck` label | Wait for TTL or release the stale lock manually |

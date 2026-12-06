@@ -105,6 +105,34 @@ cat > "$TMP/startup-hard.json" <<'EOF'
 }
 EOF
 
+# Startup grows by 110 ms (+10.0%) on a >1 s baseline: below the 10% label
+# threshold but over the 100 ms hard-fail delta, so the label must still apply.
+cat > "$TMP/slow-base.json" <<'EOF'
+{
+  "schema": 1,
+  "binary_bytes": 20971520,
+  "build_seconds": 100,
+  "startup_ms": 1100,
+  "memory_kb": 102400,
+  "frame_ms": 10,
+  "loc": 10000,
+  "vendor_bytes": 10485760
+}
+EOF
+
+cat > "$TMP/slow-hard.json" <<'EOF'
+{
+  "schema": 1,
+  "binary_bytes": 20971520,
+  "build_seconds": 100,
+  "startup_ms": 1210,
+  "memory_kb": 102400,
+  "frame_ms": 10,
+  "loc": 10000,
+  "vendor_bytes": 10485760
+}
+EOF
+
 cat > "$TMP/budget.json" <<'EOF'
 {
   "schema": 1,
@@ -161,6 +189,14 @@ if [ "$RC" -eq 1 ] && contains "$(cat "$TMP/startup-hard.md")" "Gate: **FAIL**";
   pass "startup delta over 100 ms fails the hard gate"
 else
   fail "startup delta over 100 ms fails the hard gate (rc=$RC)"
+fi
+
+if "$PERF" publish --pr 83 --base "$TMP/slow-base.json" --current "$TMP/slow-hard.json" --dry-run > "$TMP/slow-hard.md" \
+  && contains "$(cat "$TMP/slow-hard.md")" "Label: perf:regression" \
+  && contains "$(cat "$TMP/slow-hard.md")" "Gate: fail"; then
+  pass "hard startup delta labels below the 10% advisory threshold"
+else
+  fail "hard startup delta labels below the 10% advisory threshold"
 fi
 
 if "$PERF" compare --base "$TMP/budget.json" --current "$TMP/budget.json" > "$TMP/budget.md" \

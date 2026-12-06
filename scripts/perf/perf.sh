@@ -212,11 +212,7 @@ fmt_delta_pct() {
 
 measure_startup() {
   local binary="$1" timeout_s="$2" start end rc
-  local -a prefix=()
   [ -x "$binary" ] || return 0
-  if [ -z "${DISPLAY:-}" ] && command -v xvfb-run >/dev/null 2>&1; then
-    prefix=(xvfb-run -a)
-  fi
   if ! command -v timeout >/dev/null 2>&1; then
     echo "perf: timeout is not installed; skipping startup smoke" >&2
     return 0
@@ -224,7 +220,7 @@ measure_startup() {
 
   start="$(now_ms)"
   set +e
-  "${prefix[@]}" timeout "$timeout_s" "$binary" --help >/dev/null 2>&1
+  timeout "$timeout_s" "$binary" --help >/dev/null 2>&1
   rc=$?
   set -e
   end="$(now_ms)"
@@ -242,7 +238,7 @@ measure_startup() {
 
 detect_loc() {
   if command -v tokei >/dev/null 2>&1; then
-    tokei --output json 2>/dev/null | jq -r '.Total.code // empty'
+    tokei --output json 2>/dev/null | jq -r '.Rust.code // empty'
   fi
 }
 
@@ -523,7 +519,7 @@ publish_report() {
 
   if [ "$dry_run" -eq 1 ]; then
     printf '%s\n' "$PERF_REPORT"
-    if [ "$PERF_REGRESSION" -eq 1 ]; then
+    if [ "$PERF_REGRESSION" -eq 1 ] || [ "$PERF_HARD_FAIL" -eq 1 ]; then
       printf '\nLabel: %s\n' "$label"
     else
       printf '\nLabel: none\n'
@@ -541,13 +537,13 @@ publish_report() {
   printf '%s\n' "$PERF_REPORT" > "$comment"
 
   gh_api "repos/${repo}/issues/${pr}/comments" -F body=@"$comment" >/dev/null
-  gh label create "$label" --force \
+  gh label create "$label" --repo "$repo" --force \
     --color 'B60205' \
     --description 'Performance regression above the advisory threshold' \
     >/dev/null 2>&1 || true
 
   encoded_label="$(printf '%s' "$label" | jq -sRr @uri)"
-  if [ "$PERF_REGRESSION" -eq 1 ]; then
+  if [ "$PERF_REGRESSION" -eq 1 ] || [ "$PERF_HARD_FAIL" -eq 1 ]; then
     gh_api -X POST "repos/${repo}/issues/${pr}/labels" \
       -f "labels[]=${label}" >/dev/null \
       || echo "::warning::Could not apply the ${label} label to #${pr}" >&2
