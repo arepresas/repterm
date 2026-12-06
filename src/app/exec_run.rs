@@ -64,6 +64,9 @@ impl App {
         cwd: &std::path::Path,
     ) -> Result<ExecRun, String> {
         validate_exec_target(&mut self.tabs, pane_id)?;
+        if self.tabs.tab_for_pane(pane_id) != self.tabs.active() {
+            return Err("The active tab changed; request the command again".to_owned());
+        }
         // The OSC title is advisory and may lag behind `cd`; there is no
         // in-band PWD verification here, so a stale title can only cause a
         // refusal ("directory changed, request again"), never a misplaced run.
@@ -310,13 +313,14 @@ pub(super) fn extract_exec_output(
     // prefix in front. Drop those echoes, and the echoed command itself, so
     // prompt/user/host text never reaches the model as command output.
     let begin_echo = format!("printf '\\n{begin}\\n'");
-    let end_echo = format!("printf '\\n{end}%s\\n' \"$?\"");
+    let end_echo = format!("printf '\\n{end}%s\\n' \"$__repterm_status\"");
     let mut output_lines: Vec<String> = lines[from.min(end_index)..end_index]
         .iter()
         .filter(|line| !line.trim().ends_with(&begin_echo))
         .cloned()
         .collect();
     remove_trailing_wrapper(&mut output_lines, &end_echo);
+    output_lines.retain(|line| line.trim() != "__repterm_status=$?");
     remove_command_echo(&mut output_lines, prompt, command.trim());
     if start_index.is_none() {
         output_lines.insert(
@@ -414,7 +418,7 @@ fn remove_command_echo(lines: &mut Vec<String>, prompt: &str, command: &str) {
     } else {
         first.strip_prefix(prompt).is_some_and(looks_like_start)
     };
-    if !matches_first && !looks_like_start(first) {
+    if !matches_first {
         return;
     }
     let expected = prompt.len() + 1 + command.len();
@@ -493,7 +497,8 @@ mod tests {
             "__REPTERM_EXEC_BEGIN_n__".to_owned(),
             "printf '\\n__REPTERM_EXEC_BEGIN_n__\\n'".to_owned(),
             "running 1 test".to_owned(),
-            "printf '\\n__REPTERM_EXEC_END_n__:%s\\n' \"$?\"".to_owned(),
+            "__repterm_status=$?".to_owned(),
+            "printf '\\n__REPTERM_EXEC_END_n__:%s\\n' \"$__repterm_status\"".to_owned(),
             "__REPTERM_EXEC_END_n__:0".to_owned(),
         ];
         let (output, code) = extract_exec_output(&lines, "n", "$ ", "cargo test").unwrap();
@@ -509,7 +514,7 @@ mod tests {
             "__REPTERM_EXEC_BEGIN_n__".to_owned(),
             "$  cargo test".to_owned(),
             "running 1 test".to_owned(),
-            "user@host:~/repo$ printf '\\n__REPTERM_EXEC_END_n__:%s\\n' \"$?\"".to_owned(),
+            "user@host:~/repo$ printf '\\n__REPTERM_EXEC_END_n__:%s\\n' \"$__repterm_status\"".to_owned(),
             "__REPTERM_EXEC_END_n__:0".to_owned(),
             "user@host:~/repo$ ".to_owned(),
         ];
@@ -554,7 +559,7 @@ mod tests {
             "__REPTERM_EXEC_BEGIN_n__".to_owned(),
             "out".to_owned(),
             "$ printf '\\n__REPTERM_EXEC_END".to_owned(),
-            "_n__:%s\\n' \"$?\"".to_owned(),
+            "_n__:%s\\n' \"$__repterm_status\"".to_owned(),
             "__REPTERM_EXEC_END_n__:0".to_owned(),
         ];
         let (output, code) = extract_exec_output(&lines, "n", "$ ", "ls").unwrap();

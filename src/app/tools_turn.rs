@@ -210,10 +210,10 @@ pub(super) fn next_tool_action_with_policy(
         };
     }
     if is_within(&key.path, &turn.cwd) || turn.once_allowed.contains(&key) {
-        return ToolAction::Execute {
+        ToolAction::Execute {
             call: call.clone(),
             grant: Grant::Once,
-        };
+        }
     } else {
         ToolAction::Ask(PermissionRequest {
             call: call.clone(),
