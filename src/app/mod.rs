@@ -110,7 +110,7 @@ impl App {
             settings.notify_threshold_secs.is_some() && notifications::supported();
         let cli_workspace = persistence::workspace_from_args(std::env::args().skip(1));
         let loaded = settings.remember_session.then(persistence::load).flatten();
-        let crash_snapshot = loaded
+        let mut crash_snapshot = loaded
             .as_ref()
             .filter(|state| persistence::needs_recovery(state))
             .cloned();
@@ -122,13 +122,20 @@ impl App {
         session.active_workspace = workspace.clone();
 
         let mut tabs = Tabs::new();
+        let mut restore_failed = false;
         if crash_snapshot.is_none() {
             if let Some(snapshot) = session.workspaces.get(&workspace).cloned() {
                 if let Err(err) = tabs.restore(&cc.egui_ctx, &snapshot, notifications_enabled) {
                     log::error!("failed to restore session: {err}");
-                    tabs.clear();
+                    restore_failed = true;
                 }
             }
+        }
+        if restore_failed {
+            // The restore is transactional, so the saved layout is still intact.
+            // Keep it recoverable and suppress autosave until the user retries
+            // or discards; otherwise the blank fallback tab would overwrite it.
+            crash_snapshot = Some(session.clone());
         }
         if tabs.is_empty() {
             tabs.add(&cc.egui_ctx, notifications_enabled)?;
@@ -332,13 +339,19 @@ impl App {
         ctx.request_repaint_after(SESSION_AUTOSAVE);
     }
 
-    pub(super) fn restore_workspace(&mut self, ctx: &egui::Context, name: &str) {
+    pub(super) fn restore_workspace(&mut self, ctx: &egui::Context, name: &str) -> bool {
         let target = self
             .session
             .workspaces
             .get(name)
             .cloned()
             .unwrap_or_default();
+        let notifications_enabled = self.notifications_enabled();
+        if let Err(err) = self.tabs.restore(ctx, &target, notifications_enabled) {
+            log::error!("failed to restore workspace {name}: {err}");
+            ctx.request_repaint();
+            return false;
+        }
         self.workspace = name.to_owned();
         self.session.active_workspace = name.to_owned();
         if self.chat.rx.is_some() || self.chat.turn.is_some() {
@@ -350,17 +363,11 @@ impl App {
         self.agent_conversation = false;
         self.agent_output_committed = false;
         self.agent_typed.clear();
-        let notifications_enabled = self.notifications_enabled();
-        if let Err(err) = self.tabs.restore(ctx, &target, notifications_enabled) {
-            log::error!("failed to restore workspace {name}: {err}");
-            if self.tabs.is_empty() {
-                let _ = self.tabs.add(ctx, notifications_enabled);
-            }
-        }
         self.last_probe = None;
         self.changes.clear();
         self.last_autosave = None;
         ctx.request_repaint();
+        true
     }
 
     pub(super) fn switch_workspace(&mut self, ctx: &egui::Context, name: &str) {
@@ -403,15 +410,19 @@ impl App {
             });
         });
         if restore {
-            if let Some(state) = self.crash_snapshot.take() {
+            if let Some(state) = self.crash_snapshot.clone() {
                 let name = if state.workspaces.contains_key(&self.workspace) {
                     self.workspace.clone()
                 } else {
                     state.active_workspace.clone()
                 };
-                self.session = state;
-                self.session.active_workspace = name.clone();
-                self.restore_workspace(ui.ctx(), &name);
+                let previous = std::mem::replace(&mut self.session, state);
+                if self.restore_workspace(ui.ctx(), &name) {
+                    self.crash_snapshot = None;
+                } else {
+                    // Leave the crash snapshot in place so the user can retry.
+                    self.session = previous;
+                }
             }
         } else if discard {
             self.crash_snapshot = None;
@@ -977,14 +988,14 @@ impl eframe::App for App {
                 )
             })
         {
+            ctx.input_mut(|input| {
+                input.events.retain(|event| {
+                    !matches!(event, egui::Event::Text(text) if text.eq_ignore_ascii_case("p"))
+                });
+            });
             if self.palette.open {
                 self.palette.open = false;
             } else {
-                ctx.input_mut(|input| {
-                    input.events.retain(|event| {
-                        !matches!(event, egui::Event::Text(text) if text.eq_ignore_ascii_case("p"))
-                    });
-                });
                 self.open_palette(ctx);
             }
         }
@@ -1068,7 +1079,7 @@ impl eframe::App for App {
             if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
                 self.resolve_permission(PermissionDecision::Deny, ctx);
             }
-        } else if !self.settings_open && !pending_close {
+        } else if !self.settings_open && !self.palette.open && !pending_close {
             if ctx.input_mut(|i| {
                 i.consume_key(
                     egui::Modifiers::CTRL | egui::Modifiers::SHIFT,

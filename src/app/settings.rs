@@ -463,6 +463,13 @@ impl App {
                     self.session.active_workspace = self.workspace.clone();
                     self.crash_snapshot = None;
                     self.last_autosave = Some(std::time::Instant::now());
+                    // Do not let the next autosave recreate the file the user
+                    // just deleted. Cancel must not silently re-enable it either.
+                    self.settings_form.remember_session = false;
+                    self.settings.remember_session = false;
+                    if let Some(saved) = self.settings_snapshot.as_mut() {
+                        saved.remember_session = false;
+                    }
                 }
                 Err(err) => self.settings_save_error = Some(err.to_string()),
             }

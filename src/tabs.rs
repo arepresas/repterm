@@ -174,64 +174,20 @@ impl Tabs {
 
     /// Rebuilds tabs from a saved workspace. Directories are passed to the
     /// shell at spawn time, which restores cwd without echoing a `cd` command.
-    /// Saved commands are deliberately not replayed.
+    /// Saved commands are deliberately not replayed. Spawns are staged first so
+    /// a failure leaves the existing tabs untouched.
     pub fn restore(
         &mut self,
         ctx: &egui::Context,
         workspace: &Workspace,
         notifications_enabled: bool,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        self.clear();
-        let mut ids = Vec::new();
-        for snapshot in &workspace.tabs {
-            let Some(first) = snapshot.panes.first() else {
-                continue;
-            };
-            let mut pane = self.spawn_pane(
-                ctx,
-                snapshot_cwd(first.cwd.as_deref()),
-                notifications_enabled,
-            )?;
-            if let Some(title) = first.title.clone().filter(|title| !title.is_empty()) {
-                pane.title = title;
-            }
-            pane.history_tail = crate::persistence::sanitize_history(&snapshot.history_tail);
-            let mut tab = Tab {
-                panes: vec![pane],
-                active_pane: 0,
-                split: snapshot.split,
-                broadcast: false,
-                chat_open: false,
-            };
-            for pane_snapshot in snapshot.panes.iter().skip(1) {
-                if !can_add_pane(tab.panes.len()) {
-                    break;
-                }
-                let mut pane = self.spawn_pane(
-                    ctx,
-                    snapshot_cwd(pane_snapshot.cwd.as_deref()),
-                    notifications_enabled,
-                )?;
-                if let Some(title) = pane_snapshot
-                    .title
-                    .clone()
-                    .filter(|title| !title.is_empty())
-                {
-                    pane.title = title;
-                }
-                tab.panes.push(pane);
-            }
-            tab.active_pane = restored_active_pane(snapshot.active_pane, tab.panes.len());
-            let id = tab.panes[0].backend.id;
-            self.entries.insert(id, tab);
-            ids.push(id);
-        }
-        if ids.is_empty() {
-            self.add(ctx, notifications_enabled)?;
-            return Ok(());
-        }
-        self.active = restored_active_tab(workspace.active_tab, ids.len()).map(|index| ids[index]);
-        Ok(())
+        restore_transactional(
+            self,
+            workspace,
+            notifications_enabled,
+            |tabs, cwd, notify| tabs.spawn_pane(ctx, cwd, notify),
+        )
     }
 
     /// Adds a pane to the active tab. The new pane starts in the active pane's
@@ -674,6 +630,101 @@ impl Tabs {
     }
 }
 
+type BoxError = Box<dyn std::error::Error + Send + Sync>;
+
+/// Stages every spawn in `pending` and only swaps it into `tabs` once all of
+/// them succeed. A transient PTY failure therefore cannot destroy the current
+/// layout or leave a partially restored workspace behind.
+fn restore_transactional(
+    tabs: &mut Tabs,
+    workspace: &Workspace,
+    notifications_enabled: bool,
+    mut spawn: impl FnMut(&mut Tabs, Option<PathBuf>, bool) -> Result<Pane, BoxError>,
+) -> Result<(), BoxError> {
+    let mut pending: Vec<(u64, Tab)> = Vec::new();
+    let mut stage = || -> Result<(), BoxError> {
+        for snapshot in &workspace.tabs {
+            let Some(first) = snapshot.panes.first() else {
+                continue;
+            };
+            let mut pane = spawn(
+                tabs,
+                snapshot_cwd(first.cwd.as_deref()),
+                notifications_enabled,
+            )?;
+            if let Some(title) = first.title.clone().filter(|title| !title.is_empty()) {
+                pane.title = title;
+            }
+            pane.history_tail = crate::persistence::sanitize_history(&snapshot.history_tail);
+            let mut tab = Tab {
+                panes: vec![pane],
+                active_pane: 0,
+                split: snapshot.split,
+                broadcast: false,
+                chat_open: false,
+            };
+            for pane_snapshot in snapshot.panes.iter().skip(1) {
+                if !can_add_pane(tab.panes.len()) {
+                    break;
+                }
+                let mut pane = spawn(
+                    tabs,
+                    snapshot_cwd(pane_snapshot.cwd.as_deref()),
+                    notifications_enabled,
+                )?;
+                if let Some(title) = pane_snapshot
+                    .title
+                    .clone()
+                    .filter(|title| !title.is_empty())
+                {
+                    pane.title = title;
+                }
+                tab.panes.push(pane);
+            }
+            tab.active_pane = restored_active_pane(snapshot.active_pane, tab.panes.len());
+            let id = tab.panes[0].backend.id;
+            pending.push((id, tab));
+        }
+        if pending.is_empty() {
+            let pane = spawn(tabs, None, notifications_enabled)?;
+            let id = pane.backend.id;
+            pending.push((
+                id,
+                Tab {
+                    panes: vec![pane],
+                    active_pane: 0,
+                    split: SplitAxis::Vertical,
+                    broadcast: false,
+                    chat_open: false,
+                },
+            ));
+        }
+        Ok(())
+    };
+    if let Err(err) = stage() {
+        for (_, tab) in &pending {
+            remove_tab_event_files(tab);
+        }
+        return Err(err);
+    }
+    tabs.clear();
+    let mut ids = Vec::with_capacity(pending.len());
+    for (id, tab) in pending {
+        ids.push(id);
+        tabs.entries.insert(id, tab);
+    }
+    tabs.active = restored_active_tab(workspace.active_tab, ids.len()).map(|index| ids[index]);
+    Ok(())
+}
+
+fn remove_tab_event_files(tab: &Tab) {
+    for pane in &tab.panes {
+        if let Some(path) = pane.event_path.as_deref() {
+            remove_event_file(path);
+        }
+    }
+}
+
 impl Tab {
     pub fn backend_mut(&mut self) -> &mut TerminalBackend {
         &mut self.panes[self.active_pane].backend
@@ -944,6 +995,40 @@ mod tests {
         assert_eq!(restored_active_pane(0, 0), 0);
         assert!(can_add_pane(MAX_PANES - 1));
         assert!(!can_add_pane(MAX_PANES));
+    }
+
+    #[test]
+    fn failed_restore_keeps_the_existing_tabs() {
+        let mut tabs = Tabs::new();
+        tabs.entries.insert(
+            7,
+            Tab {
+                panes: Vec::new(),
+                active_pane: 0,
+                split: SplitAxis::Vertical,
+                broadcast: false,
+                chat_open: false,
+            },
+        );
+        tabs.active = Some(7);
+
+        let workspace = Workspace {
+            tabs: vec![crate::persistence::TabSnapshot {
+                panes: vec![crate::persistence::PaneSnapshot {
+                    cwd: None,
+                    title: Some("restored".to_owned()),
+                }],
+                ..crate::persistence::TabSnapshot::default()
+            }],
+            active_tab: 0,
+        };
+        let result = restore_transactional(&mut tabs, &workspace, false, |_, _, _| {
+            Err("spawn failed".into())
+        });
+
+        assert!(result.is_err());
+        assert_eq!(tabs.ids(), vec![7]);
+        assert_eq!(tabs.active(), Some(7));
     }
 
     #[test]
