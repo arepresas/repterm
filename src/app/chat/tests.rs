@@ -46,7 +46,7 @@ fn exec_output_skips_the_echoed_wrapper_and_returns_the_exit_code() {
         "__REPTERM_EXEC_END_n__:0".to_owned(),
         "$ ".to_owned(),
     ];
-    let (output, code) = extract_exec_output(&lines, "n").unwrap();
+    let (output, code) = extract_exec_output(&lines, "n", "$ ", "cargo test").unwrap();
     assert_eq!(code, Some(0));
     assert!(output.contains("running 1 test"));
     assert!(!output.contains("__REPTERM_EXEC_BEGIN_n__"));

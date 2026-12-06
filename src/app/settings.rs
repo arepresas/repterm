@@ -542,6 +542,9 @@ impl App {
                         self.settings_save_error = None;
                         self.settings_notify_threshold = self.settings.notify_threshold_secs;
                         self.settings_focus_on_click = self.settings.focus_on_notification_click;
+                        // Existing panes keep running without prompt hooks; writing
+                        // the hook setup to their PTY could corrupt a foreground
+                        // process's stdin. New tabs get hooks at spawn instead.
                     }
                     Err(err) => self.settings_save_error = Some(err.to_string()),
                 },

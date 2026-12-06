@@ -635,6 +635,11 @@ impl App {
     }
 
     pub(super) fn insert_command(&mut self, text: &str, ctx: &egui::Context) {
+        if self.chat.running_exec.is_some() || self.chat.pending_exec.is_some() {
+            self.chat.error = Some("An agent command is still running".to_owned());
+            ctx.request_repaint();
+            return;
+        }
         let Ok(id) = command_target(self.tabs.active()) else {
             self.chat.error = Some("No active tab to insert the command".to_owned());
             return;

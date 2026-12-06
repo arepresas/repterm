@@ -535,13 +535,21 @@ impl Tabs {
             }
             if !saw_finish {
                 if let Some(pane) = self.pane_mut(pane_id) {
-                    if pane.notification_hooks
-                        && pane.task.is_none()
-                        && pane.prompt_line.is_none()
-                        && !pane.input_since_finish
-                    {
+                    if pane.notification_hooks && pane.task.is_none() {
                         let content = pane.backend.sync();
-                        pane.prompt_line = Some(prompt_line(content));
+                        let current = prompt_line(content);
+                        match pane.prompt_line.as_ref() {
+                            // A stray key pressed and deleted again leaves the
+                            // screen at the recorded prompt, so allow exec again
+                            // without waiting for another command.
+                            Some(expected) if pane.input_since_finish && current == *expected => {
+                                pane.input_since_finish = false;
+                            }
+                            None if !pane.input_since_finish => {
+                                pane.prompt_line = Some(current);
+                            }
+                            _ => {}
+                        }
                     }
                 }
             }
@@ -605,11 +613,10 @@ impl Tabs {
     }
 
     /// Invalidates the idle-prompt snapshot when the user presses a key. Exec
-    /// then refuses to inject until a fresh `precmd` marker proves the prompt
-    /// is empty again, so a half-typed command can never be overwritten.
+    /// then refuses to inject until the screen matches the recorded empty prompt
+    /// again, so a half-typed command can never be overwritten.
     pub fn note_user_input(&mut self, pane_id: u64) {
         if let Some(pane) = self.pane_mut(pane_id) {
-            pane.prompt_line = None;
             pane.input_since_finish = true;
             pane.last_input = Some(SystemTime::now());
         }
@@ -624,7 +631,7 @@ impl Tabs {
         let Some(pane) = self.pane_mut(pane_id) else {
             return false;
         };
-        if !pane.notification_hooks || pane.task.is_some() {
+        if !pane.notification_hooks || pane.task.is_some() || pane.input_since_finish {
             return false;
         }
         let Some(expected) = pane.prompt_line.clone() else {
@@ -640,6 +647,47 @@ impl Tabs {
             .flat_map(|tab| tab.panes.iter())
             .find(|pane| pane.backend.id == pane_id)
             .map(|pane| pane.shell.as_str())
+    }
+
+    /// Prompt text recorded at the last idle prompt, used to strip the echo of
+    /// the command and wrapper source from captured output.
+    pub fn pane_prompt(&self, pane_id: u64) -> Option<String> {
+        self.entries
+            .values()
+            .flat_map(|tab| tab.panes.iter())
+            .find(|pane| pane.backend.id == pane_id)
+            .and_then(|pane| pane.prompt_line.as_ref().map(|line| line.text.clone()))
+    }
+
+    /// Installs the OSC 633 prompt hooks on panes that were created while agent
+    /// execute mode was off. The setting can be enabled after a tab exists.
+    pub fn reinstall_prompt_hooks(&mut self) {
+        for tab in self.entries.values_mut() {
+            for pane in tab.panes.iter_mut() {
+                if pane.notification_hooks {
+                    continue;
+                }
+                let path = pane
+                    .event_path
+                    .clone()
+                    .or_else(|| prepare_event_file(pane.backend.id));
+                let Some(path) = path else {
+                    continue;
+                };
+                let Some(setup) = notification_setup_command(&pane.shell, &path) else {
+                    continue;
+                };
+                pane.event_path = Some(path);
+                pane.prompt_line = None;
+                pane.input_since_finish = false;
+                pane.notification_hooks = true;
+                // Clear any half-typed readline buffer before the setup line,
+                // just as start_exec does before injecting a command.
+                let setup = format!("\u{1}\u{b}{setup}");
+                pane.backend
+                    .process_command(BackendCommand::Write(setup.into_bytes()));
+            }
+        }
     }
 
     pub fn pane_title(&self, pane_id: u64) -> Option<&str> {

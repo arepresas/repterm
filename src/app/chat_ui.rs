@@ -185,7 +185,10 @@ impl App {
         let ctx = &ctx;
         let streaming = self.chat.rx.is_some();
         let turn_round = self.chat.turn.as_ref().map(|turn| turn.round);
-        let busy = streaming || turn_round.is_some();
+        let busy = streaming
+            || turn_round.is_some()
+            || self.chat.running_exec.is_some()
+            || self.chat.pending_exec.is_some();
         let theme = self.theme.clone();
         let code_font = egui::FontId::monospace(self.settings.font_size);
         let mut close = false;

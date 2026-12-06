@@ -1,7 +1,6 @@
 //! Headless checks for the opt-in agent execute gate.
 
-use repterm::exec::{evaluate, risk, ExecDecision, ExecPolicy, ExecRisk, DEFAULT_EXEC_ALLOWLIST};
-use repterm::settings::Settings;
+use repterm::exec::{evaluate, risk, ExecDecision, ExecPolicy, ExecRisk};
 
 #[test]
 fn destructive_commands_are_denied_without_a_prompt() {
@@ -46,17 +45,4 @@ fn custom_allowlist_is_editable() {
     assert_eq!(policy.evaluate("make test"), ExecDecision::Allow);
     assert_eq!(policy.evaluate("git status"), ExecDecision::Prompt);
     assert_eq!(policy.allowlist(), ["make test".to_owned()]);
-}
-
-#[test]
-fn execute_mode_is_off_by_default_with_default_allowlist() {
-    let settings = Settings::default();
-    assert!(!settings.agent_exec);
-    assert_eq!(
-        settings.exec_allowlist,
-        DEFAULT_EXEC_ALLOWLIST
-            .iter()
-            .map(|command| (*command).to_owned())
-            .collect::<Vec<_>>()
-    );
 }

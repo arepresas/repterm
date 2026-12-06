@@ -179,13 +179,23 @@ pub fn deny_reason(command: &str) -> Option<&'static str> {
         return Some("empty command");
     }
     let lower = command.to_ascii_lowercase();
-    let words: Vec<&str> = lower
-        .split(|ch: char| ch.is_whitespace() || ch == ';' || ch == '&' || ch == '|')
-        .filter(|word| !word.is_empty())
-        .collect();
 
-    for word in &words {
-        let base = word.rsplit('/').next().unwrap_or(word);
+    // Only inspect the command position of each pipeline/chain segment. A path,
+    // flag, or commit message that merely contains `env`, `dd`, or `sudo` must
+    // not be rejected as if it were the command being run.
+    for segment in lower.split([';', '\n', '&', '|']) {
+        let mut words = segment.split_whitespace().filter(|word| !word.is_empty());
+        let command_word = loop {
+            match words.next() {
+                Some(word) if is_env_assignment(word) => continue,
+                Some(word) => break word,
+                None => break "",
+            }
+        };
+        if command_word.is_empty() {
+            continue;
+        }
+        let base = command_word.rsplit('/').next().unwrap_or(command_word);
         match base {
             "sudo" => return Some("privilege escalation"),
             "dd" => return Some("raw disk write"),
@@ -194,10 +204,9 @@ pub fn deny_reason(command: &str) -> Option<&'static str> {
             _ if base.starts_with("mkfs") => return Some("filesystem formatting"),
             _ => {}
         }
-    }
-
-    if has_recursive_force_delete(&words) || lower.contains("rm -rf") || lower.contains("rm -fr") {
-        return Some("recursive forced delete");
+        if base == "rm" && is_recursive_force_delete(words) {
+            return Some("recursive forced delete");
+        }
     }
 
     let compact: String = lower.chars().filter(|ch| !ch.is_whitespace()).collect();
@@ -222,29 +231,24 @@ pub fn deny_reason(command: &str) -> Option<&'static str> {
     None
 }
 
-fn has_recursive_force_delete(words: &[&str]) -> bool {
-    let mut saw_rm = false;
+fn is_env_assignment(word: &str) -> bool {
+    word.split_once('=').is_some_and(|(name, _)| {
+        !name.is_empty() && name.chars().all(|ch| ch.is_alphanumeric() || ch == '_')
+    })
+}
+
+fn is_recursive_force_delete<'a>(flags: impl Iterator<Item = &'a str>) -> bool {
     let mut recursive = false;
     let mut force = false;
-    for word in words {
-        let base = word.rsplit('/').next().unwrap_or(word);
-        if base == "rm" {
-            saw_rm = true;
-            recursive = false;
-            force = false;
-            continue;
-        }
-        if !saw_rm {
-            continue;
-        }
-        let flags = word.trim_start_matches('-');
+    for word in flags {
         if word.starts_with("--recursive") {
             recursive = true;
         }
         if word.starts_with("--force") {
             force = true;
         }
-        if !flags.is_empty() && !word.starts_with("--") {
+        if !word.starts_with("--") {
+            let flags = word.trim_start_matches('-');
             recursive |= flags.contains('r') || flags.contains('R');
             force |= flags.contains('f');
         }
@@ -460,6 +464,17 @@ mod tests {
         ] {
             assert_eq!(evaluate(command), ExecDecision::Deny, "{command}");
         }
+    }
+
+    #[test]
+    fn denylist_terms_outside_command_position_do_not_deny() {
+        assert_eq!(evaluate("cargo test env"), ExecDecision::Prompt);
+        assert_eq!(
+            evaluate("git commit -m \"fix sudo handling\""),
+            ExecDecision::Prompt
+        );
+        assert_eq!(evaluate("echo dd"), ExecDecision::Prompt);
+        assert_eq!(evaluate("echo rm -rf /"), ExecDecision::Prompt);
     }
 
     #[test]

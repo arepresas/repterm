@@ -12,6 +12,9 @@ use std::time::{Duration, Instant};
 
 const MAX_EXEC_BYTES: usize = 65_536;
 const EXEC_TIMEOUT: Duration = Duration::from_secs(60 * 60);
+/// Markers are matched across wrapped grid rows; a narrow pane can split one
+/// marker over several lines.
+const MARKER_WRAP_LINES: usize = 12;
 
 #[derive(Clone)]
 pub struct ExecRun {
@@ -20,6 +23,7 @@ pub struct ExecRun {
     pub command: String,
     pub cwd: std::path::PathBuf,
     pub nonce: String,
+    pub prompt: String,
     pub started: Instant,
     pub from_tool_call: bool,
 }
@@ -71,17 +75,20 @@ impl App {
         if shell_cwd != cwd {
             return Err("The shell directory changed; request the command again".to_owned());
         }
+        let prompt = self.tabs.pane_prompt(pane_id).unwrap_or_default();
         let nonce = exec::unique_nonce();
         let begin = format!("__REPTERM_EXEC_BEGIN_{nonce}__");
         let end = format!("__REPTERM_EXEC_END_{nonce}__");
         // The markers are visible terminal lines so the UI can recover exactly
         // the output of this command while it remains a real foreground PTY
-        // process, not a hidden subshell.
-        let script = format!("printf '\\n{begin}\\n'\n{command}\nprintf '\\n{end}:%s\\n' \"$?\"\n");
+        // process, not a hidden subshell. Every injected line starts with a
+        // space so HIST_IGNORE_SPACE keeps it out of the shell history.
+        let script =
+            format!("printf '\\n{begin}\\n'\n {command}\n printf '\\n{end}:%s\\n' \"$?\"\n");
         // Clear the readline buffer before writing. The prompt check above
         // should already have refused a partial line, but this guarantees a
         // missed check cannot turn the user's pending keystrokes into a command.
-        let script = format!("\u{1}\u{b}{script}");
+        let script = format!("\u{1}\u{b} {script}");
         let pane = self
             .tabs
             .pane_mut(pane_id)
@@ -95,6 +102,7 @@ impl App {
             command: command.to_owned(),
             cwd: cwd.to_path_buf(),
             nonce,
+            prompt,
             started: Instant::now(),
             from_tool_call: true,
         })
@@ -150,7 +158,13 @@ impl App {
             );
             return;
         };
-        match poll_state(&lines, &run.nonce, run.started.elapsed()) {
+        match poll_state(
+            &lines,
+            &run.nonce,
+            &run.prompt,
+            &run.command,
+            run.started.elapsed(),
+        ) {
             ExecPoll::Finished { output, code } => {
                 let code = code
                     .map(|code| code.to_string())
@@ -221,8 +235,14 @@ enum ExecPoll {
     Pending,
 }
 
-fn poll_state(lines: &[String], nonce: &str, elapsed: Duration) -> ExecPoll {
-    if let Some((output, code)) = extract_exec_output(lines, nonce) {
+fn poll_state(
+    lines: &[String],
+    nonce: &str,
+    prompt: &str,
+    command: &str,
+    elapsed: Duration,
+) -> ExecPoll {
+    if let Some((output, code)) = extract_exec_output(lines, nonce, prompt, command) {
         ExecPoll::Finished { output, code }
     } else if elapsed >= EXEC_TIMEOUT {
         ExecPoll::Timeout
@@ -249,42 +269,137 @@ fn collect_terminal_lines(content: &RenderableContent) -> Vec<String> {
 /// Finds the output between this execution's begin and end markers. If the
 /// begin marker scrolled out of the retained grid, the last lines before the
 /// end marker are returned instead of waiting forever.
-pub(super) fn extract_exec_output(lines: &[String], nonce: &str) -> Option<(String, Option<i32>)> {
+pub(super) fn extract_exec_output(
+    lines: &[String],
+    nonce: &str,
+    prompt: &str,
+    command: &str,
+) -> Option<(String, Option<i32>)> {
     let begin = format!("__REPTERM_EXEC_BEGIN_{nonce}__");
     let end = format!("__REPTERM_EXEC_END_{nonce}__:");
-    // Both markers are printed on their own line. Matching the whole line
-    // avoids the echoed wrapper command, whose text also contains the marker.
-    let (end_index, code_text) = lines.iter().enumerate().find_map(|(index, line)| {
-        line.trim()
-            .strip_prefix(&end)
-            .map(|rest| (index, rest.trim().to_owned()))
-    })?;
-    let code = code_text
-        .split_whitespace()
-        .next()
-        .and_then(|code| code.parse::<i32>().ok());
-    let start_index = lines[..end_index]
-        .iter()
-        .rposition(|line| line.trim() == begin);
+    let (end_index, code) = find_end_marker(lines, &end)?;
+    let start_index = (0..end_index)
+        .rev()
+        .find(|&index| marker_starts_at(lines, index, &begin));
     let from = start_index
-        .map(|index| index + 1)
+        .map(|index| index + marker_line_count(lines, index, &begin))
         .unwrap_or_else(|| end_index.saturating_sub(200));
-    // Some shells echo the wrapper source after the actual begin marker. Drop
-    // those echoed lines so they do not become model-facing command output.
+    // Some shells echo the wrapper source around the markers, with the prompt
+    // prefix in front. Drop those echoes, and the echoed command itself, so
+    // prompt/user/host text never reaches the model as command output.
     let begin_echo = format!("printf '\\n{begin}\\n'");
     let end_echo = format!("printf '\\n{end}%s\\n' \"$?\"");
-    let output = lines[from..end_index]
+    let mut output_lines: Vec<String> = lines[from.min(end_index)..end_index]
         .iter()
-        .filter(|line| {
-            let line = line.trim();
-            line != begin_echo && line != end_echo
-        })
+        .filter(|line| !line.trim().ends_with(&begin_echo))
         .cloned()
-        .collect::<Vec<_>>()
-        .join("\n")
-        .trim_matches('\n')
-        .to_owned();
+        .collect();
+    remove_trailing_wrapper(&mut output_lines, &end_echo);
+    remove_command_echo(&mut output_lines, prompt, command.trim());
+    let output = output_lines.join("\n").trim_matches('\n').to_owned();
     Some((truncate_exec_output(output), code))
+}
+
+/// Marker matching starts at the beginning of a grid row, but a narrow pane
+/// may wrap the marker over several rows. Join consecutive rows until the whole
+/// token is available before deciding.
+fn marker_starts_at(lines: &[String], index: usize, marker: &str) -> bool {
+    let mut joined = String::new();
+    for line in lines[index..].iter().take(MARKER_WRAP_LINES) {
+        joined.push_str(line);
+        if joined.len() >= marker.len() {
+            return joined.starts_with(marker);
+        }
+    }
+    joined.starts_with(marker)
+}
+
+fn marker_line_count(lines: &[String], index: usize, marker: &str) -> usize {
+    let mut seen = 0;
+    for (offset, line) in lines[index..].iter().take(MARKER_WRAP_LINES).enumerate() {
+        seen += line.len();
+        if seen >= marker.len() {
+            return offset + 1;
+        }
+    }
+    1
+}
+
+/// The actual end marker is followed by the numeric exit status. The echoed
+/// `printf` source contains the same token but is followed by `%s`, so requiring
+/// digits keeps a wrapped wrapper line from being mistaken for the marker.
+fn find_end_marker(lines: &[String], marker: &str) -> Option<(usize, Option<i32>)> {
+    for index in 0..lines.len() {
+        if !marker_starts_at(lines, index, marker) {
+            continue;
+        }
+        let mut joined = String::new();
+        for line in lines[index..].iter().take(MARKER_WRAP_LINES) {
+            joined.push_str(line);
+        }
+        let rest = &joined[marker.len()..];
+        let digits: String = rest
+            .chars()
+            .take_while(|ch| ch.is_ascii_digit())
+            .take(3)
+            .collect();
+        if let Ok(code) = digits.parse::<i32>() {
+            return Some((index, Some(code)));
+        }
+    }
+    None
+}
+
+/// The shell echoes the end wrapper immediately before the marker, possibly
+/// split over several rows. Walk backwards until the joined rows end with the
+/// wrapper source, then drop that span.
+fn remove_trailing_wrapper(lines: &mut Vec<String>, wrapper: &str) {
+    let mut joined = String::new();
+    for index in (0..lines.len()).rev() {
+        joined.insert_str(0, lines[index].trim_end());
+        if joined.ends_with(wrapper) {
+            lines.truncate(index);
+            return;
+        }
+        if joined.len() > wrapper.len() + 2048 {
+            return;
+        }
+    }
+}
+
+/// The command itself is echoed right after the begin marker, with the prompt
+/// prefix and the leading history space. Remove every grid row it occupies so a
+/// long command wrapped in a narrow pane does not leak into the output.
+fn remove_command_echo(lines: &mut Vec<String>, prompt: &str, command: &str) {
+    if command.is_empty() {
+        return;
+    }
+    let Some(first) = lines.first() else {
+        return;
+    };
+    let looks_like_start = |text: &str| {
+        let text = text.trim();
+        !text.is_empty() && (command.starts_with(text) || text.starts_with(command))
+    };
+    let matches_first = if prompt.is_empty() {
+        looks_like_start(first)
+    } else {
+        first.strip_prefix(prompt).is_some_and(looks_like_start)
+    };
+    if !matches_first && !looks_like_start(first) {
+        return;
+    }
+    let expected = prompt.len() + 1 + command.len();
+    let mut seen = 0;
+    let mut count = 0;
+    for line in lines.iter() {
+        seen += line.len();
+        count += 1;
+        if seen >= expected {
+            break;
+        }
+    }
+    lines.drain(..count);
 }
 
 fn truncate_exec_output(mut output: String) -> String {
@@ -325,15 +440,21 @@ mod tests {
     #[test]
     fn poll_reports_completion_pending_and_timeout() {
         assert!(matches!(
-            poll_state(&finished_lines(), "n", Duration::ZERO),
+            poll_state(&finished_lines(), "n", "$ ", "cargo test", Duration::ZERO),
             ExecPoll::Finished { code: Some(0), .. }
         ));
         assert!(matches!(
-            poll_state(&[], "n", EXEC_TIMEOUT - Duration::from_secs(1)),
+            poll_state(
+                &[],
+                "n",
+                "$ ",
+                "cargo test",
+                EXEC_TIMEOUT - Duration::from_secs(1)
+            ),
             ExecPoll::Pending
         ));
         assert!(matches!(
-            poll_state(&[], "n", EXEC_TIMEOUT),
+            poll_state(&[], "n", "$ ", "cargo test", EXEC_TIMEOUT),
             ExecPoll::Timeout
         ));
     }
@@ -347,10 +468,69 @@ mod tests {
             "printf '\\n__REPTERM_EXEC_END_n__:%s\\n' \"$?\"".to_owned(),
             "__REPTERM_EXEC_END_n__:0".to_owned(),
         ];
-        let (output, code) = extract_exec_output(&lines, "n").unwrap();
+        let (output, code) = extract_exec_output(&lines, "n", "$ ", "cargo test").unwrap();
         assert_eq!(code, Some(0));
         assert!(output.contains("running 1 test"));
         assert!(!output.contains("__REPTERM_EXEC"));
         assert!(!output.contains("printf"));
+    }
+
+    #[test]
+    fn extraction_strips_prompt_prefixed_command_and_wrapper_echoes() {
+        let lines = vec![
+            "__REPTERM_EXEC_BEGIN_n__".to_owned(),
+            "$  cargo test".to_owned(),
+            "running 1 test".to_owned(),
+            "user@host:~/repo$ printf '\\n__REPTERM_EXEC_END_n__:%s\\n' \"$?\"".to_owned(),
+            "__REPTERM_EXEC_END_n__:0".to_owned(),
+            "user@host:~/repo$ ".to_owned(),
+        ];
+        let (output, code) = extract_exec_output(&lines, "n", "$ ", "cargo test").unwrap();
+        assert_eq!(code, Some(0));
+        assert_eq!(output, "running 1 test");
+    }
+
+    #[test]
+    fn extraction_removes_a_command_echo_wrapped_by_a_narrow_pane() {
+        let lines = vec![
+            "__REPTERM_EXEC_BEGIN_n__".to_owned(),
+            "$  cargo".to_owned(),
+            " test".to_owned(),
+            "running 1 test".to_owned(),
+            "__REPTERM_EXEC_END_n__:0".to_owned(),
+        ];
+        let (output, code) = extract_exec_output(&lines, "n", "$ ", "cargo test").unwrap();
+        assert_eq!(code, Some(0));
+        assert_eq!(output, "running 1 test");
+    }
+
+    #[test]
+    fn extraction_matches_markers_wrapped_by_a_narrow_pane() {
+        let lines = vec![
+            "__REPTERM_EXEC_BEG".to_owned(),
+            "IN_n__".to_owned(),
+            "$  cargo test".to_owned(),
+            "running 1 test".to_owned(),
+            "__REPTERM_EXEC_END".to_owned(),
+            "_n__:0".to_owned(),
+            "$ ".to_owned(),
+        ];
+        let (output, code) = extract_exec_output(&lines, "n", "$ ", "cargo test").unwrap();
+        assert_eq!(code, Some(0));
+        assert_eq!(output, "running 1 test");
+    }
+
+    #[test]
+    fn extraction_ignores_a_wrapped_echo_of_the_end_wrapper() {
+        let lines = vec![
+            "__REPTERM_EXEC_BEGIN_n__".to_owned(),
+            "out".to_owned(),
+            "$ printf '\\n__REPTERM_EXEC_END".to_owned(),
+            "_n__:%s\\n' \"$?\"".to_owned(),
+            "__REPTERM_EXEC_END_n__:0".to_owned(),
+        ];
+        let (output, code) = extract_exec_output(&lines, "n", "$ ", "ls").unwrap();
+        assert_eq!(code, Some(0));
+        assert_eq!(output, "out");
     }
 }
