@@ -297,7 +297,7 @@ impl App {
                 ui.label("Session");
                 ui.checkbox(&mut form.remember_session, "Remember session")
                     .on_hover_text(
-                        "Autosaves tabs, panes and directories every 10 seconds and on exit. Command history is filtered for credentials and never replayed.",
+                        "Autosaves tabs, panes and directories every 10 seconds and on exit. Command history is never saved.",
                     );
                 if ui
                     .button("Clear session")

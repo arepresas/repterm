@@ -10,8 +10,8 @@ pub const SESSION_VERSION: u32 = 1;
 const HISTORY_LIMIT: usize = 20;
 
 /// Persisted layout for every workspace. Autosaves mark `clean_exit` false so a
-/// launch can tell a crash from a normal quit. Commands are only stored as a
-/// sanitized history tail; they are never replayed on restore.
+/// launch can tell a crash from a normal quit. Command history is not persisted;
+/// only the layout, directories and titles are stored.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct SessionState {
@@ -47,7 +47,6 @@ pub struct TabSnapshot {
     pub panes: Vec<PaneSnapshot>,
     pub split: SplitAxis,
     pub active_pane: usize,
-    pub branch: Option<String>,
     pub history_tail: Vec<String>,
 }
 
@@ -72,26 +71,31 @@ impl SessionState {
             create_private_dir(parent)?;
         }
 
+        // Write next to the target and rename so a crash mid-write never leaves
+        // a truncated or malformed sessions.json behind.
+        let tmp = path.with_extension("json.tmp");
         #[cfg(unix)]
-        let file = {
+        {
             use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
             let file = OpenOptions::new()
                 .write(true)
                 .create(true)
                 .truncate(true)
                 .mode(0o600)
-                .open(path)?;
+                .open(&tmp)?;
             file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
-            file
-        };
+            serde_json::to_writer_pretty(file, self).map_err(std::io::Error::other)?;
+        }
         #[cfg(not(unix))]
-        let file = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(path)?;
-
-        serde_json::to_writer_pretty(file, self).map_err(std::io::Error::other)
+        {
+            let file = OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .open(&tmp)?;
+            serde_json::to_writer_pretty(file, self).map_err(std::io::Error::other)?;
+        }
+        std::fs::rename(tmp, path)
     }
 
     pub fn save(&self) -> std::io::Result<()> {
@@ -174,8 +178,8 @@ fn valid_workspace(value: &str) -> Option<String> {
     (!value.is_empty() && !value.starts_with('-')).then(|| value.to_owned())
 }
 
-/// Commands are the only thing in a snapshot that can carry secrets, so the
-/// tail is filtered conservatively before it ever reaches disk.
+/// Sanitizes history read from older snapshots; new snapshots never write
+/// commands. Lines that may carry secrets are dropped conservatively.
 pub fn sanitize_history<I, S>(lines: I) -> Vec<String>
 where
     I: IntoIterator<Item = S>,
@@ -208,6 +212,13 @@ pub fn contains_secret(text: &str) -> bool {
         || upper.contains("KEY")
         || upper.contains("PASSWORD")
         || upper.contains("PASSWD")
+        || lower.contains("sk-")
+        || lower.contains("akia")
+        || lower.contains("xox")
+        || lower.contains("glpat-")
+        || lower.contains("npm_")
+        || lower.contains("bearer ")
+        || lower.contains("database_url")
         || lower.contains("ghp_")
         || lower.contains("github_pat_")
 }
@@ -252,7 +263,6 @@ mod tests {
                     }],
                     split: SplitAxis::Horizontal,
                     active_pane: 0,
-                    branch: Some("main".to_owned()),
                     history_tail: vec!["cargo test".to_owned()],
                 }],
                 active_tab: 0,
@@ -326,10 +336,17 @@ mod tests {
             "SSH_KEY=1",
             "PRIVATE_KEY",
             "github_pat_123",
+            "curl -H \"Authorization: Bearer sk-proj-abc\"",
+            "AKIAIOSFODNN7EXAMPLE",
+            "xoxb-1234567890",
+            "glpat-abcdef",
+            "npm_abcdef",
+            "DATABASE_URL=postgres://user:pass@host/db",
         ] {
             assert!(contains_secret(line), "{line} should be filtered");
         }
         assert!(!contains_secret("cargo build --release"));
+        assert!(!contains_secret("git commit -m fix"));
     }
 
     #[test]

@@ -190,7 +190,7 @@ impl App {
             session,
             workspace,
             crash_snapshot,
-            last_autosave: Some(std::time::Instant::now()),
+            last_autosave: None,
             exit_saved: false,
             palette: PaletteState::default(),
         };
@@ -263,32 +263,28 @@ impl App {
                 continue;
             };
             let mut panes = Vec::new();
-            let mut history = Vec::new();
             let mut primary_cwd = None;
             for (index, pane) in tab.panes.iter().enumerate() {
                 let cwd = pane_cwd_from_title(&pane.title, home.as_deref())
                     .or_else(|| pane.cwd.clone())
+                    .filter(|path| !persistence::contains_secret(&path.to_string_lossy()))
                     .map(|path| path.to_string_lossy().into_owned());
                 if index == tab.active_pane {
                     primary_cwd = cwd.clone();
                 }
-                history.extend(pane.history_tail.iter().cloned());
                 panes.push(PaneSnapshot {
                     cwd,
                     title: safe_title(&pane.title),
                 });
             }
-            let branch = primary_cwd
-                .as_deref()
-                .and_then(crate::gitinfo::current_branch);
             tabs.push(TabSnapshot {
                 cwd: primary_cwd,
                 title: safe_title(tab.title()),
                 panes,
                 split: tab.split,
                 active_pane: tab.active_pane,
-                branch,
-                history_tail: persistence::sanitize_history(history),
+                // History is not used by the UI, so never write commands to disk.
+                history_tail: Vec::new(),
             });
         }
         Workspace { tabs, active_tab }
@@ -314,8 +310,7 @@ impl App {
     }
 
     fn autosave_session(&mut self, ctx: &egui::Context) {
-        if !self.settings.remember_session || self.crash_snapshot.is_some() || self.tabs.is_empty()
-        {
+        if !self.settings.remember_session || self.crash_snapshot.is_some() || self.exit_saved {
             return;
         }
         let now = std::time::Instant::now();
@@ -349,7 +344,7 @@ impl App {
         }
         self.last_probe = None;
         self.changes.clear();
-        self.last_autosave = Some(std::time::Instant::now());
+        self.last_autosave = None;
         ctx.request_repaint();
     }
 
@@ -965,6 +960,11 @@ impl eframe::App for App {
             if self.palette.open {
                 self.palette.open = false;
             } else {
+                ctx.input_mut(|input| {
+                    input.events.retain(|event| {
+                        !matches!(event, egui::Event::Text(text) if text.eq_ignore_ascii_case("p"))
+                    });
+                });
                 self.open_palette(ctx);
             }
         }

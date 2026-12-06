@@ -42,8 +42,8 @@ pub struct Pane {
     /// Directory the PTY was started in. Used by session snapshots when the
     /// shell never emits a path-shaped OSC title.
     pub cwd: Option<PathBuf>,
-    /// Recent commands seen by the shell hooks. Persistence filters these for
-    /// credentials before writing them; they are only shown as context.
+    /// Recent commands seen by the shell hooks. Kept in memory only; session
+    /// snapshots never write commands to disk.
     pub history_tail: Vec<String>,
     notification_hooks: bool,
     task: Option<RunningTask>,

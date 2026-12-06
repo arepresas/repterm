@@ -86,11 +86,12 @@ impl App {
 
         if enter {
             let typed = self.palette.query.trim();
-            if !typed.is_empty() {
-                switch = Some(typed.to_owned());
-            } else if let Some(first) = matches.first() {
-                switch = Some(first.clone());
-            }
+            switch = matches
+                .iter()
+                .find(|name| name.as_str() == typed)
+                .cloned()
+                .or_else(|| (matches.len() == 1).then(|| matches[0].clone()))
+                .or_else(|| (!typed.is_empty()).then(|| typed.to_owned()));
         }
         if let Some(name) = switch {
             self.palette.open = false;

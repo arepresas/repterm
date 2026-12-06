@@ -61,7 +61,7 @@ Split panes are equal-sized and share the tab's directory and git bar; switching
 
 ## Sessions and workspaces
 
-repterm autosaves the open tabs, pane splits, directories, titles and current git branch every 10 seconds and on a normal exit to `$XDG_DATA_HOME/repterm/sessions.json` (or `~/.local/share/repterm/sessions.json`). The next launch restores the layout and starts each shell directly in its saved directory. Running commands are never replayed; only a short history tail is kept for reference, and lines containing common credential names or token prefixes such as `AWS_SECRET`, `*_TOKEN`, `*_KEY`, `ghp_*` and `github_pat_*` are removed before anything is written.
+repterm autosaves the open tabs, pane splits, directories and titles every 10 seconds and on a normal exit to `$XDG_DATA_HOME/repterm/sessions.json` (or `~/.local/share/repterm/sessions.json`). The next launch restores the layout and starts each shell directly in its saved directory. Shell command history is never saved or replayed, and titles or paths containing common credential names or token prefixes such as `AWS_SECRET`, `*_TOKEN`, `*_KEY`, `ghp_*`, `github_pat_*`, `sk-*` and `DATABASE_URL` are filtered before anything is written.
 
 Named workspaces keep separate tab sets. Press `Ctrl+Shift+P` to open the palette, type a name to create it or select an existing one, or start directly with `repterm --workspace backend`. If repterm exits unexpectedly, the next launch shows a **Previous session crashed** banner with **Restore** and **Discard** buttons. Disable persistence with **Settings → Session → Remember session**, and delete the saved file immediately with **Clear session**.
 
