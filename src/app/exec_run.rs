@@ -448,9 +448,7 @@ fn remove_command_echo(lines: &mut Vec<String>, prompt: &str, command: &str) {
     let looks_like_start = |text: &str| {
         let text = text.trim();
         !text.is_empty()
-            && (text.contains(command)
-                || command.starts_with(text)
-                || text.starts_with(command))
+            && (text.contains(command) || command.starts_with(text) || text.starts_with(command))
     };
     let matches_first = if prompt.is_empty() {
         looks_like_start(first)
