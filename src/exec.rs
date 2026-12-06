@@ -279,6 +279,9 @@ pub fn command_error(command: &str) -> Option<&'static str> {
     if command.trim_end().ends_with('\\') {
         return Some("command ends with a line continuation");
     }
+    if command.contains('!') {
+        return Some("command contains history expansion");
+    }
     if command.contains("<<")
         || command.trim_end().ends_with(['|', '&', ';'])
         || balanced_parens(command) == Some(false)
@@ -380,7 +383,20 @@ fn is_simple_command(command: &str) -> bool {
         (ch.is_control() && ch != '\t')
             || matches!(
                 ch,
-                ';' | '&' | '|' | '>' | '<' | '`' | '!' | '\'' | '"' | '\\' | '$' | '(' | ')'
+                ';' | '&'
+                    | '|'
+                    | '>'
+                    | '<'
+                    | '`'
+                    | '!'
+                    | '\''
+                    | '"'
+                    | '\\'
+                    | '$'
+                    | '('
+                    | ')'
+                    | '{'
+                    | '}'
             )
     })
 }

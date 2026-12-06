@@ -1,6 +1,6 @@
 use super::{
     apply_permission, call_permission_key, clear_tool_turn, new_tool_turn, next_tool_action,
-    next_tool_action_with_policy, permission_pending, permission_rows, push_tool_results,
+    next_tool_action_with_policy, permission_pending, permission_rows, push_tool_results, Grant,
     PermissionDecision, PermissionRequest, ToolAction, ToolTurn,
 };
 use crate::app::ChatState;
@@ -435,6 +435,8 @@ fn exec_policy_rejects_process_substitution_and_globs() {
         "cat <<EOF",
         "ls |",
         "make test &&",
+        "ls {..,/etc}",
+        "echo !foo",
     ] {
         assert!(
             !matches!(
@@ -480,7 +482,10 @@ fn session_grant_marks_execute_as_granted() {
     apply_permission(&mut turn, &mut allowed, PermissionDecision::AllowAlways);
     assert!(matches!(
         next_tool_action_with_policy(&turn, &allowed, &ExecPolicy::default()),
-        ToolAction::Execute { granted: true, .. }
+        ToolAction::Execute {
+            grant: Grant::Session,
+            ..
+        }
     ));
     std::fs::remove_dir_all(&root).ok();
 }

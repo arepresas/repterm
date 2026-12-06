@@ -45,8 +45,15 @@ pub enum PermissionDecision {
     Deny,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Grant {
+    None,
+    Once,
+    Session,
+}
+
 pub enum ToolAction {
-    Execute { call: ToolCall, granted: bool },
+    Execute { call: ToolCall, grant: Grant },
     Ask(PermissionRequest),
     Deny { call: ToolCall, reason: String },
     Finish,
@@ -148,7 +155,7 @@ pub(super) fn next_tool_action_with_policy(
             ExecDecision::Allow => {
                 return ToolAction::Execute {
                     call: call.clone(),
-                    granted: false,
+                    grant: Grant::None,
                 }
             }
             ExecDecision::Deny => {
@@ -167,13 +174,19 @@ pub(super) fn next_tool_action_with_policy(
         let Some(key) = call_permission_key(call, &turn.cwd) else {
             return ToolAction::Execute {
                 call: call.clone(),
-                granted: false,
+                grant: Grant::None,
             };
         };
-        if allowed.contains(&key) || turn.once_allowed.contains(&key) {
+        if allowed.contains(&key) {
             return ToolAction::Execute {
                 call: call.clone(),
-                granted: true,
+                grant: Grant::Session,
+            };
+        }
+        if turn.once_allowed.contains(&key) {
+            return ToolAction::Execute {
+                call: call.clone(),
+                grant: Grant::Once,
             };
         }
         return ToolAction::Ask(PermissionRequest {
@@ -187,15 +200,20 @@ pub(super) fn next_tool_action_with_policy(
     let Some(key) = call_permission_key(call, &turn.cwd) else {
         return ToolAction::Execute {
             call: call.clone(),
-            granted: false,
+            grant: Grant::None,
         };
     };
-    if is_within(&key.path, &turn.cwd) || allowed.contains(&key) || turn.once_allowed.contains(&key)
-    {
-        ToolAction::Execute {
+    if allowed.contains(&key) {
+        return ToolAction::Execute {
             call: call.clone(),
-            granted: true,
-        }
+            grant: Grant::Session,
+        };
+    }
+    if is_within(&key.path, &turn.cwd) || turn.once_allowed.contains(&key) {
+        return ToolAction::Execute {
+            call: call.clone(),
+            grant: Grant::Once,
+        };
     } else {
         ToolAction::Ask(PermissionRequest {
             call: call.clone(),

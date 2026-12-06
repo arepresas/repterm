@@ -1,7 +1,7 @@
 use super::exec_run::{ExecRun, PendingExec};
 use super::tools_turn::{
     apply_permission, call_command, clear_tool_turn, is_exec_call, new_tool_turn,
-    next_tool_action_with_policy, push_tool_results, settle_tool_turn, PermissionDecision,
+    next_tool_action_with_policy, push_tool_results, settle_tool_turn, Grant, PermissionDecision,
     ToolAction, ToolTurn,
 };
 use super::App;
@@ -242,7 +242,7 @@ impl App {
                 break;
             }
             match next_tool_action_with_policy(&turn, &self.allowed_tools, &policy) {
-                ToolAction::Execute { call, granted } => {
+                ToolAction::Execute { call, grant } => {
                     turn.consume_once(&call);
                     if is_exec_call(&call) {
                         if !self.settings.agent_exec {
@@ -266,15 +266,14 @@ impl App {
                         };
                         match self.start_exec(&call, &command, turn.pane_id, &turn.cwd) {
                             Ok(run) => {
-                                let decision = if granted
-                                    && policy.evaluate(&run.command) != ExecDecision::Allow
-                                {
-                                    ExecDecision::SessionAllow
-                                } else if policy.evaluate(&run.command) == ExecDecision::Allow {
-                                    ExecDecision::Allow
-                                } else {
-                                    ExecDecision::Approve
-                                };
+                                let decision =
+                                    if policy.evaluate(&run.command) == ExecDecision::Allow {
+                                        ExecDecision::Allow
+                                    } else if grant == Grant::Session {
+                                        ExecDecision::SessionAllow
+                                    } else {
+                                        ExecDecision::Approve
+                                    };
                                 exec::audit(
                                     &run.command,
                                     &run.cwd,

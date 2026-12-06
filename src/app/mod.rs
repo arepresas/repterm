@@ -110,8 +110,8 @@ impl App {
         cc: &eframe::CreationContext<'_>,
     ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
         let settings = crate::settings::load();
-        let notifications_enabled =
-            settings.notify_threshold_secs.is_some() && notifications::supported();
+        let notifications_enabled = settings.agent_exec
+            || (settings.notify_threshold_secs.is_some() && notifications::supported());
         let cli_workspace = persistence::workspace_from_args(
             std::env::args_os()
                 .skip(1)
@@ -172,11 +172,6 @@ impl App {
         if tabs.is_empty() {
             tabs.add(&cc.egui_ctx, notifications_enabled)?;
         }
-        tabs.add(
-            &cc.egui_ctx,
-            settings.agent_exec
-                || (settings.notify_threshold_secs.is_some() && notifications::supported()),
-        )?;
         let (probe_tx, probe_rx) = std::sync::mpsc::channel();
         let (branch_tx, branch_rx) = std::sync::mpsc::channel();
         let (diff_tx, diff_rx) = std::sync::mpsc::channel();
@@ -296,7 +291,8 @@ impl App {
     }
 
     fn notifications_enabled(&self) -> bool {
-        self.settings.notify_threshold_secs.is_some() && notifications::supported()
+        self.settings.agent_exec
+            || (self.settings.notify_threshold_secs.is_some() && notifications::supported())
     }
 
     fn snapshot_workspace(&self) -> Workspace {
