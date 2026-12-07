@@ -5,7 +5,8 @@ This runbook covers the GitHub-native automation around `agent-repro`,
 gating, performance budgets, status labels, timing metrics, commit titles, lock
 hygiene, retriggering, and secret rotation.
 
-Helper scripts live in [`scripts/agent/`](../scripts/agent/) and
+Helper scripts live in [`scripts/agent/`](../scripts/agent/),
+[`scripts/perf/`](../scripts/perf/), and
 [`scripts/repro/`](../scripts/repro/). They use the same `gh api` and `jq`
 tooling as the workflows and do not require a local checkout of any other
 service.
@@ -39,6 +40,9 @@ These labels mirror the issue status and make queue depth visible:
 skipped run clears all `agent:*` labels. `agent:failed` and `agent:stuck` stay
 until the issue is claimed again or closed. The issue status remains the
 source of truth; labels are for dashboards and on-call triage.
+`perf:regression` is a pull-request label applied by the perf tracker, not an
+issue status label; it is removed when a later measurement is back under the
+advisory threshold.
 
 Create the labels once, then apply or replace them by state:
 
@@ -164,8 +168,9 @@ scripts/repro/repro.sh run --issue 84 --artifacts-url "$RUN_URL"
 The repro agent uses a default-deny permission list: it may read, glob, and
 grep; it may edit only `repro/<issue>/`; it has no shell permission at all.
 Everything else, including network tools, cargo, subagents, external
-directories, and nested `.env*` files, is denied, so the issue body cannot turn
-the agent into an arbitrary-code runner. The helper checks `git status` after
+directories, and `.env*` access through `read`, `glob`, `grep`, or `list`, is
+denied, so the issue body cannot turn the agent into an arbitrary-code runner.
+The helper checks `git status` after
 the agent and after the repro script, restores protected paths from the base
 commit, and downgrades any attempt that touched tracked or protected files to
 `NEEDS-INFO`. It parks only issues in `Todo` or an empty status and skips an
@@ -208,6 +213,14 @@ the API and proceeds only when it still has the `bug` label, status `Todo`, and
 no `agent:repro-confirmed` label, so a confirmed bug is not re-run while
 `agent-todo` prepares to claim it.
 
+The workflow parks the issue in `needs-info` right after the gate, before it
+installs the Rust toolchain, the Cargo prefetch, or the OpenCode CLI, so a slow
+or failed install cannot leave the issue in `Todo` for the poll to redispatch.
+A step that fails after the gate comments the run URL on the issue, so a failed
+install is visible instead of silent. `scripts/repro/repro.sh run` treats
+`needs-info` as patchable and moves the issue back to `Todo` only on
+`CONFIRMED`.
+
 The workflow sets `permissions: {}` at the top. The repro job gets
 `contents: write` for the `refs/agent-locks/issue-N` compare-and-swap,
 `issues: write` for the comment and status transition, and `actions: read`; it
@@ -221,10 +234,12 @@ prefetch uses the job's `CARGO_HOME` under `HOME`, which is the registry path
 the sandbox binds read-only. The sandbox uses `--unshare-all` and has no
 network, so an unfetched registry would fail collection with a dependency error
 instead of exercising the bug. Keep `OPENCODE_API_KEY` and `GH_TOKEN` scoped to
-the helper step; the helper unsets both before the agent and the repro script
-run, so never put either in a job-level `env`. Collection failures caused by
-the toolchain or dependency fetch downgrade to `NEEDS-INFO` and never publish
-`CONFIRMED`.
+the helper step; the helper unsets `GH_TOKEN`, `GITHUB_TOKEN`, `AGENT_PAT`,
+`TINYFISH_API_KEY`, and `ACTIONS_*` before the agent and the repro script run,
+so never put those in a job-level `env`. `OPENCODE_API_KEY` does reach the agent
+process because the model call requires it, and it is never written to
+artifacts. Collection failures caused by the toolchain or dependency fetch
+downgrade to `NEEDS-INFO` and never publish `CONFIRMED`.
 
 ## Commit titles
 

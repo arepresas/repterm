@@ -25,8 +25,8 @@ concurrency:
 jobs:
   dispatch:
     # Status changes emit no `issues` event; poll Todo bugs and dispatch the
-    # repro job once per issue. The helper parks each issue outside Todo as its
-    # first step, so later polls do not redispatch it.
+    # repro job once per issue. The repro job parks each issue in `needs-info`
+    # before installing tools, so later polls do not redispatch it.
     if: github.event_name == 'schedule'
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -137,6 +137,19 @@ jobs:
           echo "issue=$ISSUE_NUMBER" >> "$GITHUB_OUTPUT"
           echo "run=true" >> "$GITHUB_OUTPUT"
 
+      # Park the issue before the long installs so agent-todo cannot claim it
+      # and a failed install cannot be redispatched by the 15-minute poll. The
+      # helper moves it back to Todo only on CONFIRMED.
+      - name: Park the issue before installing tools
+        if: steps.gate.outputs.run == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ISSUE_NUMBER: ${{ steps.gate.outputs.issue }}
+        run: |
+          set -euo pipefail
+          gh api -X PATCH "repos/$GITHUB_REPOSITORY/issues/$ISSUE_NUMBER" \
+            -H "X-GitHub-Api-Version: 2026-03-10" -f status=needs-info >/dev/null
+
       - name: Install Rust toolchain
         if: steps.gate.outputs.run == 'true'
         uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
@@ -196,3 +209,17 @@ jobs:
           name: repro-${{ steps.gate.outputs.issue || github.run_id }}
           path: repro/
           if-no-files-found: ignore
+
+      # A failed install leaves the issue parked in needs-info; surface the run
+      # instead of failing silently so a maintainer can retry.
+      - name: Comment on the issue when the run fails
+        if: failure() && steps.gate.outputs.run == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ISSUE_NUMBER: ${{ steps.gate.outputs.issue }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          gh api -X POST "repos/$GITHUB_REPOSITORY/issues/$ISSUE_NUMBER/comments" \
+            -H "X-GitHub-Api-Version: 2026-03-10" \
+            -f body="The repro run failed before it could publish a verdict; see $RUN_URL. The issue stays in \`needs-info\`." >/dev/null

@@ -70,7 +70,12 @@ case "$args" in
   *"issues/"*"labels"*)
     case "$args" in
       *"--paginate"*) printf '%s\n' "${GH_LABELS:-}" ;;
-      *) ;;
+      *)
+        if [ "${GH_LABEL_MODE:-ok}" = "fail" ]; then
+          echo "gh: label update failed" >&2
+          exit 1
+        fi
+        ;;
     esac
     ;;
   *"repos/"*"issues/"*)
@@ -225,6 +230,81 @@ else
   fail "CONFIRMED unlocks Todo"
 fi
 
+export GH_LOG="$TMP/publish-label-fail.gh.log"
+: > "$GH_LOG"
+set +e
+LABEL_FAIL_OUT="$(PATH="$TMP/bin:$PATH" GITHUB_REPOSITORY="owner/repo" \
+  GH_STATUS="needs-info" GH_LABEL_MODE="fail" \
+  "$REPRO" publish --issue 84 --verdict CONFIRMED --dir "$ART" 2>&1)"
+LABEL_FAIL_RC=$?
+set -e
+if [ "$LABEL_FAIL_RC" -ne 0 ] \
+  && ! logged "status=Todo" \
+  && ! logged "comments"; then
+  pass "a failed confirmed-label API call never publishes Todo"
+else
+  fail "a failed confirmed-label API call never publishes Todo (rc=$LABEL_FAIL_RC): $LABEL_FAIL_OUT"
+fi
+
+export GH_LOG="$TMP/publish-status-fail.gh.log"
+: > "$GH_LOG"
+set +e
+STATUS_FAIL_OUT="$(PATH="$TMP/bin:$PATH" GITHUB_REPOSITORY="owner/repo" \
+  GH_STATUS="needs-info" GH_PATCH_MODE="fail" \
+  "$REPRO" publish --issue 84 --verdict CONFIRMED --dir "$ART" 2>&1)"
+STATUS_FAIL_RC=$?
+set -e
+if [ "$STATUS_FAIL_RC" -ne 0 ] \
+  && logged "labels[]=agent:repro-confirmed" \
+  && logged "-X DELETE" \
+  && logged "labels/agent:repro-confirmed" \
+  && ! logged "comments"; then
+  pass "a failed Todo PATCH rolls back agent:repro-confirmed"
+else
+  fail "a failed Todo PATCH rolls back agent:repro-confirmed (rc=$STATUS_FAIL_RC): $STATUS_FAIL_OUT"
+fi
+
+MODEL="opencode-go/test"
+sed -n '/^agent_config() {/,/^}/p' "$REPRO" > "$TMP/agent-config.sh"
+AGENT_CONFIG="$(MODEL="$MODEL" bash -c 'source "$1"; agent_config 84' _ "$TMP/agent-config.sh")"
+if jq -e '
+  (.permissions | any(.action == "read" and .resource == ".env*" and .effect == "deny")) and
+  (.permissions | any(.action == "glob" and .resource == ".env*" and .effect == "deny")) and
+  (.permissions | any(.action == "grep" and .resource == ".env*" and .effect == "deny")) and
+  (.permissions | any(.action == "list" and .resource == ".env*" and .effect == "deny"))
+' >/dev/null <<<"$AGENT_CONFIG"; then
+  pass "the agent config denies .env access through read, glob, grep, and list"
+else
+  fail "the agent config does not consistently deny .env access: $AGENT_CONFIG"
+fi
+
+RESTORE_REPO="$TMP/restore-protected"
+mkdir -p "$RESTORE_REPO/scripts/perf"
+printf 'protected\n' > "$RESTORE_REPO/scripts/perf/helper.sh"
+git -C "$RESTORE_REPO" init -q
+git -C "$RESTORE_REPO" config user.email "restore-test@example.com"
+git -C "$RESTORE_REPO" config user.name "Restore Test"
+git -C "$RESTORE_REPO" add scripts/perf/helper.sh
+git -C "$RESTORE_REPO" commit -qm init
+RESTORE_SHA="$(git -C "$RESTORE_REPO" rev-parse HEAD)"
+rm -f "$RESTORE_REPO/scripts/perf/helper.sh"
+sed -n '/^restore_protected_paths() {/,/^}/p' "$REPRO" > "$TMP/restore-protected.sh"
+if REPO_ROOT="$RESTORE_REPO" bash -c \
+  'source "$1"; restore_protected_paths "$2"' _ "$TMP/restore-protected.sh" "$RESTORE_SHA" \
+  && [ "$(cat "$RESTORE_REPO/scripts/perf/helper.sh")" = "protected" ]; then
+  pass "restore_protected_paths restores deleted protected files"
+else
+  fail "restore_protected_paths did not restore a deleted protected file"
+fi
+
+if grep -q 'exec setsid --wait' "$REPRO" \
+  && grep -Fq 'kill -TERM -- "-$run_pid"' "$REPRO" \
+  && grep -Fq 'kill -KILL -- "-$run_pid"' "$REPRO"; then
+  pass "the sandbox watchdog terminates the whole process group"
+else
+  fail "the sandbox watchdog does not terminate the whole process group"
+fi
+
 COLLECT="$TMP/collect"
 mkdir -p "$COLLECT"
 cat > "$COLLECT/repro.sh" <<EOF
@@ -299,6 +379,27 @@ if [ "$UNSAFE_RC" -eq 0 ] \
   pass "--allow-unsafe runs the repro directly and warns loudly"
 else
   fail "--allow-unsafe runs the repro directly and warns loudly (rc=$UNSAFE_RC): $UNSAFE_OUT"
+fi
+
+MUTATE_DIR="$TMP/sandbox-mutates-tracked"
+mkdir -p "$MUTATE_DIR"
+cat > "$MUTATE_DIR/repro.sh" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+printf '\nmutated\n' >> README.md
+exit 1
+EOF
+set +e
+MUTATE_OUT="$(clean_env PATH="$NOBWRAP:$PATH" DISPLAY=:0 \
+  "$REPRO" collect --dir "$MUTATE_DIR" --timeout 5 --allow-unsafe 2>&1)"
+MUTATE_RC=$?
+set -e
+if [ "$MUTATE_RC" -ne 0 ] \
+  && contains "$MUTATE_OUT" "modified tracked files" \
+  && [ -e "$MUTATE_DIR/log.txt" ]; then
+  pass "collect rejects tracked-file edits in the throwaway checkout"
+else
+  fail "collect rejects tracked-file edits in the throwaway checkout (rc=$MUTATE_RC): $MUTATE_OUT"
 fi
 
 CRED_DIR="$TMP/fail-closed-credentials"

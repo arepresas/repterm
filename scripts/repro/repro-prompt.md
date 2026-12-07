@@ -16,7 +16,7 @@ Strict rules:
 - Do not run shell commands, `cargo`, `gh`, `curl`, `wget`, package managers,
   `sudo`, or destructive commands. The helper runs your script afterwards.
 - Do not modify `.env*`, `.github/`, `scripts/agent/`, `scripts/repro/`,
-  `AGENTS.md`, or `commitlint.config.js`.
+  `scripts/perf/`, `AGENTS.md`, or `commitlint.config.js`.
 - Keep `repro/{{ISSUE}}/repro.sh` copy-paste runnable from the repository root.
   Start it with `#!/usr/bin/env bash` and `set -euo pipefail`.
 - The script must exit non-zero when the bug is present. The helper downgrades

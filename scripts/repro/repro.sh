@@ -349,6 +349,14 @@ collect_repro() {
   cp -a "$dir/." "$sandbox_dir/"
   local sandbox_script="${sandbox_dir}/repro.sh"
   cp "$script" "$sandbox_script"
+  local sandbox_manifest
+  sandbox_manifest="$(mktemp "${TMPDIR:-/tmp}/repro-manifest.XXXXXX")"
+  (
+    cd "$sandbox"
+    find . -type f ! -path './repro/*' ! -path './.cargo/*' \
+      ! -path './.rustup/*' ! -name '.sandbox-started' ! -name '.oversize' \
+      -print0 | sort -z | xargs -0 -r sha256sum
+  ) > "$sandbox_manifest"
 
   # Cap file growth inside the sandbox so a bad script cannot fill the runner.
   local file_blocks=$(( max_sandbox_bytes / 1024 ))
@@ -359,7 +367,7 @@ collect_repro() {
   local run_script="$sandbox_script"
   if bwrap_works; then
     sandbox_mode="bwrap"
-    run_script="/mnt/repro/${issue}/repro.sh"
+    run_script="/mnt/work/repro/${issue}/repro.sh"
     local host_home="${HOME:-}"
     if host_home="$(getent passwd "$(id -u)" 2>/dev/null | cut -d: -f6)" && [ -n "$host_home" ]; then
       :
@@ -383,27 +391,38 @@ collect_repro() {
     isolate=(bwrap --unshare-all --die-with-parent --clearenv --as-pid-1
       --ro-bind / / --dev /dev --proc /proc
       # Hide host home/run dirs so tokens in config files and agent sockets are
-      # not readable from the repro process.
-      --tmpfs /home --tmpfs /root --tmpfs /run
-      --tmpfs /mnt --bind "$sandbox" /mnt --chdir /mnt
-      --ro-bind-try "${cargo_bin_src}/bin" /mnt/.cargo/bin
-      --ro-bind-try "${cargo_cache_src}/registry" /mnt/.cargo/registry
-      --ro-bind-try "${cargo_cache_src}/git" /mnt/.cargo/git)
+      # not readable from the repro process. Copy the checkout into a bounded
+      # tmpfs; the host source remains read-only and every writable tmpfs is
+      # size-capped.
+      --size "$tmpfs_bytes" --tmpfs /home
+      --size "$tmpfs_bytes" --tmpfs /root
+      --size "$tmpfs_bytes" --tmpfs /run
+      --size "$tmpfs_bytes" --tmpfs /dev/shm
+      --size "$max_sandbox_bytes" --tmpfs /mnt
+      --dir /mnt/source --ro-bind "$sandbox" /mnt/source
+      --dir /mnt/work --dir /mnt/work/.cargo --dir /mnt/work/.cargo/bin
+      --dir /mnt/work/.cargo/registry --dir /mnt/work/.cargo/git
+      --chdir /mnt/work
+      --ro-bind-try "${cargo_bin_src}/bin" /mnt/work/.cargo/bin
+      --ro-bind-try "${cargo_cache_src}/registry" /mnt/work/.cargo/registry
+      --ro-bind-try "${cargo_cache_src}/git" /mnt/work/.cargo/git)
     if [ -d "$rustup_src" ]; then
-      isolate+=(--overlay-src "$rustup_src" --tmp-overlay /mnt/.rustup)
+      isolate+=(--overlay-src "$rustup_src" --tmp-overlay /mnt/work/.rustup)
     fi
     isolate+=(--size "$tmpfs_bytes" --tmpfs /tmp
-      --setenv PATH "/mnt/.cargo/bin:$PATH" --setenv HOME /tmp --setenv TMPDIR /tmp
-      --setenv CARGO_HOME /mnt/.cargo --setenv RUSTUP_HOME /mnt/.rustup
+      --setenv PATH "/mnt/work/.cargo/bin:$PATH" --setenv HOME /tmp --setenv TMPDIR /tmp
+      --setenv CARGO_HOME /mnt/work/.cargo --setenv RUSTUP_HOME /mnt/work/.rustup
       --setenv RUST_LOG "${RUST_LOG:-debug}")
   elif has_credentials; then
     rm -rf -- "$sandbox"
+    rm -f -- "$sandbox_manifest"
     echo "repro: bubblewrap is unavailable while credentials are set; install bubblewrap or run collection in a secretless job" >&2
     return 1
   elif [ "${ALLOW_UNSAFE:-0}" -eq 1 ]; then
     echo "::warning::Running the repro script WITHOUT bubblewrap because --allow-unsafe was passed; it is not sandboxed and can read or modify the host" >&2
   else
     rm -rf -- "$sandbox"
+    rm -f -- "$sandbox_manifest"
     echo "repro: bubblewrap is required to run the repro script; install bubblewrap or pass --allow-unsafe for an unsandboxed local run" >&2
     return 1
   fi
@@ -419,22 +438,46 @@ collect_repro() {
   set +e
   capture_stream "$max_bytes" "$full" < "$fifo" &
   reader_pid=$!
+  local -a run_command
+  if [ "$sandbox_mode" = "bwrap" ]; then
+    run_command=(timeout --kill-after=15 "$timeout_s" "${isolate[@]}" \
+      ${prefix[@]+"${prefix[@]}"} \
+      bash -c '
+        set -u
+        snapshot() {
+          cd "$1" || exit 1
+          find . -type f ! -path "./repro/*" ! -path "./.cargo/*" \
+            ! -path "./.rustup/*" ! -name ".sandbox-started" \
+            -print0 | sort -z | xargs -0 -r sha256sum
+        }
+        tar -C /mnt/source --exclude="./.cargo" --exclude="./.rustup" -cf - . |
+          tar -C /mnt/work -xf - || exit 1
+        snapshot /mnt/work > /tmp/repro-before.sha256 || exit 1
+        touch /mnt/work/.sandbox-started
+        echo "repro: sandbox started"
+        bash "$1"
+        rc=$?
+        snapshot /mnt/work > /tmp/repro-after.sha256 || exit 1
+        if ! cmp -s /tmp/repro-before.sha256 /tmp/repro-after.sha256; then
+          exit 125
+        fi
+        exit "$rc"
+      ' _ "$run_script")
+  else
+    run_command=(env -u GH_TOKEN -u GITHUB_TOKEN -u AGENT_PAT \
+      -u OPENCODE_API_KEY -u TINYFISH_API_KEY \
+      -u GITHUB_WORKSPACE -u RUNNER_WORKSPACE -u OLDPWD \
+      -u GITHUB_ENV -u GITHUB_OUTPUT -u GITHUB_PATH \
+      -u GITHUB_STEP_SUMMARY -u GITHUB_STATE \
+      -u ACTIONS_RUNTIME_TOKEN -u ACTIONS_ID_TOKEN_REQUEST_TOKEN \
+      -u ACTIONS_ID_TOKEN_REQUEST_URL \
+      RUST_LOG="${RUST_LOG:-debug}" \
+      timeout --kill-after=15 "$timeout_s" \
+      ${isolate[@]+"${isolate[@]}"} ${prefix[@]+"${prefix[@]}"} bash "$run_script")
+  fi
   ( ulimit -f "$file_blocks" 2>/dev/null || true
     cd "$sandbox" || exit 1
-    if [ "$sandbox_mode" = "bwrap" ]; then
-      timeout --kill-after=15 "$timeout_s" "${isolate[@]}" ${prefix[@]+"${prefix[@]}"} \
-        bash -c 'touch /mnt/.sandbox-started; exec bash "$1"' _ "$run_script"
-    else
-      env -u GH_TOKEN -u GITHUB_TOKEN -u AGENT_PAT \
-        -u OPENCODE_API_KEY -u TINYFISH_API_KEY \
-        -u GITHUB_WORKSPACE -u RUNNER_WORKSPACE -u OLDPWD \
-        -u GITHUB_ENV -u GITHUB_OUTPUT -u GITHUB_PATH \
-        -u GITHUB_STEP_SUMMARY -u GITHUB_STATE \
-        -u ACTIONS_RUNTIME_TOKEN -u ACTIONS_ID_TOKEN_REQUEST_TOKEN \
-        -u ACTIONS_ID_TOKEN_REQUEST_URL \
-        RUST_LOG="${RUST_LOG:-debug}" \
-        timeout --kill-after=15 "$timeout_s" ${isolate[@]+"${isolate[@]}"} ${prefix[@]+"${prefix[@]}"} bash "$run_script"
-    fi
+    exec setsid --wait "${run_command[@]}"
   ) > "$fifo" &
   run_pid=$!
   (
@@ -443,9 +486,9 @@ collect_repro() {
       if [ "${size:-0}" -gt "$max_sandbox_bytes" ]; then
         echo "repro sandbox exceeded ${max_sandbox_bytes} bytes" >&2
         : > "${sandbox}/.oversize"
-        kill -TERM "$run_pid" 2>/dev/null || true
+        kill -TERM -- "-$run_pid" 2>/dev/null || true
         sleep 1
-        kill -KILL "$run_pid" 2>/dev/null || true
+        kill -KILL -- "-$run_pid" 2>/dev/null || true
         break
       fi
       sleep 1
@@ -473,18 +516,37 @@ collect_repro() {
   rm -rf -- "$fifo_dir"
   set -e
   [ -n "$rc" ] || rc=0
-  if [ "$sandbox_mode" = "bwrap" ] && [ ! -e "${sandbox}/.sandbox-started" ]; then
+  if [ "$sandbox_mode" = "bwrap" ] \
+    && ! grep -Fq 'repro: sandbox started' "$full"; then
     rm -rf -- "$sandbox"
-    rm -f -- "$full" "${full}.truncated"
+    rm -f -- "$sandbox_manifest" "$full" "${full}.truncated"
     echo "repro: the bubblewrap sandbox failed to start; refusing to treat its exit as a repro" >&2
     return 1
   fi
   if [ -e "${sandbox}/.oversize" ]; then
     rm -rf -- "$sandbox"
-    rm -f -- "$full" "${full}.truncated"
+    rm -f -- "$sandbox_manifest" "$full" "${full}.truncated"
     echo "repro: the repro sandbox exceeded ${max_sandbox_bytes} bytes" >&2
     return 1
   fi
+  local sandbox_manifest_after sandbox_changed=0
+  sandbox_manifest_after="$(mktemp "${TMPDIR:-/tmp}/repro-manifest.XXXXXX")"
+  (
+    cd "$sandbox"
+    find . -type f ! -path './repro/*' ! -path './.cargo/*' \
+      ! -path './.rustup/*' ! -name '.sandbox-started' ! -name '.oversize' \
+      -print0 | sort -z | xargs -0 -r sha256sum
+  ) > "$sandbox_manifest_after"
+  if ! cmp -s "$sandbox_manifest" "$sandbox_manifest_after"; then
+    sandbox_changed=1
+  fi
+  # 125 is reserved by the trusted bwrap shell for an integrity mismatch.
+  # This is intentionally a side channel: output may be capped before a marker
+  # printed at the end can be captured.
+  if [ "$sandbox_mode" = "bwrap" ] && [ "$rc" -eq 125 ]; then
+    sandbox_changed=1
+  fi
+  rm -f -- "$sandbox_manifest" "$sandbox_manifest_after"
   rm -rf -- "$sandbox"
 
   if [ -e "${full}.truncated" ]; then
@@ -501,6 +563,10 @@ collect_repro() {
   artifact_bytes="$(du -sb "$dir" 2>/dev/null | cut -f1 || true)"
   if [ "${artifact_bytes:-0}" -gt "$max_artifact_bytes" ]; then
     echo "repro: repro artifacts exceed ${max_artifact_bytes} bytes" >&2
+    return 1
+  fi
+  if [ "$sandbox_changed" -eq 1 ]; then
+    echo "repro: the repro script modified tracked files in its throwaway checkout" >&2
     return 1
   fi
   printf 'Captured %s log lines (exit %s) in %s%s\n' "$(wc -l < "$log" | tr -d ' ')" "$rc" "$log" "$truncated"
@@ -586,7 +652,7 @@ apply_verdict_label() {
   if [ "$verdict" = "CONFIRMED" ]; then
     gh_api -X POST "repos/${REPO}/issues/${issue}/labels" \
       -f "labels[]=${confirmed}" >/dev/null \
-      || echo "::warning::Could not apply the ${confirmed} label to #${issue}" >&2
+      || return 1
   else
     gh_api -X POST "repos/${REPO}/issues/${issue}/labels" \
       -f "labels[]=${needs_info}" >/dev/null \
@@ -623,9 +689,16 @@ publish_result() {
       # Apply the verdict label before the status PATCH: a bug must never sit in
       # Todo without agent:repro-confirmed, or agent-todo can claim it and the
       # CAS lock makes this gate skip.
-      apply_verdict_label "$issue" "$verdict"
+      if ! apply_verdict_label "$issue" "$verdict"; then
+        rm -f -- "$comment"
+        die "could not apply the verdict label to #${issue}"
+      fi
       if ! gh_api -X PATCH "repos/${REPO}/issues/${issue}" \
           -f status="$status" --jq '.status.name' >/dev/null; then
+        if [ "$verdict" = "CONFIRMED" ]; then
+          gh_api -X DELETE "repos/${REPO}/issues/${issue}/labels/agent:repro-confirmed" \
+            >/dev/null 2>&1 || true
+        fi
         rm -f -- "$comment"
         die "could not update #${issue} status to ${status}"
       fi
@@ -669,7 +742,14 @@ agent_config() {
         {"action": "read", "resource": ".env*", "effect": "deny"},
         {"action": "read", "resource": "*.env*", "effect": "deny"},
         {"action": "glob", "resource": "*", "effect": "allow"},
+        {"action": "glob", "resource": ".env*", "effect": "deny"},
+        {"action": "glob", "resource": "*.env*", "effect": "deny"},
         {"action": "grep", "resource": "*", "effect": "allow"},
+        {"action": "grep", "resource": ".env*", "effect": "deny"},
+        {"action": "grep", "resource": "*.env*", "effect": "deny"},
+        {"action": "list", "resource": "*", "effect": "allow"},
+        {"action": "list", "resource": ".env*", "effect": "deny"},
+        {"action": "list", "resource": "*.env*", "effect": "deny"},
         {"action": "edit", "resource": ("repro/" + $issue + "/*"), "effect": "allow"}
       ]
     }'
@@ -689,7 +769,9 @@ restore_protected_paths() {
   [ -n "$base_sha" ] || return 1
   local path
   for path in scripts/agent scripts/perf scripts/repro .github AGENTS.md commitlint.config.js; do
-    [ -e "$REPO_ROOT/$path" ] || continue
+    if ! git -C "$REPO_ROOT" cat-file -e "${base_sha}:${path}" 2>/dev/null; then
+      continue
+    fi
     git -C "$REPO_ROOT" checkout "$base_sha" -- "$path" || return 1
   done
   git -C "$REPO_ROOT" clean -fdq -- scripts/agent scripts/perf scripts/repro .github || return 1

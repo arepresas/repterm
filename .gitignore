@@ -16,3 +16,4 @@
 /measured/
 /baseline/
 /repro/
+.env*
