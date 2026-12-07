@@ -279,7 +279,7 @@ impl App {
                             command.clone()
                         };
                         match self.start_exec(&call, &exec_text, turn.pane_id, &turn.cwd) {
-                            Ok(run) => {
+                            Ok(mut run) => {
                                 let decision = if policy.evaluate(&command) == ExecDecision::Allow {
                                     ExecDecision::Allow
                                 } else if grant == Grant::Session {
@@ -288,6 +288,7 @@ impl App {
                                     ExecDecision::Approve
                                 };
                                 exec::audit(&command, &run.cwd, decision, policy.risk(&command));
+                                run.original_command = Some(command);
                                 self.chat.running_exec = Some(run);
                                 turn.next += 1;
                                 self.chat.turn = Some(turn);
@@ -428,11 +429,12 @@ impl App {
                 // turn cannot leave the approved command running in the tab.
                 pane.backend.process_command(BackendCommand::Write(vec![3]));
             }
+            let command = run.original_command.as_deref().unwrap_or(&run.command);
             exec::audit(
-                &run.command,
+                command,
                 &run.cwd,
                 ExecDecision::Cancel,
-                ExecPolicy::from_config(&self.settings.exec_allowlist).risk(&run.command),
+                ExecPolicy::from_config(&self.settings.exec_allowlist).risk(command),
             );
             if run.from_tool_call {
                 if let Some(turn) = self.chat.turn.as_mut() {

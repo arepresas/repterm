@@ -21,6 +21,7 @@ pub struct ExecRun {
     pub call_id: String,
     pub pane_id: u64,
     pub command: String,
+    pub original_command: Option<String>,
     pub cwd: std::path::PathBuf,
     pub nonce: String,
     pub prompt: String,
@@ -117,6 +118,7 @@ impl App {
             call_id: call.id.clone(),
             pane_id,
             command: command.to_owned(),
+            original_command: None,
             cwd: cwd.to_path_buf(),
             nonce,
             prompt,
@@ -164,6 +166,7 @@ impl App {
         };
         let mut run = self.start_exec(&call, &pending.command, pending.pane_id, &pending.cwd)?;
         run.from_tool_call = false;
+        run.original_command = Some(original.clone());
         let policy = exec::ExecPolicy::from_config(&self.settings.exec_allowlist);
         exec::audit(&original, &run.cwd, decision, policy.risk(&original));
         self.chat.running_exec = Some(run);
@@ -378,7 +381,9 @@ pub(super) fn extract_exec_output(
         .collect();
     remove_trailing_wrapper(&mut output_lines, &end_echo);
     output_lines.retain(|line| !line.trim_end().ends_with("__repterm_status=$?"));
-    remove_command_echo(&mut output_lines, prompt, command.trim());
+    if start_index.is_some() {
+        remove_command_echo(&mut output_lines, prompt, command.trim());
+    }
     if start_index.is_none() {
         output_lines.insert(
             0,
@@ -422,12 +427,15 @@ fn find_end_marker(lines: &[String], marker: &str) -> Option<(usize, Option<i32>
         if !marker_starts_at(lines, index, marker) {
             continue;
         }
+        let rows = marker_line_count(lines, index, marker);
         let mut joined = String::new();
-        for line in lines[index..]
-            .iter()
-            .take(marker_line_count(lines, index, marker))
-        {
+        for line in lines[index..].iter().take(rows) {
             joined.push_str(line);
+        }
+        // The exit status can wrap to the next row when the marker ends
+        // exactly at the pane edge.
+        if joined.len() == marker.len() && index + rows < lines.len() {
+            joined.push_str(&lines[index + rows]);
         }
         let rest = &joined[marker.len()..];
         let digits: String = rest
@@ -627,6 +635,19 @@ mod tests {
             "$ builtin printf '\\n__REPTERM_EXEC_END".to_owned(),
             "_n__:%s\\n' \"$__repterm_status\"".to_owned(),
             "__REPTERM_EXEC_END_n__:0".to_owned(),
+        ];
+        let (output, code) = extract_exec_output(&lines, "n", "$ ", "ls").unwrap();
+        assert_eq!(code, Some(0));
+        assert_eq!(output, "out");
+    }
+
+    #[test]
+    fn extraction_finds_exit_code_wrapped_to_next_row() {
+        let lines = vec![
+            "__REPTERM_EXEC_BEGIN_n__".to_owned(),
+            "out".to_owned(),
+            "__REPTERM_EXEC_END_n__:".to_owned(),
+            "0".to_owned(),
         ];
         let (output, code) = extract_exec_output(&lines, "n", "$ ", "ls").unwrap();
         assert_eq!(code, Some(0));
