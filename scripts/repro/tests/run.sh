@@ -390,8 +390,9 @@ set -e
 if [ "$DUP_RC" -eq 0 ] \
   && [ "$(cat "$DUP_DIR/verdict.txt")" = "DUPLICATE" ] \
   && logged "status=needs-info" \
-  && ! logged "status=Todo"; then
-  pass "DUPLICATE never reaches Todo"
+  && ! logged "status=Todo" \
+  && ! logged "labels[]=agent:repro-confirmed"; then
+  pass "DUPLICATE never reaches Todo and never claims a confirmed repro"
 else
   fail "DUPLICATE never reaches Todo (rc=$DUP_RC): $DUP_OUT"
 fi
@@ -446,6 +447,7 @@ set -e
 if [ "$RUN_RC" -eq 0 ] \
   && logged "status=needs-info" \
   && logged "status=Todo" \
+  && logged "labels[]=agent:repro-confirmed" \
   && logged "comments"; then
   pass "run parks the issue and publishes CONFIRMED as Todo"
 else
@@ -646,7 +648,8 @@ set -e
 if [ "$LABEL_RC" -eq 0 ] \
   && logged "label create agent:needs-info" \
   && logged "labels[]=agent:needs-info" \
-  && contains "$(cat "$GH_LOG")" "labels/agent:needs-info"; then
+  && contains "$(cat "$GH_LOG")" "labels/agent:needs-info" \
+  && ! logged "labels[]=agent:repro-confirmed"; then
   pass "NEEDS-INFO clears other verdict labels and applies agent:needs-info"
 else
   fail "NEEDS-INFO applies agent:needs-info (rc=$LABEL_RC): $LABEL_OUT"
@@ -666,10 +669,74 @@ LABEL_OK_RC=$?
 set -e
 if [ "$LABEL_OK_RC" -eq 0 ] \
   && ! contains "$(cat "$GH_LOG")" "labels[]=agent:needs-info" \
-  && contains "$(cat "$GH_LOG")" "labels/agent:needs-info"; then
-  pass "CONFIRMED removes agent:needs-info and does not re-add it"
+  && contains "$(cat "$GH_LOG")" "labels/agent:needs-info" \
+  && logged "label create agent:repro-confirmed" \
+  && logged "labels[]=agent:repro-confirmed"; then
+  pass "CONFIRMED removes agent:needs-info, adds agent:repro-confirmed"
 else
-  fail "CONFIRMED removes agent:needs-info and does not re-add it (rc=$LABEL_OK_RC): $LABEL_OK_OUT"
+  fail "CONFIRMED applies agent:repro-confirmed (rc=$LABEL_OK_RC): $LABEL_OK_OUT"
+fi
+
+LABEL_ORDER="$TMP/label-confirmed-order"
+mkdir -p "$LABEL_ORDER"
+printf 'CONFIRMED\n' > "$LABEL_ORDER/verdict.txt"
+export GH_LOG="$TMP/label-confirmed-order.gh.log"
+: > "$GH_LOG"
+set +e
+LABEL_ORDER_OUT="$(PATH="$TMP/bin:$PATH" \
+  GITHUB_REPOSITORY="owner/repo" \
+  GH_STATUS="needs-info" \
+  bash "$REPRO" publish --issue 84 --dir "$LABEL_ORDER" 2>&1)"
+LABEL_ORDER_RC=$?
+set -e
+CONFIRM_LABEL_LINE="$(grep -nF -- 'labels[]=agent:repro-confirmed' "$GH_LOG" | head -n 1 | cut -d: -f1 || true)"
+TODO_PATCH_LINE="$(grep -nF -- 'status=Todo' "$GH_LOG" | head -n 1 | cut -d: -f1 || true)"
+if [ "$LABEL_ORDER_RC" -eq 0 ] \
+  && [ -n "$CONFIRM_LABEL_LINE" ] && [ -n "$TODO_PATCH_LINE" ] \
+  && [ "$CONFIRM_LABEL_LINE" -lt "$TODO_PATCH_LINE" ]; then
+  pass "CONFIRMED applies agent:repro-confirmed before the Todo PATCH"
+else
+  fail "CONFIRMED applies agent:repro-confirmed before the Todo PATCH (rc=$LABEL_ORDER_RC label=${CONFIRM_LABEL_LINE:-none} patch=${TODO_PATCH_LINE:-none}): $LABEL_ORDER_OUT"
+fi
+
+# The handoff between the two workflows: agent-todo must never claim a bug in
+# Todo unless the repro helper confirmed it. Extract the production jq filter so
+# this test fails if the workflow query drifts.
+cat > "$TMP/extract-todo-filter.awk" <<'AWK'
+/-q '\.\[\] \| select\(\.pull_request == null\)/ { grab = 1 }
+grab {
+  line = $0
+  sub(/^[ \t]*-q '/, "", line)
+  last = (line ~ /'[ \t]*$/)
+  if (last) sub(/'[ \t]*$/, "", line)
+  buf = (buf == "" ? line : buf "\n" line)
+  if (last) { print buf; exit }
+}
+AWK
+TODO_FILTER="$(awk -f "$TMP/extract-todo-filter.awk" "$ROOT/.github/workflows/agent-todo.yml")"
+cat > "$TMP/todo-issues.json" <<'EOF'
+[
+  {"number": 1, "title": "bug awaiting repro", "pull_request": null, "status": {"name": "Todo"}, "labels": [{"name": "bug"}]},
+  {"number": 2, "title": "confirmed bug", "pull_request": null, "status": {"name": "Todo"}, "labels": [{"name": "bug"}, {"name": "agent:repro-confirmed"}]},
+  {"number": 3, "title": "feature request", "pull_request": null, "status": {"name": "Todo"}, "labels": []},
+  {"number": 4, "title": "bug already claimed", "pull_request": null, "status": {"name": "In progress"}, "labels": [{"name": "bug"}, {"name": "agent:repro-confirmed"}]},
+  {"number": 5, "title": "pull request", "pull_request": {"url": "https://example.test/pr/5"}, "status": {"name": "Todo"}, "labels": []}
+]
+EOF
+if [ -z "$TODO_FILTER" ] \
+  || ! jq -r "$TODO_FILTER" < "$TMP/todo-issues.json" > "$TMP/todo-picked.txt"; then
+  fail "agent-todo Todo filter is missing or invalid: ${TODO_FILTER:-empty}"
+else
+  TODO_PICKED="$(cat "$TMP/todo-picked.txt")"
+  if contains "$TODO_PICKED" "confirmed bug" \
+    && contains "$TODO_PICKED" "feature request" \
+    && ! contains "$TODO_PICKED" "bug awaiting repro" \
+    && ! contains "$TODO_PICKED" "bug already claimed" \
+    && ! contains "$TODO_PICKED" "pull request"; then
+    pass "agent-todo skips a Todo bug without agent:repro-confirmed"
+  else
+    fail "agent-todo skips a Todo bug without agent:repro-confirmed: ${TODO_PICKED:-empty}"
+  fi
 fi
 
 TRACKED_REPO="$TMP/tracked-repo"

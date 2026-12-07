@@ -1,9 +1,9 @@
 # Agent CI operations runbook
 
 This runbook covers the GitHub-native automation around `agent-repro`,
-`agent-todo`, `agent-review`, and `agent-fix-review`: repro gating, status
-labels, timing metrics, commit titles, lock hygiene, retriggering, and secret
-rotation.
+`agent-perf`, `agent-todo`, `agent-review`, and `agent-fix-review`: repro
+gating, performance budgets, status labels, timing metrics, commit titles, lock
+hygiene, retriggering, and secret rotation.
 
 Helper scripts live in [`scripts/agent/`](../scripts/agent/) and
 [`scripts/repro/`](../scripts/repro/). They use the same `gh api` and `jq`
@@ -31,6 +31,7 @@ These labels mirror the issue status and make queue depth visible:
 | `agent:in-progress` | A worker claims a Todo issue | The run fails, is skipped, or reaches review |
 | `agent:in-review` | An agent PR is open | The PR is closed or merged |
 | `agent:needs-info` | A repro attempt needs reporter details or is a duplicate | The repro is confirmed and the issue reaches Todo |
+| `agent:repro-confirmed` | A repro attempt is `CONFIRMED` | The issue leaves `Todo`, or a later attempt is not confirmed |
 | `agent:failed` | A run cannot resolve the issue | A later run claims it again |
 | `agent:stuck` | A stale lock or blocked run needs attention | The issue is claimed or closed |
 
@@ -102,6 +103,31 @@ attempt, status, and the four gate timings. A long `test` time with a short
 `build` usually means the agent is blocked in the Rust test suite; a long total
 with empty gate timings usually means the model run itself is slow.
 
+## Performance tracker
+
+`scripts/perf/perf.sh` measures release binary size, build time, startup,
+optional RSS/frame time, LOC, and vendor size into `perf.json`. On a PR it
+compares against the latest `main` artifact, posts a delta comment, and applies
+`perf:regression` when size, build or startup grows more than 10%, size grows
+by more than 5 MB, or the hard guard fails. Growth over 20%, or startup growth
+over 100 ms, fails the perf job after the comment is posted; smaller changes
+stay advisory. Budgets and the
+workflow snippet live in [PERF.md](PERF.md).
+
+```bash
+scripts/perf/perf.sh compare --base base-perf.json --current perf.json \
+  --bloat bloat.txt --output perf-comment.md
+scripts/perf/perf.sh publish --repo arepresas/repterm --pr 83 --base base-perf.json \
+  --current perf.json --bloat bloat.txt
+```
+
+Run `cargo bloat --release --crates -n 20` and `cargo bloat --release -n 5`,
+then check `cargo tree -i <new-dep>` and `git diff --stat vendor/` before
+suggesting a culprit. The read-only prompt is
+[`scripts/perf/perf-prompt.md`](../scripts/perf/perf-prompt.md). The workflow
+file is maintainer-owned because agents cannot edit `.github/workflows/*`; add
+`agent-perf.yml` on PR and nightly `main` as shown in [PERF.md](PERF.md).
+
 ## Repro builder
 
 Bug reports often arrive with a failing `cargo test` log but no version, OS,
@@ -112,6 +138,12 @@ headlessly with `RUST_LOG=debug` and a bounded log, redacts every artifact, and
 posts a `Repro attempt` comment with the last 200 log lines. Only `CONFIRMED`
 with a failing collected script moves the issue to `Todo`; `NEEDS-INFO` and
 `DUPLICATE` leave it in `needs-info` and apply `agent:needs-info`.
+
+`agent:repro-confirmed` is the handoff between the two workflows: the helper
+applies it before the status PATCH back to `Todo`, and `agent-todo` only claims
+an issue in `Todo` when it either has no `bug` label or carries
+`agent:repro-confirmed`. A `bug` that reaches `Todo` without the label is never
+claimed, and a later attempt that is not confirmed removes the label again.
 
 Run the pieces directly while tuning a repro:
 
@@ -157,8 +189,8 @@ that comes from the environment rather than the bug (missing toolchain,
 `cargo fetch`/dependency error such as cargo exit 101) downgrades to
 `NEEDS-INFO` and never publishes `CONFIRMED`. The repro agent can
 only edit `repro/<issue>/`, and the helper only adds or removes its own
-`agent:needs-info` label, so it cannot erase a concurrent agent-todo claim. It
-never pushes, commits, or opens a PR.
+`agent:needs-info` and `agent:repro-confirmed` labels, so it cannot erase a
+concurrent agent-todo claim. It never pushes, commits, or opens a PR.
 
 `scripts/repro/` and `.github/workflows/agent-repro.yml` are maintainer-owned
 because `agent-todo` cannot edit `.github/workflows/*` or `scripts/repro/`.
@@ -172,7 +204,9 @@ helper PATCHes it). The workflow ships in this repository and runs on:
 
 Status changes emit no `issues` event, so the scheduled poll is what picks up
 bugs that enter `Todo` after the report. Every path re-reads the issue through
-the API and proceeds only when it still has the `bug` label and status `Todo`.
+the API and proceeds only when it still has the `bug` label, status `Todo`, and
+no `agent:repro-confirmed` label, so a confirmed bug is not re-run while
+`agent-todo` prepares to claim it.
 
 The workflow sets `permissions: {}` at the top. The repro job gets
 `contents: write` for the `refs/agent-locks/issue-N` compare-and-swap,
@@ -309,6 +343,9 @@ output format.
   `bug` issues in `Todo`, so a manual run is only for a retry. Re-run
   `scripts/repro/repro.sh run --issue N --artifacts-url URL` directly to test
   prompt or redaction changes.
+- `agent-perf`: use **Actions → agent-perf → Run workflow**, or re-run the
+  `scripts/perf/perf.sh measure` and `publish` commands locally with the latest
+  `main` artifact as `--base`. Nightly `main` refreshes the trend.
 - `agent-todo`: use **Actions → agent-todo → Run workflow**
   (`workflow_dispatch`). It also runs every 15 minutes, fires on newly opened
   or reopened issues, and polls `Todo` status each run. To retry one issue, set
@@ -390,6 +427,8 @@ activity.
 | --- | --- | --- |
 | Bug stays in `needs-info` | `Repro attempt` comment and `agent:needs-info` label | Answer the questions or mark the duplicate, then set status `Todo` |
 | Repro comment contains a secret | Artifact log and redaction patterns | Rotate the credential, remove the artifact, and extend `redact_stream` |
+| Perf job is red | `perf:regression` comment and `perf.json` artifact | Fix growth over 20% or startup growth over 100 ms, or document an accepted budget change |
+| No perf baseline on a PR | Latest successful `main` run and `perf` artifact | Land one nightly run, then re-run the PR job |
 | Issue stays `In progress` | `refs/agent-locks/issue-N`, workflow run log | Run the janitor dry-run; if the run is gone, release and set `Todo` |
 | Issue keeps being skipped | Lock age and `agent:stuck` label | Wait for TTL or release the stale lock manually |
 | Agent PR has no labels | Bookkeeping step did not run | Run `scripts/agent/labels.sh apply N "In review"` |

@@ -49,6 +49,7 @@ jobs:
             --jq '.[]
               | select(.pull_request == null)
               | select((.labels | map(.name)) | index("bug"))
+              | select(((.labels | map(.name)) | index("agent:repro-confirmed")) | not)
               | select(.status.name == "Todo")
               | .number' > /tmp/todo-bugs.txt
 
@@ -127,6 +128,12 @@ jobs:
             exit 0
           fi
 
+          if jq -e '(.labels // []) | map(.name) | index("agent:repro-confirmed") != null' \
+            >/dev/null <<<"$ISSUE_JSON"; then
+            echo "#$ISSUE_NUMBER already passed the repro gate; skipping"
+            exit 0
+          fi
+
           echo "issue=$ISSUE_NUMBER" >> "$GITHUB_OUTPUT"
           echo "run=true" >> "$GITHUB_OUTPUT"
 
@@ -145,6 +152,10 @@ jobs:
 
       - name: Install bubblewrap and OpenCode CLI
         if: steps.gate.outputs.run == 'true'
+        env:
+          # `opencode --standalone models` only lists the opencode-go provider
+          # when the CLI is signed in; the gate greps for MODEL_SELECTOR below.
+          OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
         run: |
           set -euo pipefail
 

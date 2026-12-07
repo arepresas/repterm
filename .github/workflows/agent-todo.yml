@@ -124,8 +124,14 @@ jobs:
           }
 
           poll_todo_issues() {
+            # A bug may only enter Todo through the repro gate, which applies
+            # agent:repro-confirmed before the status PATCH. Never claim a bug
+            # in Todo without that handoff.
             gh_api "repos/$GITHUB_REPOSITORY/issues" --paginate \
-              -q '.[] | select(.pull_request == null) | select(.status.name == "Todo") | "\(.number)\t\(.title)"'
+              -q '.[] | select(.pull_request == null) | select(.status.name == "Todo")
+                  | select(((.labels // []) | map(.name) | index("bug")) == null
+                           or ((.labels // []) | map(.name) | index("agent:repro-confirmed")) != null)
+                  | "\(.number)\t\(.title)"'
           }
 
           git config user.name "github-actions[bot]"

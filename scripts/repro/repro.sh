@@ -560,23 +560,37 @@ build_comment() {
      "---\nStatus: \($status_note)."' > "$output"
 }
 
+# `agent:repro-confirmed` is the handoff that lets agent-todo claim a bug in
+# Todo, so it must be applied before the status PATCH back to Todo.
 apply_verdict_label() {
   local issue="$1" verdict="$2"
-  local label="agent:needs-info"
+  local needs_info="agent:needs-info"
+  local confirmed="agent:repro-confirmed"
 
-  gh label create "$label" --force --repo "$REPO" \
+  gh label create "$needs_info" --force --repo "$REPO" \
     --color 'D4C5F9' --description 'Repro needs more information before Todo' \
     >/dev/null 2>&1 || true
+  gh label create "$confirmed" --force --repo "$REPO" \
+    --color '0E8A16' --description 'Repro confirmed; agent-todo may claim this bug' \
+    >/dev/null 2>&1 || true
 
-  # Only manage our own label: deleting every agent:* label can erase a
+  # Only manage our own labels: deleting every agent:* label can erase a
   # concurrent agent-todo claim such as agent:in-progress.
-  gh_api -X DELETE "repos/${REPO}/issues/${issue}/labels/${label}" >/dev/null \
-    || true
-
+  gh_api -X DELETE "repos/${REPO}/issues/${issue}/labels/${needs_info}" \
+    >/dev/null || true
   if [ "$verdict" != "CONFIRMED" ]; then
+    gh_api -X DELETE "repos/${REPO}/issues/${issue}/labels/${confirmed}" \
+      >/dev/null || true
+  fi
+
+  if [ "$verdict" = "CONFIRMED" ]; then
     gh_api -X POST "repos/${REPO}/issues/${issue}/labels" \
-      -f "labels[]=${label}" >/dev/null \
-      || echo "::warning::Could not apply the ${label} label to #${issue}" >&2
+      -f "labels[]=${confirmed}" >/dev/null \
+      || echo "::warning::Could not apply the ${confirmed} label to #${issue}" >&2
+  else
+    gh_api -X POST "repos/${REPO}/issues/${issue}/labels" \
+      -f "labels[]=${needs_info}" >/dev/null \
+      || echo "::warning::Could not apply the ${needs_info} label to #${issue}" >&2
   fi
 }
 
@@ -606,6 +620,10 @@ publish_result() {
   fi
   case "$current" in
     ""|needs-info|Todo)
+      # Apply the verdict label before the status PATCH: a bug must never sit in
+      # Todo without agent:repro-confirmed, or agent-todo can claim it and the
+      # CAS lock makes this gate skip.
+      apply_verdict_label "$issue" "$verdict"
       if ! gh_api -X PATCH "repos/${REPO}/issues/${issue}" \
           -f status="$status" --jq '.status.name' >/dev/null; then
         rm -f -- "$comment"
@@ -623,10 +641,6 @@ publish_result() {
   fi
 
   gh_api "repos/${REPO}/issues/${issue}/comments" -F body=@"$comment" >/dev/null
-
-  if [ "$status_skipped" -eq 0 ]; then
-    apply_verdict_label "$issue" "$verdict"
-  fi
 
   rm -f -- "$comment"
   echo "Posted repro attempt for #${issue}: ${verdict} (status ${status})."
@@ -674,11 +688,11 @@ restore_protected_paths() {
   local base_sha="$1"
   [ -n "$base_sha" ] || return 1
   local path
-  for path in scripts/agent scripts/repro .github AGENTS.md commitlint.config.js; do
+  for path in scripts/agent scripts/perf scripts/repro .github AGENTS.md commitlint.config.js; do
     [ -e "$REPO_ROOT/$path" ] || continue
     git -C "$REPO_ROOT" checkout "$base_sha" -- "$path" || return 1
   done
-  git -C "$REPO_ROOT" clean -fdq -- scripts/agent scripts/repro .github || return 1
+  git -C "$REPO_ROOT" clean -fdq -- scripts/agent scripts/perf scripts/repro .github || return 1
 }
 
 # Claim the same compare-and-swap ref agent-todo uses so a status read followed
@@ -756,6 +770,7 @@ run_repro() {
   local issue_dir="$dir"
   local agent_rc=0
   local changed=""
+  local collect_rc=0 restore_rc=0
   local base_sha
   base_sha="$(git -C "$REPO_ROOT" rev-parse HEAD 2>/dev/null || true)"
   [ -n "$base_sha" ] || die "repro requires a git checkout"
@@ -809,6 +824,8 @@ run_repro() {
     else
       set +e
       env -u GH_TOKEN -u GITHUB_TOKEN -u AGENT_PAT \
+        -u TINYFISH_API_KEY -u ACTIONS_RUNTIME_TOKEN \
+        -u ACTIONS_ID_TOKEN_REQUEST_TOKEN -u ACTIONS_ID_TOKEN_REQUEST_URL \
         OPENCODE_DISABLE_PROJECT_CONFIG=1 \
         timeout --kill-after=15 "$remaining" opencode --standalone run \
         --model "$MODEL" \
@@ -849,7 +866,13 @@ run_repro() {
         default_questions
       } > "${issue_dir}/questions.md"
     fi
-    if ! restore_protected_paths "$base_sha"; then
+    # Call restore in a subshell with errexit: under `if !` Bash disables it
+    # inside the function, which could hide a failed checkout or clean.
+    set +e
+    ( set -e; restore_protected_paths "$base_sha" )
+    restore_rc=$?
+    set -e
+    if [ "$restore_rc" -ne 0 ]; then
       printf 'NEEDS-INFO\n' > "${issue_dir}/verdict.txt"
       {
         echo "The helper could not restore protected files after the repro agent ran."
@@ -887,7 +910,11 @@ run_repro() {
         default_questions
       } > "${issue_dir}/questions.md"
     else
-      if ! collect_repro "$issue" "${issue_dir}/repro.sh" "$issue_dir" "$remaining"; then
+      set +e
+      ( set -e; collect_repro "$issue" "${issue_dir}/repro.sh" "$issue_dir" "$remaining" )
+      collect_rc=$?
+      set -e
+      if [ "$collect_rc" -ne 0 ]; then
         verdict="NEEDS-INFO"
         printf '%s\n' "$verdict" > "${issue_dir}/verdict.txt"
         {
@@ -928,7 +955,11 @@ run_repro() {
         fi
       fi
     fi
-    if ! restore_protected_paths "$base_sha"; then
+    set +e
+    ( set -e; restore_protected_paths "$base_sha" )
+    restore_rc=$?
+    set -e
+    if [ "$restore_rc" -ne 0 ]; then
       verdict="NEEDS-INFO"
       printf '%s\n' "$verdict" > "${issue_dir}/verdict.txt"
       {
