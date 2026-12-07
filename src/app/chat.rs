@@ -1,17 +1,20 @@
+use super::exec_run::{ExecRun, PendingExec};
 use super::tools_turn::{
-    apply_permission, clear_tool_turn, new_tool_turn, next_tool_action, push_tool_results,
-    settle_tool_turn, PermissionDecision, ToolAction, ToolTurn,
+    apply_permission, call_command, clear_tool_turn, is_exec_call, new_tool_turn,
+    next_tool_action_with_policy, push_tool_results, settle_tool_turn, Grant, PermissionDecision,
+    ToolAction, ToolTurn,
 };
 use super::App;
-use crate::llm::{build_messages, ChatMessage, LlmClient, Role, StreamUpdate};
+use crate::exec::{self, ExecDecision, ExecPolicy};
+use crate::llm::{build_messages_with_exec, ChatMessage, LlmClient, Role, StreamUpdate};
 use crate::shell::history_entry_text;
-use crate::tools::{execute, tool_definitions, ToolCall, ToolOutcome};
+use crate::tools::{exec_tool_definition, execute, tool_definitions, ToolCall, ToolOutcome};
 use egui_term::BackendCommand;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Receiver;
 use std::sync::Arc;
 
-const MAX_TOOL_ROUNDS: usize = 8;
+pub(super) const MAX_TOOL_ROUNDS: usize = 8;
 
 pub struct ChatState {
     pub messages: Vec<ChatMessage>,
@@ -22,6 +25,10 @@ pub struct ChatState {
     pub cancel: Arc<AtomicBool>,
     pub rx: Option<Receiver<StreamUpdate>>,
     pub turn: Option<ToolTurn>,
+    pub running_exec: Option<ExecRun>,
+    pub pending_exec: Option<PendingExec>,
+    pub pending_advance: bool,
+    pub pending_advance_since: Option<std::time::Instant>,
 }
 
 impl ChatState {
@@ -35,6 +42,10 @@ impl ChatState {
             cancel: Arc::new(AtomicBool::new(false)),
             rx: None,
             turn: None,
+            running_exec: None,
+            pending_exec: None,
+            pending_advance: false,
+            pending_advance_since: None,
         }
     }
 }
@@ -49,7 +60,11 @@ impl App {
     }
 
     pub(super) fn close_chat(&mut self, ctx: &egui::Context) {
-        if self.chat.turn.is_some() || self.chat.rx.is_some() {
+        if self.chat.turn.is_some()
+            || self.chat.rx.is_some()
+            || self.chat.running_exec.is_some()
+            || self.chat.pending_exec.is_some()
+        {
             self.cancel_chat(ctx);
         }
         self.tabs.set_chat_open(false);
@@ -67,11 +82,16 @@ impl App {
     }
 
     fn send_chat(&mut self, ctx: &egui::Context, focus_composer: bool) {
-        if self.chat.input.trim().is_empty() || self.chat.rx.is_some() {
+        if self.chat.input.trim().is_empty()
+            || self.chat.rx.is_some()
+            || self.chat.running_exec.is_some()
+            || self.chat.pending_exec.is_some()
+        {
             return;
         }
         // A permission dialog can leave a turn pending with no receiver. Settle
         // it before starting another question so no tool call is left unanswered.
+        self.audit_pending_approval();
         settle_tool_turn(
             &mut self.chat,
             "The user started another question, so it was not run.",
@@ -84,7 +104,11 @@ impl App {
             self.chat.error = Some("Configure a model in Settings".to_owned());
             return;
         }
-        let turn = match new_tool_turn(self.tabs.active(), self.active_cwd().as_deref()) {
+        let turn = match new_tool_turn(
+            self.tabs.active(),
+            self.tabs.active_pane_id(),
+            self.active_cwd().as_deref(),
+        ) {
             Ok(turn) => turn,
             Err(err) => {
                 self.chat.error = Some(err);
@@ -96,6 +120,8 @@ impl App {
         self.chat.partial.clear();
         self.chat.error = None;
         self.chat.cancelled = false;
+        self.chat.pending_advance = false;
+        self.chat.pending_advance_since = None;
         self.chat.turn = Some(turn);
         self.spawn_chat_request(ctx);
         if focus_composer {
@@ -106,7 +132,8 @@ impl App {
 
     pub(super) fn spawn_chat_request(&mut self, ctx: &egui::Context) {
         let context = self.chat_context();
-        let messages = build_messages(&context, &self.chat.messages);
+        let agent_exec = self.settings.agent_exec;
+        let messages = build_messages_with_exec(&context, &self.chat.messages, agent_exec);
         let client = LlmClient {
             base_url: self.settings.base_url.clone(),
             api_key: self.settings.api_key.clone(),
@@ -120,7 +147,10 @@ impl App {
         let (tx, rx) = std::sync::mpsc::channel();
         self.chat.rx = Some(rx);
         let model = self.settings.model.clone();
-        let tools = tool_definitions();
+        let mut tools = tool_definitions();
+        if agent_exec {
+            tools.push(exec_tool_definition());
+        }
         std::thread::spawn(move || {
             if let Err(err) = client.stream(&model, &messages, &tx, &tools) {
                 let _ = tx.send(StreamUpdate::Error(err));
@@ -205,23 +235,104 @@ impl App {
     }
 
     pub(super) fn advance_tools(&mut self, ctx: &egui::Context) {
+        if self.chat.running_exec.is_some() {
+            return;
+        }
         let Some(mut turn) = self.chat.turn.take() else {
             return;
         };
+        let policy = ExecPolicy::from_config(&self.settings.exec_allowlist);
         loop {
             if turn.next >= turn.calls.len() {
                 break;
             }
-            match next_tool_action(&turn, &self.allowed_tools) {
-                ToolAction::Execute(call) => {
+            match next_tool_action_with_policy(&turn, &self.allowed_tools, &policy) {
+                ToolAction::Execute { call, grant } => {
                     turn.consume_once(&call);
-                    let outcome = execute(&call, &turn.cwd, std::env::var("HOME").ok().as_deref())
-                        .unwrap_or_else(|err| ToolOutcome {
-                            call_id: call.id.clone(),
-                            content: format!("Error: {err}"),
-                            changed_path: None,
-                        });
-                    turn.outcomes.push(outcome);
+                    if is_exec_call(&call) {
+                        if !self.settings.agent_exec {
+                            turn.outcomes.push(ToolOutcome {
+                                call_id: call.id.clone(),
+                                content: "Agent execute mode is disabled; command not run."
+                                    .to_owned(),
+                                changed_path: None,
+                            });
+                            turn.next += 1;
+                            continue;
+                        }
+                        let Some(command) = call_command(&call) else {
+                            turn.outcomes.push(ToolOutcome {
+                                call_id: call.id.clone(),
+                                content: "Error: missing exec command".to_owned(),
+                                changed_path: None,
+                            });
+                            turn.next += 1;
+                            continue;
+                        };
+                        // Auto-approved commands run with the `command`
+                        // prefix so shell aliases or functions cannot shadow
+                        // the allowlisted name. Approved commands run exactly
+                        // as shown on the card.
+                        let decision_now = policy.evaluate(&command);
+                        let exec_text = if decision_now == ExecDecision::Allow {
+                            format!("command {command}")
+                        } else {
+                            command.clone()
+                        };
+                        match self.start_exec(&call, &exec_text, turn.pane_id, &turn.cwd) {
+                            Ok(mut run) => {
+                                let decision = if decision_now == ExecDecision::Allow {
+                                    ExecDecision::Allow
+                                } else if grant == Grant::Session {
+                                    ExecDecision::SessionAllow
+                                } else {
+                                    ExecDecision::Approve
+                                };
+                                exec::audit(&command, &run.cwd, decision, policy.risk(&command));
+                                run.original_command = Some(command);
+                                self.chat.running_exec = Some(run);
+                                turn.next += 1;
+                                self.chat.turn = Some(turn);
+                                ctx.request_repaint();
+                                return;
+                            }
+                            Err(err) => {
+                                turn.outcomes.push(ToolOutcome {
+                                    call_id: call.id.clone(),
+                                    content: format!("Error: {err}"),
+                                    changed_path: None,
+                                });
+                                turn.next += 1;
+                            }
+                        }
+                    } else {
+                        let outcome =
+                            execute(&call, &turn.cwd, std::env::var("HOME").ok().as_deref())
+                                .unwrap_or_else(|err| ToolOutcome {
+                                    call_id: call.id.clone(),
+                                    content: format!("Error: {err}"),
+                                    changed_path: None,
+                                });
+                        turn.outcomes.push(outcome);
+                        turn.next += 1;
+                    }
+                }
+                ToolAction::Deny { call, reason } => {
+                    if is_exec_call(&call) {
+                        if let Some(command) = call_command(&call) {
+                            exec::audit(
+                                &command,
+                                &turn.cwd,
+                                ExecDecision::Deny,
+                                policy.risk(&command),
+                            );
+                        }
+                    }
+                    turn.outcomes.push(ToolOutcome {
+                        call_id: call.id.clone(),
+                        content: format!("Denied: {reason}"),
+                        changed_path: None,
+                    });
                     turn.next += 1;
                 }
                 ToolAction::Ask(request) => {
@@ -260,17 +371,89 @@ impl App {
             let Some(turn) = self.chat.turn.as_mut() else {
                 return;
             };
+            if decision == PermissionDecision::Deny {
+                if let Some(request) = turn.permission.as_ref() {
+                    if is_exec_call(&request.call) {
+                        if let Some(command) = call_command(&request.call) {
+                            let policy = ExecPolicy::from_config(&self.settings.exec_allowlist);
+                            exec::audit(
+                                &command,
+                                &turn.cwd,
+                                ExecDecision::Deny,
+                                policy.risk(&command),
+                            );
+                        }
+                    }
+                }
+            }
             apply_permission(turn, &mut self.allowed_tools, decision);
         }
         self.advance_tools(ctx);
     }
 
+    /// A pending approval card dropped without a decision (chat closed,
+    /// new question, disconnect) is an implicit Deny and must be audited.
+    fn audit_pending_approval(&mut self) {
+        if let Some(turn) = self.chat.turn.as_ref() {
+            if let Some(request) = turn.permission.as_ref() {
+                if is_exec_call(&request.call) {
+                    if let Some(command) = call_command(&request.call) {
+                        let policy = ExecPolicy::from_config(&self.settings.exec_allowlist);
+                        exec::audit(
+                            &command,
+                            &turn.cwd,
+                            ExecDecision::Deny,
+                            policy.risk(&command),
+                        );
+                    }
+                }
+            }
+        }
+    }
+
     pub(super) fn cancel_chat(&mut self, ctx: &egui::Context) {
+        self.chat.pending_advance = false;
+        self.chat.pending_advance_since = None;
+        self.audit_pending_approval();
+        if let Some(pending) = self.chat.pending_exec.take() {
+            let policy = ExecPolicy::from_config(&self.settings.exec_allowlist);
+            exec::audit(
+                &pending.command,
+                &pending.cwd,
+                ExecDecision::Deny,
+                policy.risk(&pending.command),
+            );
+        }
+        if let Some(run) = self.chat.running_exec.take() {
+            if let Some(pane) = self.tabs.pane_mut(run.pane_id) {
+                // Ctrl+C interrupts the foreground PTY child so cancelling the
+                // turn cannot leave the approved command running in the tab.
+                pane.backend.process_command(BackendCommand::Write(vec![3]));
+            }
+            let command = run.original_command.as_deref().unwrap_or(&run.command);
+            exec::audit(
+                command,
+                &run.cwd,
+                ExecDecision::Cancel,
+                ExecPolicy::from_config(&self.settings.exec_allowlist).risk(command),
+            );
+            if run.from_tool_call {
+                if let Some(turn) = self.chat.turn.as_mut() {
+                    turn.outcomes.push(ToolOutcome {
+                        call_id: run.call_id,
+                        content: "Cancelled by the user; the command was interrupted.".to_owned(),
+                        changed_path: None,
+                    });
+                }
+            }
+        }
         settle_tool_turn(
             &mut self.chat,
             "The user cancelled this tool, so it was not run.",
         );
         let Some(rx) = self.chat.rx.take() else {
+            self.chat.cancelled = true;
+            ctx.request_repaint();
             return;
         };
         self.chat.cancel.store(true, Ordering::Relaxed);
@@ -313,8 +496,11 @@ impl App {
         if question.is_empty() {
             return;
         }
-        if self.chat.rx.is_some() {
-            self.chat.error = Some("Ya hay una respuesta del agente en curso".to_owned());
+        if self.chat.rx.is_some()
+            || self.chat.running_exec.is_some()
+            || self.chat.pending_exec.is_some()
+        {
+            self.chat.error = Some("An agent response is already in progress".to_owned());
             return;
         }
         self.inline_agent_open = true;
@@ -390,7 +576,88 @@ impl App {
         self.send_chat(ctx, true);
     }
 
+    /// Runs an assistant code block through the command policy. This keeps the
+    /// code-block Execute button from bypassing the denylist or approval card.
+    pub(super) fn run_after_policy(&mut self, command: &str, ctx: &egui::Context) {
+        if self.chat.running_exec.is_some()
+            || self.chat.pending_exec.is_some()
+            || self.chat.rx.is_some()
+            || self.chat.turn.is_some()
+        {
+            self.chat.error = Some("Wait for the current chat turn to finish".to_owned());
+            ctx.request_repaint();
+            return;
+        }
+        if let Some(reason) = exec::command_error(command) {
+            self.chat.error = Some(format!("Commands must be a single line: {reason}"));
+            ctx.request_repaint();
+            return;
+        }
+        let Some(pane_id) = self.tabs.active_pane_id() else {
+            self.chat.error = Some("No active pane to run the command".to_owned());
+            ctx.request_repaint();
+            return;
+        };
+        let policy = ExecPolicy::from_config(&self.settings.exec_allowlist);
+        let cwd = self
+            .active_cwd()
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
+        let cwd = std::fs::canonicalize(&cwd).unwrap_or(cwd);
+        match policy.evaluate(command) {
+            ExecDecision::Allow => {
+                let pending = PendingExec {
+                    command: command.to_owned(),
+                    cwd,
+                    pane_id,
+                };
+                if let Err(err) = self.start_code_block_exec(pending, ExecDecision::Allow, ctx) {
+                    self.chat.error = Some(err);
+                    ctx.request_repaint();
+                }
+            }
+            ExecDecision::Prompt => {
+                self.chat.pending_exec = Some(PendingExec {
+                    command: command.to_owned(),
+                    cwd,
+                    pane_id,
+                });
+                ctx.request_repaint();
+            }
+            ExecDecision::Deny => {
+                exec::audit(command, &cwd, ExecDecision::Deny, policy.risk(command));
+                self.chat.error = Some(format!(
+                    "Command blocked: {}",
+                    exec::deny_reason(command).unwrap_or("denied by policy")
+                ));
+                ctx.request_repaint();
+            }
+            ExecDecision::Cancel | ExecDecision::Approve | ExecDecision::SessionAllow => {}
+        }
+    }
+
+    pub(super) fn deny_pending_exec(&mut self, ctx: &egui::Context) {
+        if let Some(pending) = self.chat.pending_exec.take() {
+            let policy = ExecPolicy::from_config(&self.settings.exec_allowlist);
+            exec::audit(
+                &pending.command,
+                &pending.cwd,
+                ExecDecision::Deny,
+                policy.risk(&pending.command),
+            );
+            self.chat.error = Some("Command denied".to_owned());
+            ctx.request_repaint();
+        }
+    }
+
     pub(super) fn run_bang(&mut self, command: &str, ctx: &egui::Context) {
+        // Manual `!command` is independent of an in-flight model reply.
+        // Only a running or pending agent exec must block it.
+        if self.chat.running_exec.is_some() || self.chat.pending_exec.is_some() {
+            self.chat.error = Some("Wait for the current chat turn to finish".to_owned());
+            ctx.request_repaint();
+            return;
+        }
         let Ok(id) = command_target(self.tabs.active()) else {
             self.chat.error = Some("No active tab to run the command".to_owned());
             return;
@@ -412,6 +679,11 @@ impl App {
     }
 
     pub(super) fn insert_command(&mut self, text: &str, ctx: &egui::Context) {
+        if self.chat.running_exec.is_some() || self.chat.pending_exec.is_some() {
+            self.chat.error = Some("An agent command is still running".to_owned());
+            ctx.request_repaint();
+            return;
+        }
         let Ok(id) = command_target(self.tabs.active()) else {
             self.chat.error = Some("No active tab to insert the command".to_owned());
             return;

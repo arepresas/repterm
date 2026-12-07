@@ -3,13 +3,14 @@ use crate::notifications::{
 };
 use crate::persistence::Workspace;
 use crate::shell::{history_setup_command, notification_setup_command, resolve_shell, shell_args};
-use egui_term::{BackendCommand, BackendSettings, PtyEvent, TerminalBackend};
+use alacritty_terminal::grid::Dimensions;
+use egui_term::{BackendCommand, BackendSettings, PtyEvent, RenderableContent, TerminalBackend};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 const TASK_POLL_INTERVAL: Duration = Duration::from_millis(200);
 
@@ -17,6 +18,15 @@ struct RunningTask {
     started: Instant,
     command: String,
     from_chat: bool,
+}
+
+/// Cursor line recorded after a command finishes. Comparing it before writing
+/// a new command proves the user has not typed a partial line at the prompt.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PromptLine {
+    line: i32,
+    column: usize,
+    text: String,
 }
 
 /// v1 keeps one split direction per tab and divides it into equal panes.
@@ -41,8 +51,12 @@ pub struct Pane {
     /// Directory the PTY was started in. Used by session snapshots when the
     /// shell never emits a path-shaped OSC title.
     pub cwd: Option<PathBuf>,
+    shell: String,
     notification_hooks: bool,
     task: Option<RunningTask>,
+    prompt_line: Option<PromptLine>,
+    input_since_finish: bool,
+    last_input: Option<SystemTime>,
     badge: Option<TaskBadge>,
     event_path: Option<PathBuf>,
     event_offset: u64,
@@ -83,7 +97,7 @@ impl Tabs {
         &mut self,
         ctx: &egui::Context,
         working_directory: Option<PathBuf>,
-        notifications_enabled: bool,
+        prompt_hooks: bool,
     ) -> Result<Pane, Box<dyn std::error::Error + Send + Sync>> {
         let id = self.next_id;
         let shell = resolve_shell(std::env::var("SHELL").ok().as_deref());
@@ -109,7 +123,7 @@ impl Tabs {
         })?;
 
         self.next_id += 1;
-        let event_path = if notifications_enabled {
+        let event_path = if prompt_hooks {
             prepare_event_file(id)
         } else {
             None
@@ -119,7 +133,11 @@ impl Tabs {
             title: format!("shell {id}"),
             running: true,
             cwd,
+            shell: shell.clone(),
             task: None,
+            prompt_line: None,
+            input_since_finish: false,
+            last_input: None,
             badge: None,
             notification_hooks: false,
             event_path: event_path.clone(),
@@ -143,18 +161,18 @@ impl Tabs {
     pub fn add(
         &mut self,
         ctx: &egui::Context,
-        notifications_enabled: bool,
+        prompt_hooks: bool,
     ) -> Result<u64, Box<dyn std::error::Error + Send + Sync>> {
-        self.add_at(ctx, None, notifications_enabled)
+        self.add_at(ctx, None, prompt_hooks)
     }
 
     pub fn add_at(
         &mut self,
         ctx: &egui::Context,
         working_directory: Option<PathBuf>,
-        notifications_enabled: bool,
+        prompt_hooks: bool,
     ) -> Result<u64, Box<dyn std::error::Error + Send + Sync>> {
-        let pane = self.spawn_pane(ctx, working_directory, notifications_enabled)?;
+        let pane = self.spawn_pane(ctx, working_directory, prompt_hooks)?;
         let id = pane.backend.id;
         self.entries.insert(
             id,
@@ -178,14 +196,11 @@ impl Tabs {
         &mut self,
         ctx: &egui::Context,
         workspace: &Workspace,
-        notifications_enabled: bool,
+        prompt_hooks: bool,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        restore_transactional(
-            self,
-            workspace,
-            notifications_enabled,
-            |tabs, cwd, notify| tabs.spawn_pane(ctx, cwd, notify),
-        )
+        restore_transactional(self, workspace, prompt_hooks, |tabs, cwd, notify| {
+            tabs.spawn_pane(ctx, cwd, notify)
+        })
     }
 
     /// Adds a pane to the active tab. The new pane starts in the active pane's
@@ -195,7 +210,7 @@ impl Tabs {
         ctx: &egui::Context,
         axis: SplitAxis,
         working_directory: Option<PathBuf>,
-        notifications_enabled: bool,
+        prompt_hooks: bool,
     ) -> Result<bool, Box<dyn std::error::Error + Send + Sync>> {
         let Some(tab_id) = self.active else {
             return Ok(false);
@@ -212,7 +227,7 @@ impl Tabs {
             .map(|pane| pane.title.clone())
             .unwrap_or_else(|| format!("shell {}", self.next_id));
 
-        let mut pane = self.spawn_pane(ctx, working_directory, notifications_enabled)?;
+        let mut pane = self.spawn_pane(ctx, working_directory, prompt_hooks)?;
         pane.title = title;
         let Some(tab) = self.entries.get_mut(&tab_id) else {
             return Ok(false);
@@ -439,20 +454,17 @@ impl Tabs {
     }
 
     /// Reads the shell marker files and turns completed long tasks into events.
+    /// Prompt hooks are also used by agent execute mode, so markers are still
+    /// consumed when notifications are disabled.
     pub fn poll_tasks(&mut self, threshold: Option<Duration>, now: Instant) -> Vec<TaskFinished> {
         if threshold.is_none() {
             for tab in self.entries.values_mut() {
                 for pane in tab.panes.iter_mut() {
-                    pane.task = None;
+                    // Notifications are off, but the prompt hooks may still be
+                    // installed for agent execute mode, so keep marker state.
                     pane.badge = None;
-                    truncate_event_file(
-                        pane.event_path.as_deref(),
-                        &mut pane.event_offset,
-                        &mut pane.event_buffer,
-                    );
                 }
             }
-            return Vec::new();
         }
         if self
             .last_task_poll
@@ -469,14 +481,30 @@ impl Tabs {
             .flat_map(|tab| tab.panes.iter().map(|pane| pane.backend.id))
             .collect::<Vec<_>>()
         {
+            // The shell writes the finish marker before printing the prompt.
+            // Comparing the marker's write time with the last key press tells
+            // whether the user typed at the fresh prompt before we read it.
+            let marker_time = self.pane_mut(pane_id).and_then(|pane| {
+                pane.event_path
+                    .as_deref()
+                    .and_then(|path| std::fs::metadata(path).ok())
+                    .and_then(|metadata| metadata.modified().ok())
+            });
             let markers = self
                 .pane_mut(pane_id)
                 .map(read_task_markers)
                 .unwrap_or_default();
+            let mut saw_finish = false;
             for marker in markers {
                 match marker {
                     CommandMarker::Started(command) => {
                         let command = command.unwrap_or_else(|| "command".to_owned());
+                        // The first line of an approved exec wrapper is the
+                        // begin-marker printf; start_chat_task already
+                        // registered the real command.
+                        if command.contains("__REPTERM_EXEC_BEGIN_") {
+                            continue;
+                        }
                         let keep_chat_timer = self
                             .pane_mut(pane_id)
                             .and_then(|pane| pane.task.as_ref())
@@ -488,8 +516,45 @@ impl Tabs {
                         }
                     }
                     CommandMarker::Finished(code) => {
+                        saw_finish = true;
+                        if let Some(pane) = self.pane_mut(pane_id) {
+                            // Keep the last prompt text; the cursor line may
+                            // already contain a user keystroke at the new
+                            // prompt. The match below only snapshots a fresh
+                            // prompt with no later input.
+                            pane.input_since_finish = input_after_marker(
+                                pane.last_input,
+                                marker_time,
+                                pane.input_since_finish,
+                            );
+                        }
                         if let Some(task) = self.finish_task(pane_id, code, now, threshold) {
                             finished.push(task);
+                        }
+                    }
+                }
+            }
+            if !saw_finish {
+                if let Some(pane) = self.pane_mut(pane_id) {
+                    if pane.notification_hooks && pane.task.is_none() {
+                        let content = pane.backend.sync();
+                        let current = prompt_line(content);
+                        match pane.prompt_line.as_ref() {
+                            // A stray key pressed and deleted again leaves the
+                            // screen at the recorded prompt, so allow exec again
+                            // without waiting for another command.
+                            Some(expected) if current.text == expected.text => {
+                                pane.input_since_finish = false;
+                                pane.prompt_line = Some(current);
+                            }
+                            Some(_) if !pane.input_since_finish => {
+                                // Refresh line/column after resize or background writes.
+                                pane.prompt_line = Some(current);
+                            }
+                            None if !pane.input_since_finish => {
+                                pane.prompt_line = Some(current);
+                            }
+                            _ => {}
                         }
                     }
                 }
@@ -544,6 +609,60 @@ impl Tabs {
             .values()
             .flat_map(|tab| tab.panes.iter())
             .any(|pane| pane.backend.id == pane_id && pane.running)
+    }
+
+    pub fn has_pane(&self, pane_id: u64) -> bool {
+        self.entries
+            .values()
+            .flat_map(|tab| tab.panes.iter())
+            .any(|pane| pane.backend.id == pane_id)
+    }
+
+    /// Invalidates the idle-prompt snapshot when the user presses a key. Exec
+    /// then refuses to inject until the screen matches the recorded empty prompt
+    /// again, so a half-typed command can never be overwritten.
+    pub fn note_user_input(&mut self, pane_id: u64) {
+        if let Some(pane) = self.pane_mut(pane_id) {
+            pane.input_since_finish = true;
+            pane.last_input = Some(SystemTime::now());
+        }
+    }
+
+    /// Best-effort idle check from the OSC 633 command markers consumed by
+    /// [`Self::poll_tasks`]. Without notification hooks no markers are emitted,
+    /// so the shell cannot be proven idle and exec refuses to inject keystrokes.
+    /// The recorded prompt line must still match too, so a user's half-typed
+    /// command is never overwritten by an automatically allowed command.
+    pub fn pane_at_prompt(&mut self, pane_id: u64) -> bool {
+        let Some(pane) = self.pane_mut(pane_id) else {
+            return false;
+        };
+        if !pane.notification_hooks || pane.task.is_some() || pane.input_since_finish {
+            return false;
+        }
+        let Some(expected) = pane.prompt_line.clone() else {
+            return false;
+        };
+        let content = pane.backend.sync();
+        prompt_line(content) == expected
+    }
+
+    pub fn pane_shell(&self, pane_id: u64) -> Option<&str> {
+        self.entries
+            .values()
+            .flat_map(|tab| tab.panes.iter())
+            .find(|pane| pane.backend.id == pane_id)
+            .map(|pane| pane.shell.as_str())
+    }
+
+    /// Prompt text recorded at the last idle prompt, used to strip the echo of
+    /// the command and wrapper source from captured output.
+    pub fn pane_prompt(&self, pane_id: u64) -> Option<String> {
+        self.entries
+            .values()
+            .flat_map(|tab| tab.panes.iter())
+            .find(|pane| pane.backend.id == pane_id)
+            .and_then(|pane| pane.prompt_line.as_ref().map(|line| line.text.clone()))
     }
 
     pub fn pane_title(&self, pane_id: u64) -> Option<&str> {
@@ -678,7 +797,7 @@ fn restore_plan(workspace: &Workspace) -> Vec<RestoredTab> {
 fn restore_transactional(
     tabs: &mut Tabs,
     workspace: &Workspace,
-    notifications_enabled: bool,
+    prompt_hooks: bool,
     mut spawn: impl FnMut(&mut Tabs, Option<PathBuf>, bool) -> Result<Pane, BoxError>,
 ) -> Result<(), BoxError> {
     let mut pending: Vec<(u64, Tab)> = Vec::new();
@@ -691,7 +810,7 @@ fn restore_transactional(
             let Some(first) = panes.next() else {
                 continue;
             };
-            let mut pane = spawn(tabs, first.cwd, notifications_enabled)?;
+            let mut pane = spawn(tabs, first.cwd, prompt_hooks)?;
             if let Some(path) = pane.event_path.clone() {
                 staged_events.push(path);
             }
@@ -706,7 +825,7 @@ fn restore_transactional(
                 chat_open: false,
             };
             for restored_pane in panes {
-                let mut pane = spawn(tabs, restored_pane.cwd, notifications_enabled)?;
+                let mut pane = spawn(tabs, restored_pane.cwd, prompt_hooks)?;
                 if let Some(path) = pane.event_path.clone() {
                     staged_events.push(path);
                 }
@@ -720,7 +839,7 @@ fn restore_transactional(
             pending.push((id, tab));
         }
         if pending.is_empty() {
-            let pane = spawn(tabs, None, notifications_enabled)?;
+            let pane = spawn(tabs, None, prompt_hooks)?;
             if let Some(path) = pane.event_path.clone() {
                 staged_events.push(path);
             }
@@ -896,7 +1015,30 @@ fn read_task_markers(pane: &mut Pane) -> Vec<CommandMarker> {
     let Some(path) = pane.event_path.as_deref() else {
         return Vec::new();
     };
-    read_markers_at(path, &mut pane.event_offset, &mut pane.event_buffer)
+    let markers = read_markers_at(path, &mut pane.event_offset, &mut pane.event_buffer);
+    maybe_truncate_event_file(pane);
+    markers
+}
+
+/// Bound the per-pane OSC event file: it is append-only and `read_markers_at`
+/// only advances the offset, so without truncation it grows for the whole
+/// pane/session lifetime when notifications are off but execute mode keeps
+/// the hooks installed.
+const EVENT_FILE_TRUNCATE_BYTES: u64 = 256 * 1024;
+
+fn maybe_truncate_event_file(pane: &mut Pane) {
+    if pane.event_offset < EVENT_FILE_TRUNCATE_BYTES {
+        return;
+    }
+    let Some(path) = pane.event_path.as_deref() else {
+        return;
+    };
+    // Only truncate when the file contains no unconsumed bytes, so a
+    // concurrent shell append between the read and this check is kept.
+    let len = std::fs::metadata(path).map(|metadata| metadata.len());
+    if len.is_ok_and(|len| len <= pane.event_offset) {
+        truncate_event_file(Some(path), &mut pane.event_offset, &mut pane.event_buffer);
+    }
 }
 
 fn read_markers_at(path: &Path, offset: &mut u64, buffer: &mut MarkerBuffer) -> Vec<CommandMarker> {
@@ -922,6 +1064,41 @@ fn truncate_event_file(path: Option<&Path>, offset: &mut u64, buffer: &mut Marke
     };
     if let Ok(file) = std::fs::OpenOptions::new().write(true).open(path) {
         let _ = file.set_len(0);
+    }
+}
+
+fn input_after_marker(
+    last_input: Option<SystemTime>,
+    marker_time: Option<SystemTime>,
+    current: bool,
+) -> bool {
+    match (last_input, marker_time) {
+        (Some(input), Some(written)) => input >= written,
+        // If the marker time is unavailable, keep the conservative state.
+        (Some(_), None) => current,
+        (None, _) => false,
+    }
+}
+
+fn prompt_line(content: &RenderableContent) -> PromptLine {
+    let point = content.grid.cursor.point;
+    // Capture the whole row, not only the prefix before the cursor. A user
+    // who types a command and moves the cursor left would otherwise look like
+    // an empty prompt, and exec would overwrite the half-typed line.
+    let width = content.grid.columns().max(point.column.0 + 1);
+    let mut cells = vec![' '; width];
+    for indexed in content.grid.display_iter() {
+        if indexed.point.line == point.line {
+            if let Some(cell) = cells.get_mut(indexed.point.column.0) {
+                *cell = indexed.c;
+            }
+        }
+    }
+    let text: String = cells.into_iter().collect();
+    PromptLine {
+        line: point.line.0,
+        column: point.column.0,
+        text: text.trim_end().to_owned(),
     }
 }
 
@@ -1249,6 +1426,20 @@ mod tests {
             command: command.to_owned(),
             from_chat: false,
         }
+    }
+
+    #[test]
+    fn typing_after_the_finish_marker_keeps_the_prompt_invalid() {
+        let marker = SystemTime::UNIX_EPOCH + Duration::from_secs(10);
+        let before = marker - Duration::from_secs(1);
+        let after = marker + Duration::from_secs(1);
+        // Input that happened during the command ends at a fresh prompt.
+        assert!(!input_after_marker(Some(before), Some(marker), true));
+        // Input at the new prompt must not be overwritten by exec.
+        assert!(input_after_marker(Some(after), Some(marker), false));
+        // Missing marker timing stays conservative.
+        assert!(input_after_marker(Some(after), None, true));
+        assert!(!input_after_marker(None, None, true));
     }
 
     #[test]

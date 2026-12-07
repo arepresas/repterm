@@ -50,6 +50,11 @@ pub struct Settings {
     pub links_enabled: bool,
     pub editor_command: String,
     pub remember_session: bool,
+    /// Opt-in agent execute mode. Off by default so the assistant keeps only
+    /// proposing commands until the user explicitly enables the approval gate.
+    pub agent_exec: bool,
+    /// Commands that run without a prompt while agent execute mode is on.
+    pub exec_allowlist: Vec<String>,
 }
 
 impl std::fmt::Debug for Settings {
@@ -78,6 +83,8 @@ impl std::fmt::Debug for Settings {
             .field("links_enabled", &self.links_enabled)
             .field("editor_command", &self.editor_command)
             .field("remember_session", &self.remember_session)
+            .field("agent_exec", &self.agent_exec)
+            .field("exec_allowlist", &self.exec_allowlist)
             .finish()
     }
 }
@@ -105,6 +112,11 @@ impl Default for Settings {
             links_enabled: false,
             editor_command: String::new(),
             remember_session: false,
+            agent_exec: false,
+            exec_allowlist: crate::exec::DEFAULT_EXEC_ALLOWLIST
+                .iter()
+                .map(|command| (*command).to_owned())
+                .collect(),
         }
     }
 }
@@ -193,6 +205,14 @@ mod tests {
         assert!(!s.links_enabled);
         assert!(s.editor_command.is_empty());
         assert!(!s.remember_session);
+        assert!(!s.agent_exec);
+        assert_eq!(
+            s.exec_allowlist,
+            crate::exec::DEFAULT_EXEC_ALLOWLIST
+                .iter()
+                .map(|command| (*command).to_owned())
+                .collect::<Vec<_>>()
+        );
     }
 
     #[test]
@@ -233,6 +253,8 @@ mod tests {
             links_enabled: false,
             editor_command: "code --goto {file}:{line}:{col}".into(),
             remember_session: false,
+            agent_exec: true,
+            exec_allowlist: vec!["make test".into(), "git status --short".into()],
         };
         s.save_to(&path).unwrap();
         assert_eq!(load_from(&path).api_key, "secret");
@@ -256,6 +278,11 @@ mod tests {
             "code --goto {file}:{line}:{col}"
         );
         assert!(!load_from(&path).remember_session);
+        assert!(load_from(&path).agent_exec);
+        assert_eq!(
+            load_from(&path).exec_allowlist,
+            vec!["make test".to_owned(), "git status --short".to_owned()]
+        );
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -279,6 +306,8 @@ mod tests {
             loaded.selection_requires_shift,
             Settings::default().selection_requires_shift
         );
+        assert_eq!(loaded.agent_exec, Settings::default().agent_exec);
+        assert_eq!(loaded.exec_allowlist, Settings::default().exec_allowlist);
 
         std::fs::write(&path, "{not json").unwrap();
         assert_eq!(load_from(&path), Settings::default());

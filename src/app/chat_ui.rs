@@ -1,7 +1,8 @@
 use super::chat::chat_composer_id;
-use super::tools_turn::{permission_rows, PermissionDecision};
+use super::tools_turn::{permission_is_exec, permission_rows, PermissionDecision};
 use super::App;
 use crate::chat_view;
+use crate::exec::{self, ExecDecision, ExecPolicy};
 use crate::llm::{ChatMessage, Role};
 use crate::theme::Theme;
 
@@ -57,19 +58,32 @@ impl App {
             return;
         };
         let cwd = turn.cwd.display().to_string();
-        let mut rows = permission_rows(&request);
-        rows[2].1 = cwd;
+        let is_exec = permission_is_exec(&request);
+        let policy = ExecPolicy::from_config(&self.settings.exec_allowlist);
+        let mut rows = permission_rows(&request, &policy);
+        if is_exec {
+            rows[1].1 = cwd;
+        } else {
+            rows[2].1 = cwd;
+        }
         let mut decision = None;
 
         let modal = egui::Modal::new(egui::Id::unique("repterm-tool-permission")).show(ctx, |ui| {
             ui.set_width(420.0);
-            ui.strong(format!(
-                "Permission requested: {} (tab {}, {} of {})",
-                request.key.tool.as_str(),
-                turn.tab_id,
-                request.index,
-                request.total
-            ));
+            ui.strong(if is_exec {
+                format!(
+                    "Approve command (tab {}, {} of {})",
+                    turn.tab_id, request.index, request.total
+                )
+            } else {
+                format!(
+                    "Permission requested: {} (tab {}, {} of {})",
+                    request.key.tool.as_str(),
+                    turn.tab_id,
+                    request.index,
+                    request.total
+                )
+            });
             ui.add_space(6.0);
             for (label, value) in &rows {
                 ui.horizontal(|ui| {
@@ -79,13 +93,23 @@ impl App {
             }
             ui.separator();
             ui.horizontal(|ui| {
-                if ui.button("Allow once").clicked() {
+                if ui
+                    .button(if is_exec { "Run" } else { "Allow once" })
+                    .clicked()
+                {
                     decision = Some(PermissionDecision::AllowOnce);
                 }
-                if ui.button("Always allow this path").clicked() {
+                if ui
+                    .button(if is_exec {
+                        "Always allow this command in this directory"
+                    } else {
+                        "Always allow this path"
+                    })
+                    .clicked()
+                {
                     decision = Some(PermissionDecision::AllowAlways);
                 }
-                if ui.button("Reject").clicked() {
+                if ui.button(if is_exec { "Deny" } else { "Reject" }).clicked() {
                     decision = Some(PermissionDecision::Deny);
                 }
             });
@@ -99,12 +123,79 @@ impl App {
         }
     }
 
+    /// Approval card for a command started from an assistant code block. Unlike
+    /// agent tool calls it has no tool round, so it is confirmed separately.
+    pub(super) fn show_pending_exec(&mut self, ctx: &egui::Context) {
+        let Some(pending) = self.chat.pending_exec.clone() else {
+            return;
+        };
+        let policy = ExecPolicy::from_config(&self.settings.exec_allowlist);
+        let risk = policy.risk(&pending.command);
+        let mut decision = None;
+        let modal = egui::Modal::new(egui::Id::unique("repterm-exec-confirm")).show(ctx, |ui| {
+            ui.set_width(420.0);
+            ui.strong("Run command?");
+            ui.add_space(6.0);
+            let pane_label = self
+                .tabs
+                .tab_for_pane(pending.pane_id)
+                .and_then(|tab| self.tabs.title(tab))
+                .unwrap_or("terminal")
+                .to_owned();
+            for (label, value) in [
+                ("Command", pending.command.clone()),
+                ("Directory", pending.cwd.display().to_string()),
+                ("Pane", pane_label),
+                ("Risk", risk.label().to_owned()),
+                (
+                    "Reason",
+                    exec::deny_reason(&pending.command)
+                        .unwrap_or("requires confirmation")
+                        .to_owned(),
+                ),
+            ] {
+                ui.horizontal(|ui| {
+                    ui.strong(label);
+                    ui.monospace(value);
+                });
+            }
+            ui.separator();
+            ui.horizontal(|ui| {
+                if ui.button("Run").clicked() {
+                    decision = Some(true);
+                }
+                if ui.button("Deny").clicked() {
+                    decision = Some(false);
+                }
+            });
+        });
+        if modal.backdrop_response.clicked() {
+            decision = Some(false);
+        }
+        if let Some(run) = decision {
+            self.chat.pending_exec = None;
+            if run {
+                if let Err(err) = self.start_code_block_exec(pending, ExecDecision::Approve, ctx) {
+                    self.chat.error = Some(err);
+                    ctx.request_repaint();
+                }
+            } else {
+                exec::audit(&pending.command, &pending.cwd, ExecDecision::Deny, risk);
+                self.chat.error = Some("Command denied".to_owned());
+                ctx.request_repaint();
+            }
+        }
+    }
+
     pub(super) fn show_chat(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
         let ctx = &ctx;
         let streaming = self.chat.rx.is_some();
         let turn_round = self.chat.turn.as_ref().map(|turn| turn.round);
-        let busy = streaming || turn_round.is_some();
+        let busy = streaming
+            || turn_round.is_some()
+            || self.chat.running_exec.is_some()
+            || self.chat.pending_exec.is_some();
         let theme = self.theme.clone();
         let code_font = egui::FontId::monospace(self.settings.font_size);
         let mut close = false;
@@ -282,7 +373,17 @@ impl App {
 
         let had_insert = insert.is_some() || run.is_some();
         if let Some(block) = run {
-            self.run_bang(&block, ctx);
+            if self.settings.agent_exec {
+                self.run_after_policy(&block, ctx);
+            } else if let Some(reason) = exec::deny_reason(&block) {
+                // The denylist still applies when execute mode is off. Multi-line
+                // snippets stay on the manual path; command_error is only for
+                // the injected wrapper.
+                self.chat.error = Some(format!("Command blocked: {reason}"));
+                ctx.request_repaint();
+            } else {
+                self.run_bang(&block, ctx);
+            }
         } else if let Some(block) = insert {
             self.insert_command(&block, ctx);
         }

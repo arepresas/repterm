@@ -1,4 +1,5 @@
 use super::ChatState;
+use crate::exec::{self, ExecDecision, ExecPolicy};
 use crate::llm::ChatMessage;
 use crate::tools::{is_within, PermissionKey, ToolCall, ToolName, ToolOutcome};
 use std::collections::HashSet;
@@ -15,6 +16,7 @@ pub struct PermissionRequest {
 
 pub struct ToolTurn {
     pub tab_id: u64,
+    pub pane_id: u64,
     pub cwd: PathBuf,
     pub round: usize,
     pub calls: Vec<ToolCall>,
@@ -43,18 +45,32 @@ pub enum PermissionDecision {
     Deny,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Grant {
+    None,
+    Once,
+    Session,
+}
+
 pub enum ToolAction {
-    Execute(ToolCall),
+    Execute { call: ToolCall, grant: Grant },
     Ask(PermissionRequest),
+    Deny { call: ToolCall, reason: String },
     Finish,
 }
-pub(super) fn new_tool_turn(tab_id: Option<u64>, cwd: Option<&str>) -> Result<ToolTurn, String> {
+pub(super) fn new_tool_turn(
+    tab_id: Option<u64>,
+    pane_id: Option<u64>,
+    cwd: Option<&str>,
+) -> Result<ToolTurn, String> {
     let tab_id = tab_id.ok_or_else(|| "No active tab to run tools".to_owned())?;
+    let pane_id = pane_id.ok_or_else(|| "No active pane to run tools".to_owned())?;
     let raw = cwd.ok_or_else(|| "Active tab directory is unknown".to_owned())?;
     let cwd = std::fs::canonicalize(raw)
         .map_err(|err| format!("Could not resolve the active directory: {err}"))?;
     Ok(ToolTurn {
         tab_id,
+        pane_id,
         cwd,
         round: 1,
         calls: Vec::new(),
@@ -78,7 +94,26 @@ fn call_reason(call: &ToolCall) -> String {
         .unwrap_or_default()
 }
 
+pub(super) fn call_command(call: &ToolCall) -> Option<String> {
+    let args: serde_json::Value = serde_json::from_str(&call.arguments).ok()?;
+    args.get("cmd")
+        .or_else(|| args.get("command"))
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned)
+}
+
+pub(super) fn is_exec_call(call: &ToolCall) -> bool {
+    call.name == ToolName::Exec.as_str()
+}
+
 fn call_permission_key(call: &ToolCall, cwd: &Path) -> Option<PermissionKey> {
+    if is_exec_call(call) {
+        let command = call_command(call)?;
+        return Some(PermissionKey {
+            tool: ToolName::Exec,
+            path: exec::permission_path(cwd, &command),
+        });
+    }
     let raw = call_path(call)?;
     let path = crate::tools::resolve_path(&raw, cwd, std::env::var("HOME").ok().as_deref()).ok()?;
     Some(PermissionKey {
@@ -87,19 +122,104 @@ fn call_permission_key(call: &ToolCall, cwd: &Path) -> Option<PermissionKey> {
     })
 }
 
+#[allow(dead_code)]
 pub(super) fn next_tool_action(turn: &ToolTurn, allowed: &HashSet<PermissionKey>) -> ToolAction {
+    next_tool_action_with_policy(turn, allowed, &ExecPolicy::default())
+}
+
+pub(super) fn next_tool_action_with_policy(
+    turn: &ToolTurn,
+    allowed: &HashSet<PermissionKey>,
+    policy: &ExecPolicy,
+) -> ToolAction {
     if turn.stopped {
         return ToolAction::Finish;
     }
     let Some(call) = turn.calls.get(turn.next) else {
         return ToolAction::Finish;
     };
+    if is_exec_call(call) {
+        let Some(command) = call_command(call) else {
+            return ToolAction::Deny {
+                call: call.clone(),
+                reason: "Missing exec command".to_owned(),
+            };
+        };
+        if let Some(reason) = exec::command_error(&command) {
+            return ToolAction::Deny {
+                call: call.clone(),
+                reason: format!("Exec command rejected: {reason}"),
+            };
+        }
+        match policy.evaluate(&command) {
+            ExecDecision::Allow => {
+                return ToolAction::Execute {
+                    call: call.clone(),
+                    grant: Grant::None,
+                }
+            }
+            ExecDecision::Deny => {
+                return ToolAction::Deny {
+                    call: call.clone(),
+                    reason: exec::deny_reason(&command)
+                        .unwrap_or("blocked by the agent execute denylist")
+                        .to_owned(),
+                };
+            }
+            ExecDecision::Prompt
+            | ExecDecision::Cancel
+            | ExecDecision::Approve
+            | ExecDecision::SessionAllow => {}
+        }
+        let Some(key) = call_permission_key(call, &turn.cwd) else {
+            return ToolAction::Execute {
+                call: call.clone(),
+                grant: Grant::None,
+            };
+        };
+        if turn.once_allowed.contains(&key) {
+            return ToolAction::Execute {
+                call: call.clone(),
+                grant: Grant::Once,
+            };
+        }
+        if allowed.contains(&key) {
+            return ToolAction::Execute {
+                call: call.clone(),
+                grant: Grant::Session,
+            };
+        }
+        return ToolAction::Ask(PermissionRequest {
+            call: call.clone(),
+            key,
+            reason: call_reason(call),
+            index: turn.next + 1,
+            total: turn.calls.len(),
+        });
+    }
     let Some(key) = call_permission_key(call, &turn.cwd) else {
-        return ToolAction::Execute(call.clone());
+        return ToolAction::Execute {
+            call: call.clone(),
+            grant: Grant::None,
+        };
     };
-    if is_within(&key.path, &turn.cwd) || allowed.contains(&key) || turn.once_allowed.contains(&key)
-    {
-        ToolAction::Execute(call.clone())
+    if turn.once_allowed.contains(&key) {
+        return ToolAction::Execute {
+            call: call.clone(),
+            grant: Grant::Once,
+        };
+    }
+    if allowed.contains(&key) {
+        return ToolAction::Execute {
+            call: call.clone(),
+            grant: Grant::Session,
+        };
+    }
+    if is_within(&key.path, &turn.cwd) {
+        ToolAction::Execute {
+            call: call.clone(),
+            grant: Grant::Once,
+        }
     } else {
         ToolAction::Ask(PermissionRequest {
             call: call.clone(),
@@ -124,6 +244,7 @@ pub(super) fn apply_permission(
             turn.once_allowed.insert(request.key);
         }
         PermissionDecision::AllowAlways => {
+            turn.once_allowed.insert(request.key.clone());
             allowed.insert(request.key);
         }
         PermissionDecision::Deny => {
@@ -134,6 +255,8 @@ pub(super) fn apply_permission(
 
 pub(super) fn clear_tool_turn(chat: &mut ChatState) {
     chat.turn = None;
+    chat.pending_advance = false;
+    chat.pending_advance_since = None;
 }
 
 /// Answers every tool call already announced to the model, keeping all
@@ -161,13 +284,30 @@ pub(super) fn settle_tool_turn(chat: &mut ChatState, pending: &str) {
     }
 }
 
-pub(super) fn permission_rows(request: &PermissionRequest) -> [(&'static str, String); 4] {
+pub(super) fn permission_rows(
+    request: &PermissionRequest,
+    policy: &ExecPolicy,
+) -> [(&'static str, String); 4] {
+    if is_exec_call(&request.call) {
+        let command = call_command(&request.call).unwrap_or_default();
+        let risk = policy.risk(&command);
+        return [
+            ("Command", command),
+            ("Directory", String::new()),
+            ("Risk", risk.label().to_owned()),
+            ("Reason", request.reason.clone()),
+        ];
+    }
     [
         ("Tool", request.call.name.clone()),
         ("Path", request.key.path.display().to_string()),
         ("Tab directory", String::new()),
         ("Reason", request.reason.clone()),
     ]
+}
+
+pub(super) fn permission_is_exec(request: &PermissionRequest) -> bool {
+    is_exec_call(&request.call)
 }
 
 pub(super) fn permission_pending(turn: Option<&ToolTurn>) -> bool {

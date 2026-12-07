@@ -1,6 +1,7 @@
 mod chat;
 mod chat_ui;
 mod context;
+mod exec_run;
 mod footer;
 mod git_panel;
 mod keymap;
@@ -109,8 +110,8 @@ impl App {
         cc: &eframe::CreationContext<'_>,
     ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
         let settings = crate::settings::load();
-        let notifications_enabled =
-            settings.notify_threshold_secs.is_some() && notifications::supported();
+        let prompt_hooks = settings.agent_exec
+            || (settings.notify_threshold_secs.is_some() && notifications::supported());
         let cli_workspace = persistence::workspace_from_args(
             std::env::args_os()
                 .skip(1)
@@ -156,7 +157,7 @@ impl App {
         let mut restore_failed = false;
         if crash_snapshot.is_none() {
             if let Some(snapshot) = session.workspaces.get(&workspace).cloned() {
-                if let Err(err) = tabs.restore(&cc.egui_ctx, &snapshot, notifications_enabled) {
+                if let Err(err) = tabs.restore(&cc.egui_ctx, &snapshot, prompt_hooks) {
                     log::error!("failed to restore session: {err}");
                     restore_failed = true;
                 }
@@ -169,7 +170,7 @@ impl App {
             crash_snapshot = Some(session.clone());
         }
         if tabs.is_empty() {
-            tabs.add(&cc.egui_ctx, notifications_enabled)?;
+            tabs.add(&cc.egui_ctx, prompt_hooks)?;
         }
         let (probe_tx, probe_rx) = std::sync::mpsc::channel();
         let (branch_tx, branch_rx) = std::sync::mpsc::channel();
@@ -276,9 +277,8 @@ impl App {
         (style, self.settings.cursor_blink)
     }
     fn add_tab(&mut self, ctx: &egui::Context) {
-        let notifications_enabled =
-            self.settings.notify_threshold_secs.is_some() && notifications::supported();
-        if let Err(err) = self.tabs.add(ctx, notifications_enabled) {
+        let prompt_hooks = self.prompt_hooks_enabled();
+        if let Err(err) = self.tabs.add(ctx, prompt_hooks) {
             log::error!("failed to add tab: {err}");
         }
     }
@@ -291,6 +291,12 @@ impl App {
 
     fn notifications_enabled(&self) -> bool {
         self.settings.notify_threshold_secs.is_some() && notifications::supported()
+    }
+
+    /// Prompt OSC 633 hooks feed both exec capture and notifications. Exec
+    /// mode needs them even when desktop notifications are off.
+    fn prompt_hooks_enabled(&self) -> bool {
+        self.settings.agent_exec || self.notifications_enabled()
     }
 
     fn snapshot_workspace(&self) -> Workspace {
@@ -430,8 +436,8 @@ impl App {
             .get(name)
             .cloned()
             .unwrap_or_default();
-        let notifications_enabled = self.notifications_enabled();
-        if let Err(err) = self.tabs.restore(ctx, &target, notifications_enabled) {
+        let prompt_hooks = self.prompt_hooks_enabled();
+        if let Err(err) = self.tabs.restore(ctx, &target, prompt_hooks) {
             log::error!("failed to restore workspace {name}: {err}");
             ctx.request_repaint();
             return false;
@@ -443,7 +449,11 @@ impl App {
                 log::warn!("failed to save active workspace: {err}");
             }
         }
-        if self.chat.rx.is_some() || self.chat.turn.is_some() {
+        if self.chat.rx.is_some()
+            || self.chat.turn.is_some()
+            || self.chat.running_exec.is_some()
+            || self.chat.pending_exec.is_some()
+        {
             self.cancel_chat(ctx);
         }
         self.chat.turn = None;
@@ -569,7 +579,8 @@ impl App {
             ctx,
             axis,
             cwd,
-            self.settings.notify_threshold_secs.is_some() && notifications::supported(),
+            self.settings.agent_exec
+                || (self.settings.notify_threshold_secs.is_some() && notifications::supported()),
         ) {
             log::error!("failed to split pane: {err}");
         }
@@ -1014,6 +1025,14 @@ fn text_format(ui: &egui::Ui, color: egui::Color32) -> egui::TextFormat {
     }
 }
 
+/// Single-quote a path for `sh -c`/`bash -c` injection.
+pub(super) fn shell_quote(path: &std::path::Path) -> String {
+    format!(
+        "'{}'",
+        path.as_os_str().to_string_lossy().replace('\'', "'\\''")
+    )
+}
+
 fn pane_cwd_from_title(title: &str, home: Option<&str>) -> Option<std::path::PathBuf> {
     expand_home(&tab_label(title), home).map(std::path::PathBuf::from)
 }
@@ -1078,10 +1097,33 @@ impl eframe::App for App {
         self.show_crash_banner(ui);
         self.show_lock_notice(ui);
 
+        // Invalidate the idle-prompt snapshot before the tool loop runs: a key
+        // pressed in the same frame must mark the active pane busy before
+        // start_exec can inject the wrapper. Over-marking (e.g. keys typed
+        // into the chat box) only pauses exec until the prompt screen matches
+        // again, while under-marking would corrupt a foreground process.
+        if user_input_event(ctx) {
+            if let Some(pane_id) = self.tabs.active_pane_id() {
+                self.tabs.note_user_input(pane_id);
+            }
+        }
         self.poll_chat(ctx);
         self.commit_agent_output();
 
-        let permission_pending = permission_pending(self.chat.turn.as_ref());
+        // A code-block approval is bound to the pane it displayed. If the user
+        // changes tabs while the card is open, deny it instead of running the
+        // command in a different directory.
+        let pending_exec_orphaned = self.chat.pending_exec.as_ref().is_some_and(|pending| {
+            !self.tabs.has_pane(pending.pane_id)
+                || self.tabs.tab_for_pane(pending.pane_id) != self.tabs.active()
+                || self.tabs.active_pane_id() != Some(pending.pane_id)
+        });
+        if pending_exec_orphaned {
+            self.deny_pending_exec(ctx);
+        }
+
+        let pending_exec = self.chat.pending_exec.is_some();
+        let permission_pending = permission_pending(self.chat.turn.as_ref()) || pending_exec;
         let pending_close = self.pending_close_pane.is_some();
 
         let search_can_open = !self.tabs.chat_open()
@@ -1160,6 +1202,11 @@ impl eframe::App for App {
                 clipboard_text,
             );
         });
+        if terminal_focused && user_input_event(ctx) {
+            if let Some(pane_id) = self.tabs.active_pane_id() {
+                self.tabs.note_user_input(pane_id);
+            }
+        }
 
         if !terminal_focused {
             self.pane_prefix = false;
@@ -1202,7 +1249,11 @@ impl eframe::App for App {
             self.tabs.set_broadcast(false);
         }
 
-        if permission_pending {
+        if pending_exec {
+            if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+                self.deny_pending_exec(ctx);
+            }
+        } else if permission_pending {
             if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
                 self.resolve_permission(PermissionDecision::Deny, ctx);
             }
@@ -1242,6 +1293,7 @@ impl eframe::App for App {
 
         self.poll_repo(ctx);
         self.poll_notifications(ctx);
+        self.poll_exec(ctx);
 
         let events: Vec<_> = self.tabs.try_iter().take(256).collect();
         let theme = self.theme.clone();
@@ -1347,6 +1399,7 @@ impl eframe::App for App {
         }
 
         self.show_permission(ctx);
+        self.show_pending_exec(ctx);
         if self.tabs.chat_open() {
             self.show_chat(ui);
         } else {
@@ -1528,6 +1581,17 @@ impl eframe::App for App {
 }
 fn agent_pane_is_active(active: Option<u64>, agent_pane: Option<u64>) -> bool {
     active.is_some() && active == agent_pane
+}
+
+/// Any terminal key, text, paste, or cut invalidates the idle prompt snapshot.
+fn user_input_event(ctx: &egui::Context) -> bool {
+    ctx.input(|input| {
+        input.events.iter().any(|event| match event {
+            egui::Event::Key { pressed, .. } => *pressed,
+            egui::Event::Text(_) | egui::Event::Paste(_) | egui::Event::Cut => true,
+            _ => false,
+        })
+    })
 }
 
 fn is_link_modifier(modifiers: egui::Modifiers) -> bool {

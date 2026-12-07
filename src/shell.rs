@@ -19,6 +19,21 @@ pub fn shell_name(shell: &str) -> &str {
     shell.rsplit('/').next().unwrap_or(shell)
 }
 
+/// The agent execute wrapper needs both POSIX `printf`/`$?` and the OSC 633
+/// prompt hooks. Hooks are only installed for bash and zsh, so other shells
+/// stay disabled instead of injecting a script whose completion we cannot track.
+pub fn supports_exec_wrapper(shell: &str) -> bool {
+    #[cfg(windows)]
+    {
+        let _ = shell;
+        false
+    }
+    #[cfg(not(windows))]
+    {
+        matches!(shell_name(shell), "bash" | "zsh")
+    }
+}
+
 /// zsh can enable this at spawn time, so no setup line is echoed into the terminal.
 pub fn shell_args(shell: &str) -> Vec<String> {
     match shell_name(shell) {
@@ -144,6 +159,19 @@ mod tests {
         assert!(fish.contains("fish_postexec"));
 
         assert!(notification_setup_command("/bin/sh", path).is_none());
+    }
+
+    #[test]
+    fn exec_wrapper_shells_have_prompt_hooks() {
+        #[cfg(not(windows))]
+        assert!(supports_exec_wrapper("/bin/bash"));
+        #[cfg(not(windows))]
+        assert!(supports_exec_wrapper("/bin/zsh"));
+        assert!(!supports_exec_wrapper("/bin/sh"));
+        assert!(!supports_exec_wrapper("/bin/dash"));
+        assert!(!supports_exec_wrapper("/usr/bin/fish"));
+        #[cfg(windows)]
+        assert!(!supports_exec_wrapper("cmd.exe"));
     }
 
     #[test]

@@ -23,6 +23,8 @@ pub(super) struct SettingsForm {
     pub links_enabled: bool,
     pub editor_command: String,
     pub remember_session: bool,
+    pub agent_exec: bool,
+    pub exec_allowlist: String,
 }
 
 impl SettingsForm {
@@ -43,6 +45,8 @@ impl SettingsForm {
             links_enabled: settings.links_enabled,
             editor_command: settings.editor_command.clone(),
             remember_session: settings.remember_session,
+            agent_exec: settings.agent_exec,
+            exec_allowlist: settings.exec_allowlist.join("\n"),
         }
     }
 
@@ -76,6 +80,14 @@ impl SettingsForm {
             links_enabled: self.links_enabled,
             editor_command: self.editor_command.clone(),
             remember_session: self.remember_session,
+            agent_exec: self.agent_exec,
+            exec_allowlist: self
+                .exec_allowlist
+                .lines()
+                .map(str::trim)
+                .filter(|line| !line.is_empty())
+                .map(str::to_owned)
+                .collect(),
         }
     }
 }
@@ -271,6 +283,18 @@ impl App {
                     .on_hover_text(
                         "Drag with Shift to select. Plain drag goes to apps that capture the mouse (opencode, Herdr).",
                     );
+                ui.checkbox(&mut form.agent_exec, "Agent execute mode")
+                    .on_hover_text(
+                        "Let the assistant propose one shell command at a time. Every command still needs approval unless it is in the allowlist.",
+                    );
+                ui.weak("Off by default. Commands run in the visible tab PTY; the denylist is always enforced.");
+                ui.label("Command allowlist (one per line)");
+                ui.add(
+                    egui::TextEdit::multiline(&mut form.exec_allowlist)
+                        .desired_rows(4)
+                        .desired_width(f32::INFINITY)
+                        .hint_text("ls\nmake test"),
+                );
                 ui.checkbox(&mut show_footer, "Show session footer")
                     .on_hover_text("Shows directory, shell, tab, CPU/RAM, model and clock at the bottom.");
                 ui.horizontal(|ui| {
@@ -518,6 +542,9 @@ impl App {
                         self.settings_save_error = None;
                         self.settings_notify_threshold = self.settings.notify_threshold_secs;
                         self.settings_focus_on_click = self.settings.focus_on_notification_click;
+                        // Existing panes keep running without prompt hooks; writing
+                        // the hook setup to their PTY could corrupt a foreground
+                        // process's stdin. New tabs get hooks at spawn instead.
                     }
                     Err(err) => self.settings_save_error = Some(err.to_string()),
                 },
@@ -553,6 +580,8 @@ mod tests {
             links_enabled: true,
             editor_command: String::new(),
             remember_session: true,
+            agent_exec: true,
+            exec_allowlist: "ls\nmake test\n".into(),
         };
         assert_eq!(form.validate(), Err("base_url required"));
         form.base_url = "http://localhost:4000/v1".into();
@@ -560,5 +589,10 @@ mod tests {
         let settings = form.to_settings();
         assert_eq!(settings.api_key, "k");
         assert_eq!(settings.model, "m");
+        assert!(settings.agent_exec);
+        assert_eq!(
+            settings.exec_allowlist,
+            vec!["ls".to_owned(), "make test".to_owned()]
+        );
     }
 }
