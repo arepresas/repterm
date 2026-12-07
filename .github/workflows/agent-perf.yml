@@ -1,0 +1,145 @@
+name: agent-perf
+
+on:
+  pull_request:
+  schedule:
+    - cron: '17 4 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: agent-perf-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  measure:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Restore trusted perf helper
+        if: github.event_name == 'pull_request'
+        run: |
+          set -euo pipefail
+          base="${{ github.event.pull_request.base.sha }}"
+          if git cat-file -e "${base}:scripts/perf/perf.sh"; then
+            git checkout "$base" -- scripts/perf/
+          else
+            echo "Base has no perf helper yet; measuring with the PR copy."
+          fi
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: 1.99.1
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - name: Measure
+        run: |
+          cargo install tokei cargo-bloat --locked || true
+          scripts/perf/perf.sh measure --output perf.json
+      - name: Bloat symbols
+        if: github.event_name == 'pull_request'
+        run: cargo bloat --release -n 5 > bloat.txt 2>/dev/null || true
+      - name: Hard gate against main baseline
+        if: github.event_name == 'pull_request'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          mkdir -p baseline
+          run_id="$(gh run list --workflow agent-perf.yml --branch main \
+            --status success --limit 1 --json databaseId \
+            --jq '.[0].databaseId // empty' || true)"
+          if [ -n "$run_id" ]; then
+            gh run download "$run_id" -n perf -D baseline || true
+          fi
+          if [ -f baseline/perf.json ]; then
+            scripts/perf/perf.sh compare \
+              --base baseline/perf.json --current perf.json --bloat bloat.txt
+          else
+            echo "No main baseline yet; hard gate skipped."
+          fi
+      - name: Upload perf artifact
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: perf
+          path: |
+            perf.json
+            bloat.txt
+            target/cargo-timings/*.html
+          if-no-files-found: ignore
+
+  publish:
+    if: >-
+      github.event_name == 'pull_request' &&
+      github.event.pull_request.head.repo.full_name == github.repository
+    needs: measure
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: read
+      pull-requests: write
+      issues: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+          ref: ${{ github.event.pull_request.base.sha }}
+      - name: Download measurements and baseline
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          mkdir -p measured baseline
+          gh run download "${{ github.run_id }}" -n perf -D measured
+          run_id="$(gh run list --workflow agent-perf.yml --branch main \
+            --status success --limit 1 --json databaseId --jq '.[0].databaseId')"
+          if [ -n "$run_id" ]; then
+            gh run download "$run_id" -n perf -D baseline || true
+          fi
+      - name: Comment and label
+        if: hashFiles('baseline/perf.json') != ''
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          scripts/perf/perf.sh publish \
+            --pr "${{ github.event.pull_request.number }}" \
+            --base baseline/perf.json --current measured/perf.json \
+            --bloat measured/bloat.txt
+
+  trend:
+    if: >-
+      github.event_name == 'schedule' ||
+      (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')
+    needs: measure
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+          ref: ${{ github.event.repository.default_branch }}
+      - name: Download measurements
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: gh run download "${{ github.run_id }}" -n perf -D .
+      - name: Trend input
+        run: scripts/perf/perf.sh trend --input perf.json --output benchmark.json
+      - name: Update gh-pages trend
+        uses: benchmark-action/github-action-benchmark@4322e5726e6334590d251fc4f92bec0efafc45dc # v1
+        with:
+          tool: customSmallerIsBetter
+          output-file-path: benchmark.json
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          auto-push: true
+          gh-pages-branch: gh-pages
+          benchmark-data-dir-path: perf

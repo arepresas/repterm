@@ -2,15 +2,15 @@
 # shellcheck disable=SC2016
 # Record, compare, and report repterm performance metrics.
 #
-# A maintainer-owned workflow calls `measure` on every PR and nightly `main`,
-# then `publish` to post a delta comment and apply the `perf:regression` label.
-# Workflow files are protected from agent edits, so docs/PERF.md carries the
-# wiring snippet instead of a checked-in `.github/workflows/agent-perf.yml`.
+# `.github/workflows/agent-perf.yml` calls `measure` on every PR and nightly
+# `main`, then `publish` to post a delta comment and apply `perf:regression`.
 #
 # Metrics are stored as one JSON object in perf.json:
 #   binary size, release build time, CLI startup, peak RSS, frame time, LOC and
 #   vendor size. Missing values are null so a partial local run still compares.
 set -euo pipefail
+# Comments and tests expect a dot decimal separator.
+export LC_ALL=C
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd -- "${SCRIPT_DIR}/../.." && pwd)"
@@ -374,8 +374,10 @@ evaluate() {
 
   [ -f "$base" ] || die "base perf file is missing: $base"
   [ -f "$current" ] || die "current perf file is missing: $current"
-  jq -e -s 'length == 2 and all(.[]; type == "object")' "$base" "$current" \
-    >/dev/null 2>&1 || die "base and current perf files must be JSON objects"
+  for file in "$base" "$current"; do
+    jq -e -s 'length == 1 and (.[0] | type == "object")' "$file" >/dev/null 2>&1 \
+      || die "base and current perf files must be JSON objects"
+  done
 
   tsv="$(
     jq -nr --slurpfile b "$base" --slurpfile c "$current" '

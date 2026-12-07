@@ -1,10 +1,13 @@
 # Performance budgets and tracking
 
 This change adds the helper that measures, compares, and reports release
-artifact performance: [`scripts/perf/perf.sh`](../scripts/perf/perf.sh). It is
-**part of #83**; the maintainer-owned workflow that calls it on every pull
-request and nightly on `main` is not part of this change because agents cannot
-edit `.github/workflows/*`.
+artifact performance: [`scripts/perf/perf.sh`](../scripts/perf/perf.sh).
+[`.github/workflows/agent-perf.yml`](../.github/workflows/agent-perf.yml) runs it
+on every pull request and nightly on `main`. Same-repo PRs get the delta
+comment and `perf:regression` label from the `publish` job. Fork PRs cannot
+write with `GITHUB_TOKEN`, so the hard gate runs in the read-only `measure`
+job and [`.github/workflows/agent-perf-comment.yml`](../.github/workflows/agent-perf-comment.yml)
+posts the comment from a trusted `workflow_run`.
 
 ## Budgets
 
@@ -14,7 +17,7 @@ edit `.github/workflows/*`.
 | Startup on Linux | **< 800 ms** | Process smoke (`repterm --help`); first-frame probes are not wired yet. |
 | Frame time with 10k lines | **<= 16.7 ms** | 60 fps while scrolling a 10,000-line scrollback. |
 | Build time | advisory budget; > 20% growth fails | Catches a large new crate or generated code, but CI hardware varies. |
-| Peak RSS | advisory | `/proc/self` sampling reports resident memory once per second. |
+| Peak RSS | advisory | Optional `--memory-kb` value; `/proc/self` sampling is not wired yet. |
 | LOC and vendor size | advisory | A large jump is a signal, not a failure on its own. |
 
 Budgets are documented targets. CI fails the perf job only for the regression
@@ -99,14 +102,16 @@ upload the HTML next to `perf.json`.
 
 ## Workflow wiring
 
-`.github/workflows/*` is maintainer-owned and out of scope for agent changes.
-Add `agent-perf.yml` (or call the same commands from an existing trusted
-workflow) with this shape:
-
-> This helper and the runbook are **part of #83**, not a complete fix. Until a
-> maintainer lands `agent-perf.yml` (or wires the same commands into an
-> existing trusted workflow), no PR comment, `perf:regression` label, nightly
-> measurement, or trend page runs.
+The live workflow is
+[`.github/workflows/agent-perf.yml`](../.github/workflows/agent-perf.yml). The
+shape below is the contract it implements. `measure` restores `scripts/perf/`
+from the base SHA when that helper already exists, so a pull request cannot
+replace the comparator. The first landing, before `main` has the helper, measures
+with the PR copy under a read-only token. `measure` also runs `perf.sh compare`
+when a `main` baseline artifact exists, so fork PRs still hit the >20% hard
+gate. `publish` writes the comment and label only for same-repo PRs. Fork
+comments are posted by the trusted
+[`agent-perf-comment`](../.github/workflows/agent-perf-comment.yml) workflow.
 
 ```yaml
 name: agent-perf
@@ -128,6 +133,9 @@ jobs:
   measure:
     runs-on: ubuntu-latest
     timeout-minutes: 45
+    permissions:
+      contents: read
+      actions: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -135,7 +143,14 @@ jobs:
           persist-credentials: false
       - name: Restore trusted perf helper
         if: github.event_name == 'pull_request'
-        run: git checkout "${{ github.event.pull_request.base.sha }}" -- scripts/perf/
+        run: |
+          set -euo pipefail
+          base="${{ github.event.pull_request.base.sha }}"
+          if git cat-file -e "${base}:scripts/perf/perf.sh"; then
+            git checkout "$base" -- scripts/perf/
+          else
+            echo "Base has no perf helper yet; measuring with the PR copy."
+          fi
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           toolchain: 1.99.1
@@ -147,6 +162,25 @@ jobs:
       - name: Bloat symbols
         if: github.event_name == 'pull_request'
         run: cargo bloat --release -n 5 > bloat.txt 2>/dev/null || true
+      - name: Hard gate against main baseline
+        if: github.event_name == 'pull_request'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          mkdir -p baseline
+          run_id="$(gh run list --workflow agent-perf.yml --branch main \
+            --status success --limit 1 --json databaseId \
+            --jq '.[0].databaseId // empty' || true)"
+          if [ -n "$run_id" ]; then
+            gh run download "$run_id" -n perf -D baseline || true
+          fi
+          if [ -f baseline/perf.json ]; then
+            scripts/perf/perf.sh compare \
+              --base baseline/perf.json --current perf.json --bloat bloat.txt
+          else
+            echo "No main baseline yet; hard gate skipped."
+          fi
       - name: Upload perf artifact
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
@@ -233,9 +267,11 @@ helper from the pull request base SHA before measuring. Write-scoped comment,
 label, and `gh-pages` work runs in the separate `publish` and `trend` jobs, so a
 same-repo PR never executes its own helper with a write token. The `publish` job
 is skipped for fork PRs, whose `GITHUB_TOKEN` is read-only, and it checks out the
-base SHA so it runs the trusted helper. The PR step publishes the comment before
-returning the hard-gate status, so a red job still leaves the delta and bloat
-evidence on the pull request. Nightly `main` refreshes the baseline artifact and
+base SHA so it runs the trusted helper. Fork comments are posted later by
+`agent-perf-comment`, which also checks out only the default branch. The hard
+gate runs inside `measure` before upload, so a fork PR still fails on a >20%
+regression. `publish` posts the comment before returning the helper's status, so
+a red same-repo job still leaves the delta and bloat evidence on the pull request. Nightly `main` refreshes the baseline artifact and
 the `gh-pages` trend page; the `trend` job only runs for scheduled or
 `main`-dispatched workflows and checks out the default branch, so
 branch-controlled code never receives the write token. The base lookup is

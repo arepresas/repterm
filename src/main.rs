@@ -20,10 +20,7 @@ mod tools;
 fn main() -> eframe::Result {
     // Keep the perf workflow's headless smoke test (`repterm --help`) from
     // starting a window on CI runners that have no display.
-    if std::env::args_os()
-        .skip(1)
-        .any(|arg| arg.to_str() == Some("--help") || arg.to_str() == Some("-h"))
-    {
+    if wants_help(std::env::args().skip(1)) {
         print_usage();
         return Ok(());
     }
@@ -58,9 +55,35 @@ fn main() -> eframe::Result {
     )
 }
 
+/// `--help` and `-h` print usage. A value after `--workspace` is never a
+/// flag, so `repterm --workspace --help` launches instead of printing help.
+fn wants_help<I, S>(args: I) -> bool
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    let mut args = args.into_iter();
+    while let Some(arg) = args.next() {
+        let arg = arg.as_ref();
+        if arg == "--" {
+            break;
+        }
+        if arg == "--workspace" || arg.starts_with("--workspace=") {
+            if arg == "--workspace" {
+                let _ = args.next();
+            }
+            continue;
+        }
+        if arg == "--help" || arg == "-h" {
+            return true;
+        }
+    }
+    false
+}
+
 fn print_usage() {
     println!(
-        "repterm {}\n\nUsage: repterm [--help]\n\n\
+        "repterm {}\n\nUsage: repterm [-h|--help] [--workspace NAME]\n\n\
          A fast terminal emulator built with Rust, egui, and egui_term.\n\
          Set SHELL to choose the shell used by new tabs.",
         env!("CARGO_PKG_VERSION")
@@ -73,5 +96,20 @@ fn prefer_gl_unless_overridden(options: &mut eframe::NativeOptions) {
     if let eframe::egui_wgpu::WgpuSetup::CreateNew(setup) = &mut options.wgpu_options.wgpu_setup {
         setup.instance_descriptor.backends =
             eframe::wgpu::Backends::from_env().unwrap_or(eframe::wgpu::Backends::GL);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::wants_help;
+
+    #[test]
+    fn help_flags_print_usage_but_workspace_values_do_not() {
+        assert!(wants_help(["--help"]));
+        assert!(wants_help(["-h"]));
+        assert!(wants_help(["--workspace=name", "--help"]));
+        assert!(!wants_help(["--workspace", "--help"]));
+        assert!(!wants_help(["--workspace=name"]));
+        assert!(!wants_help(["--workspace=--help"]));
     }
 }

@@ -224,6 +224,18 @@ else
   fail "rejects empty and malformed perf JSON (rc=$RC_EMPTY/$RC_MALFORMED)"
 fi
 
+printf '{}\n{}\n' > "$TMP/two.json"
+: > "$TMP/empty-base.json"
+set +e
+"$PERF" compare --base "$TMP/empty-base.json" --current "$TMP/two.json" > "$TMP/pair.md" 2>&1
+RC_PAIR=$?
+set -e
+if [ "$RC_PAIR" -eq 2 ] && contains "$(cat "$TMP/pair.md")" "must be JSON objects"; then
+  pass "rejects a slurped pair that is not two single objects"
+else
+  fail "rejects a slurped pair that is not two single objects (rc=$RC_PAIR)"
+fi
+
 cat > "$TMP/bloat.txt" <<'EOF'
  File  .text Size Crate
  2.3%  10.1% 1.2MiB repterm
