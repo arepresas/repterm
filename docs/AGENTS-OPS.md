@@ -11,13 +11,14 @@ tooling as the workflows and do not require a local checkout of any other
 service.
 
 > **Scope note:** `agent-todo` rejects agent changes under `.github/`,
-> `.env*`, `scripts/agent/`, `AGENTS.md`, and `commitlint.config.js`, so
-> maintainers wire the helpers from the protected workflow YAML. Add
-> `scripts/repro/` to the same protected list before enabling the repro
-> workflow, because the repro helper runs with `GH_TOKEN`. Helpers run with
-> tokens in env, so the workflow restores tracked `scripts/agent/` helpers
-> from the pre-agent base SHA, removes untracked helpers with `git clean`, and
-> fails closed when restore fails, to discard prompt-injected edits. The lock
+> `.env*`, `scripts/agent/`, `scripts/perf/`, `scripts/repro/`, `AGENTS.md`,
+> and `commitlint.config.js`, so maintainers wire the helpers from the
+> protected workflow YAML. The repro helper runs with `GH_TOKEN`, so
+> `scripts/repro/` sits in the same protected list and restore/clean paths as
+> the other helpers. Helpers run with tokens in env, so the workflow restores
+> tracked `scripts/agent/`, `scripts/perf/`, and `scripts/repro/` helpers from
+> the pre-agent base SHA, removes untracked helpers with `git clean`, and fails
+> closed when restore fails, to discard prompt-injected edits. The lock
 > janitor requires `contents: write` because it deletes stale refs. Helper
 > calls stay best-effort and never block an agent run.
 
@@ -105,8 +106,8 @@ with empty gate timings usually means the model run itself is slow.
 
 Bug reports often arrive with a failing `cargo test` log but no version, OS,
 `$SHELL`, or minimal steps. `scripts/repro/repro.sh` implements the repro gate
-for #84, but the gate starts only when a maintainer adds the workflow below. It
-parks the issue in `needs-info`, builds `repro/<issue>/repro.sh`, runs it
+for #84, and `.github/workflows/agent-repro.yml` ships with the helper and runs
+it. It parks the issue in `needs-info`, builds `repro/<issue>/repro.sh`, runs it
 headlessly with `RUST_LOG=debug` and a bounded log, redacts every artifact, and
 posts a `Repro attempt` comment with the last 200 log lines. Only `CONFIRMED`
 with a failing collected script moves the issue to `Todo`; `NEEDS-INFO` and
@@ -141,98 +142,55 @@ issue already claimed as `In progress`/`In review`. The helper claims the same
 or publishes, so a status read followed by a PATCH cannot race a concurrent
 claim. The repro script runs in a throwaway checkout at `HEAD` under a
 bubblewrap sandbox that hides the helper process table, mounts the checkout
-read-only, and has no network; if bubblewrap is unavailable while credentials
-are set, collection fails closed instead of treating user namespaces as a
-filesystem sandbox. The shared `--timeout` budget covers the agent and
+read-only, and has no network. Collection fails closed when bubblewrap is
+unavailable, with or without credentials, instead of treating user namespaces
+as a filesystem sandbox; `--allow-unsafe` is the explicit local-only opt-out
+for maintainers tuning a repro on their own machine, never for CI or an
+untrusted issue. The shared `--timeout` budget covers the agent and
 collection together, per-file growth and the total sandbox/artifact size are
 capped, the captured log is capped while the script runs, and every file under
 `repro/<issue>/` passes through credential redaction before the comment or
 upload, including early failure paths. A `CONFIRMED` verdict only reaches
 `Todo` when the collected script exits non-zero and is not a timeout, kill, or
-missing-tool exit, and includes expected/actual evidence. The repro agent can
+missing-tool exit, and includes expected/actual evidence. A collection failure
+that comes from the environment rather than the bug (missing toolchain,
+`cargo fetch`/dependency error such as cargo exit 101) downgrades to
+`NEEDS-INFO` and never publishes `CONFIRMED`. The repro agent can
 only edit `repro/<issue>/`, and the helper only adds or removes its own
 `agent:needs-info` label, so it cannot erase a concurrent agent-todo claim. It
 never pushes, commits, or opens a PR.
 
-Workflow files are maintainer-owned because `agent-todo` cannot edit
-`.github/workflows/*`. The gate starts only after a maintainer adds
-`agent-repro.yml` (or calls the same command from an existing trusted
-workflow); this helper does not create workflow files, so #84 stays open until
-that protected workflow exists. Before enabling it, create the `needs-info`
-issue status option (the helper PATCHes it) and add `scripts/repro/` to
-`agent-todo`'s protected-path regex and its restore/clean paths. Add the
-workflow with this shape:
+`scripts/repro/` and `.github/workflows/agent-repro.yml` are maintainer-owned
+because `agent-todo` cannot edit `.github/workflows/*` or `scripts/repro/`.
+Before enabling the gate, create the `needs-info` issue status option (the
+helper PATCHes it). The workflow ships in this repository and runs on:
 
-```yaml
-name: agent-repro
-on:
-  issues:
-    types: [opened, reopened, labeled]
-  workflow_dispatch:
-    inputs:
-      issue:
-        description: Bug issue number
-        required: true
-        type: string
-permissions: {}
-concurrency:
-  group: agent-repro-${{ github.event.issue.number || inputs.issue }}
-  cancel-in-progress: false
-jobs:
-  repro:
-    if: >
-      github.event_name == 'workflow_dispatch' ||
-      (github.event.issue && contains(github.event.issue.labels.*.name, 'bug'))
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
-    permissions:
-      contents: write
-      issues: write
-    env:
-      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-      OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
-      MODEL_SELECTOR: opencode-go/deepseek-v4.1-flash
-      HOME: /tmp
-      XDG_CONFIG_HOME: /tmp/opencode-config
-      OPENCODE_DISABLE_PROJECT_CONFIG: "1"
-      OPENCODE_DISABLE_EXTERNAL_SKILLS: "1"
-      OPENCODE_DISABLE_CLAUDE_CODE_SKILLS: "1"
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          persist-credentials: false
-      - run: |
-          set -euo pipefail
-          sudo apt-get update
-          sudo apt-get install --yes bubblewrap
-          npm install --global @opencode/cli@2.4.2
-          ISSUE="${{ github.event.issue.number || inputs.issue }}"
-          STATUS="$(gh api -H "X-GitHub-Api-Version: 2026-03-10" \
-            "repos/$GITHUB_REPOSITORY/issues/$ISSUE" --jq '.status.name')"
-          if [ "$STATUS" != "Todo" ]; then
-            echo "#$ISSUE status is $STATUS; repro is not needed"
-            exit 0
-          fi
-          scripts/repro/repro.sh run \
-            --issue "$ISSUE" \
-            --artifacts-url "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
-      - if: always()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        with:
-          name: repro-${{ github.event.issue.number || inputs.issue }}
-          path: repro/
-          if-no-files-found: ignore
-```
+- `issues` (`opened`, `reopened`, and `labeled` when the added label is `bug`);
+- `workflow_dispatch` with an `issue` input, for a manual retry;
+- a 15-minute schedule whose `dispatch` job polls open `bug` issues in `Todo`
+  and dispatches the workflow once per issue.
 
-The workflow needs `issues: write` for the comment and status transition and
-`contents: write` for the agent-lock compare-and-swap ref; the agent step still
-gets no push token. Keep `OPENCODE_API_KEY` scoped to the repro step and never
-pass `GH_TOKEN` into the agent process. The runner must install `bubblewrap`;
-collection fails closed when credentials are set and bubblewrap is unavailable.
+Status changes emit no `issues` event, so the scheduled poll is what picks up
+bugs that enter `Todo` after the report. Every path re-reads the issue through
+the API and proceeds only when it still has the `bug` label and status `Todo`.
 
-Status changes do not emit an `issues` event, so also dispatch the workflow
-from the same scheduled poll that drives `agent-todo` (or ask the status
-automation to call it) when a bug issue enters `Todo` later.
+The workflow sets `permissions: {}` at the top. The repro job gets
+`contents: write` for the `refs/agent-locks/issue-N` compare-and-swap,
+`issues: write` for the comment and status transition, and `actions: read`; it
+has no `pull-requests: write`, and the checkout uses
+`persist-credentials: false`, so nothing pushes. The poll job gets only
+`actions: write` and `issues: read`.
+
+The runner installs the pinned Rust toolchain (`1.99.1`), prefetches with
+`cargo fetch --locked`, and installs `bubblewrap` before collection. The
+prefetch uses the job's `CARGO_HOME` under `HOME`, which is the registry path
+the sandbox binds read-only. The sandbox uses `--unshare-all` and has no
+network, so an unfetched registry would fail collection with a dependency error
+instead of exercising the bug. Keep `OPENCODE_API_KEY` and `GH_TOKEN` scoped to
+the helper step; the helper unsets both before the agent and the repro script
+run, so never put either in a job-level `env`. Collection failures caused by
+the toolchain or dependency fetch downgrade to `NEEDS-INFO` and never publish
+`CONFIRMED`.
 
 ## Commit titles
 
@@ -347,7 +305,8 @@ output format.
 ## Retriggering
 
 - `agent-repro`: use **Actions → agent-repro → Run workflow** with the issue
-  number, or dispatch it from the same poll that watches `Todo` bugs. Re-run
+  number. The workflow's own 15-minute poll dispatches it automatically for
+  `bug` issues in `Todo`, so a manual run is only for a retry. Re-run
   `scripts/repro/repro.sh run --issue N --artifacts-url URL` directly to test
   prompt or redaction changes.
 - `agent-todo`: use **Actions → agent-todo → Run workflow**

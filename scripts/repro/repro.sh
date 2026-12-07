@@ -17,16 +17,19 @@ API_VERSION="2026-03-10"
 MODEL="${MODEL_SELECTOR:-opencode-go/deepseek-v4.1-flash}"
 TIMEOUT_SECONDS=600
 PROMPT_TEMPLATE="${SCRIPT_DIR}/repro-prompt.md"
+# The repro script is untrusted. Without bubblewrap there is no filesystem
+# isolation, so collection fails closed unless the caller opts in explicitly.
+ALLOW_UNSAFE=0
 
 usage() {
   cat <<'EOF'
 Usage:
   scripts/repro/repro.sh run     --issue N [--body-file FILE] [--dir DIR]
-                                  [--skip-agent] [--dry-run]
+                                  [--skip-agent] [--dry-run] [--allow-unsafe]
                                   [--artifacts-url URL] [--timeout S]
   scripts/repro/repro.sh prompt  --issue N [--body-file FILE] [--output FILE]
   scripts/repro/repro.sh collect --issue N [--script PATH] [--dir DIR]
-                                  [--timeout S]
+                                  [--timeout S] [--allow-unsafe]
   scripts/repro/repro.sh redact  [--input FILE] [--output FILE]
   scripts/repro/repro.sh classify [--input FILE]
   scripts/repro/repro.sh comment --issue N [--verdict V] [--dir DIR]
@@ -56,8 +59,9 @@ Artifacts stay in repro/<issue>/. The workflow should upload that directory as
 an artifact; this helper never commits, pushes, or opens a pull request.
 The repro script runs in a throwaway checkout under bubblewrap, which hides
 the helper environment and mounts the checkout read-only. Collection refuses to
-run with credentials set when bubblewrap is unavailable; it never treats a
-user-namespace-only fallback as a filesystem sandbox.
+run without bubblewrap (and always refuses when credentials are set);
+--allow-unsafe opts into an unsandboxed local run with a loud warning and must
+never be used where a token is present.
 EOF
 }
 
@@ -227,11 +231,37 @@ file_text() {
 cap_text() {
   local text="$1" limit="$2" label="$3"
   if ((${#text} > limit)); then
-    printf '%s\n\n_Truncated after %s characters; see the artifact for the full %s._\n' \
+    printf '%s\n\n(Truncated after %s characters; see the artifact for the full %s.)\n' \
       "${text:0:limit}" "$limit" "$label"
   else
     printf '%s\n' "$text"
   fi
+}
+
+# A Cargo/toolchain failure is infrastructure, not a reproduction. Publishing it
+# as CONFIRMED would create a false bug, so the run is downgraded to NEEDS-INFO.
+infra_failure() {
+  local log="$1"
+  [ -s "$log" ] || return 1
+  if grep -Eqi \
+    -e 'failed to download' \
+    -e 'failed to get .* as a dependency' \
+    -e 'failed to load source for dependency' \
+    -e 'failed to update .*registry' \
+    -e 'failed to fetch' \
+    -e 'failed to resolve' \
+    -e 'no matching package' \
+    -e 'spurious network error' \
+    -e 'error sending request for url' \
+    -e 'network is unreachable' \
+    -e 'could not connect' \
+    "$log"; then
+    return 0
+  fi
+  # Cargo prints "Updating crates.io index" on a normal fetch too, so require
+  # the same log to explain that the fetch or the registry access failed.
+  grep -Eqi 'updating .*index|registry index' "$log" \
+    && grep -Eqi 'spurious network error|failed to (update|fetch|download|load|could)|could not (connect|fetch|update)|timed out' "$log"
 }
 
 default_questions() {
@@ -370,8 +400,12 @@ collect_repro() {
     rm -rf -- "$sandbox"
     echo "repro: bubblewrap is unavailable while credentials are set; install bubblewrap or run collection in a secretless job" >&2
     return 1
+  elif [ "${ALLOW_UNSAFE:-0}" -eq 1 ]; then
+    echo "::warning::Running the repro script WITHOUT bubblewrap because --allow-unsafe was passed; it is not sandboxed and can read or modify the host" >&2
   else
-    echo "::warning::Running the repro without bubblewrap because no credentials are set" >&2
+    rm -rf -- "$sandbox"
+    echo "repro: bubblewrap is required to run the repro script; install bubblewrap or pass --allow-unsafe for an unsandboxed local run" >&2
+    return 1
   fi
 
   local full
@@ -388,7 +422,7 @@ collect_repro() {
   ( ulimit -f "$file_blocks" 2>/dev/null || true
     cd "$sandbox" || exit 1
     if [ "$sandbox_mode" = "bwrap" ]; then
-      timeout "$timeout_s" "${isolate[@]}" ${prefix[@]+"${prefix[@]}"} \
+      timeout --kill-after=15 "$timeout_s" "${isolate[@]}" ${prefix[@]+"${prefix[@]}"} \
         bash -c 'touch /mnt/.sandbox-started; exec bash "$1"' _ "$run_script"
     else
       env -u GH_TOKEN -u GITHUB_TOKEN -u AGENT_PAT \
@@ -399,7 +433,7 @@ collect_repro() {
         -u ACTIONS_RUNTIME_TOKEN -u ACTIONS_ID_TOKEN_REQUEST_TOKEN \
         -u ACTIONS_ID_TOKEN_REQUEST_URL \
         RUST_LOG="${RUST_LOG:-debug}" \
-        timeout "$timeout_s" ${isolate[@]+"${isolate[@]}"} ${prefix[@]+"${prefix[@]}"} bash "$run_script"
+        timeout --kill-after=15 "$timeout_s" ${isolate[@]+"${isolate[@]}"} ${prefix[@]+"${prefix[@]}"} bash "$run_script"
     fi
   ) > "$fifo" &
   run_pid=$!
@@ -509,19 +543,20 @@ build_comment() {
       else
         "Artifacts: `repro/\($issue)/`\n\n"
       end) +
-     "### Expected vs actual\n\n**Expected**\n\n\($expected)\n\n**Actual**\n\n\($actual)\n\n" +
+     "### Expected vs actual\n\n**Expected**\n\n<pre>\n\($expected | @html)\n</pre>\n\n" +
+     "**Actual**\n\n<pre>\n\($actual | @html)\n</pre>\n\n" +
      (if $verdict == "NEEDS-INFO" then
-        "### Questions\n\n\($questions)\n\n"
+        "### Questions\n\n<pre>\n\($questions | @html)\n</pre>\n\n"
       else
         ""
       end) +
      (if $verdict == "DUPLICATE" then
-        "### Duplicate\n\n\($duplicate)\n\n"
+        "### Duplicate\n\n<pre>\n\($duplicate | @html)\n</pre>\n\n"
       else
         ""
       end) +
-     "### repro.sh\n\n```bash\n\($script)\n```\n\n" +
-     "### Log (exit \($exit_code); last 200 lines, RUST_LOG=debug)\n\n```text\n\($log)\n```\n\n" +
+     "### repro.sh\n\n<pre>\n\($script | @html)\n</pre>\n\n" +
+     "### Log (exit \($exit_code); last 200 lines, RUST_LOG=debug)\n\n<pre>\n\($log | @html)\n</pre>\n\n" +
      "---\nStatus: \($status_note)."' > "$output"
 }
 
@@ -775,7 +810,7 @@ run_repro() {
       set +e
       env -u GH_TOKEN -u GITHUB_TOKEN -u AGENT_PAT \
         OPENCODE_DISABLE_PROJECT_CONFIG=1 \
-        timeout "$remaining" opencode --standalone run \
+        timeout --kill-after=15 "$remaining" opencode --standalone run \
         --model "$MODEL" \
         --auto \
         --session "ses_agent_repro_${issue}" \
@@ -856,7 +891,7 @@ run_repro() {
         verdict="NEEDS-INFO"
         printf '%s\n' "$verdict" > "${issue_dir}/verdict.txt"
         {
-          echo "The helper could not run the repro script, so the attempt was not confirmed."
+          echo "The helper could not run the repro script (bubblewrap is required, or the script could not start), so the attempt was not confirmed."
           echo
           default_questions
         } > "${issue_dir}/questions.md"
@@ -874,6 +909,10 @@ run_repro() {
             reason="The repro script could not start one of its commands (exit ${exit_code}); install the toolchain in the sandbox or provide simpler steps."
             ;;
         esac
+        if [ -z "$reason" ] && [ "$exit_code" != "0" ] \
+          && infra_failure "${issue_dir}/log.txt"; then
+          reason="The repro run did not execute the reproduction: the log shows a Cargo/toolchain or network failure (exit ${exit_code}). Prefetch dependencies (cargo fetch --locked) or install the toolchain in the sandbox, then re-run; this attempt was not confirmed."
+        fi
         if [ -z "$reason" ] \
           && { [ ! -s "${issue_dir}/expected.txt" ] || [ ! -s "${issue_dir}/actual.txt" ]; }; then
           reason="The attempt has no expected.txt/actual.txt evidence, so it cannot be confirmed."
@@ -949,6 +988,7 @@ case "$COMMAND" in
         --dir) need_value "$1" "${2:-}"; DIR="$2"; shift 2 ;;
         --skip-agent) SKIP_AGENT=1; shift ;;
         --dry-run) DRY_RUN=1; shift ;;
+        --allow-unsafe) ALLOW_UNSAFE=1; shift ;;
         --artifacts-url) need_value "$1" "${2:-}"; ARTIFACTS_URL="$2"; shift 2 ;;
         --timeout) need_value "$1" "${2:-}"; TIMEOUT="$2"; shift 2 ;;
         -h|--help) usage; exit 0 ;;
@@ -997,6 +1037,7 @@ case "$COMMAND" in
         --script) need_value "$1" "${2:-}"; SCRIPT="$2"; shift 2 ;;
         --dir) need_value "$1" "${2:-}"; DIR="$2"; shift 2 ;;
         --timeout) need_value "$1" "${2:-}"; TIMEOUT="$2"; shift 2 ;;
+        --allow-unsafe) ALLOW_UNSAFE=1; shift ;;
         -h|--help) usage; exit 0 ;;
         *) die "unknown collect argument: $1" ;;
       esac

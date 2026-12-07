@@ -1,0 +1,187 @@
+name: agent-repro
+
+# Repro gate for #84: a bug must be reproduced before agent-todo claims it.
+# `issues` covers new, reopened, and newly `bug`-labeled reports. Status changes
+# emit no `issues` event, so the `dispatch` job polls Todo bugs on a schedule
+# and dispatches this workflow with the issue number.
+on:
+  issues:
+    types: [opened, reopened, labeled]
+  workflow_dispatch:
+    inputs:
+      issue:
+        description: Bug issue number
+        required: true
+        type: string
+  schedule:
+    - cron: '*/15 * * * *'
+
+permissions: {}
+
+concurrency:
+  group: agent-repro-${{ github.event.issue.number || inputs.issue || github.run_id }}
+  cancel-in-progress: false
+
+jobs:
+  dispatch:
+    # Status changes emit no `issues` event; poll Todo bugs and dispatch the
+    # repro job once per issue. The helper parks each issue outside Todo as its
+    # first step, so later polls do not redispatch it.
+    if: github.event_name == 'schedule'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      actions: write
+      issues: read
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Dispatch Todo bug issues
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          set -euo pipefail
+
+          gh api -H "X-GitHub-Api-Version: 2026-03-10" \
+            "repos/$GITHUB_REPOSITORY/issues?state=open&per_page=100" --paginate \
+            --jq '.[]
+              | select(.pull_request == null)
+              | select((.labels | map(.name)) | index("bug"))
+              | select(.status.name == "Todo")
+              | .number' > /tmp/todo-bugs.txt
+
+          mapfile -t TODO_BUGS < /tmp/todo-bugs.txt
+          echo "Todo bugs: ${#TODO_BUGS[@]}"
+          for ISSUE in "${TODO_BUGS[@]}"; do
+            [ -n "$ISSUE" ] || continue
+            echo "Dispatching repro for #$ISSUE"
+            gh workflow run agent-repro.yml \
+              --repo "$GITHUB_REPOSITORY" \
+              --ref "$DEFAULT_BRANCH" \
+              -f issue="$ISSUE"
+          done
+
+  repro:
+    if: >
+      github.event_name == 'workflow_dispatch' ||
+      github.event.action == 'opened' ||
+      github.event.action == 'reopened' ||
+      (github.event.action == 'labeled' && github.event.label.name == 'bug')
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    # contents: write is required by the refs/agent-locks/issue-N compare-and-swap;
+    # nothing pushes (persist-credentials: false, no git push step).
+    permissions:
+      actions: read
+      contents: write
+      issues: write
+    defaults:
+      run:
+        shell: bash
+    env:
+      MODEL_SELECTOR: opencode-go/deepseek-v4.1-flash
+      # HOME drives rustup (RUSTUP_HOME defaults under it). CARGO_HOME is set so
+      # `cargo fetch` and the helper agree on the registry path the sandbox binds.
+      CARGO_HOME: /tmp/cargo
+      HOME: /tmp
+      XDG_CONFIG_HOME: /tmp/opencode-config
+      OPENCODE_DISABLE_PROJECT_CONFIG: "1"
+      OPENCODE_DISABLE_EXTERNAL_SKILLS: "1"
+      OPENCODE_DISABLE_CLAUDE_CODE_SKILLS: "1"
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          # Run only trusted default-branch code; a workflow_dispatch can select
+          # another ref from the UI.
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+
+      - name: Resolve and gate the issue
+        id: gate
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ISSUE_NUMBER: ${{ github.event.issue.number || inputs.issue }}
+        run: |
+          set -euo pipefail
+
+          if ! [[ "$ISSUE_NUMBER" =~ ^[0-9]+$ ]]; then
+            echo "::error::agent-repro needs a numeric issue number"
+            exit 1
+          fi
+
+          ISSUE_JSON="$(gh api -H "X-GitHub-Api-Version: 2026-03-10" \
+            "repos/$GITHUB_REPOSITORY/issues/$ISSUE_NUMBER")"
+
+          if ! jq -e '(.labels // []) | map(.name) | index("bug") != null' \
+            >/dev/null <<<"$ISSUE_JSON"; then
+            echo "#$ISSUE_NUMBER has no bug label; skipping repro"
+            exit 0
+          fi
+
+          STATUS="$(jq -r '.status.name // ""' <<<"$ISSUE_JSON")"
+          if [ "$STATUS" != "Todo" ]; then
+            echo "#$ISSUE_NUMBER status is '$STATUS'; repro is not needed"
+            exit 0
+          fi
+
+          echo "issue=$ISSUE_NUMBER" >> "$GITHUB_OUTPUT"
+          echo "run=true" >> "$GITHUB_OUTPUT"
+
+      - name: Install Rust toolchain
+        if: steps.gate.outputs.run == 'true'
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: 1.99.1
+
+      # The sandbox uses --unshare-all, so the repro script has no network.
+      # Prefetch every locked dependency here; otherwise cargo fails with a
+      # fetch error inside the sandbox and can be misread as a reproduction.
+      - name: Prefetch Cargo dependencies
+        if: steps.gate.outputs.run == 'true'
+        run: cargo fetch --locked
+
+      - name: Install bubblewrap and OpenCode CLI
+        if: steps.gate.outputs.run == 'true'
+        run: |
+          set -euo pipefail
+
+          sudo apt-get update
+          sudo apt-get install --yes bubblewrap
+          # Ubuntu 24.04 restricts unprivileged user namespaces; bubblewrap
+          # needs them for --unshare-all.
+          if sysctl -n kernel.apparmor_restrict_unprivileged_userns >/dev/null 2>&1; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          fi
+          bwrap --unshare-all --die-with-parent --clearenv --ro-bind / / true
+
+          npm install --global @opencode/cli@2.4.2
+          opencode --version
+          opencode --standalone models > /tmp/models.txt
+          grep -Fq "$MODEL_SELECTOR" /tmp/models.txt
+
+      - name: Build and run the repro
+        if: steps.gate.outputs.run == 'true'
+        env:
+          # The helper uses GH_TOKEN for trusted gh calls and unsets it before
+          # the agent and the repro script run; the helper itself scrubs it.
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
+          ISSUE_NUMBER: ${{ steps.gate.outputs.issue }}
+          ARTIFACTS_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+
+          scripts/repro/repro.sh run \
+            --issue "$ISSUE_NUMBER" \
+            --artifacts-url "$ARTIFACTS_URL"
+
+      - name: Upload repro artifacts
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: repro-${{ steps.gate.outputs.issue || github.run_id }}
+          path: repro/
+          if-no-files-found: ignore

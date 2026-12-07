@@ -148,11 +148,65 @@ if contains "$(cat "$TMP/comment.md")" "## Repro attempt" \
   && contains "$(cat "$TMP/comment.md")" "### Questions" \
   && contains "$(cat "$TMP/comment.md")" "Which repterm version" \
   && contains "$(cat "$TMP/comment.md")" "https://example.test/artifact" \
-  && contains "$(cat "$TMP/comment.md")" '```bash' \
+  && contains "$(cat "$TMP/comment.md")" '<pre>' \
+  && ! contains "$(cat "$TMP/comment.md")" '```' \
   && ! contains "$(cat "$TMP/comment.md")" "correct horse"; then
   pass "renders a redacted repro comment with questions and artifacts"
 else
   fail "renders a repro comment with questions and artifacts"
+fi
+
+# Untrusted artifacts (issue body, repro script, log) must not be able to inject
+# Markdown or close a fence in a comment posted by github-actions[bot].
+HOSTILE="$TMP/hostile"
+mkdir -p "$HOSTILE"
+cat > "$HOSTILE/expected.txt" <<'EOF'
+````
+[fake link](https://evil.example/phish)
+Status: CONFIRMED
+<script>alert(1)</script>
+AT&T
+EOF
+cp "$HOSTILE/expected.txt" "$HOSTILE/actual.txt"
+printf 'NEEDS-INFO\n' > "$HOSTILE/verdict.txt"
+cat > "$HOSTILE/questions.md" <<'EOF'
+```
+Status: CONFIRMED
+[click](https://evil.example)
+EOF
+cat > "$HOSTILE/repro.sh" <<'EOF'
+#!/usr/bin/env bash
+echo '```'
+echo 'Status: CONFIRMED'
+exit 1
+EOF
+printf 'Status: CONFIRMED\n[fake](https://evil.example)\n' > "$HOSTILE/log-tail.txt"
+"$REPRO" comment --issue 84 --dir "$HOSTILE" > "$TMP/hostile.md"
+inside_fence() {
+  awk '
+    /<pre>/ { inside=1; next }
+    /<\/pre>/ { inside=0; next }
+    /```/ { if (!inside) bad=1 }
+    END { exit bad ? 1 : 0 }
+  ' "$1"
+}
+if ! contains "$(cat "$TMP/hostile.md")" '```bash' \
+  && ! contains "$(cat "$TMP/hostile.md")" '```text' \
+  && ! contains "$(cat "$TMP/hostile.md")" '<script>' \
+  && contains "$(cat "$TMP/hostile.md")" '&lt;script&gt;alert(1)&lt;/script&gt;' \
+  && contains "$(cat "$TMP/hostile.md")" 'AT&amp;T' \
+  && [ "$(grep -c '<pre>' "$TMP/hostile.md")" -ge 5 ] \
+  && inside_fence "$TMP/hostile.md"; then
+  pass "escapes untrusted comment sections and prevents fence injection"
+else
+  fail "escapes untrusted comment sections and prevents fence injection"
+fi
+
+if [ "$(grep -c -- '--kill-after=15' "$REPRO")" -ge 2 ] \
+  && grep -q -- 'timeout --kill-after=15 "\$remaining" opencode' "$REPRO"; then
+  pass "both the script and the agent timeouts use --kill-after"
+else
+  fail "both the script and the agent timeouts use --kill-after"
 fi
 
 if "$REPRO" publish --issue 84 --dir "$ART" --dry-run > "$TMP/publish-needs-info.txt" \
@@ -180,7 +234,7 @@ echo "RUST_LOG=\${RUST_LOG:-unset}"
 echo "password=hunter2"
 exit 3
 EOF
-env -u RUST_LOG DISPLAY=:0 "$REPRO" collect --dir "$COLLECT" --timeout 5 > "$TMP/collect.out"
+env -u RUST_LOG DISPLAY=:0 "$REPRO" collect --dir "$COLLECT" --timeout 5 --allow-unsafe > "$TMP/collect.out"
 if [ "$(cat "$COLLECT/exit_code")" = "3" ] \
   && contains "$(cat "$COLLECT/log.txt")" "RUST_LOG=debug" \
   && ! contains "$(cat "$COLLECT/log.txt")" "hunter2" \
@@ -197,7 +251,74 @@ else
   fail "shows the repro exit code in the comment"
 fi
 
-if command -v bwrap >/dev/null 2>&1; then
+# A fake bwrap that always fails forces the unsandboxed branch without
+# depending on whether bubblewrap is installed on the test host.
+NOBWRAP="$TMP/nobwrap"
+mkdir -p "$NOBWRAP"
+cat > "$NOBWRAP/bwrap" <<'EOF'
+#!/usr/bin/env bash
+exit 1
+EOF
+chmod +x "$NOBWRAP/bwrap"
+
+clean_env() {
+  env -u GH_TOKEN -u GITHUB_TOKEN -u AGENT_PAT -u OPENCODE_API_KEY \
+    -u TINYFISH_API_KEY -u ACTIONS_RUNTIME_TOKEN \
+    -u ACTIONS_ID_TOKEN_REQUEST_TOKEN -u ACTIONS_ID_TOKEN_REQUEST_URL "$@"
+}
+
+SAFE_DIR="$TMP/fail-closed"
+mkdir -p "$SAFE_DIR"
+printf '#!/usr/bin/env bash\nset -euo pipefail\necho should-not-run\n' > "$SAFE_DIR/repro.sh"
+set +e
+SAFE_OUT="$(clean_env PATH="$NOBWRAP:$PATH" DISPLAY=:0 \
+  "$REPRO" collect --dir "$SAFE_DIR" --timeout 5 2>&1)"
+SAFE_RC=$?
+set -e
+if [ "$SAFE_RC" -ne 0 ] \
+  && contains "$SAFE_OUT" "bubblewrap is required" \
+  && [ ! -e "$SAFE_DIR/exit_code" ] \
+  && [ ! -e "$SAFE_DIR/log.txt" ]; then
+  pass "collect fails closed without bubblewrap"
+else
+  fail "collect fails closed without bubblewrap (rc=$SAFE_RC): $SAFE_OUT"
+fi
+
+UNSAFE_DIR="$TMP/allow-unsafe"
+mkdir -p "$UNSAFE_DIR"
+printf '#!/usr/bin/env bash\nset -euo pipefail\necho unsafe-ran\nexit 7\n' > "$UNSAFE_DIR/repro.sh"
+set +e
+UNSAFE_OUT="$(clean_env PATH="$NOBWRAP:$PATH" DISPLAY=:0 \
+  "$REPRO" collect --dir "$UNSAFE_DIR" --timeout 5 --allow-unsafe 2>&1)"
+UNSAFE_RC=$?
+set -e
+if [ "$UNSAFE_RC" -eq 0 ] \
+  && [ "$(cat "$UNSAFE_DIR/exit_code")" = "7" ] \
+  && contains "$UNSAFE_OUT" "::warning::" \
+  && contains "$(cat "$UNSAFE_DIR/log.txt")" "unsafe-ran"; then
+  pass "--allow-unsafe runs the repro directly and warns loudly"
+else
+  fail "--allow-unsafe runs the repro directly and warns loudly (rc=$UNSAFE_RC): $UNSAFE_OUT"
+fi
+
+CRED_DIR="$TMP/fail-closed-credentials"
+mkdir -p "$CRED_DIR"
+printf '#!/usr/bin/env bash\nset -euo pipefail\necho should-not-run\n' > "$CRED_DIR/repro.sh"
+set +e
+CRED_OUT="$(PATH="$NOBWRAP:$PATH" DISPLAY=:0 GH_TOKEN="SANDBOX_TEST_TOKEN" \
+  "$REPRO" collect --dir "$CRED_DIR" --timeout 5 --allow-unsafe 2>&1)"
+CRED_RC=$?
+set -e
+if [ "$CRED_RC" -ne 0 ] \
+  && contains "$CRED_OUT" "credentials are set" \
+  && [ ! -e "$CRED_DIR/log.txt" ]; then
+  pass "collect still refuses to run with credentials and no bubblewrap"
+else
+  fail "collect still refuses to run with credentials and no bubblewrap (rc=$CRED_RC): $CRED_OUT"
+fi
+
+if command -v bwrap >/dev/null 2>&1 \
+  && bwrap --unshare-all --die-with-parent --clearenv --ro-bind / / true >/dev/null 2>&1; then
   SANDBOX_DIR="$TMP/sandbox-leak"
   mkdir -p "$SANDBOX_DIR"
   cat > "$SANDBOX_DIR/repro.sh" <<'EOF'
@@ -251,6 +372,30 @@ else
   fail "run parks the issue before the agent and NEEDS-INFO stays out of Todo (rc=$RUN_RC): $RUN_OUT"
 fi
 
+DUP_DIR="$TMP/run-duplicate"
+mkdir -p "$DUP_DIR"
+printf 'DUPLICATE\n' > "$DUP_DIR/verdict.txt"
+printf '#42 is the same bug\n' > "$DUP_DIR/duplicate.txt"
+printf '#!/usr/bin/env bash\nset -euo pipefail\necho repro\n' > "$DUP_DIR/repro.sh"
+export GH_LOG="$TMP/run-duplicate.gh.log"
+: > "$GH_LOG"
+set +e
+DUP_OUT="$(PATH="$TMP/bin:$PATH" \
+  GITHUB_REPOSITORY="owner/repo" \
+  GH_STATUS="Todo" \
+  DISPLAY=:0 \
+  bash "$REPRO" run --issue 84 --body-file "$TMP/body.md" --dir "$DUP_DIR" --skip-agent 2>&1)"
+DUP_RC=$?
+set -e
+if [ "$DUP_RC" -eq 0 ] \
+  && [ "$(cat "$DUP_DIR/verdict.txt")" = "DUPLICATE" ] \
+  && logged "status=needs-info" \
+  && ! logged "status=Todo"; then
+  pass "DUPLICATE never reaches Todo"
+else
+  fail "DUPLICATE never reaches Todo (rc=$DUP_RC): $DUP_OUT"
+fi
+
 CLAIMED_DIR="$TMP/run-claimed"
 mkdir -p "$CLAIMED_DIR"
 printf 'NEEDS-INFO\n' > "$CLAIMED_DIR/verdict.txt"
@@ -295,7 +440,7 @@ RUN_OUT="$(PATH="$TMP/bin:$PATH" \
   GITHUB_REPOSITORY="owner/repo" \
   GH_STATUS="Todo" \
   DISPLAY=:0 \
-  bash "$CONFIRMED_REPO/scripts/repro/repro.sh" run --issue 84 --body-file "$TMP/body.md" --dir "$RUN_DIR" --skip-agent 2>&1)"
+  bash "$CONFIRMED_REPO/scripts/repro/repro.sh" run --issue 84 --body-file "$TMP/body.md" --dir "$RUN_DIR" --skip-agent --allow-unsafe 2>&1)"
 RUN_RC=$?
 set -e
 if [ "$RUN_RC" -eq 0 ] \
@@ -316,7 +461,7 @@ ZERO_OUT="$(PATH="$TMP/bin:$PATH" \
   GITHUB_REPOSITORY="owner/repo" \
   GH_STATUS="needs-info" \
   DISPLAY=:0 \
-  bash "$CONFIRMED_REPO/scripts/repro/repro.sh" run --issue 84 --body-file "$TMP/body.md" --dir "$RUN_DIR" --skip-agent 2>&1)"
+  bash "$CONFIRMED_REPO/scripts/repro/repro.sh" run --issue 84 --body-file "$TMP/body.md" --dir "$RUN_DIR" --skip-agent --allow-unsafe 2>&1)"
 ZERO_RC=$?
 set -e
 if [ "$ZERO_RC" -eq 0 ] \
@@ -336,7 +481,7 @@ TIMEOUT_OUT="$(PATH="$TMP/bin:$PATH" \
   GITHUB_REPOSITORY="owner/repo" \
   GH_STATUS="needs-info" \
   DISPLAY=:0 \
-  bash "$CONFIRMED_REPO/scripts/repro/repro.sh" run --issue 84 --body-file "$TMP/body.md" --dir "$RUN_DIR" --skip-agent 2>&1)"
+  bash "$CONFIRMED_REPO/scripts/repro/repro.sh" run --issue 84 --body-file "$TMP/body.md" --dir "$RUN_DIR" --skip-agent --allow-unsafe 2>&1)"
 TIMEOUT_RC=$?
 set -e
 if [ "$TIMEOUT_RC" -eq 0 ] \
@@ -345,6 +490,85 @@ if [ "$TIMEOUT_RC" -eq 0 ] \
   pass "a timed-out repro keeps CONFIRMED out of Todo"
 else
   fail "a timed-out repro keeps CONFIRMED out of Todo (rc=$TIMEOUT_RC): $TIMEOUT_OUT"
+fi
+
+# A Cargo/toolchain failure proves nothing about the bug: it must not publish
+# CONFIRMED just because the agent wrote expected/actual files.
+cat > "$RUN_DIR/repro.sh" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+echo "Updating crates.io index"
+echo "error: failed to get \`serde\` as a dependency of package \`repterm\`"
+echo "error: failed to download from https://index.crates.io/"
+exit 101
+EOF
+chmod +x "$RUN_DIR/repro.sh"
+printf 'CONFIRMED\n' > "$RUN_DIR/verdict.txt"
+export GH_LOG="$TMP/run-infra.gh.log"
+: > "$GH_LOG"
+set +e
+INFRA_OUT="$(PATH="$TMP/bin:$PATH" \
+  GITHUB_REPOSITORY="owner/repo" \
+  GH_STATUS="needs-info" \
+  DISPLAY=:0 \
+  bash "$CONFIRMED_REPO/scripts/repro/repro.sh" run --issue 84 --body-file "$TMP/body.md" --dir "$RUN_DIR" --skip-agent --allow-unsafe 2>&1)"
+INFRA_RC=$?
+set -e
+if [ "$INFRA_RC" -eq 0 ] \
+  && [ "$(cat "$RUN_DIR/verdict.txt")" = "NEEDS-INFO" ] \
+  && contains "$(cat "$RUN_DIR/questions.md")" "did not execute" \
+  && ! logged "status=Todo"; then
+  pass "a Cargo/toolchain failure is classified NEEDS-INFO"
+else
+  fail "a Cargo/toolchain failure is classified NEEDS-INFO (rc=$INFRA_RC): $INFRA_OUT"
+fi
+
+cat > "$RUN_DIR/repro.sh" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+echo "thread 'main' panicked at src/lib.rs:1:1:"
+echo "assertion failed: left == right"
+exit 101
+EOF
+chmod +x "$RUN_DIR/repro.sh"
+printf 'CONFIRMED\n' > "$RUN_DIR/verdict.txt"
+export GH_LOG="$TMP/run-assertion.gh.log"
+: > "$GH_LOG"
+set +e
+ASSERT_OUT="$(PATH="$TMP/bin:$PATH" \
+  GITHUB_REPOSITORY="owner/repo" \
+  GH_STATUS="needs-info" \
+  DISPLAY=:0 \
+  bash "$CONFIRMED_REPO/scripts/repro/repro.sh" run --issue 84 --body-file "$TMP/body.md" --dir "$RUN_DIR" --skip-agent --allow-unsafe 2>&1)"
+ASSERT_RC=$?
+set -e
+if [ "$ASSERT_RC" -eq 0 ] \
+  && [ "$(cat "$RUN_DIR/verdict.txt")" = "CONFIRMED" ] \
+  && logged "status=Todo"; then
+  pass "a genuine test failure stays CONFIRMED"
+else
+  fail "a genuine test failure stays CONFIRMED (rc=$ASSERT_RC): $ASSERT_OUT"
+fi
+
+printf '#!/usr/bin/env bash\nset -euo pipefail\nexit 1\n' > "$RUN_DIR/repro.sh"
+printf 'CONFIRMED\n' > "$RUN_DIR/verdict.txt"
+export GH_LOG="$TMP/run-no-bwrap.gh.log"
+: > "$GH_LOG"
+set +e
+BW_OUT="$(PATH="$NOBWRAP:$TMP/bin:$PATH" \
+  GITHUB_REPOSITORY="owner/repo" \
+  GH_STATUS="needs-info" \
+  DISPLAY=:0 \
+  bash "$CONFIRMED_REPO/scripts/repro/repro.sh" run --issue 84 --body-file "$TMP/body.md" --dir "$RUN_DIR" --skip-agent 2>&1)"
+BW_RC=$?
+set -e
+if [ "$BW_RC" -eq 0 ] \
+  && [ "$(cat "$RUN_DIR/verdict.txt")" = "NEEDS-INFO" ] \
+  && contains "$BW_OUT" "bubblewrap is required" \
+  && ! logged "status=Todo"; then
+  pass "a missing bubblewrap downgrades a run to NEEDS-INFO"
+else
+  fail "a missing bubblewrap downgrades a run to NEEDS-INFO (rc=$BW_RC): $BW_OUT"
 fi
 
 LOCKED_DIR="$TMP/run-locked"
@@ -387,6 +611,65 @@ if [ "$FAIL_RC" -ne 0 ] && ! logged "comments"; then
   pass "a failed status update stops before the comment"
 else
   fail "a failed status update stops before the comment (rc=$FAIL_RC): $FAIL_OUT"
+fi
+
+ORDER_DIR="$TMP/publish-order"
+mkdir -p "$ORDER_DIR"
+printf 'NEEDS-INFO\n' > "$ORDER_DIR/verdict.txt"
+export GH_LOG="$TMP/publish-order.gh.log"
+: > "$GH_LOG"
+PATH="$TMP/bin:$PATH" \
+  GITHUB_REPOSITORY="owner/repo" \
+  GH_STATUS="needs-info" \
+  bash "$REPRO" publish --issue 84 --dir "$ORDER_DIR" > /dev/null 2>&1
+PATCH_LINE="$(grep -n -- '-X PATCH' "$GH_LOG" | head -n 1 | cut -d: -f1 || true)"
+COMMENT_LINE="$(grep -n 'comments' "$GH_LOG" | head -n 1 | cut -d: -f1 || true)"
+if [ -n "$PATCH_LINE" ] && [ -n "$COMMENT_LINE" ] \
+  && [ "$PATCH_LINE" -lt "$COMMENT_LINE" ]; then
+  pass "publish updates the status before posting the comment"
+else
+  fail "publish updates the status before posting the comment (patch=${PATCH_LINE:-none} comment=${COMMENT_LINE:-none})"
+fi
+
+LABEL_DIR="$TMP/label-needs-info"
+mkdir -p "$LABEL_DIR"
+printf 'NEEDS-INFO\n' > "$LABEL_DIR/verdict.txt"
+export GH_LOG="$TMP/label-needs-info.gh.log"
+: > "$GH_LOG"
+set +e
+LABEL_OUT="$(PATH="$TMP/bin:$PATH" \
+  GITHUB_REPOSITORY="owner/repo" \
+  GH_STATUS="needs-info" \
+  bash "$REPRO" publish --issue 84 --dir "$LABEL_DIR" 2>&1)"
+LABEL_RC=$?
+set -e
+if [ "$LABEL_RC" -eq 0 ] \
+  && logged "label create agent:needs-info" \
+  && logged "labels[]=agent:needs-info" \
+  && contains "$(cat "$GH_LOG")" "labels/agent:needs-info"; then
+  pass "NEEDS-INFO clears other verdict labels and applies agent:needs-info"
+else
+  fail "NEEDS-INFO applies agent:needs-info (rc=$LABEL_RC): $LABEL_OUT"
+fi
+
+LABEL_OK="$TMP/label-confirmed"
+mkdir -p "$LABEL_OK"
+printf 'CONFIRMED\n' > "$LABEL_OK/verdict.txt"
+export GH_LOG="$TMP/label-confirmed.gh.log"
+: > "$GH_LOG"
+set +e
+LABEL_OK_OUT="$(PATH="$TMP/bin:$PATH" \
+  GITHUB_REPOSITORY="owner/repo" \
+  GH_STATUS="needs-info" \
+  bash "$REPRO" publish --issue 84 --dir "$LABEL_OK" 2>&1)"
+LABEL_OK_RC=$?
+set -e
+if [ "$LABEL_OK_RC" -eq 0 ] \
+  && ! contains "$(cat "$GH_LOG")" "labels[]=agent:needs-info" \
+  && contains "$(cat "$GH_LOG")" "labels/agent:needs-info"; then
+  pass "CONFIRMED removes agent:needs-info and does not re-add it"
+else
+  fail "CONFIRMED removes agent:needs-info and does not re-add it (rc=$LABEL_OK_RC): $LABEL_OK_OUT"
 fi
 
 TRACKED_REPO="$TMP/tracked-repo"
