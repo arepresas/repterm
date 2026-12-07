@@ -498,6 +498,12 @@ impl Tabs {
                 match marker {
                     CommandMarker::Started(command) => {
                         let command = command.unwrap_or_else(|| "command".to_owned());
+                        // The first line of an approved exec wrapper is the
+                        // begin-marker printf; start_chat_task already
+                        // registered the real command.
+                        if command.contains("__REPTERM_EXEC_BEGIN_") {
+                            continue;
+                        }
                         let keep_chat_timer = self
                             .pane_mut(pane_id)
                             .and_then(|pane| pane.task.as_ref())
@@ -1008,7 +1014,30 @@ fn read_task_markers(pane: &mut Pane) -> Vec<CommandMarker> {
     let Some(path) = pane.event_path.as_deref() else {
         return Vec::new();
     };
-    read_markers_at(path, &mut pane.event_offset, &mut pane.event_buffer)
+    let markers = read_markers_at(path, &mut pane.event_offset, &mut pane.event_buffer);
+    maybe_truncate_event_file(pane);
+    markers
+}
+
+/// Bound the per-pane OSC event file: it is append-only and `read_markers_at`
+/// only advances the offset, so without truncation it grows for the whole
+/// pane/session lifetime when notifications are off but execute mode keeps
+/// the hooks installed.
+const EVENT_FILE_TRUNCATE_BYTES: u64 = 256 * 1024;
+
+fn maybe_truncate_event_file(pane: &mut Pane) {
+    if pane.event_offset < EVENT_FILE_TRUNCATE_BYTES {
+        return;
+    }
+    let Some(path) = pane.event_path.as_deref() else {
+        return;
+    };
+    // Only truncate when the file contains no unconsumed bytes, so a
+    // concurrent shell append between the read and this check is kept.
+    let len = std::fs::metadata(path).map(|metadata| metadata.len());
+    if len.is_ok_and(|len| len <= pane.event_offset) {
+        truncate_event_file(Some(path), &mut pane.event_offset, &mut pane.event_buffer);
+    }
 }
 
 fn read_markers_at(path: &Path, offset: &mut u64, buffer: &mut MarkerBuffer) -> Vec<CommandMarker> {
@@ -1026,7 +1055,6 @@ fn read_markers_at(path: &Path, offset: &mut u64, buffer: &mut MarkerBuffer) -> 
     buffer.push(&bytes)
 }
 
-#[cfg(test)]
 fn truncate_event_file(path: Option<&Path>, offset: &mut u64, buffer: &mut MarkerBuffer) {
     *offset = 0;
     *buffer = MarkerBuffer::default();

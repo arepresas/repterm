@@ -73,9 +73,6 @@ impl App {
         if self.tabs.active_pane_id() != Some(pane_id) {
             return Err("The active pane changed; request the command again".to_owned());
         }
-        // The OSC title is advisory and may lag behind `cd`; there is no
-        // in-band PWD verification here, so a stale title can only cause a
-        // refusal ("directory changed, request again"), never a misplaced run.
         // The OSC title is advisory and can lag behind `cd` or be spoofed.
         // `cwd` and `shell_cwd` both come from that title, so this check is
         // only a best-effort guard; the wrapper re-enters the approved
@@ -137,6 +134,7 @@ impl App {
         decision: exec::ExecDecision,
         ctx: &egui::Context,
     ) -> Result<(), String> {
+        let original = pending.command.clone();
         let command = if decision == exec::ExecDecision::Allow {
             format!("command {}", pending.command)
         } else {
@@ -167,7 +165,7 @@ impl App {
         let mut run = self.start_exec(&call, &pending.command, pending.pane_id, &pending.cwd)?;
         run.from_tool_call = false;
         let policy = exec::ExecPolicy::from_config(&self.settings.exec_allowlist);
-        exec::audit(&run.command, &run.cwd, decision, policy.risk(&run.command));
+        exec::audit(&original, &run.cwd, decision, policy.risk(&original));
         self.chat.running_exec = Some(run);
         ctx.request_repaint();
         Ok(())

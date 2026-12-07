@@ -281,7 +281,7 @@ pub fn deny_reason(command: &str) -> Option<&'static str> {
             }
             let normalized = word.trim_matches(['\'', '"']).replace('\\', "");
             let stripped = normalized.trim_start_matches(['(', '{']);
-            let base = stripped.rsplit('/').next().unwrap_or(&stripped);
+            let base = stripped.rsplit('/').next().unwrap_or(stripped);
             if expect_command
                 && (is_wrapper_command(word)
                     || is_shell_keyword(base)
@@ -463,8 +463,7 @@ fn balanced_braces(command: &str) -> bool {
     let mut depth = 0i32;
     let mut quote = None;
     let mut escaped = false;
-    let mut chars = command.chars().peekable();
-    while let Some(ch) = chars.next() {
+    for ch in command.chars() {
         if escaped {
             escaped = false;
             continue;
@@ -604,6 +603,10 @@ fn is_simple_command(command: &str) -> bool {
                     | ')'
                     | '{'
                     | '}'
+                    | '*'
+                    | '?'
+                    | '['
+                    | ']'
             )
     })
 }
@@ -899,6 +902,20 @@ mod tests {
             "ls ~root",
             "ls $HOME",
             "ls ${HOME}",
+        ] {
+            assert_eq!(evaluate(command), ExecDecision::Prompt, "{command}");
+        }
+    }
+
+    #[test]
+    fn globs_cannot_escape_the_active_directory() {
+        for command in [
+            "ls .*",
+            "ls .?",
+            "ls .[.]",
+            "ls .*/secret",
+            "ls *",
+            "ls src/*",
         ] {
             assert_eq!(evaluate(command), ExecDecision::Prompt, "{command}");
         }

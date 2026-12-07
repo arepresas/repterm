@@ -287,12 +287,7 @@ impl App {
                                 } else {
                                     ExecDecision::Approve
                                 };
-                                exec::audit(
-                                    &run.command,
-                                    &run.cwd,
-                                    decision,
-                                    policy.risk(&run.command),
-                                );
+                                exec::audit(&command, &run.cwd, decision, policy.risk(&command));
                                 self.chat.running_exec = Some(run);
                                 turn.next += 1;
                                 self.chat.turn = Some(turn);
