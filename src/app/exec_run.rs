@@ -377,7 +377,7 @@ pub(super) fn extract_exec_output(
         .cloned()
         .collect();
     remove_trailing_wrapper(&mut output_lines, &end_echo);
-    output_lines.retain(|line| line.trim() != "__repterm_status=$?");
+    output_lines.retain(|line| !line.trim_end().ends_with("__repterm_status=$?"));
     remove_command_echo(&mut output_lines, prompt, command.trim());
     if start_index.is_none() {
         output_lines.insert(
@@ -560,6 +560,7 @@ mod tests {
             " builtin printf '\\n__REPTERM_EXEC_BEGIN_n__\\n'".to_owned(),
             "running 1 test".to_owned(),
             "__repterm_status=$?".to_owned(),
+            "user@host:~/repo$  __repterm_status=$?".to_owned(),
             "printf builtin printf '\\n__REPTERM_EXEC_END_n__:%s\\n' \"$__repterm_status\""
                 .to_owned(),
             "__REPTERM_EXEC_END_n__:0".to_owned(),
@@ -569,6 +570,7 @@ mod tests {
         assert!(output.contains("running 1 test"));
         assert!(!output.contains("__REPTERM_EXEC"));
         assert!(!output.contains("printf"));
+        assert!(!output.contains("user@host"));
     }
 
     #[test]

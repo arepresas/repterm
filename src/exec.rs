@@ -235,8 +235,9 @@ fn is_shell_command(word: &str) -> bool {
 }
 
 /// The payload of `sh -c '<payload>'`: strip one layer of quoting and judge
-/// the inner command for a recursive forced delete.
-fn payload_denies(words: &[&str]) -> bool {
+/// the inner command with the same denylist as the outer walk, so
+/// `sh -c 'sudo ...'` or `sh -c 'dd ...'` cannot bypass the gate.
+fn payload_denies(words: &[&str]) -> Option<&'static str> {
     let payload: String = words.join(" ");
     let stripped: String = payload
         .chars()
@@ -252,12 +253,22 @@ fn payload_denies(words: &[&str]) -> bool {
             continue;
         }
         let base = token.rsplit('/').next().unwrap_or(token);
+        match base {
+            "sudo" => return Some("privilege escalation"),
+            "dd" => return Some("raw disk write"),
+            "shutdown" | "reboot" | "poweroff" | "halt" => {
+                return Some("would stop the machine");
+            }
+            "env" | "printenv" => return Some("could expose environment secrets"),
+            _ if base.starts_with("mkfs") => return Some("filesystem formatting"),
+            _ => {}
+        }
         if base == "rm" && is_recursive_force_delete(tokens[index + 1..].iter().copied()) {
-            return true;
+            return Some("recursive forced delete");
         }
         index += 1;
     }
-    false
+    None
 }
 
 /// Explains why a command is always rejected, if it matches the denylist.
@@ -295,8 +306,8 @@ pub fn deny_reason(command: &str) -> Option<&'static str> {
                 // `sh -c '<payload>'` hides the real command in a string.
                 // Judge the payload, not the launcher.
                 let payload: Vec<&str> = words.by_ref().collect();
-                if payload_denies(&payload) {
-                    return Some("recursive forced delete");
+                if let Some(reason) = payload_denies(&payload) {
+                    return Some(reason);
                 }
                 break;
             }
@@ -358,13 +369,17 @@ fn is_recursive_force_delete<'a>(flags: impl Iterator<Item = &'a str>) -> bool {
         if !word.starts_with('-') {
             continue;
         }
-        if word.starts_with("--recursive") {
-            recursive = true;
-        }
-        if word.starts_with("--force") {
-            force = true;
-        }
-        if !word.starts_with("--") {
+        if word.starts_with("--") {
+            // GNU `getopt_long` accepts unambiguous long-option
+            // abbreviations, so `rm --recurs --forc` is still a recursive
+            // forced delete. Accept a prefix of the long name (abbreviation)
+            // or an extension of it (conservative, as before).
+            let name = word.trim_start_matches('-');
+            if !name.is_empty() {
+                recursive |= "recursive".starts_with(name) || name.starts_with("recursive");
+                force |= "force".starts_with(name) || name.starts_with("force");
+            }
+        } else {
             let flags = word.trim_start_matches('-');
             recursive |= flags.contains('r') || flags.contains('R');
             force |= flags.contains('f');
@@ -731,6 +746,9 @@ mod tests {
             "eval rm -rf /",
             "sh -c 'rm -rf /'",
             "bash -c 'rm -rf /'",
+            "sh -c 'sudo apt install foo'",
+            "sh -c 'dd if=/dev/zero of=/dev/sda'",
+            "bash -c 'mkfs.ext4 /dev/sda'",
             "FOO=1 sudo apt install foo",
             "if true; then sudo reboot; fi",
             "command rm -rf /",
@@ -777,6 +795,13 @@ mod tests {
         assert_eq!(risk("rm -rf /"), ExecRisk::Red);
         assert_eq!(evaluate("time rm -rf /"), ExecDecision::Deny);
         assert_eq!(evaluate("nice rm -rf /"), ExecDecision::Deny);
+        for command in [
+            "rm --recurs --forc build",
+            "rm --r --f build",
+            "rm --rec --for build",
+        ] {
+            assert_eq!(evaluate(command), ExecDecision::Deny, "{command}");
+        }
     }
 
     #[test]
