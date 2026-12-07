@@ -20,7 +20,7 @@ jobs:
     # Same-repo comments stay in agent-perf's publish job.
     if: >
       github.event.workflow_run.event == 'pull_request' &&
-      github.event.workflow_run.conclusion == 'success' &&
+      github.event.workflow_run.conclusion != 'cancelled' &&
       github.event.workflow_run.head_repository.full_name != github.repository
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -69,6 +69,7 @@ jobs:
 
       - name: Download measurements and baseline
         if: steps.pr.outputs.resolved == 'true'
+        continue-on-error: true
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
@@ -83,7 +84,7 @@ jobs:
           fi
 
       - name: Comment and label
-        if: steps.pr.outputs.resolved == 'true' && hashFiles('baseline/perf.json') != ''
+        if: steps.pr.outputs.resolved == 'true' && hashFiles('measured/perf.json') != '' && hashFiles('baseline/perf.json') != ''
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           PR_NUMBER: ${{ steps.pr.outputs.pr_number }}

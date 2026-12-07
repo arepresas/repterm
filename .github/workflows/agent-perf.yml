@@ -52,16 +52,13 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-          mkdir -p baseline
+          baseline_dir="$(mktemp -d)"
           run_id="$(gh run list --workflow agent-perf.yml --branch main \
             --status success --limit 1 --json databaseId \
             --jq '.[0].databaseId // empty' || true)"
-          if [ -n "$run_id" ]; then
-            gh run download "$run_id" -n perf -D baseline || true
-          fi
-          if [ -f baseline/perf.json ]; then
+          if [ -n "$run_id" ] && gh run download "$run_id" -n perf -D "$baseline_dir"; then
             scripts/perf/perf.sh compare \
-              --base baseline/perf.json --current perf.json --bloat bloat.txt
+              --base "$baseline_dir/perf.json" --current perf.json --bloat bloat.txt
           else
             echo "No main baseline yet; hard gate skipped."
           fi
@@ -78,6 +75,7 @@ jobs:
 
   publish:
     if: >-
+      !cancelled() &&
       github.event_name == 'pull_request' &&
       github.event.pull_request.head.repo.full_name == github.repository
     needs: measure
@@ -105,7 +103,7 @@ jobs:
             gh run download "$run_id" -n perf -D baseline || true
           fi
       - name: Comment and label
-        if: hashFiles('baseline/perf.json') != ''
+        if: hashFiles('measured/perf.json') != '' && hashFiles('baseline/perf.json') != ''
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |

@@ -421,8 +421,9 @@ evaluate() {
           (if (gt((pct($sb; $sc)); 10) or gt((pct($bb; $bc)); 10)
                or gt((pct($stb; $stc)); 10)
                or ($sd != null and $sd > 5242880)) then 1 else 0 end),
-          (if (gt((pct($sb; $sc)); 20) or gt((pct($bb; $bc)); 20)
-               or gt((pct($stb; $stc)); 20)
+          (if (gt((pct($sb; $sc)); 20)
+               or (gt((pct($bb; $bc)); 20) and $bb != null and $bb >= 30)
+               or (gt((pct($stb; $stc)); 20) and $stb != null and $stb >= 100)
                or ($std != null and $std > 100)) then 1 else 0 end),
           (if (($sc != null and $sc > 26214400)
                or ($stc != null and $stc > 800)

@@ -156,6 +156,28 @@ else
   fail "sub-10% jitter must exit zero"
 fi
 
+cat > "$TMP/tiny-base.json" <<'EOF'
+{
+  "schema": 1,
+  "binary_bytes": 20971520,
+  "build_seconds": 10,
+  "startup_ms": 10
+}
+EOF
+cat > "$TMP/tiny-current.json" <<'EOF'
+{
+  "schema": 1,
+  "binary_bytes": 20971520,
+  "build_seconds": 13,
+  "startup_ms": 13
+}
+EOF
+if "$PERF" compare --base "$TMP/tiny-base.json" --current "$TMP/tiny-current.json" > "$TMP/tiny.md"; then
+  pass "small build and startup samples do not trip the percentage hard gate"
+else
+  fail "small build and startup samples do not trip the percentage hard gate"
+fi
+
 if "$PERF" compare --base "$TMP/base.json" --current "$TMP/advisory.json" > "$TMP/advisory.md"; then
   if contains "$(cat "$TMP/advisory.md")" "Size +3.0MB (+15.0%)" \
     && contains "$(cat "$TMP/advisory.md")" 'Regression: `perf:regression`' \

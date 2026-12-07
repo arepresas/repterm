@@ -168,16 +168,13 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-          mkdir -p baseline
+          baseline_dir="$(mktemp -d)"
           run_id="$(gh run list --workflow agent-perf.yml --branch main \
             --status success --limit 1 --json databaseId \
             --jq '.[0].databaseId // empty' || true)"
-          if [ -n "$run_id" ]; then
-            gh run download "$run_id" -n perf -D baseline || true
-          fi
-          if [ -f baseline/perf.json ]; then
+          if [ -n "$run_id" ] && gh run download "$run_id" -n perf -D "$baseline_dir"; then
             scripts/perf/perf.sh compare \
-              --base baseline/perf.json --current perf.json --bloat bloat.txt
+              --base "$baseline_dir/perf.json" --current perf.json --bloat bloat.txt
           else
             echo "No main baseline yet; hard gate skipped."
           fi
@@ -194,6 +191,7 @@ jobs:
 
   publish:
     if: >-
+      !cancelled() &&
       github.event_name == 'pull_request' &&
       github.event.pull_request.head.repo.full_name == github.repository
     needs: measure
@@ -221,7 +219,7 @@ jobs:
             gh run download "$run_id" -n perf -D baseline || true
           fi
       - name: Comment and label
-        if: hashFiles('baseline/perf.json') != ''
+        if: hashFiles('measured/perf.json') != '' && hashFiles('baseline/perf.json') != ''
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
@@ -270,8 +268,8 @@ is skipped for fork PRs, whose `GITHUB_TOKEN` is read-only, and it checks out th
 base SHA so it runs the trusted helper. Fork comments are posted later by
 `agent-perf-comment`, which also checks out only the default branch. The hard
 gate runs inside `measure` before upload, so a fork PR still fails on a >20%
-regression. `publish` posts the comment before returning the helper's status, so
-a red same-repo job still leaves the delta and bloat evidence on the pull request. Nightly `main` refreshes the baseline artifact and
+regression. `publish` uses `!cancelled()`, so a failed hard gate still posts
+the comment and label before the job reports the helper status. Nightly `main` refreshes the baseline artifact and
 the `gh-pages` trend page; the `trend` job only runs for scheduled or
 `main`-dispatched workflows and checks out the default branch, so
 branch-controlled code never receives the write token. The base lookup is
