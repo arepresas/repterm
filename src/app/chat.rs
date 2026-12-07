@@ -273,14 +273,15 @@ impl App {
                         // prefix so shell aliases or functions cannot shadow
                         // the allowlisted name. Approved commands run exactly
                         // as shown on the card.
-                        let exec_text = if policy.evaluate(&command) == ExecDecision::Allow {
+                        let decision_now = policy.evaluate(&command);
+                        let exec_text = if decision_now == ExecDecision::Allow {
                             format!("command {command}")
                         } else {
                             command.clone()
                         };
                         match self.start_exec(&call, &exec_text, turn.pane_id, &turn.cwd) {
                             Ok(mut run) => {
-                                let decision = if policy.evaluate(&command) == ExecDecision::Allow {
+                                let decision = if decision_now == ExecDecision::Allow {
                                     ExecDecision::Allow
                                 } else if grant == Grant::Session {
                                     ExecDecision::SessionAllow
@@ -650,11 +651,9 @@ impl App {
     }
 
     pub(super) fn run_bang(&mut self, command: &str, ctx: &egui::Context) {
-        if self.chat.running_exec.is_some()
-            || self.chat.pending_exec.is_some()
-            || self.chat.rx.is_some()
-            || self.chat.turn.is_some()
-        {
+        // Manual `!command` is independent of an in-flight model reply.
+        // Only a running or pending agent exec must block it.
+        if self.chat.running_exec.is_some() || self.chat.pending_exec.is_some() {
             self.chat.error = Some("Wait for the current chat turn to finish".to_owned());
             ctx.request_repaint();
             return;

@@ -375,10 +375,10 @@ impl App {
         if let Some(block) = run {
             if self.settings.agent_exec {
                 self.run_after_policy(&block, ctx);
-            } else if let Some(reason) = exec::command_error(&block) {
-                self.chat.error = Some(format!("Commands must be a single line: {reason}"));
-                ctx.request_repaint();
             } else if let Some(reason) = exec::deny_reason(&block) {
+                // The denylist still applies when execute mode is off. Multi-line
+                // snippets stay on the manual path; command_error is only for
+                // the injected wrapper.
                 self.chat.error = Some(format!("Command blocked: {reason}"));
                 ctx.request_repaint();
             } else {

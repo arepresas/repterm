@@ -225,7 +225,17 @@ impl App {
                     ctx,
                 );
             }
-            ExecPoll::Pending => ctx.request_repaint_after(Duration::from_millis(100)),
+            ExecPoll::Pending => {
+                let elapsed = run.started.elapsed();
+                let wait = if elapsed < Duration::from_secs(2) {
+                    Duration::from_millis(100)
+                } else if elapsed < Duration::from_secs(30) {
+                    Duration::from_millis(250)
+                } else {
+                    Duration::from_secs(1)
+                };
+                ctx.request_repaint_after(wait);
+            }
         }
     }
 

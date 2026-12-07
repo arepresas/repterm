@@ -3,6 +3,7 @@ use crate::notifications::{
 };
 use crate::persistence::Workspace;
 use crate::shell::{history_setup_command, notification_setup_command, resolve_shell, shell_args};
+use alacritty_terminal::grid::Dimensions;
 use egui_term::{BackendCommand, BackendSettings, PtyEvent, RenderableContent, TerminalBackend};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -1081,7 +1082,11 @@ fn input_after_marker(
 
 fn prompt_line(content: &RenderableContent) -> PromptLine {
     let point = content.grid.cursor.point;
-    let mut cells = vec![' '; point.column.0 + 1];
+    // Capture the whole row, not only the prefix before the cursor. A user
+    // who types a command and moves the cursor left would otherwise look like
+    // an empty prompt, and exec would overwrite the half-typed line.
+    let width = content.grid.columns().max(point.column.0 + 1);
+    let mut cells = vec![' '; width];
     for indexed in content.grid.display_iter() {
         if indexed.point.line == point.line {
             if let Some(cell) = cells.get_mut(indexed.point.column.0) {
@@ -1089,10 +1094,11 @@ fn prompt_line(content: &RenderableContent) -> PromptLine {
             }
         }
     }
+    let text: String = cells.into_iter().collect();
     PromptLine {
         line: point.line.0,
         column: point.column.0,
-        text: cells.into_iter().collect(),
+        text: text.trim_end().to_owned(),
     }
 }
 
