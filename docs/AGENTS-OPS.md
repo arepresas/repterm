@@ -167,9 +167,12 @@ scripts/repro/repro.sh run --issue 84 --artifacts-url "$RUN_URL"
 
 The repro agent uses a default-deny permission list: it may read, glob, and
 grep; it may edit only `repro/<issue>/`; it has no shell permission at all.
-Everything else, including network tools, cargo, subagents, external
-directories, and `.env*` access through `read`, `glob`, `grep`, or `list`, is
-denied, so the issue body cannot turn the agent into an arbitrary-code runner.
+Everything else, including network tools, cargo, subagents, and external
+directories, is denied. Direct `.env` reads and globs are denied as well, and
+the `.env`/`.env.*` ignore rules protect those files from artifacts (`.env.example`
+remains trackable). OpenCode V2 treats a grep resource as the requested regular
+expression and has no `list` action, so the helper does not claim separate
+grep/list path protections.
 The helper checks `git status` after
 the agent and after the repro script, restores protected paths from the base
 commit, and downgrades any attempt that touched tracked or protected files to
@@ -184,15 +187,18 @@ unavailable, with or without credentials, instead of treating user namespaces
 as a filesystem sandbox; `--allow-unsafe` is the explicit local-only opt-out
 for maintainers tuning a repro on their own machine, never for CI or an
 untrusted issue. The shared `--timeout` budget covers the agent and
-collection together, per-file growth and the total sandbox/artifact size are
-capped, the captured log is capped while the script runs, and every file under
-`repro/<issue>/` passes through credential redaction before the comment or
-upload, including early failure paths. A `CONFIRMED` verdict only reaches
+collection together, per-file growth and the total host-visible work/artifact
+size are monitored, the captured log is capped while the script runs, and every
+file under `repro/<issue>/` passes through credential redaction before the
+comment or upload, including early failure paths. The integrity manifests are
+kept outside the writable sandbox and compared by the parent process; normal
+Cargo `target/` and tool-cache output is excluded from the tracked-content check. A `CONFIRMED` verdict only reaches
 `Todo` when the collected script exits non-zero and is not a timeout, kill, or
 missing-tool exit, and includes expected/actual evidence. A collection failure
 that comes from the environment rather than the bug (missing toolchain,
-`cargo fetch`/dependency error such as cargo exit 101) downgrades to
-`NEEDS-INFO` and never publishes `CONFIRMED`. The repro agent can
+`cargo fetch`/dependency error such as cargo exit 101, or a no-space/file-size/
+disk-quota condition including SIGXFSZ exit 153) downgrades to `NEEDS-INFO` and
+never publishes `CONFIRMED`. The repro agent can
 only edit `repro/<issue>/`, and the helper only adds or removes its own
 `agent:needs-info` and `agent:repro-confirmed` labels, so it cannot erase a
 concurrent agent-todo claim. It never pushes, commits, or opens a PR.
@@ -214,8 +220,11 @@ no `agent:repro-confirmed` label, so a confirmed bug is not re-run while
 `agent-todo` prepares to claim it.
 
 The workflow parks the issue in `needs-info` right after the gate, before it
-installs the Rust toolchain, the Cargo prefetch, or the OpenCode CLI, so a slow
-or failed install cannot leave the issue in `Todo` for the poll to redispatch.
+installs the Rust toolchain, the Cargo prefetch, or the OpenCode CLI, after
+re-reading the status and only patching when it is still `Todo`; a status change
+to `In progress` is therefore not overwritten. This narrows the transition race,
+so a slow or failed install cannot leave a still-Todo issue for the poll to
+redispatch.
 A step that fails after the gate comments the run URL on the issue, so a failed
 install is visible instead of silent. `scripts/repro/repro.sh run` treats
 `needs-info` as patchable and moves the issue back to `Todo` only on

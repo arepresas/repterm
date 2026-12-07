@@ -19,6 +19,7 @@ pass() {
 fail() {
   echo "not ok - $*" >&2
   FAIL=1
+  return 0
 }
 
 contains() {
@@ -31,6 +32,16 @@ contains() {
 logged() {
   contains "$(cat "$GH_LOG")" "$1"
 }
+
+if command -v shellcheck >/dev/null 2>&1; then
+  if shellcheck -x "$ROOT"/scripts/repro/*.sh "$ROOT"/scripts/repro/tests/*.sh; then
+    pass "shellcheck"
+  else
+    fail "shellcheck"
+  fi
+else
+  echo "shellcheck not installed; skipping lint"
+fi
 
 mkdir -p "$TMP/bin"
 cat > "$TMP/bin/gh" <<'EOF'
@@ -270,12 +281,11 @@ AGENT_CONFIG="$(MODEL="$MODEL" bash -c 'source "$1"; agent_config 84' _ "$TMP/ag
 if jq -e '
   (.permissions | any(.action == "read" and .resource == ".env*" and .effect == "deny")) and
   (.permissions | any(.action == "glob" and .resource == ".env*" and .effect == "deny")) and
-  (.permissions | any(.action == "grep" and .resource == ".env*" and .effect == "deny")) and
-  (.permissions | any(.action == "list" and .resource == ".env*" and .effect == "deny"))
+  (.permissions | all((.action != "grep" and .action != "list") or (.resource != ".env*" and .resource != "*.env*")))
 ' >/dev/null <<<"$AGENT_CONFIG"; then
-  pass "the agent config denies .env access through read, glob, grep, and list"
+  pass "the agent config uses effective OpenCode V2 env-file controls"
 else
-  fail "the agent config does not consistently deny .env access: $AGENT_CONFIG"
+  fail "the agent config has ineffective or missing env-file controls: $AGENT_CONFIG"
 fi
 
 RESTORE_REPO="$TMP/restore-protected"
@@ -400,6 +410,28 @@ if [ "$MUTATE_RC" -ne 0 ] \
   pass "collect rejects tracked-file edits in the throwaway checkout"
 else
   fail "collect rejects tracked-file edits in the throwaway checkout (rc=$MUTATE_RC): $MUTATE_OUT"
+fi
+
+TARGET_DIR="$TMP/sandbox-target-output"
+mkdir -p "$TARGET_DIR"
+cat > "$TARGET_DIR/repro.sh" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+mkdir -p target
+printf 'build output\n' > target/artifact
+exit 2
+EOF
+set +e
+TARGET_OUT="$(clean_env PATH="$NOBWRAP:$PATH" DISPLAY=:0 \
+  "$REPRO" collect --dir "$TARGET_DIR" --timeout 5 --allow-unsafe 2>&1)"
+TARGET_RC=$?
+set -e
+if [ "$TARGET_RC" -eq 0 ] \
+  && [ "$(cat "$TARGET_DIR/exit_code")" = "2" ] \
+  && [ -e "$TARGET_DIR/log.txt" ]; then
+  pass "collect ignores target/ build output when checking integrity"
+else
+  fail "collect ignores target/ build output when checking integrity (rc=$TARGET_RC): $TARGET_OUT"
 fi
 
 CRED_DIR="$TMP/fail-closed-credentials"
@@ -841,7 +873,7 @@ else
 fi
 
 TRACKED_REPO="$TMP/tracked-repo"
-mkdir -p "$TRACKED_REPO/scripts"
+mkdir -p "$TRACKED_REPO/scripts" "$TRACKED_REPO/repro"
 cp -R "$ROOT/scripts/repro" "$TRACKED_REPO/scripts/repro"
 printf 'original\n' > "$TRACKED_REPO/tracked.txt"
 git -C "$TRACKED_REPO" init -q

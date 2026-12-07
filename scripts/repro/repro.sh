@@ -255,6 +255,9 @@ infra_failure() {
     -e 'error sending request for url' \
     -e 'network is unreachable' \
     -e 'could not connect' \
+    -e 'no space left on device' \
+    -e 'file size limit exceeded' \
+    -e 'disk quota exceeded' \
     "$log"; then
     return 0
   fi
@@ -297,6 +300,40 @@ capture_stream() {
   fi
 }
 
+checkout_manifest() {
+  local root="$1" output="${2:-}"
+  local tmp
+  tmp="$(mktemp "${TMPDIR:-/tmp}/repro-manifest.XXXXXX")" || return 1
+  local paths
+  paths="$(mktemp "${TMPDIR:-/tmp}/repro-paths.XXXXXX")" || { rm -f -- "$tmp"; return 1; }
+  ( cd "$root" && find . -path './repro' -prune -o \
+      -path './.cargo' -prune -o -path './.rustup' -prune -o \
+      -path './target' -prune -o -name '.sandbox-started' -prune -o \
+      -print0 | LC_ALL=C sort -z > "$paths" ) || { rm -f -- "$tmp" "$paths"; return 1; }
+  local path
+  : > "$tmp"
+  while IFS= read -r -d '' path; do
+    if [ -L "$root/$path" ]; then
+      printf 'L %s ' "$(stat -c '%a' -- "$root/$path")" >> "$tmp"
+      printf '%q -> %q\n' "$path" "$(readlink -- "$root/$path")" >> "$tmp"
+    elif [ -f "$root/$path" ]; then
+      printf 'F %s ' "$(stat -c '%a' -- "$root/$path")" >> "$tmp"
+      sha256sum -- "$root/$path" | sed "s|  $root/|  |" >> "$tmp"
+    elif [ -d "$root/$path" ]; then
+      printf 'D %s %q\n' "$(stat -c '%a' -- "$root/$path")" "$path" >> "$tmp"
+    else
+      printf 'O %s %q\n' "$(stat -c '%F:%a' -- "$root/$path")" "$path" >> "$tmp"
+    fi
+  done < "$paths"
+  rm -f -- "$paths"
+  if [ -n "$output" ]; then
+    mv "$tmp" "$output"
+  else
+    cat "$tmp"
+    rm -f -- "$tmp"
+  fi
+}
+
 collect_repro() {
   local issue="$1" script="$2" dir="$3" timeout_s="$4"
   if [ ! -s "$script" ]; then
@@ -334,40 +371,43 @@ collect_repro() {
     return 1
   fi
 
-  # Run the agent/issue-controlled script in a throwaway checkout. Namespaces
-  # are required whenever credentials are present: `env -u` does not hide the
-  # parent helper's /proc/<pid>/environ from a same-user child.
-  local sandbox
+  # Run the issue-controlled script in a throwaway checkout. The writable
+  # checkout is host-visible so the watchdog can enforce the aggregate size;
+  # integrity manifests stay in a sibling directory the sandbox cannot read.
+  local sandbox source work
   sandbox="$(mktemp -d "${TMPDIR:-/tmp}/repro-sandbox.XXXXXX")"
-  if ! git -C "$REPO_ROOT" archive --format=tar HEAD | tar -x -C "$sandbox"; then
+  source="${sandbox}/source"
+  work="${sandbox}/work"
+  mkdir -p "$source" "$work"
+  if ! git -C "$REPO_ROOT" archive --format=tar HEAD | tar -x -C "$source"; then
     rm -rf -- "$sandbox"
     echo "repro: could not create a throwaway checkout for the repro" >&2
     return 1
   fi
-  local sandbox_dir="${sandbox}/repro/${issue}"
-  mkdir -p "$sandbox_dir"
-  cp -a "$dir/." "$sandbox_dir/"
-  local sandbox_script="${sandbox_dir}/repro.sh"
-  cp "$script" "$sandbox_script"
-  local sandbox_manifest
-  sandbox_manifest="$(mktemp "${TMPDIR:-/tmp}/repro-manifest.XXXXXX")"
-  (
-    cd "$sandbox"
-    find . -type f ! -path './repro/*' ! -path './.cargo/*' \
-      ! -path './.rustup/*' ! -name '.sandbox-started' ! -name '.oversize' \
-      -print0 | sort -z | xargs -0 -r sha256sum
-  ) > "$sandbox_manifest"
+  local source_dir="${source}/repro/${issue}"
+  mkdir -p "$source_dir"
+  cp -a "$dir/." "$source_dir/"
+  cp "$script" "${source_dir}/repro.sh"
 
-  # Cap file growth inside the sandbox so a bad script cannot fill the runner.
+  local before_manifest="${sandbox}/before.sha256"
+  checkout_manifest "$source" "$before_manifest"
+  if [ $? -ne 0 ]; then
+    rm -rf -- "$sandbox"
+    echo "repro: could not snapshot the throwaway checkout" >&2
+    return 1
+  fi
+
   local file_blocks=$(( max_sandbox_bytes / 1024 ))
   [ "$file_blocks" -gt 0 ] || file_blocks=1
 
   local -a isolate=()
   local sandbox_mode="none"
-  local run_script="$sandbox_script"
+  local run_script="${source_dir}/repro.sh"
+  local watched_dir="$source"
   if bwrap_works; then
     sandbox_mode="bwrap"
     run_script="/mnt/work/repro/${issue}/repro.sh"
+    watched_dir="$work"
     local host_home="${HOME:-}"
     if host_home="$(getent passwd "$(id -u)" 2>/dev/null | cut -d: -f6)" && [ -n "$host_home" ]; then
       :
@@ -386,21 +426,16 @@ collect_repro() {
     if [ ! -d "${rustup_src}/toolchains" ]; then
       rustup_src="${host_home}/.rustup"
     fi
-    mkdir -p "${sandbox}/.cargo/bin" "${sandbox}/.cargo/registry" \
-      "${sandbox}/.cargo/git" "${sandbox}/.rustup"
     isolate=(bwrap --unshare-all --die-with-parent --clearenv --as-pid-1
       --ro-bind / / --dev /dev --proc /proc
-      # Hide host home/run dirs so tokens in config files and agent sockets are
-      # not readable from the repro process. Copy the checkout into a bounded
-      # tmpfs; the host source remains read-only and every writable tmpfs is
-      # size-capped.
       --size "$tmpfs_bytes" --tmpfs /home
       --size "$tmpfs_bytes" --tmpfs /root
       --size "$tmpfs_bytes" --tmpfs /run
       --size "$tmpfs_bytes" --tmpfs /dev/shm
-      --size "$max_sandbox_bytes" --tmpfs /mnt
-      --dir /mnt/source --ro-bind "$sandbox" /mnt/source
-      --dir /mnt/work --dir /mnt/work/.cargo --dir /mnt/work/.cargo/bin
+      --tmpfs /mnt
+      --dir /mnt/source --ro-bind "$source" /mnt/source
+      --dir /mnt/work --bind "$work" /mnt/work
+      --dir /mnt/work/.cargo --dir /mnt/work/.cargo/bin
       --dir /mnt/work/.cargo/registry --dir /mnt/work/.cargo/git
       --chdir /mnt/work
       --ro-bind-try "${cargo_bin_src}/bin" /mnt/work/.cargo/bin
@@ -415,16 +450,26 @@ collect_repro() {
       --setenv RUST_LOG "${RUST_LOG:-debug}")
   elif has_credentials; then
     rm -rf -- "$sandbox"
-    rm -f -- "$sandbox_manifest"
     echo "repro: bubblewrap is unavailable while credentials are set; install bubblewrap or run collection in a secretless job" >&2
     return 1
   elif [ "${ALLOW_UNSAFE:-0}" -eq 1 ]; then
     echo "::warning::Running the repro script WITHOUT bubblewrap because --allow-unsafe was passed; it is not sandboxed and can read or modify the host" >&2
   else
     rm -rf -- "$sandbox"
-    rm -f -- "$sandbox_manifest"
     echo "repro: bubblewrap is required to run the repro script; install bubblewrap or pass --allow-unsafe for an unsandboxed local run" >&2
     return 1
+  fi
+  if [ "$sandbox_mode" != "bwrap" ]; then
+    # The unsafe path has no isolated copy step, so the script runs directly
+    # in the host-visible checkout the integrity check watches. Snapshot that
+    # checkout after the copy, not the untouched source tree.
+    run_script="${work}/repro/${issue}/repro.sh"
+    watched_dir="$work"
+    cp -a "$source/." "$work/"
+    mkdir -p "${work}/repro/${issue}"
+    cp -a "$source_dir/." "${work}/repro/${issue}/"
+    checkout_manifest "$work" "$before_manifest"
+
   fi
 
   local full
@@ -444,24 +489,12 @@ collect_repro() {
       ${prefix[@]+"${prefix[@]}"} \
       bash -c '
         set -u
-        snapshot() {
-          cd "$1" || exit 1
-          find . -type f ! -path "./repro/*" ! -path "./.cargo/*" \
-            ! -path "./.rustup/*" ! -name ".sandbox-started" \
-            -print0 | sort -z | xargs -0 -r sha256sum
-        }
         tar -C /mnt/source --exclude="./.cargo" --exclude="./.rustup" -cf - . |
-          tar -C /mnt/work -xf - || exit 1
-        snapshot /mnt/work > /tmp/repro-before.sha256 || exit 1
-        touch /mnt/work/.sandbox-started
+          tar -C /mnt/work -xf - || exit 125
+        touch /mnt/work/.sandbox-started || exit 125
         echo "repro: sandbox started"
         bash "$1"
-        rc=$?
-        snapshot /mnt/work > /tmp/repro-after.sha256 || exit 1
-        if ! cmp -s /tmp/repro-before.sha256 /tmp/repro-after.sha256; then
-          exit 125
-        fi
-        exit "$rc"
+        exit $?
       ' _ "$run_script")
   else
     run_command=(env -u GH_TOKEN -u GITHUB_TOKEN -u AGENT_PAT \
@@ -476,13 +509,13 @@ collect_repro() {
       ${isolate[@]+"${isolate[@]}"} ${prefix[@]+"${prefix[@]}"} bash "$run_script")
   fi
   ( ulimit -f "$file_blocks" 2>/dev/null || true
-    cd "$sandbox" || exit 1
+    cd "$watched_dir" || exit 1
     exec setsid --wait "${run_command[@]}"
   ) > "$fifo" &
   run_pid=$!
   (
     while kill -0 "$run_pid" 2>/dev/null; do
-      size="$(du -sb "$sandbox" 2>/dev/null | cut -f1 || true)"
+      size="$(du -sb "$watched_dir" 2>/dev/null | cut -f1 || true)"
       if [ "${size:-0}" -gt "$max_sandbox_bytes" ]; then
         echo "repro sandbox exceeded ${max_sandbox_bytes} bytes" >&2
         : > "${sandbox}/.oversize"
@@ -501,9 +534,6 @@ collect_repro() {
     kill "$watchdog_pid" 2>/dev/null || true
     wait "$watchdog_pid" 2>/dev/null || true
   fi
-  # A background child can inherit the pipe and delay EOF. Give the reader a
-  # short grace period to drain, then stop it so a stray process cannot hang
-  # collection past the timeout.
   local wait_left=10
   while [ "$wait_left" -gt 0 ] && kill -0 "$reader_pid" 2>/dev/null; do
     sleep 0.2
@@ -516,37 +546,31 @@ collect_repro() {
   rm -rf -- "$fifo_dir"
   set -e
   [ -n "$rc" ] || rc=0
-  if [ "$sandbox_mode" = "bwrap" ] \
-    && ! grep -Fq 'repro: sandbox started' "$full"; then
+
+  if [ "$sandbox_mode" = "bwrap" ] && [ ! -e "${work}/.sandbox-started" ]; then
     rm -rf -- "$sandbox"
-    rm -f -- "$sandbox_manifest" "$full" "${full}.truncated"
+    rm -f -- "$full" "${full}.truncated"
     echo "repro: the bubblewrap sandbox failed to start; refusing to treat its exit as a repro" >&2
     return 1
   fi
   if [ -e "${sandbox}/.oversize" ]; then
     rm -rf -- "$sandbox"
-    rm -f -- "$sandbox_manifest" "$full" "${full}.truncated"
+    rm -f -- "$full" "${full}.truncated"
     echo "repro: the repro sandbox exceeded ${max_sandbox_bytes} bytes" >&2
     return 1
   fi
-  local sandbox_manifest_after sandbox_changed=0
-  sandbox_manifest_after="$(mktemp "${TMPDIR:-/tmp}/repro-manifest.XXXXXX")"
-  (
-    cd "$sandbox"
-    find . -type f ! -path './repro/*' ! -path './.cargo/*' \
-      ! -path './.rustup/*' ! -name '.sandbox-started' ! -name '.oversize' \
-      -print0 | sort -z | xargs -0 -r sha256sum
-  ) > "$sandbox_manifest_after"
-  if ! cmp -s "$sandbox_manifest" "$sandbox_manifest_after"; then
+
+  local after_manifest="${sandbox}/after.sha256"
+  if ! checkout_manifest "$watched_dir" "$after_manifest"; then
+    rm -rf -- "$sandbox"
+    rm -f -- "$full" "${full}.truncated"
+    echo "repro: could not verify the throwaway checkout" >&2
+    return 1
+  fi
+  local sandbox_changed=0
+  if ! cmp -s "$before_manifest" "$after_manifest"; then
     sandbox_changed=1
   fi
-  # 125 is reserved by the trusted bwrap shell for an integrity mismatch.
-  # This is intentionally a side channel: output may be capped before a marker
-  # printed at the end can be captured.
-  if [ "$sandbox_mode" = "bwrap" ] && [ "$rc" -eq 125 ]; then
-    sandbox_changed=1
-  fi
-  rm -f -- "$sandbox_manifest" "$sandbox_manifest_after"
   rm -rf -- "$sandbox"
 
   if [ -e "${full}.truncated" ]; then
@@ -745,11 +769,6 @@ agent_config() {
         {"action": "glob", "resource": ".env*", "effect": "deny"},
         {"action": "glob", "resource": "*.env*", "effect": "deny"},
         {"action": "grep", "resource": "*", "effect": "allow"},
-        {"action": "grep", "resource": ".env*", "effect": "deny"},
-        {"action": "grep", "resource": "*.env*", "effect": "deny"},
-        {"action": "list", "resource": "*", "effect": "allow"},
-        {"action": "list", "resource": ".env*", "effect": "deny"},
-        {"action": "list", "resource": "*.env*", "effect": "deny"},
         {"action": "edit", "resource": ("repro/" + $issue + "/*"), "effect": "allow"}
       ]
     }'
@@ -852,7 +871,7 @@ run_repro() {
   local issue_dir="$dir"
   local agent_rc=0
   local changed=""
-  local collect_rc=0 restore_rc=0
+  local collect_rc restore_rc
   local base_sha
   base_sha="$(git -C "$REPO_ROOT" rev-parse HEAD 2>/dev/null || true)"
   [ -n "$base_sha" ] || die "repro requires a git checkout"
@@ -1011,8 +1030,8 @@ run_repro() {
           0)
             reason="The repro script exited 0, so it did not reproduce a failure. Make repro/$(printf '%s' "$issue")/repro.sh fail (non-zero) when the bug is present."
             ;;
-          124|137|143)
-            reason="The repro script timed out or was killed (exit ${exit_code}) before it produced a usable failure."
+          124|137|143|153)
+            reason="The repro script timed out or hit a process/filesystem limit (exit ${exit_code}) before it produced a usable failure."
             ;;
           125|126|127)
             reason="The repro script could not start one of its commands (exit ${exit_code}); install the toolchain in the sandbox or provide simpler steps."

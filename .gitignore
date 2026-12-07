@@ -16,4 +16,6 @@
 /measured/
 /baseline/
 /repro/
-.env*
+.env
+.env.*
+!.env.example

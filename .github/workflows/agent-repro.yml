@@ -147,8 +147,13 @@ jobs:
           ISSUE_NUMBER: ${{ steps.gate.outputs.issue }}
         run: |
           set -euo pipefail
-          gh api -X PATCH "repos/$GITHUB_REPOSITORY/issues/$ISSUE_NUMBER" \
-            -H "X-GitHub-Api-Version: 2026-03-10" -f status=needs-info >/dev/null
+          CURRENT="$(gh api -H "X-GitHub-Api-Version: 2026-03-10" \
+            "repos/$GITHUB_REPOSITORY/issues/$ISSUE_NUMBER" \
+            --jq '.status.name // ""')"
+          if [ "$CURRENT" = "Todo" ]; then
+            gh api -X PATCH "repos/$GITHUB_REPOSITORY/issues/$ISSUE_NUMBER" \
+              -H "X-GitHub-Api-Version: 2026-03-10" -f status=needs-info >/dev/null
+          fi
 
       - name: Install Rust toolchain
         if: steps.gate.outputs.run == 'true'
