@@ -123,7 +123,10 @@ jobs:
           fi
 
           STATUS="$(jq -r '.status.name // ""' <<<"$ISSUE_JSON")"
-          if [ "$STATUS" != "Todo" ]; then
+          # `needs-info` is accepted so a workflow_dispatch retry can recover an
+          # issue that was parked before a failed install. The lock below still
+          # prevents a concurrent claim.
+          if [ "$STATUS" != "Todo" ] && [ "$STATUS" != "needs-info" ]; then
             echo "#$ISSUE_NUMBER status is '$STATUS'; repro is not needed"
             exit 0
           fi
@@ -214,6 +217,9 @@ jobs:
           name: repro-${{ steps.gate.outputs.issue || github.run_id }}
           path: repro/
           if-no-files-found: ignore
+          # The helper already rejects a run whose artifacts exceed
+          # REPRO_MAX_ARTIFACT_BYTES; this caps what reaches storage anyway.
+          retention-days: 7
 
       # A failed install leaves the issue parked in needs-info; surface the run
       # instead of failing silently so a maintainer can retry.

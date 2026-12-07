@@ -168,11 +168,11 @@ scripts/repro/repro.sh run --issue 84 --artifacts-url "$RUN_URL"
 The repro agent uses a default-deny permission list: it may read, glob, and
 grep; it may edit only `repro/<issue>/`; it has no shell permission at all.
 Everything else, including network tools, cargo, subagents, and external
-directories, is denied. Direct `.env` reads and globs are denied as well, and
-the `.env`/`.env.*` ignore rules protect those files from artifacts (`.env.example`
-remains trackable). OpenCode V2 treats a grep resource as the requested regular
-expression and has no `list` action, so the helper does not claim separate
-grep/list path protections.
+directories, is denied. Direct `.env` reads and globs are denied, and grep is
+denied entirely because OpenCode treats a grep resource as a regular expression
+rather than a path, so a path-based deny would not protect `.env` contents. The
+`.env`/`.env.*` ignore rules protect those files from artifacts (`.env.example`
+remains trackable).
 The helper checks `git status` after
 the agent and after the repro script, restores protected paths from the base
 commit, and downgrades any attempt that touched tracked or protected files to

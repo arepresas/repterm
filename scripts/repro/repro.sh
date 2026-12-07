@@ -102,6 +102,7 @@ bwrap_works() {
 }
 
 normalize_verdict() {
+  # shellcheck disable=SC2016 # the sed class is a literal character set, not an expansion
   case "$(printf '%s' "${1:-}" | tr '[:lower:]' '[:upper:]' | tr '_' '-' | sed -E 's/^[[:space:]*`_]+//; s/[[:space:]*`_]+$//')" in
     CONFIRMED) printf 'CONFIRMED\n' ;;
     NEEDS-INFO|NEEDSINFO) printf 'NEEDS-INFO\n' ;;
@@ -195,6 +196,7 @@ parse_verdict_file() {
     line="$lines"
     # Require the whole value to be one allowed verdict. A line such as
     # "Verdict: not CONFIRMED; NEEDS-INFO" must not fail open to CONFIRMED.
+    # shellcheck disable=SC2016 # the sed class is a literal character set, not an expansion
     token="$(printf '%s' "$line" \
       | sed -E 's/^[^:]*:[[:space:]]*//; s/[[:space:]]+$//; s/^[[:space:]*`_]+//; s/[[:space:]*`_]+$//' \
       | tr '[:lower:]' '[:upper:]')"
@@ -390,12 +392,11 @@ collect_repro() {
   cp "$script" "${source_dir}/repro.sh"
 
   local before_manifest="${sandbox}/before.sha256"
-  checkout_manifest "$source" "$before_manifest"
-  if [ $? -ne 0 ]; then
+  checkout_manifest "$source" "$before_manifest" || {
     rm -rf -- "$sandbox"
     echo "repro: could not snapshot the throwaway checkout" >&2
     return 1
-  fi
+  }
 
   local file_blocks=$(( max_sandbox_bytes / 1024 ))
   [ "$file_blocks" -gt 0 ] || file_blocks=1
@@ -426,13 +427,13 @@ collect_repro() {
     if [ ! -d "${rustup_src}/toolchains" ]; then
       rustup_src="${host_home}/.rustup"
     fi
-    isolate=(bwrap --unshare-all --die-with-parent --clearenv --as-pid-1
+    isolate=(bwrap --unshare-all --unshare-user --disable-userns --die-with-parent --clearenv --as-pid-1
       --ro-bind / / --dev /dev --proc /proc
       --size "$tmpfs_bytes" --tmpfs /home
       --size "$tmpfs_bytes" --tmpfs /root
       --size "$tmpfs_bytes" --tmpfs /run
       --size "$tmpfs_bytes" --tmpfs /dev/shm
-      --tmpfs /mnt
+      --size "$tmpfs_bytes" --tmpfs /mnt
       --dir /mnt/source --ro-bind "$source" /mnt/source
       --dir /mnt/work --bind "$work" /mnt/work
       --dir /mnt/work/.cargo --dir /mnt/work/.cargo/bin
@@ -488,6 +489,7 @@ collect_repro() {
     run_command=(timeout --kill-after=15 "$timeout_s" "${isolate[@]}" \
       ${prefix[@]+"${prefix[@]}"} \
       bash -c '
+        # The script body is single-quoted data; nothing here expands in the parent.
         set -u
         tar -C /mnt/source --exclude="./.cargo" --exclude="./.rustup" -cf - . |
           tar -C /mnt/work -xf - || exit 125
@@ -768,7 +770,7 @@ agent_config() {
         {"action": "glob", "resource": "*", "effect": "allow"},
         {"action": "glob", "resource": ".env*", "effect": "deny"},
         {"action": "glob", "resource": "*.env*", "effect": "deny"},
-        {"action": "grep", "resource": "*", "effect": "allow"},
+        {"action": "grep", "resource": "*", "effect": "deny"},
         {"action": "edit", "resource": ("repro/" + $issue + "/*"), "effect": "allow"}
       ]
     }'
@@ -815,7 +817,21 @@ lock_issue() {
   if ! gh_api -X POST "repos/${REPO}/git/refs" \
       -f ref="refs/agent-locks/issue-${issue}" \
       -f sha="$lock_sha" >/dev/null 2>&1; then
-    return 1
+    # A stale lock blocks retries. Steal it the same way agent-todo does, once
+    # the lock commit is older than the 4200s threshold.
+    local existing age
+    existing="$(gh_api "repos/${REPO}/git/ref/agent-locks/issue-${issue}" --jq '.object.sha' 2>/dev/null || true)"
+    if [ -z "$existing" ]; then
+      return 1
+    fi
+    age="$(gh_api "repos/${REPO}/git/commits/${existing}" --jq '.committer.date' 2>/dev/null || true)"
+    if [ -z "$age" ] || [ "$(( $(date +%s) - $(date -d "$age" +%s) ))" -lt 4200 ]; then
+      return 1
+    fi
+    if ! gh_api -X PATCH "repos/${REPO}/git/refs/agent-locks/issue-${issue}" \
+        -f sha="$lock_sha" -F force=true >/dev/null 2>&1; then
+      return 1
+    fi
   fi
   LOCK_ISSUE="$issue"
   LOCK_HELD=1

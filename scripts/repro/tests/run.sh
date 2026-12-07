@@ -34,7 +34,9 @@ logged() {
 }
 
 if command -v shellcheck >/dev/null 2>&1; then
-  if shellcheck -x "$ROOT"/scripts/repro/*.sh "$ROOT"/scripts/repro/tests/*.sh; then
+  # SC2016 fires on the single-quoted sandbox script embedded in an array; that
+  # string is data passed to `bash -c`, not code, so the warning is excluded.
+  if shellcheck -e SC2016 -x "$ROOT"/scripts/repro/*.sh "$ROOT"/scripts/repro/tests/*.sh; then
     pass "shellcheck"
   else
     fail "shellcheck"
@@ -218,6 +220,7 @@ else
   fail "escapes untrusted comment sections and prevents fence injection"
 fi
 
+# shellcheck disable=SC2016 # the pattern is a literal match against the script source
 if [ "$(grep -c -- '--kill-after=15' "$REPRO")" -ge 2 ] \
   && grep -q -- 'timeout --kill-after=15 "\$remaining" opencode' "$REPRO"; then
   pass "both the script and the agent timeouts use --kill-after"
@@ -281,7 +284,7 @@ AGENT_CONFIG="$(MODEL="$MODEL" bash -c 'source "$1"; agent_config 84' _ "$TMP/ag
 if jq -e '
   (.permissions | any(.action == "read" and .resource == ".env*" and .effect == "deny")) and
   (.permissions | any(.action == "glob" and .resource == ".env*" and .effect == "deny")) and
-  (.permissions | all((.action != "grep" and .action != "list") or (.resource != ".env*" and .resource != "*.env*")))
+  (.permissions | any(.action == "grep" and .resource == "*" and .effect == "deny"))
 ' >/dev/null <<<"$AGENT_CONFIG"; then
   pass "the agent config uses effective OpenCode V2 env-file controls"
 else
@@ -307,6 +310,7 @@ else
   fail "restore_protected_paths did not restore a deleted protected file"
 fi
 
+# shellcheck disable=SC2016 # the patterns are literal matches against the script source
 if grep -q 'exec setsid --wait' "$REPRO" \
   && grep -Fq 'kill -TERM -- "-$run_pid"' "$REPRO" \
   && grep -Fq 'kill -KILL -- "-$run_pid"' "$REPRO"; then
