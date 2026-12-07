@@ -35,8 +35,9 @@ cargo build
 ```
 
 The toolchain is pinned in `rust-toolchain.toml` (1.99.1 with rustfmt and clippy).
-`cargo test` also runs `scripts/agent/tests/run.sh`, which exercises the agent
-helpers and runs `shellcheck` when it is installed.
+`cargo test` also runs `scripts/agent/tests/run.sh` and
+`scripts/perf/tests/run.sh`, which exercise the helper scripts and run
+`shellcheck` when it is installed.
 
 ## Coverage
 

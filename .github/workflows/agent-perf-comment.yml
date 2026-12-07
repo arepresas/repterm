@@ -1,0 +1,96 @@
+name: agent-perf-comment
+
+on:
+  workflow_run:
+    workflows:
+      - agent-perf
+    types:
+      - completed
+
+permissions: {}
+
+concurrency:
+  group: agent-perf-comment-${{ github.event.workflow_run.id }}
+  cancel-in-progress: true
+
+jobs:
+  comment:
+    # Fork pull_request tokens cannot write. This job runs from the default
+    # branch, uses the already-uploaded artifact, and never checks out PR code.
+    # Same-repo comments stay in agent-perf's publish job.
+    if: >
+      github.event.workflow_run.event == 'pull_request' &&
+      github.event.workflow_run.conclusion != 'cancelled' &&
+      github.event.workflow_run.head_repository.full_name != github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      actions: read
+      contents: read
+      pull-requests: write
+      issues: write
+    steps:
+      - name: Checkout trusted helper
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+
+      - name: Resolve PR
+        id: pr
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_NUMBER: ${{ github.event.workflow_run.pull_requests[0].number }}
+          RUN_HEAD_OWNER: ${{ github.event.workflow_run.head_repository.owner.login }}
+          RUN_HEAD_REPO: ${{ github.event.workflow_run.head_repository.full_name }}
+          RUN_HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
+          RUN_HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          set -euo pipefail
+          if [ -z "${PR_NUMBER:-}" ] && [ -n "${RUN_HEAD_OWNER:-}" ] && [ -n "${RUN_HEAD_BRANCH:-}" ]; then
+            PR_NUMBER="$(gh api -X GET "repos/$GITHUB_REPOSITORY/pulls" \
+              -f state=open -f head="$RUN_HEAD_OWNER:$RUN_HEAD_BRANCH" -f base="$DEFAULT_BRANCH" \
+              --jq "[.[] | select(.head.repo.full_name == \"$RUN_HEAD_REPO\")][0].number // empty" \
+              || true)"
+          fi
+          if ! [[ "${PR_NUMBER:-}" =~ ^[0-9]+$ ]]; then
+            echo "resolved=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          resolved_sha="$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER" --jq .head.sha)"
+          if [ -n "${RUN_HEAD_SHA:-}" ] && [ "$resolved_sha" != "$RUN_HEAD_SHA" ]; then
+            echo "::warning::PR head moved; skipping comment"
+            echo "resolved=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "pr_number=$PR_NUMBER" >> "$GITHUB_OUTPUT"
+          echo "resolved=true" >> "$GITHUB_OUTPUT"
+
+      - name: Download measurements and baseline
+        if: steps.pr.outputs.resolved == 'true'
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          mkdir -p measured baseline
+          gh run download "${{ github.event.workflow_run.id }}" -n perf -D measured
+          run_id="$(gh run list --workflow agent-perf.yml --branch main \
+            --status success --limit 1 --json databaseId \
+            --jq '.[0].databaseId // empty' || true)"
+          if [ -n "$run_id" ]; then
+            gh run download "$run_id" -n perf -D baseline || true
+          fi
+
+      - name: Comment and label
+        if: steps.pr.outputs.resolved == 'true' && hashFiles('measured/perf.json') != '' && hashFiles('baseline/perf.json') != ''
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_NUMBER: ${{ steps.pr.outputs.pr_number }}
+        run: |
+          set -euo pipefail
+          scripts/perf/perf.sh publish \
+            --pr "$PR_NUMBER" \
+            --base baseline/perf.json --current measured/perf.json \
+            --bloat measured/bloat.txt
