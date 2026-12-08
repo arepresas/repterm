@@ -433,8 +433,11 @@ pub fn is_prompt_only_line(line: &str) -> bool {
     // `split_prompt` needs to recognize a prompt with no command after it.
     let bare = |text: &str| {
         split_prompt(text).is_some_and(|(prefix, rest)| {
-            let prefix = prefix.trim();
-            rest.trim().is_empty() && !prefix.contains(':')
+            let prefix = prefix.trim().to_ascii_lowercase();
+            rest.trim().is_empty()
+                && !prefix.starts_with("progress:")
+                && !prefix.starts_with("usage:")
+                && !prefix.starts_with("coverage:")
         })
     };
     bare(line) || bare(&format!("{line} "))
@@ -598,7 +601,7 @@ mod tests {
     }
 
     #[test]
-    fn running_bookmark_restores_as_finished() {
+    fn running_bookmark_is_dropped_on_restore() {
         let mut original = BlockStore::default();
         let id = original.begin("sleep 60", None, Some(4), 1_000);
         original.toggle_bookmark(id);

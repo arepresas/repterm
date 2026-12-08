@@ -459,7 +459,7 @@ impl BlockView {
                     }
                 }),
             format_duration(self.duration_ms),
-            self.output_lines
+            self.displayed_lines.max(self.output_lines)
         )
     }
 
