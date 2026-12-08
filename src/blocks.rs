@@ -173,7 +173,7 @@ impl BlockStore {
             return false;
         };
         let displayed_lines = match (block.start_line, end_line) {
-            (Some(start), Some(end)) if end >= start => (end - start + 1) as usize,
+            (Some(start), Some(end)) if end > start => (end - start) as usize,
             _ => output_lines,
         };
         block.exit_code = exit_code;
@@ -361,7 +361,10 @@ pub fn split_prompt(line: &str) -> Option<(&str, &str)> {
         let prefix = line[..arrow].trim();
         // Oh My Zsh and conda often prefix the arrow with `(venv)` or a time.
         let parenthesized = prefix.starts_with('(') && prefix.ends_with(')');
-        if !prefix.is_empty() && !parenthesized {
+        let clock = prefix
+            .split(':')
+            .all(|part| !part.is_empty() && part.chars().all(|ch| ch.is_ascii_digit()));
+        if !prefix.is_empty() && !parenthesized && !clock {
             return None;
         }
         let mut index = skip_spaces(line, arrow + '➜'.len_utf8());
@@ -438,6 +441,8 @@ pub fn is_prompt_only_line(line: &str) -> bool {
                 && !prefix.starts_with("progress:")
                 && !prefix.starts_with("usage:")
                 && !prefix.starts_with("coverage:")
+                && !prefix.starts_with("error:")
+                && !prefix.starts_with("warning:")
         })
     };
     bare(line) || bare(&format!("{line} "))
@@ -648,6 +653,9 @@ mod tests {
         assert!(!is_prompt_only_line("progress: 100%"));
         assert!(!is_prompt_only_line("usage: foo <bar>"));
         assert!(!is_prompt_only_line("coverage: 100%"));
+        assert!(!is_prompt_only_line("error: 100%"));
+        assert!(!is_prompt_only_line("warning: 100%"));
+        assert!(split_prompt("12:34 ➜  repo git:(main) cargo test").is_some());
     }
 
     #[test]
@@ -658,7 +666,7 @@ mod tests {
         assert!(store.finish(id, Some(1), long, Some(10 + 4_000), 2_000));
         let block = store.block(id).unwrap();
         assert!(block.output_lines < block.displayed_lines);
-        assert_eq!(block.displayed_lines, 4_001);
+        assert_eq!(block.displayed_lines, 4_000);
         assert!(block.collapsed);
         assert_eq!(
             block.hidden_lines(),
