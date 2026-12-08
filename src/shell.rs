@@ -54,8 +54,10 @@ pub fn history_setup_command(shell: &str) -> Option<String> {
 /// alacritty_terminal does not expose OSC 133/633 callbacks, so repterm mirrors
 /// those prompt and command markers into a per-tab file with lightweight shell
 /// hooks. The hooks are plain prompt functions and do not wrap or replace the
-/// user's shell. `A`/`B` delimit the prompt; `C`/`D` delimit command output, so
-/// command blocks work with any prompt theme, including Oh My Zsh's default.
+/// user's shell. `C`/`D` delimit command output; `A`/`B` are optional prompt
+/// boundary hints that are informational only today (bash emits `B` before
+/// PS1), so command blocks key off `C`/`D` and work with any prompt theme,
+/// including Oh My Zsh's default.
 pub fn notification_setup_command(shell: &str, events: &Path) -> Option<String> {
     let path = shell_single_quote(&events.to_string_lossy());
     match shell_name(shell) {

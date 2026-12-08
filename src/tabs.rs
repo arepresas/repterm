@@ -5,7 +5,8 @@ use crate::notifications::{
 use crate::persistence::Workspace;
 use crate::shell::{history_setup_command, notification_setup_command, resolve_shell, shell_args};
 use alacritty_terminal::grid::Dimensions;
-use alacritty_terminal::index::{Line, Point};
+use alacritty_terminal::index::{Column, Line, Point};
+use alacritty_terminal::term::cell::Flags;
 use egui_term::{BackendCommand, BackendSettings, PtyEvent, RenderableContent, TerminalBackend};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -1446,14 +1447,16 @@ fn prompt_line(content: &RenderableContent) -> PromptLine {
 }
 
 /// Returns the last row that belongs to a finished block. When the marker batch
-/// already contains the next command, its first output row bounds the block so a
-/// fast follow-up command is not absorbed into the previous one.
+/// already contains the next command, that command's echo row (and everything
+/// after it) is excluded so a fast follow-up is not absorbed into the previous
+/// block.
 fn block_end_line(content: &RenderableContent, next_command: Option<&str>, cursor: i32) -> i32 {
     match next_command {
-        Some(next) => {
-            let next_start = block_start_line(content, next, cursor);
-            cursor.min(next_start.saturating_sub(1))
-        }
+        Some(next) => command_echo_lines(content, next, cursor)
+            .map(|(echo_start, _)| cursor.min(echo_start.saturating_sub(1)))
+            // The next echo was not found; keep the cursor bound instead of
+            // subtracting rows blindly from the fallback.
+            .unwrap_or(cursor),
         None => cursor,
     }
 }
@@ -1463,35 +1466,50 @@ fn block_end_line(content: &RenderableContent, next_command: Option<&str>, curso
 /// the poll-time cursor keeps capture correct when a command starts and
 /// finishes between marker polls.
 fn block_start_line(content: &RenderableContent, command: &str, fallback: i32) -> i32 {
+    command_echo_lines(content, command, fallback)
+        // The command echo can span several wrapped rows; output starts after
+        // the last one.
+        .map(|(_, echo_end)| echo_end + 1)
+        .unwrap_or(fallback)
+}
+
+/// Finds the physical row range where the shell echoed `command` at a prompt.
+/// Rows joined by the terminal's wrap flag are combined before matching, so a
+/// command longer than the pane width still matches.
+fn command_echo_lines(
+    content: &RenderableContent,
+    command: &str,
+    fallback: i32,
+) -> Option<(i32, i32)> {
     let command = command.trim();
     if command.is_empty() {
-        return fallback;
+        return None;
     }
     let top = content.grid.topmost_line().0;
-    // `iter_from` starts *after* its point, so begin at the previous row's
-    // last column to include column zero of the first row.
-    let start = Point::new(Line(top.saturating_sub(1)), content.grid.last_column());
-    let mut current_line = i32::MIN;
-    let mut row = String::new();
-    let mut found = None;
-    for indexed in content.grid.iter_from(start) {
-        let line = indexed.point.line.0;
-        if line > fallback {
-            break;
-        }
-        if line != current_line {
-            if current_line != i32::MIN && echoed_command(&row, command) {
-                found = Some(current_line);
+    let last_column = content.grid.last_column();
+    let columns = content.grid.columns();
+    let mut line = top;
+    while line <= fallback {
+        let echo_start = line;
+        let mut text = String::new();
+        loop {
+            let row = &content.grid[Line(line)];
+            for column in 0..columns {
+                text.push(row[Column(column)].c);
             }
-            current_line = line;
-            row.clear();
+            let wrapped = row[last_column].flags.contains(Flags::WRAPLINE);
+            if wrapped && line < fallback {
+                line += 1;
+            } else {
+                break;
+            }
         }
-        row.push(indexed.c);
+        if echoed_command(&text, command) {
+            return Some((echo_start, line));
+        }
+        line += 1;
     }
-    if current_line != i32::MIN && echoed_command(&row, command) {
-        found = Some(current_line);
-    }
-    found.map(|line| line + 1).unwrap_or(fallback)
+    None
 }
 
 /// Whether a row looks like the shell echoing `command` at a prompt.
@@ -1548,7 +1566,7 @@ fn collect_block_lines(content: &RenderableContent, from: i32, to: i32) -> Vec<S
 fn clean_block_output(mut lines: Vec<String>, command: &str) -> String {
     while lines
         .last()
-        .is_some_and(|line| line.trim().is_empty() || crate::blocks::is_prompt_line(line))
+        .is_some_and(|line| line.trim().is_empty() || crate::blocks::is_prompt_only_line(line))
     {
         lines.pop();
     }
@@ -2214,16 +2232,63 @@ mod tests {
         let first = "printf 'one\\n'";
         let second = "printf 'two\\n'";
         let from = block_start_line(&content, first, cursor);
-        let next_start = block_start_line(&content, second, cursor);
+        let (second_echo_start, _) = command_echo_lines(&content, second, cursor).unwrap();
         let end = block_end_line(&content, Some(second), cursor);
         let output = clean_block_output(collect_block_lines(&content, from, end), first);
 
-        assert_eq!(end, next_start - 1);
-        assert!(output.contains("one"), "missing first output: {output:?}");
+        // The second command's echo row is excluded, so the previous block ends
+        // one row before it rather than on it.
+        assert_eq!(end, second_echo_start - 1);
+        assert_eq!(output, "one");
         assert!(!output.contains("two"), "second output leaked: {output:?}");
         assert!(
             !output.contains(second),
             "second command echo leaked: {output:?}"
+        );
+    }
+
+    #[test]
+    fn wrapped_command_echo_is_matched_and_excluded() {
+        // The prompt plus command exceed the 40-column test terminal, so the
+        // echo wraps onto a second row.
+        let command = "printf 'wrapped-command-output\\n'";
+        let content = grid_content(&format!(
+            "user@host:~/repo$ {command}\r\nwrapped-command-output\r\nuser@host:~/repo$ "
+        ));
+        let cursor = content.grid.cursor.point.line.0;
+        let (echo_start, echo_end) =
+            command_echo_lines(&content, command, cursor).expect("wrapped echo should match");
+        let from = block_start_line(&content, command, cursor);
+        let output = clean_block_output(collect_block_lines(&content, from, cursor), command);
+
+        assert!(echo_end > echo_start, "command should wrap in the grid");
+        assert_eq!(from, echo_end + 1);
+        assert!(from < cursor, "capture must include the command output");
+        assert!(
+            output.contains("wrapped-command-output"),
+            "missing output: {output:?}"
+        );
+        assert!(
+            !output.contains("printf"),
+            "wrapped echo leaked into output: {output:?}"
+        );
+    }
+
+    #[test]
+    fn prompt_like_output_is_kept_at_the_end() {
+        let command = "printf '# comment\\n$ /bin/sh\\n'";
+        let content = grid_content(&format!(
+            "user@host:~/repo$ {command}\r\n# comment\r\n$ /bin/sh\r\nuser@host:~/repo$ "
+        ));
+        let cursor = content.grid.cursor.point.line.0;
+        let from = block_start_line(&content, command, cursor);
+        let output = clean_block_output(collect_block_lines(&content, from, cursor), command);
+
+        assert!(output.contains("# comment"), "lost output: {output:?}");
+        assert!(output.contains("$ /bin/sh"), "lost output: {output:?}");
+        assert!(
+            !output.contains("user@host"),
+            "trailing prompt leaked: {output:?}"
         );
     }
 

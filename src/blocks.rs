@@ -237,6 +237,12 @@ impl BlockStore {
                 block.id = self.next_id;
                 block.start_line = None;
                 block.end_line = None;
+                // A block bookmarked while its command was still running would
+                // otherwise restore as a permanent spinner. Treat it as ended
+                // so the restored entry renders as a finished block.
+                if block.ended_ms.is_none() {
+                    block.ended_ms = Some(block.started_ms);
+                }
                 block.collapsed = block.output_lines > AUTO_COLLAPSE_LINES;
                 block
             })
@@ -397,8 +403,14 @@ fn skip_spaces(text: &str, mut index: usize) -> usize {
     index
 }
 
-pub fn is_prompt_line(line: &str) -> bool {
-    split_prompt(line).is_some()
+/// Whether the line is a bare prompt with no command typed after it. Trailing
+/// output such as `# comment` or `$ /bin/sh` must not be mistaken for a prompt.
+pub fn is_prompt_only_line(line: &str) -> bool {
+    let line = line.trim_end();
+    // Captured rows have their trailing spaces trimmed, so retry with the space
+    // `split_prompt` needs to recognize a prompt with no command after it.
+    split_prompt(line).is_some_and(|(_, rest)| rest.trim().is_empty())
+        || split_prompt(&format!("{line} ")).is_some_and(|(_, rest)| rest.trim().is_empty())
 }
 
 #[cfg(test)]
@@ -557,6 +569,20 @@ mod tests {
     }
 
     #[test]
+    fn running_bookmark_restores_as_finished() {
+        let mut original = BlockStore::default();
+        let id = original.begin("sleep 60", None, Some(4), 1_000);
+        original.toggle_bookmark(id);
+        let persisted: Vec<_> = original.bookmarks().cloned().collect();
+
+        let mut restored = BlockStore::default();
+        restored.restore_bookmarks(persisted);
+        let block = restored.bookmarks().next().unwrap();
+        assert_eq!(block.status(), BlockStatus::Failure);
+        assert_eq!(block.ended_ms, Some(1_000));
+    }
+
+    #[test]
     fn parses_robbyrussell_prompt_and_generic_prompts() {
         let (prefix, command) = split_prompt("➜  repterm git:(main) cargo test").unwrap();
         assert_eq!(prefix, "➜  repterm git:(main) ");
@@ -573,13 +599,15 @@ mod tests {
         );
         assert_eq!(split_prompt("~/repo ❯ cargo test").unwrap().1, "cargo test");
         assert_eq!(split_prompt("❯ ls").unwrap().1, "ls");
-        assert!(is_prompt_line("% "));
-        assert!(is_prompt_line("user@host ~> "));
-        assert!(is_prompt_line("❯ "));
-        assert!(!is_prompt_line("ls -la"));
-        assert!(!is_prompt_line("100% done"));
-        assert!(!is_prompt_line("echo $HOME"));
-        assert!(!is_prompt_line("a > b"));
-        assert!(!is_prompt_line("> quoted output"));
+        assert!(is_prompt_only_line("% "));
+        assert!(is_prompt_only_line("user@host ~> "));
+        assert!(is_prompt_only_line("❯ "));
+        assert!(!is_prompt_only_line("ls -la"));
+        assert!(!is_prompt_only_line("100% done"));
+        assert!(!is_prompt_only_line("echo $HOME"));
+        assert!(!is_prompt_only_line("a > b"));
+        assert!(!is_prompt_only_line("> quoted output"));
+        assert!(!is_prompt_only_line("# comment"));
+        assert!(!is_prompt_only_line("$ /bin/sh"));
     }
 }
