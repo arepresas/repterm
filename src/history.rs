@@ -1,9 +1,9 @@
 //! Local shell history used for ghost suggestions and the `Ctrl+R` palette.
 //!
 //! History never leaves the machine. The files are read locally at startup,
-//! and the optional in-memory list is filled from the existing OSC 633
-//! command-start markers so shells whose history file cannot be read still get
-//! suggestions for the current session.
+//! and commands observed through the existing OSC 633 command-start markers are
+//! merged in for the current session so recent commands are searchable before
+//! the shell writes them to disk.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -23,10 +23,6 @@ struct Entry {
 #[derive(Clone, Debug, Default)]
 pub struct History {
     entries: Vec<Entry>,
-    /// Whether at least one shell history file was readable. When it is, the
-    /// shell already persists commands (and filters space-prefixed ones), so
-    /// marker observations are not replayed into memory.
-    file_available: bool,
 }
 
 /// A completion for the command line currently being edited.
@@ -44,33 +40,28 @@ impl History {
         Self::load_for(std::env::var("SHELL").ok().as_deref())
     }
 
-    /// Loads the history file for `shell` plus any readable fallback. Unknown
-    /// shells start empty and rely on [`Self::record`] for current-session
-    /// commands.
+    /// Loads the history file for `shell`. Unknown shells start empty and rely
+    /// on [`Self::record`] for current-session commands.
     pub fn load_for(shell: Option<&str>) -> Self {
         let shell = shell.map(crate::shell::shell_name).unwrap_or("");
         let mut raw = Vec::new();
-        let mut file_available = false;
         for path in history_files(shell) {
             match read_history_file(&path) {
-                Ok(text) => {
-                    file_available = true;
-                    raw.extend(parse_history(shell, &text));
-                }
+                Ok(text) => raw.extend(parse_history(shell, &text)),
                 Err(err) => log::debug!("could not read history {}: {err}", path.display()),
             }
         }
-        Self::from_raw(raw, file_available)
+        Self::from_raw(raw)
     }
 
     /// Parses a history file body. Kept separate from [`Self::load_for`] so the
     /// formats can be tested without touching the user's home directory.
     #[cfg(test)]
     pub fn from_text(shell: &str, text: &str) -> Self {
-        Self::from_raw(parse_history(crate::shell::shell_name(shell), text), true)
+        Self::from_raw(parse_history(crate::shell::shell_name(shell), text))
     }
 
-    fn from_raw(raw: Vec<RawEntry>, file_available: bool) -> Self {
+    fn from_raw(raw: Vec<RawEntry>) -> Self {
         let mut by_command: HashMap<String, Entry> = HashMap::new();
         for raw in raw.into_iter().rev().take(MAX_ENTRIES).rev() {
             let Some(command) = clean_command(&raw.command) else {
@@ -88,10 +79,7 @@ impl History {
         // suggestions are stable across restarts.
         let mut entries: Vec<_> = by_command.into_values().collect();
         entries.sort_by(|a, b| a.command.cmp(&b.command));
-        Self {
-            entries,
-            file_available,
-        }
+        Self { entries }
     }
 
     pub fn is_empty(&self) -> bool {
@@ -103,17 +91,10 @@ impl History {
         self.entries.len()
     }
 
-    /// Adds a command observed in the current session. This is the fallback
-    /// when no history file is readable and keeps `Ctrl+R` useful immediately.
-    ///
-    /// When a history file was loaded, the shell already persists commands and
-    /// applies its own `HIST_IGNORE_SPACE` filtering. Replaying marker
-    /// observations would defeat that (bash strips the leading space from
-    /// `$BASH_COMMAND` before the marker is written), so it is skipped.
+    /// Adds a command observed in the current session. This keeps `Ctrl+R` and
+    /// ghost text useful before the shell flushes its history file. Commands
+    /// with a leading whitespace are still dropped by [`clean_command`].
     pub fn record(&mut self, command: &str) {
-        if self.file_available {
-            return;
-        }
         self.record_at(command, now_secs());
     }
 
@@ -149,37 +130,32 @@ impl History {
         }
     }
 
-    /// Returns the best completion for the text before the cursor. Matching is
-    /// done against the longest suffix of the typed line, so a shell prompt
-    /// does not have to be parsed or known in advance.
+    /// Returns the best completion for the command text before the cursor.
+    /// The whole typed text must be a prefix of the history command; matching
+    /// an arbitrary suffix would turn argument fragments into false
+    /// completions (`echo c` must not suggest the rest of `cat file`).
     pub fn suggest(&self, line: &str) -> Option<Suggestion> {
-        if line.trim().is_empty() {
+        let line = line.trim_start();
+        if line.is_empty() {
             return None;
         }
         let now = now_secs();
-        let mut best: Option<(&Entry, usize)> = None;
+        let mut best: Option<&Entry> = None;
         for entry in &self.entries {
-            let Some(matched) = matching_suffix_len(line, &entry.command) else {
-                continue;
-            };
-            if matched == 0 || matched >= entry.command.len() {
+            if line.len() >= entry.command.len() || !entry.command.starts_with(line) {
                 continue;
             }
             let better = match best {
                 None => true,
-                Some((current, current_matched)) => {
-                    frecency(entry, now) > frecency(current, now)
-                        || (frecency(entry, now) == frecency(current, now)
-                            && matched > current_matched)
-                }
+                Some(current) => frecency(entry, now) > frecency(current, now),
             };
             if better {
-                best = Some((entry, matched));
+                best = Some(entry);
             }
         }
-        best.map(|(entry, matched)| Suggestion {
+        best.map(|entry| Suggestion {
             command: entry.command.clone(),
-            suffix: entry.command[matched..].to_owned(),
+            suffix: entry.command[line.len()..].to_owned(),
         })
     }
 
@@ -244,13 +220,6 @@ fn frecency(entry: &Entry, now: u64) -> u64 {
     entry.count.saturating_mul(4).saturating_add(recency)
 }
 
-fn matching_suffix_len(line: &str, command: &str) -> Option<usize> {
-    let max = line.len().min(command.len());
-    (1..=max)
-        .rev()
-        .find(|&len| command.is_char_boundary(len) && line.ends_with(&command[..len]))
-}
-
 fn clean_command(command: &str) -> Option<String> {
     // A leading space is the shell's HIST_IGNORE_SPACE convention: the user
     // asked for the command to stay out of history. Never retain it here,
@@ -286,16 +255,18 @@ fn history_files(shell: &str) -> Vec<PathBuf> {
             .or_else(|| home.map(|home| home.join(".bash_history")))
             .into_iter()
             .collect(),
-        "fish" => histfile
-            .or_else(|| {
-                let base = std::env::var_os("XDG_DATA_HOME")
-                    .map(PathBuf::from)
-                    .filter(|path| !path.as_os_str().is_empty())
-                    .or_else(|| home.map(|home| home.join(".local/share")))?;
-                Some(base.join("fish/fish_history"))
-            })
-            .into_iter()
-            .collect(),
+        // Fish does not honour `$HISTFILE`; reading one inherited from a
+        // bash/zsh parent would parse zero entries and hide current-session
+        // commands.
+        "fish" => {
+            let base = std::env::var_os("XDG_DATA_HOME")
+                .map(PathBuf::from)
+                .filter(|path| !path.as_os_str().is_empty())
+                .or_else(|| home.map(|home| home.join(".local/share")));
+            base.map(|base| base.join("fish/fish_history"))
+                .into_iter()
+                .collect()
+        }
         _ => Vec::new(),
     }
 }
@@ -494,15 +465,29 @@ mod tests {
     }
 
     #[test]
-    fn suggestion_matches_suffix_after_the_prompt() {
+    fn suggestion_matches_the_typed_command_prefix() {
         let mut history = History::default();
         history.record_at("cargo test -- --nocapture", 1);
         history.record_at("git checkout main", 2);
 
-        let suggestion = history.suggest("user@host:~/repo$ cargo te").unwrap();
+        let suggestion = history.suggest("cargo te").unwrap();
         assert_eq!(suggestion.command, "cargo test -- --nocapture");
         assert_eq!(suggestion.suffix, "st -- --nocapture");
-        assert!(history.suggest("user@host:~/repo$ ").is_none());
+        // A prompt-stripped line may keep the separating space.
+        assert_eq!(
+            history.suggest(" cargo te").unwrap().command,
+            suggestion.command
+        );
+        assert!(history.suggest("").is_none());
+    }
+
+    #[test]
+    fn suggestion_rejects_argument_fragments() {
+        let mut history = History::default();
+        history.record_at("cat file", 1);
+        // The typed command is `echo`, so the trailing `c` must not match the
+        // start of another command.
+        assert!(history.suggest("echo c").is_none());
     }
 
     #[test]
@@ -512,7 +497,7 @@ mod tests {
         history.record_at("git checkout feature", 10);
         history.record_at("git checkout feature", 10);
 
-        let suggestion = history.suggest("$ git checkout").unwrap();
+        let suggestion = history.suggest("git checkout").unwrap();
         assert_eq!(suggestion.command, "git checkout feature");
     }
 
@@ -564,7 +549,7 @@ mod tests {
     fn suggestion_handles_multibyte_prefixes() {
         let mut history = History::default();
         history.record_at("echo café", 1);
-        let suggestion = history.suggest("$ echo caf").unwrap();
+        let suggestion = history.suggest("echo caf").unwrap();
         assert_eq!(suggestion.suffix, "é");
     }
 
@@ -585,15 +570,18 @@ mod tests {
     }
 
     #[test]
-    fn marker_history_is_ignored_when_a_history_file_was_loaded() {
+    fn marker_history_is_merged_when_a_history_file_was_loaded() {
         let mut history = History::from_text("/bin/bash", "ls\n");
-        history.record("secret-token");
-        assert_eq!(history.len(), 1);
-        assert_eq!(history.search("secret", 10), Vec::<String>::new());
+        history.record("git status");
+        assert_eq!(history.len(), 2);
+        assert_eq!(
+            history.search("git status", 10),
+            vec!["git status".to_owned()]
+        );
     }
 
     #[test]
-    fn marker_history_falls_back_when_no_history_file_is_readable() {
+    fn marker_history_is_recorded_without_a_history_file() {
         let mut history = History::default();
         history.record("secret-token");
         assert_eq!(history.len(), 1);

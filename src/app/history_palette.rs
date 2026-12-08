@@ -37,6 +37,16 @@ fn move_selection(selected: usize, len: usize, up: bool, down: bool) -> usize {
     selected
 }
 
+/// Removes the recorded left prompt from the cursor line. A stale prompt
+/// leaves the line untouched so a changed prompt can only hide suggestions,
+/// never produce a false one.
+fn strip_prompt<'a>(line: &'a str, prompt: Option<&str>) -> &'a str {
+    prompt
+        .filter(|prompt| !prompt.is_empty())
+        .and_then(|prompt| line.strip_prefix(prompt))
+        .unwrap_or(line)
+}
+
 pub(super) struct HistoryState {
     pub(super) history: History,
     pub(super) dismissed: Option<(u64, String)>,
@@ -342,11 +352,27 @@ impl App {
                     ..
                 } => true,
                 egui::Event::Key {
-                    key: egui::Key::W | egui::Key::U | egui::Key::K,
+                    key:
+                        egui::Key::W
+                        | egui::Key::U
+                        | egui::Key::K
+                        | egui::Key::A
+                        | egui::Key::B
+                        | egui::Key::D
+                        | egui::Key::E
+                        | egui::Key::F
+                        | egui::Key::H,
                     pressed: true,
                     modifiers,
                     ..
                 } => modifiers.command,
+                // Enter submits the line, so a following Tab must never accept
+                // a suffix computed from the previous frame.
+                egui::Event::Key {
+                    key: egui::Key::Enter,
+                    pressed: true,
+                    ..
+                } => true,
                 _ => false,
             })
         });
@@ -363,7 +389,9 @@ impl App {
             return None;
         }
 
-        let input = self.tabs.pane_ghost_input_line(pane_id)?;
+        let line = self.tabs.pane_ghost_input_line(pane_id)?;
+        let prompt = self.tabs.pane_prompt_prefix(pane_id);
+        let input = strip_prompt(&line, prompt.as_deref()).to_owned();
 
         if self
             .history
@@ -469,6 +497,17 @@ mod tests {
     fn history_command_text_adds_a_newline_only_when_running() {
         assert_eq!(history_command_text("git status", false), "git status");
         assert_eq!(history_command_text("git status", true), "git status\n");
+    }
+
+    #[test]
+    fn strip_prompt_removes_the_recorded_left_prompt() {
+        assert_eq!(
+            strip_prompt("user@host:~$ git st", Some("user@host:~$ ")),
+            "git st"
+        );
+        assert_eq!(strip_prompt("git st", Some("other$ ")), "git st");
+        assert_eq!(strip_prompt("git st", Some("")), "git st");
+        assert_eq!(strip_prompt("git st", None), "git st");
     }
 
     #[test]

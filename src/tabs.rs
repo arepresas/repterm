@@ -27,6 +27,8 @@ struct PromptLine {
     line: i32,
     column: usize,
     text: String,
+    /// Text before the cursor: the left prompt, without a right prompt.
+    prefix: String,
 }
 
 /// v1 keeps one split direction per tab and divides it into equal panes.
@@ -781,6 +783,17 @@ impl Tabs {
             .and_then(|pane| pane.prompt_line.as_ref().map(|line| line.text.clone()))
     }
 
+    /// Left prompt recorded at the last idle prompt. Unlike [`Self::pane_prompt`]
+    /// this stops at the cursor, so a right prompt is not included and can be
+    /// stripped from the typed command before matching history.
+    pub fn pane_prompt_prefix(&self, pane_id: u64) -> Option<String> {
+        self.entries
+            .values()
+            .flat_map(|tab| tab.panes.iter())
+            .find(|pane| pane.backend.id == pane_id)
+            .and_then(|pane| pane.prompt_line.as_ref().map(|line| line.prefix.clone()))
+    }
+
     pub fn pane_title(&self, pane_id: u64) -> Option<&str> {
         self.entries
             .values()
@@ -1257,18 +1270,29 @@ fn prompt_line(content: &RenderableContent) -> PromptLine {
     // an empty prompt, and exec would overwrite the half-typed line.
     let width = content.grid.columns().max(point.column.0 + 1);
     let mut cells = vec![' '; width];
+    let mut prefix_cells: Vec<(usize, char)> = Vec::new();
     for indexed in content.grid.display_iter() {
         if indexed.point.line == point.line {
             if let Some(cell) = cells.get_mut(indexed.point.column.0) {
                 *cell = indexed.c;
             }
+            if indexed.point.column.0 < point.column.0
+                && !indexed
+                    .cell
+                    .flags
+                    .contains(alacritty_terminal::term::cell::Flags::WIDE_CHAR_SPACER)
+            {
+                prefix_cells.push((indexed.point.column.0, indexed.c));
+            }
         }
     }
+    prefix_cells.sort_unstable_by_key(|(column, _)| *column);
     let text: String = cells.into_iter().collect();
     PromptLine {
         line: point.line.0,
         column: point.column.0,
         text: text.trim_end().to_owned(),
+        prefix: prefix_cells.into_iter().map(|(_, ch)| ch).collect(),
     }
 }
 
