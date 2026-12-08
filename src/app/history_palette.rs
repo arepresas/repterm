@@ -365,7 +365,7 @@ impl App {
                     pressed: true,
                     modifiers,
                     ..
-                } => modifiers.command,
+                } => modifiers.command || modifiers.ctrl,
                 // Enter submits the line, so a following Tab must never accept
                 // a suffix computed from the previous frame.
                 egui::Event::Key {
