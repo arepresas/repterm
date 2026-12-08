@@ -23,6 +23,7 @@ pub(super) struct SettingsForm {
     pub links_enabled: bool,
     pub editor_command: String,
     pub remember_session: bool,
+    pub history_suggestions: bool,
     pub agent_exec: bool,
     pub exec_allowlist: String,
 }
@@ -45,6 +46,7 @@ impl SettingsForm {
             links_enabled: settings.links_enabled,
             editor_command: settings.editor_command.clone(),
             remember_session: settings.remember_session,
+            history_suggestions: settings.history_suggestions,
             agent_exec: settings.agent_exec,
             exec_allowlist: settings.exec_allowlist.join("\n"),
         }
@@ -80,6 +82,7 @@ impl SettingsForm {
             links_enabled: self.links_enabled,
             editor_command: self.editor_command.clone(),
             remember_session: self.remember_session,
+            history_suggestions: self.history_suggestions,
             agent_exec: self.agent_exec,
             exec_allowlist: self
                 .exec_allowlist
@@ -104,6 +107,7 @@ impl App {
     pub(super) fn open_settings(&mut self, ctx: &egui::Context) {
         self.picker = None;
         self.palette.open = false;
+        self.history.palette.open = false;
         if self.settings_snapshot.is_none() {
             self.settings_snapshot = Some(self.settings.clone());
         }
@@ -176,6 +180,7 @@ impl App {
             self.settings_show_footer = saved.show_footer;
             self.settings_save_error = None;
         }
+        self.history.set_enabled(self.settings.history_suggestions);
         self.settings_open = false;
     }
 
@@ -316,6 +321,14 @@ impl App {
 
                 ui.weak("Desktop notifications and tab badges for commands that finish in the background.");
                 ui.checkbox(&mut focus_on_click, "Focus terminal on notification click");
+
+                ui.checkbox(&mut form.history_suggestions, "Local history suggestions")
+                    .on_hover_text(
+                        "Shows ghost text from the shell history file and opens fuzzy history search with Ctrl+R.",
+                    );
+                ui.weak(
+                    "Reads zsh, bash or fish history locally. Never sent to the assistant unless you type !question.",
+                );
 
                 ui.separator();
                 ui.label("Session");
@@ -519,6 +532,7 @@ impl App {
         preview.notify_threshold_secs = self.settings_notify_threshold;
         preview.focus_on_notification_click = self.settings_focus_on_click;
         self.settings = preview;
+        self.history.set_enabled(self.settings.history_suggestions);
 
         match action {
             SettingsAction::Refresh => self.load_models(ctx),
@@ -580,6 +594,7 @@ mod tests {
             links_enabled: true,
             editor_command: String::new(),
             remember_session: true,
+            history_suggestions: false,
             agent_exec: true,
             exec_allowlist: "ls\nmake test\n".into(),
         };
@@ -590,6 +605,7 @@ mod tests {
         assert_eq!(settings.api_key, "k");
         assert_eq!(settings.model, "m");
         assert!(settings.agent_exec);
+        assert!(!settings.history_suggestions);
         assert_eq!(
             settings.exec_allowlist,
             vec!["ls".to_owned(), "make test".to_owned()]

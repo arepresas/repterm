@@ -20,6 +20,7 @@ A fast, simple terminal emulator built with Rust, egui, and egui_term.
 - AI chat mode backed by a LiteLLM proxy, with streaming answers and repository context
 - Optional agent execute mode with per-command approval cards and a conservative command policy
 - OSC 52 clipboard support
+- Local shell history ghost suggestions and `Ctrl+R` fuzzy history search
 - Desktop notifications and red/green tab badges for long-running background commands
 - Configurable shell via the `SHELL` environment variable (Oh My Zsh recommended — see [Shell setup](#shell-setup-oh-my-zsh))
 
@@ -43,6 +44,9 @@ A fast, simple terminal emulator built with Rust, egui, and egui_term.
 | Find with regex | `Ctrl+Shift+F` |
 | Next / previous search match | `Enter` / `Shift+Enter`, `F3` / `Shift+F3` |
 | Close search and return to terminal | `Esc` |
+| Fuzzy history search | `Ctrl+R` |
+| Accept ghost suggestion | `Tab` or `→` |
+| Dismiss ghost suggestion | `Esc` |
 | Delete word | `Ctrl+Backspace` |
 | Toggle AI chat / terminal | `Ctrl+Shift+Enter` |
 | Ask AI without leaving the terminal | `!question`, then `Enter` |
@@ -61,7 +65,7 @@ Split panes are equal-sized and share the tab's directory and git bar; switching
 
 ## Sessions and workspaces
 
-repterm autosaves the open tabs, pane splits, directories and titles every 10 seconds and on a normal exit to per-workspace files under `$XDG_DATA_HOME/repterm/workspaces/` (or `~/.local/share/repterm/workspaces/`). Each workspace has its own file and a process lock, so instances started with different `--workspace` names never overwrite each other. The next launch restores the layout and starts each shell in its saved directory when the shell reports a path-shaped title. Shell command history is never saved or replayed, and titles or paths containing common credential names or token prefixes such as `AWS_SECRET`, `*_TOKEN`, `*_KEY`, `ghp_*`, `github_pat_*`, `sk-*` and `DATABASE_URL` are filtered before anything is written.
+repterm autosaves the open tabs, pane splits, directories and titles every 10 seconds and on a normal exit to per-workspace files under `$XDG_DATA_HOME/repterm/workspaces/` (or `~/.local/share/repterm/workspaces/`). Each workspace has its own file and a process lock, so instances started with different `--workspace` names never overwrite each other. The next launch restores the layout and starts each shell in its saved directory when the shell reports a path-shaped title. Session persistence never saves or replays shell command history; the optional local history feature only reads the shell's own history and keeps current-session commands in memory. Titles or paths containing common credential names or token prefixes such as `AWS_SECRET`, `*_TOKEN`, `*_KEY`, `ghp_*`, `github_pat_*`, `sk-*` and `DATABASE_URL` are filtered before anything is written.
 
 Named workspaces keep separate tab sets. Press `Ctrl+Shift+P` to open the palette, type a name to create it or select an existing one, or start directly with `repterm --workspace backend`. If repterm exits unexpectedly, the next launch shows a **Previous session crashed** banner with **Restore** and **Discard** buttons. Enable persistence with **Settings → Session → Remember session**, and delete the saved workspaces immediately with **Clear session** (which also disables **Remember session**).
 
@@ -70,6 +74,16 @@ Click the branch chip to switch branches (writes `git checkout <branch>` into th
 ## Scrollback search
 
 Press `Ctrl+F` (`Ctrl+Shift+F` starts with regex enabled) to search the active pane's scrollback and visible screen. The search bar has toggles for case, regular expressions and whole words (whole word applies to plain-text searches), shows the current match count, highlights every match in yellow and the current one in orange, and adds match dots to a minimap gutter on the right edge. `Enter` and `Shift+Enter` (or `F3` and `Shift+F3`) cycle matches and scroll them into view; `Esc` closes the bar and returns focus to the terminal. The last query stays available for `Ctrl+F3` during the session. This version searches the active pane only.
+
+## Ghost suggestions and history search
+
+repterm reads the active shell's local history file (`~/.zsh_history` for zsh or `~/.bash_history` for bash, with `$HISTFILE` taking precedence; fish uses `~/.local/share/fish/fish_history` or `$XDG_DATA_HOME/fish/fish_history`). When the text before the cursor matches the beginning of a previous command, the rest of that command appears as faint ghost text. `Tab` or `→` accepts it and `Esc` dismisses it. Ghost text and `Ctrl+R` need repterm's prompt hooks (enabled with desktop notifications or agent execute mode) to know when the shell is idle; without them the feature stays off so it never writes into a running command. Suggestions stay hidden while a command or full-screen app is running. Commands observed through the existing prompt hooks (zsh, bash and fish) are also kept in memory for the current session, so commands run after startup are searchable before the shell writes them to disk.
+
+Press `Ctrl+R` for a fuzzy history palette. Type any subsequence of a command to filter it, use `↑`/`↓` to move, and `Enter` to replace the current input line with the selection. `Shift+Enter` inserts and runs it. The palette also falls back to the typed query when no history entry matches.
+
+History is local-only: suggestions and `Ctrl+R` never call the model or any network service. It is sent only when you explicitly type a `!question`, as described in the AI section. Turn the feature off with **Settings → Local history suggestions**; this disables both ghost text and the palette (`history_suggestions` in the settings file).
+
+`zsh-autosuggestions` and fish inline suggestions can stay enabled. repterm hides its ghost text while the shell already paints a suggestion at the cursor, so the two never overlap; disable one of them if you prefer a single suggestion source. Right prompts are ignored. repterm's ghost text is painted by the terminal UI and does not modify your prompt, widgets or shell plugins. Other shells have neither a supported history file nor prompt hooks, so they do not get suggestions.
 
 ## Session footer
 
