@@ -50,6 +50,8 @@ pub struct Settings {
     pub links_enabled: bool,
     pub editor_command: String,
     pub remember_session: bool,
+    /// Local ghost suggestions and the Ctrl+R history palette.
+    pub history_suggestions: bool,
     /// Opt-in agent execute mode. Off by default so the assistant keeps only
     /// proposing commands until the user explicitly enables the approval gate.
     pub agent_exec: bool,
@@ -83,6 +85,7 @@ impl std::fmt::Debug for Settings {
             .field("links_enabled", &self.links_enabled)
             .field("editor_command", &self.editor_command)
             .field("remember_session", &self.remember_session)
+            .field("history_suggestions", &self.history_suggestions)
             .field("agent_exec", &self.agent_exec)
             .field("exec_allowlist", &self.exec_allowlist)
             .finish()
@@ -112,6 +115,7 @@ impl Default for Settings {
             links_enabled: false,
             editor_command: String::new(),
             remember_session: false,
+            history_suggestions: true,
             agent_exec: false,
             exec_allowlist: crate::exec::DEFAULT_EXEC_ALLOWLIST
                 .iter()
@@ -205,6 +209,7 @@ mod tests {
         assert!(!s.links_enabled);
         assert!(s.editor_command.is_empty());
         assert!(!s.remember_session);
+        assert!(s.history_suggestions);
         assert!(!s.agent_exec);
         assert_eq!(
             s.exec_allowlist,
@@ -253,6 +258,7 @@ mod tests {
             links_enabled: false,
             editor_command: "code --goto {file}:{line}:{col}".into(),
             remember_session: false,
+            history_suggestions: false,
             agent_exec: true,
             exec_allowlist: vec!["make test".into(), "git status --short".into()],
         };
@@ -278,6 +284,7 @@ mod tests {
             "code --goto {file}:{line}:{col}"
         );
         assert!(!load_from(&path).remember_session);
+        assert!(!load_from(&path).history_suggestions);
         assert!(load_from(&path).agent_exec);
         assert_eq!(
             load_from(&path).exec_allowlist,
@@ -307,6 +314,10 @@ mod tests {
             Settings::default().selection_requires_shift
         );
         assert_eq!(loaded.agent_exec, Settings::default().agent_exec);
+        assert_eq!(
+            loaded.history_suggestions,
+            Settings::default().history_suggestions
+        );
         assert_eq!(loaded.exec_allowlist, Settings::default().exec_allowlist);
 
         std::fs::write(&path, "{not json").unwrap();

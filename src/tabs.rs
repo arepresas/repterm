@@ -78,6 +78,7 @@ pub struct Tabs {
     sender: Sender<(u64, PtyEvent)>,
     events: Receiver<(u64, PtyEvent)>,
     last_task_poll: Option<Instant>,
+    recent_commands: Vec<String>,
 }
 
 impl Tabs {
@@ -90,6 +91,7 @@ impl Tabs {
             sender,
             events,
             last_task_poll: None,
+            recent_commands: Vec::new(),
         }
     }
 
@@ -505,6 +507,12 @@ impl Tabs {
                         if command.contains("__REPTERM_EXEC_BEGIN_") {
                             continue;
                         }
+                        // Prompt-hook setup lines are shell input too; keep
+                        // them out of suggestions.
+                        if command.contains("REPTERM_EVENTS") || command.contains("__repterm_") {
+                            continue;
+                        }
+                        self.recent_commands.push(command.clone());
                         let keep_chat_timer = self
                             .pane_mut(pane_id)
                             .and_then(|pane| pane.task.as_ref())
@@ -653,6 +661,47 @@ impl Tabs {
             .flat_map(|tab| tab.panes.iter())
             .find(|pane| pane.backend.id == pane_id)
             .map(|pane| pane.shell.as_str())
+    }
+
+    /// Text before the cursor on the current terminal line. Used by ghost
+    /// suggestions; returning `None` while a command or a full-screen app is
+    /// running keeps suggestions out of TUIs and interactive prompts.
+    pub fn pane_input_line(&mut self, pane_id: u64) -> Option<String> {
+        let pane = self.pane_mut(pane_id)?;
+        if pane.task.is_some() {
+            return None;
+        }
+        let content = pane.backend.sync();
+        if content
+            .terminal_mode
+            .contains(alacritty_terminal::term::TermMode::ALT_SCREEN)
+        {
+            return None;
+        }
+        let cursor = content.grid.cursor.point;
+        let width = cursor.column.0;
+        let mut cells = vec![' '; width];
+        let mut text_after_cursor = false;
+        for indexed in content.grid.display_iter() {
+            if indexed.point.line != cursor.line {
+                continue;
+            }
+            let column = indexed.point.column.0;
+            if column < width {
+                cells[column] = indexed.c;
+            } else if !indexed.c.is_whitespace() {
+                text_after_cursor = true;
+            }
+        }
+        if text_after_cursor {
+            return None;
+        }
+        Some(cells.into_iter().collect())
+    }
+
+    /// Drains commands observed by the shell hooks since the last poll.
+    pub fn take_recent_commands(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.recent_commands)
     }
 
     /// Prompt text recorded at the last idle prompt, used to strip the echo of

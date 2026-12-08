@@ -20,6 +20,7 @@ A fast, simple terminal emulator built with Rust, egui, and egui_term.
 - AI chat mode backed by a LiteLLM proxy, with streaming answers and repository context
 - Optional agent execute mode with per-command approval cards and a conservative command policy
 - OSC 52 clipboard support
+- Local shell history ghost suggestions and `Ctrl+R` fuzzy history search
 - Desktop notifications and red/green tab badges for long-running background commands
 - Configurable shell via the `SHELL` environment variable (Oh My Zsh recommended — see [Shell setup](#shell-setup-oh-my-zsh))
 
@@ -43,6 +44,9 @@ A fast, simple terminal emulator built with Rust, egui, and egui_term.
 | Find with regex | `Ctrl+Shift+F` |
 | Next / previous search match | `Enter` / `Shift+Enter`, `F3` / `Shift+F3` |
 | Close search and return to terminal | `Esc` |
+| Fuzzy history search | `Ctrl+R` |
+| Accept ghost suggestion | `Tab` or `→` |
+| Dismiss ghost suggestion | `Esc` |
 | Delete word | `Ctrl+Backspace` |
 | Toggle AI chat / terminal | `Ctrl+Shift+Enter` |
 | Ask AI without leaving the terminal | `!question`, then `Enter` |
@@ -70,6 +74,16 @@ Click the branch chip to switch branches (writes `git checkout <branch>` into th
 ## Scrollback search
 
 Press `Ctrl+F` (`Ctrl+Shift+F` starts with regex enabled) to search the active pane's scrollback and visible screen. The search bar has toggles for case, regular expressions and whole words (whole word applies to plain-text searches), shows the current match count, highlights every match in yellow and the current one in orange, and adds match dots to a minimap gutter on the right edge. `Enter` and `Shift+Enter` (or `F3` and `Shift+F3`) cycle matches and scroll them into view; `Esc` closes the bar and returns focus to the terminal. The last query stays available for `Ctrl+F3` during the session. This version searches the active pane only.
+
+## Ghost suggestions and history search
+
+repterm reads the active shell's local history file (`~/.zsh_history` for zsh, `~/.bash_history` for bash, or `~/.local/share/fish/fish_history` for fish; `$HISTFILE` and `$XDG_DATA_HOME` are honored). When the text before the cursor matches the beginning of a previous command, the rest of that command appears as faint ghost text. `Tab` or `→` accepts it and `Esc` dismisses it. Suggestions stay hidden while a command or full-screen app is running and also work when the history file cannot be read: commands observed through the existing prompt markers are kept in memory for the current session.
+
+Press `Ctrl+R` for a fuzzy history palette. Type any subsequence of a command to filter it, use `↑`/`↓` to move, and `Enter` to replace the current input line with the selection. `Shift+Enter` inserts and runs it. The palette also falls back to the typed query when no history entry matches.
+
+History is local-only: suggestions and `Ctrl+R` never call the model or any network service. It is sent only when you explicitly type a `!question`, as described in the AI section. Turn the feature off with **Settings → Local history suggestions**; this disables both ghost text and the palette (`history_suggestions` in the settings file).
+
+`zsh-autosuggestions` can stay enabled. Both features read zsh history independently, so they may show the same suffix; disable one of them if you prefer a single suggestion source. repterm's ghost text is painted by the terminal UI and does not modify your prompt, widgets or shell plugins. Other shells fall back to current-session commands until a supported history file is available.
 
 ## Session footer
 

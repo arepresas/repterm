@@ -4,6 +4,7 @@ mod context;
 mod exec_run;
 mod footer;
 mod git_panel;
+mod history_palette;
 mod keymap;
 mod palette;
 mod search;
@@ -32,6 +33,7 @@ use std::sync::mpsc::Receiver;
 
 use footer::FOOTER_MIN_WIDTH;
 use git_panel::{show_repo_bar, ChangesState, DiffKey, Picker};
+use history_palette::{paint_ghost, HistoryState};
 use keymap::{
     apply_action, clipboard_shortcut_events, close_pane, close_tab, ctrl_backspace_bindings,
     is_clipboard_paste_shortcut, read_clipboard,
@@ -104,6 +106,7 @@ pub struct App {
     last_autosave: Option<std::time::Instant>,
     exit_saved: bool,
     palette: PaletteState,
+    history: HistoryState,
 }
 impl App {
     pub fn new(
@@ -238,6 +241,7 @@ impl App {
             last_autosave: None,
             exit_saved: false,
             palette: PaletteState::default(),
+            history: HistoryState::new(),
         };
         app.apply_appearance(&cc.egui_ctx);
         Ok(app)
@@ -985,6 +989,11 @@ impl App {
         for task in self.tabs.poll_tasks(threshold, std::time::Instant::now()) {
             self.notify_task(task);
         }
+        for command in self.tabs.take_recent_commands() {
+            if self.settings.history_suggestions {
+                self.history.record(&command);
+            }
+        }
     }
 
     fn notify_task(&self, task: notifications::TaskFinished) {
@@ -1130,6 +1139,7 @@ impl eframe::App for App {
             && !self.settings_open
             && self.picker.is_none()
             && !self.palette.open
+            && !self.history.palette.open
             && !permission_pending
             && !pending_close
             && self.tabs.active().is_some();
@@ -1138,6 +1148,7 @@ impl eframe::App for App {
                 || self.settings_open
                 || self.picker.is_some()
                 || self.palette.open
+                || self.history.palette.open
                 || permission_pending
                 || pending_close)
         {
@@ -1176,7 +1187,9 @@ impl eframe::App for App {
             && !pending_close
             && !search_open
             && !self.palette.open
+            && !self.history.palette.open
             && self.tabs.active().is_some();
+        let ghost = self.handle_history_keys(ctx, terminal_focused);
         let needs_clipboard = ctx.input(|input| {
             input.events.iter().any(is_clipboard_paste_shortcut)
                 && !input
@@ -1386,6 +1399,7 @@ impl eframe::App for App {
         }
         self.show_picker(ctx);
         self.show_palette(ctx);
+        self.show_history_palette(ctx);
         self.show_close_pane_confirm(ctx);
 
         if self.settings_open {
@@ -1423,11 +1437,16 @@ impl eframe::App for App {
             let settings_open = self.settings_open;
             let picker_open = self.picker.is_some();
             let palette_open = self.palette.open;
+            let history_palette_open = self.history.palette.open;
             let links_enabled = self.settings.links_enabled;
             let editor_command = self.settings.editor_command.clone();
             let home = std::env::var("HOME").ok();
             let in_git_repo = self.repo.as_ref().is_some_and(|repo| repo.git.is_some());
             let link_color = self.theme.accent();
+            let ghost_color = {
+                let fg = self.theme.foreground();
+                egui::Color32::from_rgba_unmultiplied(fg.r(), fg.g(), fg.b(), 96)
+            };
             egui::CentralPanel::no_frame().show(ui, |ui| {
                 let Some(tab) = self.tabs.active_tab_mut() else {
                     ui.centered_and_justified(|ui| {
@@ -1472,6 +1491,7 @@ impl eframe::App for App {
                                     && !settings_open
                                     && !picker_open
                                     && !palette_open
+                                    && !history_palette_open
                                     && !permission_pending
                                     && !pending_close
                                     && !search_open,
@@ -1498,6 +1518,27 @@ impl eframe::App for App {
                         let response = ui.add(terminal);
                         if response.clicked() {
                             clicked_pane = Some(index);
+                        }
+                        if focused
+                            && !search_open
+                            && !palette_open
+                            && !history_palette_open
+                            && !settings_open
+                            && !picker_open
+                            && !permission_pending
+                            && !pending_close
+                        {
+                            if let Some(ghost) = ghost.as_ref() {
+                                paint_ghost(
+                                    ui.painter(),
+                                    rect,
+                                    pane.backend.id,
+                                    ghost,
+                                    pane.backend.last_content(),
+                                    &terminal_font,
+                                    ghost_color,
+                                );
+                            }
                         }
                         if focused && search_open {
                             let painter = ui.painter().with_clip_rect(rect);

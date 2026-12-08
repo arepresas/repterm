@@ -6,6 +6,7 @@ mod events;
 mod exec;
 mod fonts;
 mod gitinfo;
+mod history;
 mod links;
 mod llm;
 mod notifications;

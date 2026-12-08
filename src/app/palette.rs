@@ -21,6 +21,7 @@ impl App {
             self.search.close();
         }
         self.picker = None;
+        self.history.palette.open = false;
         self.palette.open = true;
         self.palette.query.clear();
         self.palette.focus = true;
