@@ -148,7 +148,12 @@ pub(super) fn show(
                 // Stop at the last captured output row instead of the block's
                 // cursor row: the latter can already be the next prompt, which
                 // would be covered by the collapsed overlay.
-                let last_output_line = view.start_line + view.output_lines as i32 - 1;
+                let span = if view.displayed_lines > 0 {
+                    view.displayed_lines
+                } else {
+                    view.output_lines
+                };
+                let last_output_line = view.start_line + span as i32 - 1;
                 let to = last_output_line.min(view.end_line).min(bottom_line);
                 if to >= from {
                     let overlay = egui::Rect::from_min_max(
@@ -237,7 +242,7 @@ pub(super) fn show(
                 {
                     clicked = Some(BlockAction::Bookmark(hovered));
                 }
-                if block.output_lines > AUTO_COLLAPSE_LINES
+                if block.collapse_span() > AUTO_COLLAPSE_LINES
                     && ui
                         .small_button(if block.collapsed {
                             "Expand"
@@ -375,6 +380,7 @@ struct BlockView {
     exit_code: Option<i32>,
     duration_ms: Option<u64>,
     output_lines: usize,
+    displayed_lines: usize,
 }
 
 impl BlockView {
@@ -425,6 +431,7 @@ impl BlockView {
                         .then(|| now_millis().saturating_sub(block.started_ms))
                 }),
             output_lines: block.output_lines,
+            displayed_lines: block.displayed_lines,
         })
     }
 
@@ -435,7 +442,13 @@ impl BlockView {
             self.status.label(),
             self.exit_code
                 .map(|code| code.to_string())
-                .unwrap_or_else(|| "signal".to_owned()),
+                .unwrap_or_else(|| {
+                    if self.status.is_running() {
+                        "running".to_owned()
+                    } else {
+                        "signal".to_owned()
+                    }
+                }),
             format_duration(self.duration_ms),
             self.output_lines
         )
@@ -466,7 +479,13 @@ fn block_summary(block: &CommandBlock) -> String {
     let code = block
         .exit_code
         .map(|code| code.to_string())
-        .unwrap_or_else(|| "signal".to_owned());
+        .unwrap_or_else(|| {
+            if block.status().is_running() {
+                "running".to_owned()
+            } else {
+                "signal".to_owned()
+            }
+        });
     format!(
         "exit {code} · {}",
         format_duration(

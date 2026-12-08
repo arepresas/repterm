@@ -55,7 +55,12 @@ pub struct CommandBlock {
     pub started_ms: u64,
     pub ended_ms: Option<u64>,
     pub output: String,
+    /// Lines in the stored copy. Capped with the 64 KiB tail, so it is not the
+    /// displayed span.
     pub output_lines: usize,
+    /// Displayed output rows on the grid (`end_line - start_line + 1`). Collapse
+    /// uses this, not the truncated copy, so long output hides the right rows.
+    pub displayed_lines: usize,
     /// Absolute alacritty grid line recorded when the command started.
     pub start_line: Option<i32>,
     /// Absolute alacritty grid line recorded when the command finished.
@@ -91,15 +96,25 @@ impl CommandBlock {
     }
 
     pub fn toggle_collapsed(&mut self) {
-        if self.output_lines > AUTO_COLLAPSE_LINES {
+        if self.collapse_span() > AUTO_COLLAPSE_LINES {
             self.collapsed = !self.collapsed;
+        }
+    }
+
+    /// Rows the collapse overlay should cover. Prefer the live grid span; fall
+    /// back to the stored copy when the block was restored without coordinates.
+    pub fn collapse_span(&self) -> usize {
+        if self.displayed_lines > 0 {
+            self.displayed_lines
+        } else {
+            self.output_lines
         }
     }
 
     /// The number of output lines hidden by the current collapse state.
     pub fn hidden_lines(&self) -> usize {
         if self.collapsed {
-            self.output_lines.saturating_sub(AUTO_COLLAPSE_LINES)
+            self.collapse_span().saturating_sub(AUTO_COLLAPSE_LINES)
         } else {
             0
         }
@@ -134,6 +149,7 @@ impl BlockStore {
             ended_ms: None,
             output: String::new(),
             output_lines: 0,
+            displayed_lines: 0,
             start_line,
             end_line: None,
             bookmarked: false,
@@ -156,12 +172,17 @@ impl BlockStore {
         let Some(block) = self.blocks.iter_mut().find(|block| block.id == id) else {
             return false;
         };
+        let displayed_lines = match (block.start_line, end_line) {
+            (Some(start), Some(end)) if end >= start => (end - start + 1) as usize,
+            _ => output_lines,
+        };
         block.exit_code = exit_code;
         block.ended_ms = Some(now_ms.max(block.started_ms));
         block.output_lines = output_lines;
+        block.displayed_lines = displayed_lines;
         block.output = output;
         block.end_line = end_line;
-        block.collapsed = output_lines > AUTO_COLLAPSE_LINES;
+        block.collapsed = displayed_lines > AUTO_COLLAPSE_LINES;
         true
     }
 
@@ -243,7 +264,7 @@ impl BlockStore {
                 if block.ended_ms.is_none() {
                     block.ended_ms = Some(block.started_ms);
                 }
-                block.collapsed = block.output_lines > AUTO_COLLAPSE_LINES;
+                block.collapsed = block.collapse_span() > AUTO_COLLAPSE_LINES;
                 block
             })
             .collect();
@@ -339,7 +360,10 @@ pub fn split_prompt(line: &str) -> Option<(&str, &str)> {
     let line = line.trim_end_matches(['\r', '\n']);
     // zsh robbyrussell: `➜  repo git:(main) ✗` (the arrow is the reliable part).
     if let Some(arrow) = line.find('➜') {
-        if !line[..arrow].trim().is_empty() {
+        let prefix = line[..arrow].trim();
+        // Oh My Zsh and conda often prefix the arrow with `(venv)` or a time.
+        let parenthesized = prefix.starts_with('(') && prefix.ends_with(')');
+        if !prefix.is_empty() && !parenthesized {
             return None;
         }
         let mut index = skip_spaces(line, arrow + '➜'.len_utf8());
@@ -409,8 +433,11 @@ pub fn is_prompt_only_line(line: &str) -> bool {
     let line = line.trim_end();
     // Captured rows have their trailing spaces trimmed, so retry with the space
     // `split_prompt` needs to recognize a prompt with no command after it.
-    split_prompt(line).is_some_and(|(_, rest)| rest.trim().is_empty())
-        || split_prompt(&format!("{line} ")).is_some_and(|(_, rest)| rest.trim().is_empty())
+    let bare = |text: &str| {
+        split_prompt(text)
+            .is_some_and(|(prefix, rest)| rest.trim().is_empty() && !prefix.contains(": "))
+    };
+    bare(line) || bare(&format!("{line} "))
 }
 
 #[cfg(test)]
@@ -427,6 +454,7 @@ mod tests {
             ended_ms: Some(1_500),
             output: output.to_owned(),
             output_lines: output.lines().count(),
+            displayed_lines: output.lines().count(),
             start_line: Some(3),
             end_line: Some(8),
             bookmarked: false,
@@ -609,5 +637,29 @@ mod tests {
         assert!(!is_prompt_only_line("> quoted output"));
         assert!(!is_prompt_only_line("# comment"));
         assert!(!is_prompt_only_line("$ /bin/sh"));
+        assert_eq!(
+            split_prompt("(venv) ➜  repterm git:(main) cargo test")
+                .unwrap()
+                .1,
+            "cargo test"
+        );
+        assert!(!is_prompt_only_line("progress: 100%"));
+        assert!(!is_prompt_only_line("usage: foo <bar>"));
+    }
+
+    #[test]
+    fn collapse_uses_displayed_span_not_truncated_copy() {
+        let mut store = BlockStore::default();
+        let id = store.begin("cargo test", None, Some(10), 1_000);
+        let long = "x".repeat(MAX_BLOCK_OUTPUT_BYTES + 8_000);
+        assert!(store.finish(id, Some(1), long, Some(10 + 4_000), 2_000));
+        let block = store.block(id).unwrap();
+        assert!(block.output_lines < block.displayed_lines);
+        assert_eq!(block.displayed_lines, 4_001);
+        assert!(block.collapsed);
+        assert_eq!(
+            block.hidden_lines(),
+            block.displayed_lines - AUTO_COLLAPSE_LINES
+        );
     }
 }

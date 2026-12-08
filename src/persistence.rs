@@ -390,6 +390,38 @@ pub fn contains_secret(text: &str) -> bool {
         || lower.contains("database_url")
         || lower.contains("ghp_")
         || lower.contains("github_pat_")
+        || has_userinfo_secret(&lower)
+        || has_password_flag(&lower)
+}
+
+/// `user:pass@host` in a URL. A colon before `@` is userinfo, not a port.
+fn has_userinfo_secret(lower: &str) -> bool {
+    lower.match_indices('@').any(|(at, _)| {
+        let start = lower[..at]
+            .rfind([' ', '\t', '"', '\''])
+            .map(|i| i + 1)
+            .unwrap_or(0);
+        lower[start..at].contains(':')
+    })
+}
+
+/// `-u user:pass`, `-p secret`, `--password secret` style arguments.
+fn has_password_flag(lower: &str) -> bool {
+    let mut parts = lower.split_whitespace();
+    while let Some(part) = parts.next() {
+        if part == "-u" || part == "--user" {
+            if parts.next().is_some_and(|value| value.contains(':')) {
+                return true;
+            }
+        } else if let Some(value) = part.strip_prefix("-u") {
+            if !value.is_empty() && value.contains(':') {
+                return true;
+            }
+        } else if part == "-p" || part == "--password" || part == "--passwd" {
+            return true;
+        }
+    }
+    false
 }
 
 fn write_json<T: Serialize>(path: &Path, value: &T) -> std::io::Result<()> {
@@ -518,6 +550,7 @@ mod tests {
             command: command.to_owned(),
             output: output.to_owned(),
             output_lines: output.lines().count(),
+            displayed_lines: 0,
             bookmarked: true,
             ended_ms: Some(2),
             ..crate::blocks::CommandBlock::default()
@@ -594,6 +627,9 @@ mod tests {
             "glpat-abcdef",
             "npm_abcdef",
             "DATABASE_URL=postgres://user:pass@host/db",
+            "curl -u user:pass https://example.com",
+            "psql postgres://user:pass@host/db",
+            "git clone https://user:token@github.com/org/repo.git",
         ] {
             assert!(contains_secret(line), "{line} should be filtered");
         }
