@@ -331,7 +331,8 @@ pub fn explain_prompt(block: &CommandBlock) -> String {
     let output = block
         .output
         .trim()
-        .replace("<exec-output>", "<exec-output >");
+        .replace("<exec-output>", "<exec-output >")
+        .replace("</exec-output>", "</exec-output >");
     if output.is_empty() {
         prompt.push_str("(no output captured)");
     } else {
@@ -559,7 +560,8 @@ mod tests {
         assert!(prompt.contains("Command: cargo test"));
         assert!(prompt.contains("Exit code: 101"));
         assert!(!prompt.contains(prefix));
-        assert!(prompt.contains("```"));
+        assert!(prompt.contains("<exec-output>"));
+        assert!(prompt.contains("</exec-output>"));
     }
 
     #[test]
