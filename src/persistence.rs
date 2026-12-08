@@ -405,20 +405,43 @@ fn has_userinfo_secret(lower: &str) -> bool {
     })
 }
 
-/// `-u user:pass`, `-p secret`, `--password secret` style arguments.
+/// `-u user:pass`, `--password secret`, and attached `-pSECRET` forms.
+/// A bare `-p` is only a password flag for tools that use it that way.
 fn has_password_flag(lower: &str) -> bool {
-    let mut parts = lower.split_whitespace();
+    let tool = lower.split_whitespace().next();
+    let mut parts = lower.split_whitespace().peekable();
     while let Some(part) = parts.next() {
         if part == "-u" || part == "--user" {
-            if parts.next().is_some_and(|value| value.contains(':')) {
-                return true;
-            }
-        } else if let Some(value) = part.strip_prefix("-u") {
-            if !value.is_empty() && value.contains(':') {
-                return true;
-            }
-        } else if part == "-p" || part == "--password" || part == "--passwd" {
+            return parts.peek().is_some_and(|value| value.contains(':'));
+        }
+        if part
+            .strip_prefix("--user=")
+            .is_some_and(|value| value.contains(':'))
+        {
             return true;
+        }
+        if part
+            .strip_prefix("-u")
+            .is_some_and(|value| !value.is_empty() && value.contains(':'))
+        {
+            return true;
+        }
+        if let Some(value) = part
+            .strip_prefix("--password=")
+            .or_else(|| part.strip_prefix("--passwd="))
+        {
+            return !value.is_empty();
+        }
+        if part == "--password" || part == "--passwd" {
+            return parts.peek().is_some_and(|value| !value.is_empty());
+        }
+        // Attached `-pSECRET` (mysql). Bare `-p` is a package/port/path flag
+        // for most tools, so only treat it as a password for known clients.
+        if let Some(value) = part.strip_prefix("-p") {
+            if !value.is_empty() {
+                return true;
+            }
+            return matches!(tool, Some("mysql" | "mysqldump" | "psql" | "sshpass"));
         }
     }
     false
@@ -630,8 +653,13 @@ mod tests {
             "curl -u user:pass https://example.com",
             "psql postgres://user:pass@host/db",
             "git clone https://user:token@github.com/org/repo.git",
+            "mysql -pS3cr3t -h db",
+            "curl --user=user:pass https://example.com",
         ] {
             assert!(contains_secret(line), "{line} should be filtered");
+        }
+        for line in ["cargo test -p crate", "mkdir -p build", "ssh -p 2222 host"] {
+            assert!(!contains_secret(line), "{line} should be kept");
         }
         assert!(!contains_secret("cargo build --release"));
         assert!(!contains_secret("git commit -m fix"));

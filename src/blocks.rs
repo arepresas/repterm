@@ -434,8 +434,12 @@ pub fn is_prompt_only_line(line: &str) -> bool {
     // Captured rows have their trailing spaces trimmed, so retry with the space
     // `split_prompt` needs to recognize a prompt with no command after it.
     let bare = |text: &str| {
-        split_prompt(text)
-            .is_some_and(|(prefix, rest)| rest.trim().is_empty() && !prefix.contains(": "))
+        split_prompt(text).is_some_and(|(prefix, rest)| {
+            let prefix = prefix.trim();
+            rest.trim().is_empty()
+                && !prefix.starts_with("progress:")
+                && !prefix.starts_with("usage:")
+        })
     };
     bare(line) || bare(&format!("{line} "))
 }

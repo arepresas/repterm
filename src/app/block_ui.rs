@@ -153,7 +153,8 @@ pub(super) fn show(
                 } else {
                     view.output_lines
                 };
-                let last_output_line = view.start_line + span as i32 - 1;
+                // `end_line` is often the fresh prompt row. Cover output only.
+                let last_output_line = view.start_line + span as i32 - 2;
                 let to = last_output_line.min(view.end_line).min(bottom_line);
                 if to >= from {
                     let overlay = egui::Rect::from_min_max(
