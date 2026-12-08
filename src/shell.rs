@@ -19,9 +19,10 @@ pub fn shell_name(shell: &str) -> &str {
     shell.rsplit('/').next().unwrap_or(shell)
 }
 
-/// The agent execute wrapper needs both POSIX `printf`/`$?` and the OSC 633
-/// prompt hooks. Hooks are only installed for bash and zsh, so other shells
-/// stay disabled instead of injecting a script whose completion we cannot track.
+/// The agent execute wrapper needs both POSIX `printf`/`$?` and the OSC 133
+/// prompt hooks. The wrapper itself is only enabled for bash and zsh; other
+/// shells stay disabled instead of injecting a script whose completion we
+/// cannot track. Prompt hooks still cover fish for command blocks.
 pub fn supports_exec_wrapper(shell: &str) -> bool {
     #[cfg(windows)]
     {
@@ -51,19 +52,23 @@ pub fn history_setup_command(shell: &str) -> Option<String> {
 }
 
 /// alacritty_terminal does not expose OSC 133/633 callbacks, so repterm mirrors
-/// those command markers into a per-tab file with lightweight shell hooks. The
-/// hooks are plain prompt functions and do not wrap or replace the user's shell.
+/// those prompt and command markers into a per-tab file with lightweight shell
+/// hooks. The hooks are plain prompt functions and do not wrap or replace the
+/// user's shell. `C`/`D` delimit command output; `A`/`B` are optional prompt
+/// boundary hints that are informational only today (bash emits `B` before
+/// PS1), so command blocks key off `C`/`D` and work with any prompt theme,
+/// including Oh My Zsh's default.
 pub fn notification_setup_command(shell: &str, events: &Path) -> Option<String> {
     let path = shell_single_quote(&events.to_string_lossy());
     match shell_name(shell) {
         "bash" => Some(format!(
-            " REPTERM_EVENTS={path}; __repterm_in_command=0; __repterm_in_prompt=0; __repterm_last_status=0; __repterm_prev_debug=$(trap -p DEBUG); __repterm_prev_debug=${{__repterm_prev_debug#trap -- }}; __repterm_prev_debug=${{__repterm_prev_debug% DEBUG}}; __repterm_prev_debug=${{__repterm_prev_debug#\\'}}; __repterm_prev_debug=${{__repterm_prev_debug%\\'}}; __repterm_preexec() {{ if [ -n \"$__repterm_prev_debug\" ]; then eval \"$__repterm_prev_debug\"; fi; if [ \"$__repterm_in_prompt\" = 1 ]; then return; fi; if [ \"$__repterm_in_command\" = 0 ]; then __repterm_in_command=1; printf '\\033]633;C;%s\\007' \"$BASH_COMMAND\" >> \"$REPTERM_EVENTS\"; fi; }}; __repterm_precmd() {{ __repterm_last_status=$?; __repterm_in_prompt=1; if [ \"$__repterm_in_command\" = 1 ]; then __repterm_in_command=0; printf '\\033]633;D;%s\\007' \"$__repterm_last_status\" >> \"$REPTERM_EVENTS\"; fi; return \"$__repterm_last_status\"; }}; __repterm_prompt_done() {{ __repterm_in_prompt=0; return \"$__repterm_last_status\"; }}; if [[ \"$(declare -p PROMPT_COMMAND 2>/dev/null)\" == \"declare -a\"* ]]; then PROMPT_COMMAND=(__repterm_precmd \"${{PROMPT_COMMAND[@]}}\" __repterm_prompt_done); else PROMPT_COMMAND=\"__repterm_precmd\"$'\\n'\"${{PROMPT_COMMAND}}\"$'\\n\\n'__repterm_prompt_done; fi; __repterm_in_command=1; trap '__repterm_preexec' DEBUG\n"
+            " REPTERM_EVENTS={path}; __repterm_in_command=0; __repterm_in_prompt=0; __repterm_last_status=0; __repterm_prev_debug=$(trap -p DEBUG); __repterm_prev_debug=${{__repterm_prev_debug#trap -- }}; __repterm_prev_debug=${{__repterm_prev_debug% DEBUG}}; __repterm_prev_debug=${{__repterm_prev_debug#\\'}}; __repterm_prev_debug=${{__repterm_prev_debug%\\'}}; __repterm_preexec() {{ if [ -n \"$__repterm_prev_debug\" ]; then eval \"$__repterm_prev_debug\"; fi; if [ \"$__repterm_in_prompt\" = 1 ]; then return; fi; if [ \"$__repterm_in_command\" = 0 ]; then __repterm_in_command=1; printf '\\033]133;C;%s\\007' \"$BASH_COMMAND\" >> \"$REPTERM_EVENTS\"; fi; }}; __repterm_precmd() {{ __repterm_last_status=$?; __repterm_in_prompt=1; if [ \"$__repterm_in_command\" = 1 ]; then __repterm_in_command=0; printf '\\033]133;D;%s\\007' \"$__repterm_last_status\" >> \"$REPTERM_EVENTS\"; fi; printf '\\033]133;A\\007' >> \"$REPTERM_EVENTS\"; return \"$__repterm_last_status\"; }}; __repterm_prompt_done() {{ __repterm_in_prompt=0; printf '\\033]133;B\\007' >> \"$REPTERM_EVENTS\"; return \"$__repterm_last_status\"; }}; if [[ \"$(declare -p PROMPT_COMMAND 2>/dev/null)\" == \"declare -a\"* ]]; then PROMPT_COMMAND=(__repterm_precmd \"${{PROMPT_COMMAND[@]}}\" __repterm_prompt_done); else PROMPT_COMMAND=\"__repterm_precmd\"$'\\n'\"${{PROMPT_COMMAND}}\"$'\\n\\n'__repterm_prompt_done; fi; __repterm_in_command=1; trap '__repterm_preexec' DEBUG\n"
         )),
         "zsh" => Some(format!(
-            " REPTERM_EVENTS={path}; __repterm_preexec() {{ printf '\\033]633;C;%s\\007' \"$1\" >> \"$REPTERM_EVENTS\"; }}; __repterm_precmd() {{ local __repterm_status=$?; printf '\\033]633;D;%s\\007' \"$__repterm_status\" >> \"$REPTERM_EVENTS\"; }}; preexec_functions+=(__repterm_preexec); precmd_functions+=(__repterm_precmd)\n"
+            " REPTERM_EVENTS={path}; __repterm_preexec() {{ printf '\\033]133;B\\007\\033]133;C;%s\\007' \"$1\" >> \"$REPTERM_EVENTS\"; }}; __repterm_precmd() {{ local __repterm_status=$?; printf '\\033]133;D;%s\\007\\033]133;A\\007' \"$__repterm_status\" >> \"$REPTERM_EVENTS\"; }}; preexec_functions+=(__repterm_preexec); precmd_functions+=(__repterm_precmd)\n"
         )),
         "fish" => Some(format!(
-            " set -g REPTERM_EVENTS {path}; function __repterm_preexec --on-event fish_preexec; printf '\\033]633;C;%s\\007' $argv[1] >> $REPTERM_EVENTS; end; function __repterm_postexec --on-event fish_postexec; set -l __repterm_status $status; printf '\\033]633;D;%s\\007' $__repterm_status >> $REPTERM_EVENTS; end\n"
+            " set -g REPTERM_EVENTS {path}; function __repterm_preexec --on-event fish_preexec; printf '\\033]133;B\\007\\033]133;C;%s\\007' $argv[1] >> $REPTERM_EVENTS; end; function __repterm_postexec --on-event fish_postexec; set -l __repterm_status $status; printf '\\033]133;D;%s\\007\\033]133;A\\007' $__repterm_status >> $REPTERM_EVENTS; end\n"
         )),
         _ => None,
     }
@@ -137,10 +142,13 @@ mod tests {
     }
 
     #[test]
-    fn notification_hooks_emit_osc_633_for_supported_shells() {
+    fn notification_hooks_emit_osc_133_for_supported_shells() {
         let path = std::path::Path::new("/tmp/repterm-events");
         let bash = notification_setup_command("/bin/bash", path).unwrap();
-        assert!(bash.contains("633;D;"));
+        assert!(bash.contains("133;D;"));
+        assert!(bash.contains("133;A"));
+        assert!(bash.contains("133;B"));
+        assert!(bash.contains("133;C;"));
         assert!(bash.contains("PROMPT_COMMAND"));
         assert!(bash.contains("trap -p DEBUG"));
         assert!(bash.contains("__repterm_prev_debug"));
@@ -151,11 +159,15 @@ mod tests {
         assert!(bash.contains("'/tmp/repterm-events'"));
 
         let zsh = notification_setup_command("/usr/bin/zsh", path).unwrap();
-        assert!(zsh.contains("633;D;"));
+        assert!(zsh.contains("133;D;"));
+        assert!(zsh.contains("133;A"));
+        assert!(zsh.contains("133;B"));
+        assert!(zsh.contains("133;C;"));
         assert!(zsh.contains("precmd_functions"));
 
         let fish = notification_setup_command("/usr/bin/fish", path).unwrap();
-        assert!(fish.contains("633;D;"));
+        assert!(fish.contains("133;D;"));
+        assert!(fish.contains("133;A"));
         assert!(fish.contains("fish_postexec"));
 
         assert!(notification_setup_command("/bin/sh", path).is_none());

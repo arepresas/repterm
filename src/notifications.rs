@@ -11,13 +11,6 @@ pub const THRESHOLD_CHOICES: &[(Option<u64>, &str)] = &[
     (None, "Never"),
 ];
 
-/// Desktop notifications are only implemented on Linux so far; other
-/// platforms log a placeholder instead, so there is no reason to install the
-/// shell hooks there.
-pub fn supported() -> bool {
-    cfg!(target_os = "linux")
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TaskBadge {
     Success,
@@ -137,6 +130,8 @@ fn clip(text: &str, max_chars: usize) -> String {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CommandMarker {
+    PromptStart,
+    PromptEnd,
     Started(Option<String>),
     Finished(Option<i32>),
 }
@@ -188,6 +183,8 @@ fn parse_marker(content: &[u8]) -> Option<CommandMarker> {
         return None;
     }
     match fields[1] {
+        b"A" => Some(CommandMarker::PromptStart),
+        b"B" => Some(CommandMarker::PromptEnd),
         b"C" => {
             let command = fields[2..]
                 .iter()
@@ -347,8 +344,12 @@ mod tests {
             ]
         );
         assert_eq!(
-            buffer.push(b"\x1b]133;D;0\x1b\\"),
-            vec![CommandMarker::Finished(Some(0))]
+            buffer.push(b"\x1b]133;A\x1b\\\x1b]133;B\x07\x1b]133;D;0\x1b\\"),
+            vec![
+                CommandMarker::PromptStart,
+                CommandMarker::PromptEnd,
+                CommandMarker::Finished(Some(0)),
+            ]
         );
     }
 

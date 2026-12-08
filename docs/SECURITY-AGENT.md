@@ -94,9 +94,10 @@ only written when the shell is at an idle prompt, no keys have been typed since
 the last `precmd` marker, and the recorded prompt line matches the cursor, so a
 half-typed user command is never executed or overwritten; if a foreground
 process is running, the model receives an error instead of injecting keystrokes
-into it. The marker wrapper needs the OSC 633 prompt hooks, which are installed
-for bash and zsh only. Other shells, including fish, and Windows report that exec
-is unsupported instead of injecting a script whose completion cannot be tracked.
+into it. The exec wrapper is enabled for bash and zsh only, although the OSC 133
+prompt hooks are also installed for fish. Other shells, including fish, and
+Windows report that exec is unsupported instead of injecting a script whose
+completion cannot be tracked.
 
 ## Known limitations
 

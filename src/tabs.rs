@@ -1,9 +1,12 @@
+use crate::blocks::{now_millis, BlockStore, CommandBlock};
 use crate::notifications::{
     first_error_line, CommandMarker, MarkerBuffer, TaskBadge, TaskFinished,
 };
 use crate::persistence::Workspace;
 use crate::shell::{history_setup_command, notification_setup_command, resolve_shell, shell_args};
 use alacritty_terminal::grid::Dimensions;
+use alacritty_terminal::index::{Column, Line, Point};
+use alacritty_terminal::term::cell::Flags;
 use egui_term::{BackendCommand, BackendSettings, PtyEvent, RenderableContent, TerminalBackend};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -31,6 +34,16 @@ struct PromptLine {
     prefix: String,
 }
 
+/// Grid coordinates captured when a command starts. The monotonic scroll
+/// offset lets the finish marker translate the start line after output has
+/// scrolled, even once the scrollback history is capped and no longer grows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct BlockStart {
+    id: u64,
+    line: i32,
+    scroll: i64,
+}
+
 /// v1 keeps one split direction per tab and divides it into equal panes.
 /// Mixed vertical/horizontal trees and drag-resizing are deferred; the
 /// direction and pane count are persisted by session restore.
@@ -50,8 +63,8 @@ pub struct Pane {
     pub backend: TerminalBackend,
     pub title: String,
     pub running: bool,
-    /// Directory the PTY was started in. Used by session snapshots when the
-    /// shell never emits a path-shaped OSC title.
+    /// Last known shell directory: the spawn directory, refreshed whenever a
+    /// path-shaped OSC title arrives. Used by session snapshots and blocks.
     pub cwd: Option<PathBuf>,
     shell: String,
     notification_hooks: bool,
@@ -63,6 +76,19 @@ pub struct Pane {
     event_path: Option<PathBuf>,
     event_offset: u64,
     event_buffer: MarkerBuffer,
+    pub blocks: BlockStore,
+    active_block: Option<BlockStart>,
+    /// History size observed when block coordinates were last adjusted.
+    block_history: usize,
+    /// Monotonic number of lines the grid has scrolled. Unlike `history_size`
+    /// this keeps advancing after the scrollback cap is reached.
+    block_scroll: i64,
+    /// Fingerprints of the live screen rows at the last adjustment. Used to
+    /// recover the scroll amount once `history_size` stops growing.
+    block_rows: Vec<u64>,
+    pub(crate) block_hover: Option<u64>,
+    pub(crate) block_toolbar: Option<egui::Rect>,
+    pub(crate) block_jump_end: Option<u64>,
 }
 
 pub struct Tab {
@@ -147,6 +173,14 @@ impl Tabs {
             event_path: event_path.clone(),
             event_offset: 0,
             event_buffer: MarkerBuffer::default(),
+            blocks: BlockStore::default(),
+            active_block: None,
+            block_history: 0,
+            block_scroll: 0,
+            block_rows: Vec::new(),
+            block_hover: None,
+            block_toolbar: None,
+            block_jump_end: None,
         };
         if let Some(setup) = history_setup_command(&shell) {
             pane.backend
@@ -437,6 +471,9 @@ impl Tabs {
         now: Instant,
         threshold: Option<Duration>,
     ) -> Option<TaskFinished> {
+        // A finish marker or a shell exit both close the command block, even
+        // when notifications are disabled and no task will be reported.
+        self.finish_block(id, code, None);
         let tab_id = self.tab_for_pane(id)?;
         let tab_number = self
             .ids()
@@ -455,6 +492,87 @@ impl Tabs {
             finished.detail = terminal_error_line(pane);
         }
         Some(finished)
+    }
+
+    /// Records the grid position where a command's output begins. Shell hooks
+    /// emit this marker after echoing the command and before running it.
+    fn start_block(&mut self, pane_id: u64, command: &str) {
+        let Some(pane) = self.pane_mut(pane_id) else {
+            return;
+        };
+        let cwd = pane
+            .cwd
+            .as_ref()
+            .map(|path| path.to_string_lossy().into_owned());
+        let (line, history, rows) = {
+            let content = pane.backend.sync();
+            // Locate the echoed command instead of trusting the poll-time
+            // cursor: a fast command can finish between marker polls, leaving
+            // the cursor on the next prompt and producing an empty range.
+            let cursor = content.grid.cursor.point.line.0;
+            let (history, rows) = block_snapshot(content);
+            (block_start_line(content, command, cursor), history, rows)
+        };
+        // `sync` may be fresher than `last_content` (background panes keep
+        // polling), so compensate older blocks for scroll the per-poll
+        // adjustment could not see before adopting the fresh baseline.
+        let delta = block_scroll_delta(pane.block_history, &pane.block_rows, history, &rows);
+        let scroll = pane.block_scroll + delta;
+        if delta != 0 {
+            pane.blocks.shift_lines(delta as i32);
+        }
+        let id = pane.blocks.begin(command, cwd, Some(line), now_millis());
+        pane.block_history = history;
+        pane.block_rows = rows;
+        pane.block_scroll = scroll;
+        pane.active_block = Some(BlockStart { id, line, scroll });
+    }
+
+    /// Captures the output slice and closes the active block. Grid line numbers
+    /// shift as output scrolls, so the stored history size is used to translate
+    /// the original start line into the current coordinate space. When the
+    /// marker batch already contains the next command, its first output row is
+    /// an exclusive upper bound so a fast follow-up command is not absorbed.
+    fn finish_block(&mut self, pane_id: u64, code: Option<i32>, next_command: Option<&str>) {
+        let Some(pane) = self.pane_mut(pane_id) else {
+            return;
+        };
+        let Some(start) = pane.active_block.take() else {
+            return;
+        };
+        let command = pane
+            .blocks
+            .block(start.id)
+            .map(|block| block.command.clone())
+            .unwrap_or_default();
+        let content = pane.backend.sync();
+        let (history, rows) = block_snapshot(content);
+        let delta = block_scroll_delta(pane.block_history, &pane.block_rows, history, &rows);
+        let scroll = pane.block_scroll + delta;
+        let cursor = content.grid.cursor.point.line.0;
+        let end = block_end_line(content, next_command, cursor);
+        let scrolled = (scroll - start.scroll) as i32;
+        let mut from = start.line.saturating_sub(scrolled);
+        if from > end {
+            // The start position was lost because the cursor moved back past
+            // it; fall back to the echoed command row.
+            from = block_start_line(content, &command, end);
+        }
+        let lines = collect_block_lines(content, from, end);
+        let output = clean_block_output(lines, &command);
+        if delta != 0 {
+            pane.blocks.shift_lines(delta as i32);
+        }
+        pane.blocks
+            .finish(start.id, code, output, Some(end), now_millis());
+        if let Some(block) = pane.blocks.block_mut(start.id) {
+            // Translate the start into the current coordinate space once the
+            // output has scrolled; later poll adjustments keep it stable.
+            block.start_line = Some(from);
+        }
+        pane.block_history = history;
+        pane.block_rows = rows;
+        pane.block_scroll = scroll;
     }
 
     /// Reads the shell marker files and turns completed long tasks into events.
@@ -523,6 +641,23 @@ impl Tabs {
         finished: &mut Vec<TaskFinished>,
         refresh_prompt: bool,
     ) {
+        // Keep block coordinates relative to the current scrollback so a
+        // later command's output does not move older gutter dots.
+        if let Some(pane) = self.pane_mut(pane_id) {
+            // `last_content` is refreshed by the terminal view each frame;
+            // avoid cloning the full grid just to read its history size.
+            let (history, rows) = {
+                let content = pane.backend.last_content();
+                (content.grid.history_size(), screen_row_hashes(content))
+            };
+            let delta = block_scroll_delta(pane.block_history, &pane.block_rows, history, &rows);
+            if delta != 0 {
+                pane.blocks.shift_lines(delta as i32);
+            }
+            pane.block_history = history;
+            pane.block_rows = rows;
+            pane.block_scroll += delta;
+        }
         // The shell writes the finish marker before printing the prompt.
         // Comparing the marker's write time with the last key press tells
         // whether the user typed at the fresh prompt before we read it.
@@ -537,14 +672,14 @@ impl Tabs {
             .map(read_task_markers)
             .unwrap_or_default();
         let mut saw_finish = false;
-        for marker in markers {
+        for (index, marker) in markers.iter().enumerate() {
             match marker {
                 CommandMarker::Started(command) => {
-                    let name = command.as_deref().unwrap_or("command").to_owned();
-                    // The first line of an approved exec wrapper is the
-                    // begin-marker printf; start_chat_task already registered
-                    // the real command.
-                    if name.contains("__REPTERM_EXEC_BEGIN_") {
+                    let name = command.clone().unwrap_or_else(|| "command".to_owned());
+                    // The approved exec wrapper injects several lines that
+                    // are not user commands; start_chat_task already
+                    // registered the real command.
+                    if is_exec_wrapper_line(&name) {
                         continue;
                     }
                     // Prompt-hook setup lines are shell input too; keep them
@@ -557,6 +692,7 @@ impl Tabs {
                         // `clean_command` so HIST_IGNORE_SPACE is honoured.
                         self.recent_commands.push(raw.to_owned());
                     }
+                    self.start_block(pane_id, &name);
                     let keep_chat_timer = self
                         .pane_mut(pane_id)
                         .and_then(|pane| pane.task.as_ref())
@@ -565,7 +701,11 @@ impl Tabs {
                         self.start_task(pane_id, name, false);
                     }
                 }
+                // Prompt boundaries are useful to shells without `C`/`D`
+                // markers; block capture already keys off command markers.
+                CommandMarker::PromptStart | CommandMarker::PromptEnd => {}
                 CommandMarker::Finished(code) => {
+                    let code = *code;
                     saw_finish = true;
                     if let Some(pane) = self.pane_mut(pane_id) {
                         // Keep the last prompt text; the cursor line may
@@ -578,6 +718,14 @@ impl Tabs {
                             pane.input_since_finish,
                         );
                     }
+                    let next_command = markers[index + 1..].iter().find_map(|marker| {
+                        let CommandMarker::Started(command) = marker else {
+                            return None;
+                        };
+                        let command = command.clone().unwrap_or_else(|| "command".to_owned());
+                        (!is_exec_wrapper_line(&command)).then_some(command)
+                    });
+                    self.finish_block(pane_id, code, next_command.as_deref());
                     if let Some(task) = self.finish_task(pane_id, code, now, threshold) {
                         finished.push(task);
                     }
@@ -676,7 +824,7 @@ impl Tabs {
         }
     }
 
-    /// Best-effort idle check from the OSC 633 command markers consumed by
+    /// Best-effort idle check from the OSC 133 command markers consumed by
     /// [`Self::poll_tasks`]. Without notification hooks no markers are emitted,
     /// so the shell cannot be proven idle and exec refuses to inject keystrokes.
     /// The recorded prompt line must still match too, so a user's half-typed
@@ -878,6 +1026,7 @@ type BoxError = Box<dyn std::error::Error + Send + Sync>;
 struct RestoredPane {
     cwd: Option<PathBuf>,
     title: Option<String>,
+    bookmarks: Vec<CommandBlock>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -901,6 +1050,7 @@ fn restore_plan(workspace: &Workspace) -> Vec<RestoredTab> {
             cwd: snapshot_cwd(first.cwd.as_deref())
                 .or_else(|| snapshot_cwd(snapshot.cwd.as_deref())),
             title: first.title.clone().filter(|title| !title.is_empty()),
+            bookmarks: first.bookmarks.clone(),
         }];
         for pane_snapshot in snapshot.panes.iter().skip(1).take(MAX_PANES - 1) {
             panes.push(RestoredPane {
@@ -909,6 +1059,7 @@ fn restore_plan(workspace: &Workspace) -> Vec<RestoredTab> {
                     .title
                     .clone()
                     .filter(|title| !title.is_empty()),
+                bookmarks: pane_snapshot.bookmarks.clone(),
             });
         }
         tabs.push(RestoredTab {
@@ -946,6 +1097,7 @@ fn restore_transactional(
             if let Some(title) = first.title {
                 pane.title = title;
             }
+            pane.blocks.restore_bookmarks(first.bookmarks);
             let mut tab = Tab {
                 panes: vec![pane],
                 active_pane: 0,
@@ -961,6 +1113,7 @@ fn restore_transactional(
                 if let Some(title) = restored_pane.title {
                     pane.title = title;
                 }
+                pane.blocks.restore_bookmarks(restored_pane.bookmarks);
                 tab.panes.push(pane);
             }
             tab.active_pane = restored.active_pane;
@@ -1250,6 +1403,18 @@ fn truncate_event_file(path: Option<&Path>, offset: &mut u64, buffer: &mut Marke
     }
 }
 
+/// Lines injected by the approved-exec wrapper are not user commands. The
+/// wrapper's output is captured by the exec path instead, so these markers must
+/// not open duplicate command blocks.
+fn is_exec_wrapper_line(command: &str) -> bool {
+    let command = command.trim();
+    command.contains("__REPTERM_EXEC_BEGIN_")
+        || command.contains("__REPTERM_EXEC_END_")
+        || command.starts_with("__repterm_status=$?")
+        || command.starts_with("builtin cd -- ")
+        || command.starts_with("(exit ")
+}
+
 fn input_after_marker(
     last_input: Option<SystemTime>,
     marker_time: Option<SystemTime>,
@@ -1294,6 +1459,217 @@ fn prompt_line(content: &RenderableContent) -> PromptLine {
         text: text.trim_end().to_owned(),
         prefix: prefix_cells.into_iter().map(|(_, ch)| ch).collect(),
     }
+}
+
+/// Returns the last row that belongs to a finished block. When the marker batch
+/// already contains the next command, that command's echo row (and everything
+/// after it) is excluded so a fast follow-up is not absorbed into the previous
+/// block.
+fn block_end_line(content: &RenderableContent, next_command: Option<&str>, cursor: i32) -> i32 {
+    match next_command {
+        Some(next) => command_echo_lines(content, next, cursor)
+            .map(|(echo_start, _)| cursor.min(echo_start.saturating_sub(1)))
+            // The next echo was not found; keep the cursor bound instead of
+            // subtracting rows blindly from the fallback.
+            .unwrap_or(cursor),
+        None => cursor,
+    }
+}
+
+/// Finds the row where the shell echoed the command and returns the first
+/// output line (the echo row plus one). Scanning the grid instead of trusting
+/// the poll-time cursor keeps capture correct when a command starts and
+/// finishes between marker polls.
+fn block_start_line(content: &RenderableContent, command: &str, fallback: i32) -> i32 {
+    command_echo_lines(content, command, fallback)
+        // The command echo can span several wrapped rows; output starts after
+        // the last one.
+        .map(|(_, echo_end)| echo_end + 1)
+        .unwrap_or(fallback)
+}
+
+/// Finds the nearest physical row range at or before `fallback` where the shell
+/// echoed `command` at a prompt. Scanning backwards returns the most recent
+/// occurrence, so running the same command twice binds each block to its own
+/// run, and long sessions avoid building strings for every older row. Rows
+/// joined by the terminal's wrap flag are combined before matching, so a
+/// command longer than the pane width still matches.
+fn command_echo_lines(
+    content: &RenderableContent,
+    command: &str,
+    fallback: i32,
+) -> Option<(i32, i32)> {
+    let command = command.trim();
+    if command.is_empty() {
+        return None;
+    }
+    let top = content.grid.topmost_line().0;
+    let last_column = content.grid.last_column();
+    let columns = content.grid.columns();
+    let mut line = fallback.min(content.grid.bottommost_line().0);
+    while line >= top {
+        let echo_end = line;
+        // Walk up while the previous row wraps into the current one so wrapped
+        // command echoes are matched as a single line.
+        let mut echo_start = line;
+        while echo_start > top {
+            let previous = echo_start - 1;
+            if content.grid[Line(previous)][last_column]
+                .flags
+                .contains(Flags::WRAPLINE)
+            {
+                echo_start -= 1;
+            } else {
+                break;
+            }
+        }
+        let mut text = String::new();
+        for echo_line in echo_start..=echo_end {
+            let row = &content.grid[Line(echo_line)];
+            for column in 0..columns {
+                text.push(row[Column(column)].c);
+            }
+        }
+        if echoed_command(&text, command) {
+            return Some((echo_start, echo_end));
+        }
+        line = echo_start - 1;
+    }
+    None
+}
+
+/// Whether a row looks like the shell echoing `command` at a prompt.
+fn echoed_command(text: &str, command: &str) -> bool {
+    let text = text.trim();
+    if let Some((_, rest)) = crate::blocks::split_prompt(text) {
+        return rest.trim() == command;
+    }
+    let Some(prefix) = text.strip_suffix(command) else {
+        return false;
+    };
+    let prefix = prefix.trim_end();
+    if prefix.is_empty() {
+        return true;
+    }
+    let prompt_end = prefix
+        .chars()
+        .last()
+        .is_some_and(|ch| matches!(ch, '$' | '#' | '%' | '>' | '❯' | 'λ'));
+    // Shells such as fish use a `>` prompt that the generic detector does not
+    // parse; require a recognizable path or user/host prefix as well.
+    prompt_end
+        && ['@', ':', '~', '/']
+            .iter()
+            .any(|marker| prefix.contains(*marker))
+}
+
+/// Collects the row fingerprints and history size used to track scrolling.
+fn block_snapshot(content: &RenderableContent) -> (usize, Vec<u64>) {
+    (content.grid.history_size(), screen_row_hashes(content))
+}
+
+/// Advances the monotonic scroll offset by the number of lines the grid has
+/// scrolled since the previous snapshot. Before the scrollback cap, the change
+/// in `history_size` is exact. Once the cap is reached `history_size` stops
+/// changing while alacritty keeps rotating rows, so recover the shift by
+/// matching the live screen against the previous one.
+fn block_scroll_delta(prev_history: usize, prev_rows: &[u64], history: usize, rows: &[u64]) -> i64 {
+    if history > prev_history {
+        // Growth in `history_size` normally equals the scroll amount, but the
+        // poll that first reaches the cap can hide the overflow. Aligning the
+        // live screen recovers scroll that happened past the cap in the same
+        // interval, so take whichever count is larger.
+        let by_history = (history - prev_history) as i64;
+        let by_screen = screen_scroll_delta(prev_rows, rows) as i64;
+        return by_history.max(by_screen);
+    }
+    if history < prev_history {
+        return history as i64 - prev_history as i64;
+    }
+    screen_scroll_delta(prev_rows, rows) as i64
+}
+
+/// Hashes the visible screen rows (line 0 through the last screen line) so a
+/// capped-scrollback rotation can be detected without cloning the whole grid.
+fn screen_row_hashes(content: &RenderableContent) -> Vec<u64> {
+    let screen = content.grid.screen_lines();
+    let columns = content.grid.columns();
+    (0..screen as i32)
+        .map(|line| {
+            let row = &content.grid[Line(line)];
+            let mut hash = 0xcbf2_9ce4_8422_2325u64;
+            for column in 0..columns {
+                hash ^= u64::from(row[Column(column)].c as u32);
+                hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+            hash
+        })
+        .collect()
+}
+
+/// Returns how many rows the live screen shifted up between two snapshots.
+/// Content moves up as new output scrolls in, so current row `i` matches
+/// previous row `i + shift`. Only a shift that aligns every overlapping row is
+/// accepted, which avoids treating a redrawn prompt as a scroll.
+fn screen_scroll_delta(prev: &[u64], current: &[u64]) -> usize {
+    let len = prev.len().min(current.len());
+    if len < 2 || prev[..len] == current[..len] {
+        return 0;
+    }
+    for shift in 1..len {
+        let overlap = len - shift;
+        if overlap < 2 {
+            break;
+        }
+        if (0..overlap).all(|index| prev[index + shift] == current[index]) {
+            return shift;
+        }
+    }
+    0
+}
+
+/// Collects full rows between two absolute grid lines, including scrollback.
+/// Rows above the retained history are clamped rather than rejected.
+fn collect_block_lines(content: &RenderableContent, from: i32, to: i32) -> Vec<String> {
+    if to < from {
+        return Vec::new();
+    }
+    let top = content.grid.topmost_line().0.max(from);
+    let mut rows: BTreeMap<i32, Vec<char>> = BTreeMap::new();
+    // `iter_from` starts *after* its point, so begin at the previous row's
+    // last column to include column zero of the first row.
+    let start = Point::new(Line(top.saturating_sub(1)), content.grid.last_column());
+    for indexed in content.grid.iter_from(start) {
+        if indexed.point.line.0 > to {
+            break;
+        }
+        rows.entry(indexed.point.line.0)
+            .or_default()
+            .push(indexed.c);
+    }
+    rows.into_values()
+        .map(|chars| chars.into_iter().collect::<String>().trim_end().to_owned())
+        .collect()
+}
+
+/// Drops the command echo and any prompt that raced ahead of the finish marker,
+/// then trims blank rows from both ends.
+fn clean_block_output(mut lines: Vec<String>, command: &str) -> String {
+    while lines
+        .last()
+        .is_some_and(|line| line.trim().is_empty() || crate::blocks::is_prompt_only_line(line))
+    {
+        lines.pop();
+    }
+    if let Some(first) = lines.first() {
+        let echoed = crate::blocks::split_prompt(first)
+            .map(|(_, rest)| rest.trim() == command.trim())
+            .unwrap_or(false);
+        if echoed || first.trim() == command.trim() {
+            lines.remove(0);
+        }
+    }
+    lines.join("\n").trim_matches('\n').to_owned()
 }
 
 fn terminal_error_line(pane: &mut Pane) -> Option<String> {
@@ -1513,10 +1889,12 @@ mod tests {
                     crate::persistence::PaneSnapshot {
                         cwd: None,
                         title: Some("editor".to_owned()),
+                        ..crate::persistence::PaneSnapshot::default()
                     },
                     crate::persistence::PaneSnapshot {
                         cwd: Some(cwd_text),
                         title: None,
+                        ..crate::persistence::PaneSnapshot::default()
                     },
                 ],
                 split: SplitAxis::Horizontal,
@@ -1559,6 +1937,7 @@ mod tests {
                 panes: vec![crate::persistence::PaneSnapshot {
                     cwd: None,
                     title: Some("restored".to_owned()),
+                    ..crate::persistence::PaneSnapshot::default()
                 }],
                 ..crate::persistence::TabSnapshot::default()
             }],
@@ -1887,5 +2266,183 @@ mod tests {
         assert_eq!(dir_mode, 0o700);
         assert_eq!(file_mode, 0o600);
         std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// Builds renderable content by feeding text to a headless alacritty grid,
+    /// mirroring what the PTY parser sees between marker polls.
+    fn grid_content(text: &str) -> RenderableContent {
+        use alacritty_terminal::event::VoidListener;
+        use alacritty_terminal::term::test::TermSize;
+        use alacritty_terminal::term::{Config, Term};
+        use alacritty_terminal::vte::ansi::{Processor, StdSyncHandler};
+
+        let mut term = Term::new(Config::default(), &TermSize::new(40, 12), VoidListener);
+        Processor::<StdSyncHandler>::new().advance(&mut term, text.as_bytes());
+        RenderableContent {
+            grid: term.grid().clone(),
+            cursor: term.grid_mut().cursor_cell().clone(),
+            ..RenderableContent::default()
+        }
+    }
+
+    #[test]
+    fn fast_command_block_captures_output_after_poll_race() {
+        // The command and its output are already on screen when the marker is
+        // polled, so the cursor sits on the next prompt rather than at the
+        // start of the output.
+        let content = grid_content(
+            "user@host:~/repo$ printf 'one\\ntwo\\n'\r\none\r\ntwo\r\nuser@host:~/repo$ ",
+        );
+        let end = content.grid.cursor.point.line.0;
+        let command = "printf 'one\\ntwo\\n'";
+        let from = block_start_line(&content, command, end);
+        let output = clean_block_output(collect_block_lines(&content, from, end), command);
+
+        assert!(from <= end, "start {from} must not be past end {end}");
+        assert!(from < end, "capture must include the command output");
+        assert!(output.contains("one"));
+        assert!(output.contains("two"));
+        assert!(
+            !output.contains("printf"),
+            "echo leaked into output: {output:?}"
+        );
+    }
+
+    #[test]
+    fn next_command_bounds_the_previous_block() {
+        // Both commands start and finish before the marker batch is polled. The
+        // first block must stop before the second command's echo and output.
+        let content = grid_content(concat!(
+            "user@host:~/repo$ printf 'one\\n'\r\n",
+            "one\r\n",
+            "user@host:~/repo$ printf 'two\\n'\r\n",
+            "two\r\n",
+            "user@host:~/repo$ ",
+        ));
+        let cursor = content.grid.cursor.point.line.0;
+        let first = "printf 'one\\n'";
+        let second = "printf 'two\\n'";
+        let from = block_start_line(&content, first, cursor);
+        let (second_echo_start, _) = command_echo_lines(&content, second, cursor).unwrap();
+        let end = block_end_line(&content, Some(second), cursor);
+        let output = clean_block_output(collect_block_lines(&content, from, end), first);
+
+        // The second command's echo row is excluded, so the previous block ends
+        // one row before it rather than on it.
+        assert_eq!(end, second_echo_start - 1);
+        assert_eq!(output, "one");
+        assert!(!output.contains("two"), "second output leaked: {output:?}");
+        assert!(
+            !output.contains(second),
+            "second command echo leaked: {output:?}"
+        );
+    }
+
+    #[test]
+    fn wrapped_command_echo_is_matched_and_excluded() {
+        // The prompt plus command exceed the 40-column test terminal, so the
+        // echo wraps onto a second row.
+        let command = "printf 'wrapped-command-output\\n'";
+        let content = grid_content(&format!(
+            "user@host:~/repo$ {command}\r\nwrapped-command-output\r\nuser@host:~/repo$ "
+        ));
+        let cursor = content.grid.cursor.point.line.0;
+        let (echo_start, echo_end) =
+            command_echo_lines(&content, command, cursor).expect("wrapped echo should match");
+        let from = block_start_line(&content, command, cursor);
+        let output = clean_block_output(collect_block_lines(&content, from, cursor), command);
+
+        assert!(echo_end > echo_start, "command should wrap in the grid");
+        assert_eq!(from, echo_end + 1);
+        assert!(from < cursor, "capture must include the command output");
+        assert!(
+            output.contains("wrapped-command-output"),
+            "missing output: {output:?}"
+        );
+        assert!(
+            !output.contains("printf"),
+            "wrapped echo leaked into output: {output:?}"
+        );
+    }
+
+    #[test]
+    fn prompt_like_output_is_kept_at_the_end() {
+        let command = "printf '# comment\\n$ /bin/sh\\n'";
+        let content = grid_content(&format!(
+            "user@host:~/repo$ {command}\r\n# comment\r\n$ /bin/sh\r\nuser@host:~/repo$ "
+        ));
+        let cursor = content.grid.cursor.point.line.0;
+        let from = block_start_line(&content, command, cursor);
+        let output = clean_block_output(collect_block_lines(&content, from, cursor), command);
+
+        assert!(output.contains("# comment"), "lost output: {output:?}");
+        assert!(output.contains("$ /bin/sh"), "lost output: {output:?}");
+        assert!(
+            !output.contains("user@host"),
+            "trailing prompt leaked: {output:?}"
+        );
+    }
+
+    #[test]
+    fn prompt_like_output_is_not_a_command_echo() {
+        assert!(!echoed_command("100% done", "done"));
+        assert!(!echoed_command("a > b", "b"));
+        assert!(echoed_command("➜  repo cargo test", "cargo test"));
+        assert!(echoed_command("user@host:~/repo$ cargo test", "cargo test"));
+        assert!(echoed_command("user@host ~> cargo test", "cargo test"));
+    }
+
+    #[test]
+    fn exec_wrapper_lines_do_not_create_command_blocks() {
+        assert!(is_exec_wrapper_line(
+            " builtin printf '\\n__REPTERM_EXEC_BEGIN_1__\\n'"
+        ));
+        assert!(is_exec_wrapper_line(" __repterm_status=$?"));
+        assert!(is_exec_wrapper_line(
+            " builtin printf '\\n__REPTERM_EXEC_END_1__:%s\\n' \"$__repterm_status\""
+        ));
+        assert!(is_exec_wrapper_line(" (exit \"$__repterm_status\")"));
+        assert!(is_exec_wrapper_line(
+            " builtin cd -- '/tmp/repo' && cargo test"
+        ));
+        assert!(!is_exec_wrapper_line("cargo test"));
+        assert!(!is_exec_wrapper_line("echo done"));
+    }
+
+    #[test]
+    fn repeated_command_binds_to_the_most_recent_echo() {
+        let command = "printf 'x\\n'";
+        let content = grid_content(&format!(
+            "user@host:~/repo$ {command}\r\nx\r\nuser@host:~/repo$ {command}\r\nx\r\nuser@host:~/repo$ "
+        ));
+        let cursor = content.grid.cursor.point.line.0;
+        let (echo_start, echo_end) =
+            command_echo_lines(&content, command, cursor).expect("echo should match");
+        // The first run's echo is on row 0 and its output on row 1, so the
+        // second run's echo must be lower than that.
+        assert!(echo_start > 1, "matched the older run at row {echo_start}");
+        assert_eq!(echo_end, echo_start);
+        let from = block_start_line(&content, command, cursor);
+        let output = clean_block_output(collect_block_lines(&content, from, cursor), command);
+        assert_eq!(from, echo_end + 1);
+        assert_eq!(output, "x");
+    }
+
+    #[test]
+    fn screen_scroll_delta_recovers_capped_scrollback_rotation() {
+        let previous: Vec<u64> = (0..8).collect();
+        // Two rows scrolled off the top and two new rows appeared at the bottom.
+        let current: Vec<u64> = vec![2, 3, 4, 5, 6, 7, 8, 9];
+        assert_eq!(screen_scroll_delta(&previous, &current), 2);
+        // Unchanged content must not look like a scroll.
+        assert_eq!(screen_scroll_delta(&previous, &previous), 0);
+        // A redrawn row without scrolling also stays put.
+        let mut redrawn = previous.clone();
+        redrawn[7] = 99;
+        assert_eq!(screen_scroll_delta(&previous, &redrawn), 0);
+        // Reaching the scrollback cap can hide part of a scroll from the
+        // history delta; the screen alignment recovers it.
+        assert_eq!(block_scroll_delta(3, &previous, 4, &current), 2);
+        assert_eq!(block_scroll_delta(3, &previous, 5, &current), 2);
     }
 }

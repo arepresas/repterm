@@ -1,3 +1,4 @@
+mod block_ui;
 mod chat;
 mod chat_ui;
 mod context;
@@ -113,8 +114,9 @@ impl App {
         cc: &eframe::CreationContext<'_>,
     ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
         let settings = crate::settings::load();
-        let prompt_hooks = settings.agent_exec
-            || (settings.notify_threshold_secs.is_some() && notifications::supported());
+        // Command blocks rely on the same OSC prompt hooks as execute mode and
+        // notifications, so install them for every supported shell.
+        let prompt_hooks = true;
         let cli_workspace = persistence::workspace_from_args(
             std::env::args_os()
                 .skip(1)
@@ -293,14 +295,11 @@ impl App {
             .map(|path| path.to_string_lossy().into_owned())
     }
 
-    fn notifications_enabled(&self) -> bool {
-        self.settings.notify_threshold_secs.is_some() && notifications::supported()
-    }
-
-    /// Prompt OSC 633 hooks feed both exec capture and notifications. Exec
-    /// mode needs them even when desktop notifications are off.
+    /// Prompt OSC 133 hooks feed command blocks, exec capture, and
+    /// notifications. Command blocks are always available, so the hooks are
+    /// installed even when desktop notifications and execute mode are off.
     fn prompt_hooks_enabled(&self) -> bool {
-        self.settings.agent_exec || self.notifications_enabled()
+        true
     }
 
     fn snapshot_workspace(&self) -> Workspace {
@@ -332,6 +331,7 @@ impl App {
                 panes.push(PaneSnapshot {
                     cwd,
                     title: safe_title(&pane.title),
+                    bookmarks: pane.blocks.bookmarks().cloned().collect(),
                 });
             }
             tabs.push(TabSnapshot {
@@ -579,13 +579,7 @@ impl App {
             .active_cwd()
             .map(std::path::PathBuf::from)
             .filter(|path| path.is_dir());
-        if let Err(err) = self.tabs.split(
-            ctx,
-            axis,
-            cwd,
-            self.settings.agent_exec
-                || (self.settings.notify_threshold_secs.is_some() && notifications::supported()),
-        ) {
+        if let Err(err) = self.tabs.split(ctx, axis, cwd, self.prompt_hooks_enabled()) {
             log::error!("failed to split pane: {err}");
         }
     }
@@ -1423,6 +1417,7 @@ impl eframe::App for App {
         } else {
             let mut inline_question = None;
             let mut bang_draft = None;
+            let mut block_action = None;
             let agent_pane_active =
                 agent_pane_is_active(self.tabs.active_pane_id(), self.agent_pane);
             let inline_lines = if agent_pane_active {
@@ -1520,6 +1515,18 @@ impl eframe::App for App {
                                 .set_broadcast_targets(targets);
                         }
                         let response = ui.add(terminal);
+                        let modals_open = chat_open
+                            || settings_open
+                            || picker_open
+                            || palette_open
+                            || permission_pending
+                            || pending_close
+                            || search_open;
+                        if !modals_open {
+                            if let Some(action) = block_ui::show(ui, pane, rect, &theme) {
+                                block_action = Some((pane.backend.id, action));
+                            }
+                        }
                         if response.clicked() {
                             clicked_pane = Some(index);
                         }
@@ -1614,6 +1621,9 @@ impl eframe::App for App {
                 self.search_anchor = active_pane_rect;
             });
 
+            if let Some((pane_id, action)) = block_action {
+                self.apply_block_action(pane_id, action, ctx);
+            }
             if let Some(question) = inline_question {
                 self.submit_inline_question(&question, ctx);
             }

@@ -58,6 +58,21 @@ impl Workspace {
             for pane in &mut tab.panes {
                 pane.cwd = pane.cwd.take().filter(|cwd| !contains_secret(cwd));
                 pane.title = pane.title.take().filter(|title| !contains_secret(title));
+                pane.bookmarks.retain_mut(|bookmark| {
+                    if contains_secret(&bookmark.command)
+                        || bookmark.cwd.as_deref().is_some_and(contains_secret)
+                    {
+                        return false;
+                    }
+                    // Bookmarks are the only block data written to disk, and
+                    // captured output can contain credentials that the command
+                    // itself does not reveal (private keys, exported env, ...).
+                    // Keep bookmark metadata and drop the raw output entirely
+                    // instead of relying on a heuristic after the fact.
+                    bookmark.output.clear();
+                    bookmark.output_lines = 0;
+                    true
+                });
             }
         }
     }
@@ -78,6 +93,8 @@ pub struct TabSnapshot {
 pub struct PaneSnapshot {
     pub cwd: Option<String>,
     pub title: Option<String>,
+    /// Command blocks are intentionally not persisted; only bookmarks are.
+    pub bookmarks: Vec<crate::blocks::CommandBlock>,
 }
 
 /// On-disk format for a single workspace. The name is stored next to the
@@ -373,6 +390,61 @@ pub fn contains_secret(text: &str) -> bool {
         || lower.contains("database_url")
         || lower.contains("ghp_")
         || lower.contains("github_pat_")
+        || has_userinfo_secret(&lower)
+        || has_password_flag(&lower)
+}
+
+/// `user:pass@host` in a URL. A colon before `@` is userinfo, not a port.
+fn has_userinfo_secret(lower: &str) -> bool {
+    lower.match_indices('@').any(|(at, _)| {
+        let start = lower[..at]
+            .rfind([' ', '\t', '"', '\''])
+            .map(|i| i + 1)
+            .unwrap_or(0);
+        lower[start..at].contains(':')
+    })
+}
+
+/// `-u user:pass`, `--password secret`, and attached `-pSECRET` forms.
+/// A bare `-p` is only a password flag for tools that use it that way.
+fn has_password_flag(lower: &str) -> bool {
+    let tool = lower.split_whitespace().next();
+    let mut parts = lower.split_whitespace().peekable();
+    while let Some(part) = parts.next() {
+        if part == "-u" || part == "--user" {
+            return parts.peek().is_some_and(|value| value.contains(':'));
+        }
+        if part
+            .strip_prefix("--user=")
+            .is_some_and(|value| value.contains(':'))
+        {
+            return true;
+        }
+        if part
+            .strip_prefix("-u")
+            .is_some_and(|value| !value.is_empty() && value.contains(':'))
+        {
+            return true;
+        }
+        if let Some(value) = part
+            .strip_prefix("--password=")
+            .or_else(|| part.strip_prefix("--passwd="))
+        {
+            return !value.is_empty();
+        }
+        if part == "--password" || part == "--passwd" {
+            return parts.peek().is_some_and(|value| !value.is_empty());
+        }
+        // Attached `-pSECRET` (mysql). Bare `-p` is a package/port/path flag
+        // for most tools, so only treat it as a password for known clients.
+        if let Some(value) = part.strip_prefix("-p") {
+            if !value.is_empty() {
+                return true;
+            }
+            return matches!(tool, Some("mysql" | "mysqldump" | "psql" | "sshpass"));
+        }
+    }
+    false
 }
 
 fn write_json<T: Serialize>(path: &Path, value: &T) -> std::io::Result<()> {
@@ -443,6 +515,7 @@ mod tests {
                 panes: vec![PaneSnapshot {
                     cwd: Some("/tmp/backend".to_owned()),
                     title: Some("~/backend".to_owned()),
+                    ..PaneSnapshot::default()
                 }],
                 split: SplitAxis::Horizontal,
                 active_pane: 0,
@@ -493,6 +566,48 @@ mod tests {
     }
 
     #[test]
+    fn bookmarks_roundtrip_without_output() {
+        let dir = temp_path("bookmarks");
+        let bookmark = |command: &str, output: &str| crate::blocks::CommandBlock {
+            id: 1,
+            command: command.to_owned(),
+            output: output.to_owned(),
+            output_lines: output.lines().count(),
+            displayed_lines: 0,
+            bookmarked: true,
+            ended_ms: Some(2),
+            ..crate::blocks::CommandBlock::default()
+        };
+        let workspace = Workspace {
+            tabs: vec![TabSnapshot {
+                panes: vec![PaneSnapshot {
+                    bookmarks: vec![
+                        bookmark("cargo test", "tests failed"),
+                        bookmark("env", "GITHUB_TOKEN=secret"),
+                    ],
+                    ..PaneSnapshot::default()
+                }],
+                ..TabSnapshot::default()
+            }],
+            active_tab: 0,
+        };
+        save_workspace_in(&dir, "default", &workspace, true).unwrap();
+        let path = workspace_file_in(&dir, "default");
+        let json = std::fs::read_to_string(&path).unwrap();
+        assert!(json.contains("cargo test"));
+        assert!(!json.contains("tests failed"));
+        assert!(!json.contains("GITHUB_TOKEN"));
+        assert!(!json.contains("secret"));
+
+        let loaded = load_in(&dir).unwrap();
+        let bookmarks = &loaded.workspaces["default"].tabs[0].panes[0].bookmarks;
+        assert_eq!(bookmarks.len(), 2);
+        assert!(bookmarks.iter().all(|bookmark| bookmark.output.is_empty()));
+        assert!(bookmarks.iter().all(|bookmark| bookmark.output_lines == 0));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
     fn secrets_are_never_written_to_disk() {
         let dir = temp_path("secrets");
         let workspace = Workspace {
@@ -502,6 +617,7 @@ mod tests {
                 panes: vec![PaneSnapshot {
                     cwd: Some("/tmp/ghp_abc".to_owned()),
                     title: Some("GITHUB_TOKEN=abc".to_owned()),
+                    ..PaneSnapshot::default()
                 }],
                 ..TabSnapshot::default()
             }],
@@ -534,8 +650,16 @@ mod tests {
             "glpat-abcdef",
             "npm_abcdef",
             "DATABASE_URL=postgres://user:pass@host/db",
+            "curl -u user:pass https://example.com",
+            "psql postgres://user:pass@host/db",
+            "git clone https://user:token@github.com/org/repo.git",
+            "mysql -pS3cr3t -h db",
+            "curl --user=user:pass https://example.com",
         ] {
             assert!(contains_secret(line), "{line} should be filtered");
+        }
+        for line in ["cargo test -p crate", "mkdir -p build", "ssh -p 2222 host"] {
+            assert!(!contains_secret(line), "{line} should be kept");
         }
         assert!(!contains_secret("cargo build --release"));
         assert!(!contains_secret("git commit -m fix"));
