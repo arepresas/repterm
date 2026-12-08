@@ -124,8 +124,14 @@ jobs:
           }
 
           poll_todo_issues() {
+            # A bug may only enter Todo through the repro gate, which applies
+            # agent:repro-confirmed before the status PATCH. Never claim a bug
+            # in Todo without that handoff.
             gh_api "repos/$GITHUB_REPOSITORY/issues" --paginate \
-              -q '.[] | select(.pull_request == null) | select(.status.name == "Todo") | "\(.number)\t\(.title)"'
+              -q '.[] | select(.pull_request == null) | select(.status.name == "Todo")
+                  | select(((.labels // []) | map(.name) | index("bug")) == null
+                           or ((.labels // []) | map(.name) | index("agent:repro-confirmed")) != null)
+                  | "\(.number)\t\(.title)"'
           }
 
           git config user.name "github-actions[bot]"
@@ -258,11 +264,11 @@ jobs:
             # Tokens stay unset for restore + git ops; export only around gh helpers.
             GH_TOKEN_SAVED="${GH_TOKEN:-}"; OPENCODE_API_KEY_SAVED="${OPENCODE_API_KEY:-}"
             unset GH_TOKEN OPENCODE_API_KEY
-            if ! git checkout "$BASE_SHA" -- scripts/agent/ scripts/perf/; then
+            if ! git checkout "$BASE_SHA" -- scripts/agent/ scripts/perf/ scripts/repro/; then
               echo "::error::could not restore trusted agent helpers"
               exit 1
             fi
-            git clean -fdq -- scripts/agent/ scripts/perf/
+            git clean -fdq -- scripts/agent/ scripts/perf/ scripts/repro/
 
             if [ "$OPENCODE_RC" -ne 0 ]; then
               export GH_TOKEN="$GH_TOKEN_SAVED" OPENCODE_API_KEY="$OPENCODE_API_KEY_SAVED"
@@ -279,11 +285,11 @@ jobs:
             T0=$(date +%s); if ! env -u GH_TOKEN -u OPENCODE_API_KEY cargo build; then VALID_STATUS=1; fi; BUILD_S=$(( $(date +%s) - T0 ))
             # Cargo gates execute PR-controlled code; restore helpers again
             # before any gh/helper call, including the failure paths below.
-            if ! git checkout "$BASE_SHA" -- scripts/agent/ scripts/perf/; then
+            if ! git checkout "$BASE_SHA" -- scripts/agent/ scripts/perf/ scripts/repro/; then
               echo "::error::could not restore trusted agent helpers"
               exit 1
             fi
-            git clean -fdq -- scripts/agent/ scripts/perf/
+            git clean -fdq -- scripts/agent/ scripts/perf/ scripts/repro/
             DURATION=$(( $(date +%s) - ISSUE_START ))
             if [ "$VALID_STATUS" -ne 0 ]; then
               export GH_TOKEN="$GH_TOKEN_SAVED" OPENCODE_API_KEY="$OPENCODE_API_KEY_SAVED"
@@ -293,7 +299,7 @@ jobs:
             # Prompt helper lives in workspace for agent read; never stage it.
             rm -f "$PROMPT_FILE"
             git add -A
-            if git diff --cached --name-only | grep -Eq '(^|/)\.env|^\.github/|^scripts/agent/|^scripts/perf/|^AGENTS\.md$|^commitlint\.config\.js$|\.agent-prompt\.'; then
+            if git diff --cached --name-only | grep -Eq '(^|/)\.env|^\.github/|^scripts/agent/|^scripts/perf/|^scripts/repro/|^AGENTS\.md$|^commitlint\.config\.js$|\.agent-prompt\.'; then
               export GH_TOKEN="$GH_TOKEN_SAVED" OPENCODE_API_KEY="$OPENCODE_API_KEY_SAVED"
               fail_issue "$ISSUE_NUMBER" "agent modified protected paths"
             fi
@@ -389,11 +395,11 @@ jobs:
           fi
 
           gh auth setup-git
-          if ! git checkout origin/main -- scripts/agent/ scripts/perf/; then
+          if ! git checkout origin/main -- scripts/agent/ scripts/perf/ scripts/repro/; then
             echo "::error::could not restore trusted agent helpers"
             exit 1
           fi
-          git clean -fdq -- scripts/agent/ scripts/perf/
+          git clean -fdq -- scripts/agent/ scripts/perf/ scripts/repro/
 
           while IFS=$'\t' read -r ISSUE_NUMBER BRANCH PR_TITLE DURATION FMT_S CLIPPY_S TEST_S BUILD_S; do
             echo "=== Publishing #$ISSUE_NUMBER from $BRANCH ==="

@@ -15,3 +15,7 @@
 /bloat.txt
 /measured/
 /baseline/
+/repro/
+.env
+.env.*
+!.env.example
