@@ -97,7 +97,9 @@ start and end of its block.
 
 Blocks are kept in memory for the active pane (the newest 200 per pane). Only
 bookmarks are written to the workspace file, and command output in bookmarks is
-filtered for credential-like text before saving. With Oh My Zsh and the default
+filtered for credential-like text before saving. Prompt hooks are installed for
+every supported shell (bash, zsh and fish) even when notifications and execute
+mode are off, because command blocks use them too. With Oh My Zsh and the default
 `robbyrussell` theme, the existing prompt hooks provide exact block boundaries;
 a prompt-line fallback also recognizes that theme for output cleanup when
 markers are unavailable.

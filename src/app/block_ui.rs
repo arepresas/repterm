@@ -64,8 +64,10 @@ pub(super) fn show(
                 .find(|block| block_contains(block, line))
                 .map(|block| block.id)
         });
-        if hovered.is_some() || in_pane {
+        if in_pane {
             pane.block_hover = hovered;
+        } else {
+            pane.block_hover = None;
         }
     }
     if pane
@@ -287,8 +289,11 @@ impl App {
             }
             BlockKind::Explain => {
                 let prompt = self.tabs.pane_mut(pane_id).and_then(|pane| {
-                    last_failure_prompt(&pane.blocks)
-                        .or_else(|| pane.blocks.block(id).map(explain_prompt))
+                    pane.blocks
+                        .block(id)
+                        .filter(|block| block.failed())
+                        .map(explain_prompt)
+                        .or_else(|| last_failure_prompt(&pane.blocks))
                 });
                 if let Some(prompt) = prompt {
                     self.chat.input = prompt;
@@ -359,7 +364,9 @@ struct BlockView {
 
 impl BlockView {
     fn new(block: &CommandBlock, top_line: i32, bottom_line: i32) -> Option<Self> {
-        let start = block.start_line.or(block.end_line)?;
+        // Restored bookmarks have no grid position. Anchor them at line 0 so
+        // their gutter dot stays available instead of being filtered out.
+        let start = block.start_line.or(block.end_line).unwrap_or(0);
         let end = block.end_line.unwrap_or(start).max(start);
         if end < top_line || start > bottom_line {
             return None;
@@ -468,4 +475,25 @@ fn clip(text: &str, max_chars: usize) -> String {
     let keep = max_chars.saturating_sub(1);
     let tail: String = text.chars().skip(count - keep).collect();
     format!("…{tail}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn restored_bookmarks_without_grid_positions_still_render() {
+        let block = CommandBlock {
+            id: 1,
+            command: "cargo test".to_owned(),
+            bookmarked: true,
+            exit_code: Some(0),
+            ended_ms: Some(2),
+            ..CommandBlock::default()
+        };
+        let view = BlockView::new(&block, 0, 20).expect("restored bookmark should render");
+        assert_eq!(view.id, 1);
+        assert_eq!(view.start_line, 0);
+        assert_eq!(view.end_line, 0);
+    }
 }

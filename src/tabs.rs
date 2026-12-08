@@ -5,7 +5,7 @@ use crate::notifications::{
 use crate::persistence::Workspace;
 use crate::shell::{history_setup_command, notification_setup_command, resolve_shell, shell_args};
 use alacritty_terminal::grid::Dimensions;
-use alacritty_terminal::index::{Column, Line, Point};
+use alacritty_terminal::index::{Line, Point};
 use egui_term::{BackendCommand, BackendSettings, PtyEvent, RenderableContent, TerminalBackend};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -496,8 +496,12 @@ impl Tabs {
             .map(|path| path.to_string_lossy().into_owned());
         let (line, history) = {
             let content = pane.backend.sync();
+            // Locate the echoed command instead of trusting the poll-time
+            // cursor: a fast command can finish between marker polls, leaving
+            // the cursor on the next prompt and producing an empty range.
+            let cursor = content.grid.cursor.point.line.0;
             (
-                content.grid.cursor.point.line.0.saturating_add(1),
+                block_start_line(content, command, cursor),
                 content.grid.history_size(),
             )
         };
@@ -525,8 +529,13 @@ impl Tabs {
             let content = pane.backend.sync();
             let history = content.grid.history_size();
             let scrolled = history.saturating_sub(start.history) as i32;
-            let from = start.line.saturating_sub(scrolled);
             let end = content.grid.cursor.point.line.0;
+            let mut from = start.line.saturating_sub(scrolled);
+            if from > end {
+                // The start position was lost because the cursor moved back
+                // past it; fall back to the echoed command row.
+                from = block_start_line(content, &command, end);
+            }
             let lines = collect_block_lines(content, from, end);
             (from, end, clean_block_output(lines, &command), history)
         };
@@ -775,7 +784,7 @@ impl Tabs {
         }
     }
 
-    /// Best-effort idle check from the OSC 633 command markers consumed by
+    /// Best-effort idle check from the OSC 133 command markers consumed by
     /// [`Self::poll_tasks`]. Without notification hooks no markers are emitted,
     /// so the shell cannot be proven idle and exec refuses to inject keystrokes.
     /// The recorded prompt line must still match too, so a user's half-typed
@@ -1400,6 +1409,67 @@ fn prompt_line(content: &RenderableContent) -> PromptLine {
     }
 }
 
+/// Finds the row where the shell echoed the command and returns the first
+/// output line (the echo row plus one). Scanning the grid instead of trusting
+/// the poll-time cursor keeps capture correct when a command starts and
+/// finishes between marker polls.
+fn block_start_line(content: &RenderableContent, command: &str, fallback: i32) -> i32 {
+    let command = command.trim();
+    if command.is_empty() {
+        return fallback;
+    }
+    let top = content.grid.topmost_line().0;
+    // `iter_from` starts *after* its point, so begin at the previous row's
+    // last column to include column zero of the first row.
+    let start = Point::new(Line(top.saturating_sub(1)), content.grid.last_column());
+    let mut current_line = i32::MIN;
+    let mut row = String::new();
+    let mut found = None;
+    for indexed in content.grid.iter_from(start) {
+        let line = indexed.point.line.0;
+        if line > fallback {
+            break;
+        }
+        if line != current_line {
+            if current_line != i32::MIN && echoed_command(&row, command) {
+                found = Some(current_line);
+            }
+            current_line = line;
+            row.clear();
+        }
+        row.push(indexed.c);
+    }
+    if current_line != i32::MIN && echoed_command(&row, command) {
+        found = Some(current_line);
+    }
+    found.map(|line| line + 1).unwrap_or(fallback)
+}
+
+/// Whether a row looks like the shell echoing `command` at a prompt.
+fn echoed_command(text: &str, command: &str) -> bool {
+    let text = text.trim();
+    if let Some((_, rest)) = crate::blocks::split_prompt(text) {
+        return rest.trim() == command;
+    }
+    let Some(prefix) = text.strip_suffix(command) else {
+        return false;
+    };
+    let prefix = prefix.trim_end();
+    if prefix.is_empty() {
+        return true;
+    }
+    let prompt_end = prefix
+        .chars()
+        .last()
+        .is_some_and(|ch| matches!(ch, '$' | '#' | '%' | '>' | '❯' | 'λ'));
+    // Shells such as fish use a `>` prompt that the generic detector does not
+    // parse; require a recognizable path or user/host prefix as well.
+    prompt_end
+        && ['@', ':', '~', '/']
+            .iter()
+            .any(|marker| prefix.contains(*marker))
+}
+
 /// Collects full rows between two absolute grid lines, including scrollback.
 /// Rows above the retained history are clamped rather than rejected.
 fn collect_block_lines(content: &RenderableContent, from: i32, to: i32) -> Vec<String> {
@@ -1408,7 +1478,10 @@ fn collect_block_lines(content: &RenderableContent, from: i32, to: i32) -> Vec<S
     }
     let top = content.grid.topmost_line().0.max(from);
     let mut rows: BTreeMap<i32, Vec<char>> = BTreeMap::new();
-    for indexed in content.grid.iter_from(Point::new(Line(top), Column(0))) {
+    // `iter_from` starts *after* its point, so begin at the previous row's
+    // last column to include column zero of the first row.
+    let start = Point::new(Line(top.saturating_sub(1)), content.grid.last_column());
+    for indexed in content.grid.iter_from(start) {
         if indexed.point.line.0 > to {
             break;
         }
@@ -2035,5 +2108,54 @@ mod tests {
         assert_eq!(dir_mode, 0o700);
         assert_eq!(file_mode, 0o600);
         std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// Builds renderable content by feeding text to a headless alacritty grid,
+    /// mirroring what the PTY parser sees between marker polls.
+    fn grid_content(text: &str) -> RenderableContent {
+        use alacritty_terminal::event::VoidListener;
+        use alacritty_terminal::term::test::TermSize;
+        use alacritty_terminal::term::{Config, Term};
+        use alacritty_terminal::vte::ansi::{Processor, StdSyncHandler};
+
+        let mut term = Term::new(Config::default(), &TermSize::new(40, 12), VoidListener);
+        Processor::<StdSyncHandler>::new().advance(&mut term, text.as_bytes());
+        RenderableContent {
+            grid: term.grid().clone(),
+            cursor: term.grid_mut().cursor_cell().clone(),
+            ..RenderableContent::default()
+        }
+    }
+
+    #[test]
+    fn fast_command_block_captures_output_after_poll_race() {
+        // The command and its output are already on screen when the marker is
+        // polled, so the cursor sits on the next prompt rather than at the
+        // start of the output.
+        let content = grid_content(
+            "user@host:~/repo$ printf 'one\\ntwo\\n'\r\none\r\ntwo\r\nuser@host:~/repo$ ",
+        );
+        let end = content.grid.cursor.point.line.0;
+        let command = "printf 'one\\ntwo\\n'";
+        let from = block_start_line(&content, command, end);
+        let output = clean_block_output(collect_block_lines(&content, from, end), command);
+
+        assert!(from <= end, "start {from} must not be past end {end}");
+        assert!(from < end, "capture must include the command output");
+        assert!(output.contains("one"));
+        assert!(output.contains("two"));
+        assert!(
+            !output.contains("printf"),
+            "echo leaked into output: {output:?}"
+        );
+    }
+
+    #[test]
+    fn prompt_like_output_is_not_a_command_echo() {
+        assert!(!echoed_command("100% done", "done"));
+        assert!(!echoed_command("a > b", "b"));
+        assert!(echoed_command("➜  repo cargo test", "cargo test"));
+        assert!(echoed_command("user@host:~/repo$ cargo test", "cargo test"));
+        assert!(echoed_command("user@host ~> cargo test", "cargo test"));
     }
 }

@@ -363,8 +363,12 @@ pub fn split_prompt(line: &str) -> Option<(&str, &str)> {
     }
 
     // Generic `user@host:~/repo$ command`, `$ command` and `# command`.
+    // Require a prompt-shaped prefix so ordinary output such as `100% done`
+    // or a shell snippet is not mistaken for a prompt.
     for (index, ch) in line.char_indices().take_while(|(index, _)| *index < 128) {
-        if matches!(ch, '$' | '#' | '%') {
+        if matches!(ch, '$' | '#' | '%')
+            && (index == 0 || line[..index].contains('@') || line[..index].contains(':'))
+        {
             let after = &line[index + ch.len_utf8()..];
             let rest = after.trim_start_matches([' ', '\t']);
             if rest.len() != after.len() {
@@ -535,5 +539,7 @@ mod tests {
         assert_eq!(split_prompt("$ ls").unwrap().1, "ls");
         assert!(is_prompt_line("% "));
         assert!(!is_prompt_line("ls -la"));
+        assert!(!is_prompt_line("100% done"));
+        assert!(!is_prompt_line("echo $HOME"));
     }
 }

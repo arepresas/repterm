@@ -6,9 +6,3 @@
 
 pub mod blocks;
 pub mod exec;
-
-/// Alias for the feature name used in issues and documentation.
-pub use blocks as command_blocks;
-/// Convenience aliases for callers that prefer the feature wording.
-pub type CommandBlocks = blocks::BlockStore;
-pub type CommandBlockStatus = blocks::BlockStatus;
