@@ -32,7 +32,7 @@ upstream and add new ones in the same PR that introduces them.
 
 | Patch | Why repterm needs it | Files touched |
 | --- | --- | --- |
-| Dependency alignment | repterm uses `egui 0.37` and `alacritty_terminal 0.26`; bumping the vendored crate avoids duplicate terminal/egui versions. The normalized `Cargo.toml` is the one Cargo reads. | `Cargo.toml` (normalized) |
+| Dependency alignment | repterm uses `egui 0.38` and `alacritty_terminal 0.26`; bumping the vendored crate avoids duplicate terminal/egui versions. The normalized `Cargo.toml` is the one Cargo reads. | `Cargo.toml` (normalized) |
 | egui 0.37 font APIs | `ctx.fonts`/`painter.fonts` were replaced by `fonts_mut`, and `Shape::text` now takes the font collection first. Required to compile against egui 0.37. | `src/font.rs`, `src/view.rs` |
 | Ctrl+U terminal byte | Upstream 0.1.0 sent `0x51` (`Q`) for Ctrl+U and Ctrl+Shift+U instead of `0x15`. Fixed upstream in commit `91b03bc`; kept until the next sync to keep this tooling change scoped, then drop. | `src/bindings.rs` |
 | Prompt-preserving output injection | The agent streams replies into the same terminal while the shell prompt is being edited. `inject_output_preserving_prompt` writes output, then restores the prompt cells, cursor template, charsets and pending wrap state. | `src/backend/mod.rs` |

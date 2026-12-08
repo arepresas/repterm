@@ -7,7 +7,7 @@ license = "MIT"
 [dependencies]
 alacritty_terminal = "0.26"
 arboard = "3"
-eframe = "0.37"
+eframe = "0.38"
 egui = "0.38"
 egui_term = "0.1.0"
 env_logger = "0.11"
