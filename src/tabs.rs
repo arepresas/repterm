@@ -1,9 +1,11 @@
+use crate::blocks::{now_millis, BlockStore, CommandBlock};
 use crate::notifications::{
     first_error_line, CommandMarker, MarkerBuffer, TaskBadge, TaskFinished,
 };
 use crate::persistence::Workspace;
 use crate::shell::{history_setup_command, notification_setup_command, resolve_shell, shell_args};
 use alacritty_terminal::grid::Dimensions;
+use alacritty_terminal::index::{Column, Line, Point};
 use egui_term::{BackendCommand, BackendSettings, PtyEvent, RenderableContent, TerminalBackend};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -29,6 +31,15 @@ struct PromptLine {
     text: String,
     /// Text before the cursor: the left prompt, without a right prompt.
     prefix: String,
+}
+
+/// Grid coordinates captured when a command starts. The history size lets the
+/// finish marker translate the start line after output has scrolled.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct BlockStart {
+    id: u64,
+    line: i32,
+    history: usize,
 }
 
 /// v1 keeps one split direction per tab and divides it into equal panes.
@@ -63,6 +74,13 @@ pub struct Pane {
     event_path: Option<PathBuf>,
     event_offset: u64,
     event_buffer: MarkerBuffer,
+    pub blocks: BlockStore,
+    active_block: Option<BlockStart>,
+    /// History size after the last line-coordinate adjustment.
+    block_history: usize,
+    pub(crate) block_hover: Option<u64>,
+    pub(crate) block_toolbar: Option<egui::Rect>,
+    pub(crate) block_jump_end: Option<u64>,
 }
 
 pub struct Tab {
@@ -147,6 +165,12 @@ impl Tabs {
             event_path: event_path.clone(),
             event_offset: 0,
             event_buffer: MarkerBuffer::default(),
+            blocks: BlockStore::default(),
+            active_block: None,
+            block_history: 0,
+            block_hover: None,
+            block_toolbar: None,
+            block_jump_end: None,
         };
         if let Some(setup) = history_setup_command(&shell) {
             pane.backend
@@ -437,6 +461,9 @@ impl Tabs {
         now: Instant,
         threshold: Option<Duration>,
     ) -> Option<TaskFinished> {
+        // A finish marker or a shell exit both close the command block, even
+        // when notifications are disabled and no task will be reported.
+        self.finish_block(id, code);
         let tab_id = self.tab_for_pane(id)?;
         let tab_number = self
             .ids()
@@ -455,6 +482,62 @@ impl Tabs {
             finished.detail = terminal_error_line(pane);
         }
         Some(finished)
+    }
+
+    /// Records the grid position where a command's output begins. Shell hooks
+    /// emit this marker after echoing the command and before running it.
+    fn start_block(&mut self, pane_id: u64, command: &str) {
+        let Some(pane) = self.pane_mut(pane_id) else {
+            return;
+        };
+        let cwd = pane
+            .cwd
+            .as_ref()
+            .map(|path| path.to_string_lossy().into_owned());
+        let (line, history) = {
+            let content = pane.backend.sync();
+            (
+                content.grid.cursor.point.line.0.saturating_add(1),
+                content.grid.history_size(),
+            )
+        };
+        let id = pane.blocks.begin(command, cwd, Some(line), now_millis());
+        pane.block_history = history;
+        pane.active_block = Some(BlockStart { id, line, history });
+    }
+
+    /// Captures the output slice and closes the active block. Grid line numbers
+    /// shift as output scrolls, so the stored history size is used to translate
+    /// the original start line into the current coordinate space.
+    fn finish_block(&mut self, pane_id: u64, code: Option<i32>) {
+        let Some(pane) = self.pane_mut(pane_id) else {
+            return;
+        };
+        let Some(start) = pane.active_block.take() else {
+            return;
+        };
+        let command = pane
+            .blocks
+            .block(start.id)
+            .map(|block| block.command.clone())
+            .unwrap_or_default();
+        let (from, end, output, history) = {
+            let content = pane.backend.sync();
+            let history = content.grid.history_size();
+            let scrolled = history.saturating_sub(start.history) as i32;
+            let from = start.line.saturating_sub(scrolled);
+            let end = content.grid.cursor.point.line.0;
+            let lines = collect_block_lines(content, from, end);
+            (from, end, clean_block_output(lines, &command), history)
+        };
+        pane.blocks
+            .finish(start.id, code, output, Some(end), now_millis());
+        if let Some(block) = pane.blocks.block_mut(start.id) {
+            // Translate the start into the current coordinate space once the
+            // output has scrolled; later poll adjustments keep it stable.
+            block.start_line = Some(from);
+        }
+        pane.block_history = history;
     }
 
     /// Reads the shell marker files and turns completed long tasks into events.
@@ -523,6 +606,18 @@ impl Tabs {
         finished: &mut Vec<TaskFinished>,
         refresh_prompt: bool,
     ) {
+        // Keep block coordinates relative to the current scrollback so a
+        // later command's output does not move older gutter dots.
+        if let Some(pane) = self.pane_mut(pane_id) {
+            // `last_content` is refreshed by the terminal view each frame;
+            // avoid cloning the full grid just to read its history size.
+            let history = pane.backend.last_content().grid.history_size();
+            if history != pane.block_history {
+                let delta = history as i64 - pane.block_history as i64;
+                pane.blocks.shift_lines(delta as i32);
+                pane.block_history = history;
+            }
+        }
         // The shell writes the finish marker before printing the prompt.
         // Comparing the marker's write time with the last key press tells
         // whether the user typed at the fresh prompt before we read it.
@@ -557,6 +652,7 @@ impl Tabs {
                         // `clean_command` so HIST_IGNORE_SPACE is honoured.
                         self.recent_commands.push(raw.to_owned());
                     }
+                    self.start_block(pane_id, &name);
                     let keep_chat_timer = self
                         .pane_mut(pane_id)
                         .and_then(|pane| pane.task.as_ref())
@@ -565,6 +661,9 @@ impl Tabs {
                         self.start_task(pane_id, name, false);
                     }
                 }
+                // Prompt boundaries are useful to shells without `C`/`D`
+                // markers; block capture already keys off command markers.
+                CommandMarker::PromptStart | CommandMarker::PromptEnd => {}
                 CommandMarker::Finished(code) => {
                     saw_finish = true;
                     if let Some(pane) = self.pane_mut(pane_id) {
@@ -878,6 +977,7 @@ type BoxError = Box<dyn std::error::Error + Send + Sync>;
 struct RestoredPane {
     cwd: Option<PathBuf>,
     title: Option<String>,
+    bookmarks: Vec<CommandBlock>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -901,6 +1001,7 @@ fn restore_plan(workspace: &Workspace) -> Vec<RestoredTab> {
             cwd: snapshot_cwd(first.cwd.as_deref())
                 .or_else(|| snapshot_cwd(snapshot.cwd.as_deref())),
             title: first.title.clone().filter(|title| !title.is_empty()),
+            bookmarks: first.bookmarks.clone(),
         }];
         for pane_snapshot in snapshot.panes.iter().skip(1).take(MAX_PANES - 1) {
             panes.push(RestoredPane {
@@ -909,6 +1010,7 @@ fn restore_plan(workspace: &Workspace) -> Vec<RestoredTab> {
                     .title
                     .clone()
                     .filter(|title| !title.is_empty()),
+                bookmarks: pane_snapshot.bookmarks.clone(),
             });
         }
         tabs.push(RestoredTab {
@@ -946,6 +1048,7 @@ fn restore_transactional(
             if let Some(title) = first.title {
                 pane.title = title;
             }
+            pane.blocks.restore_bookmarks(first.bookmarks);
             let mut tab = Tab {
                 panes: vec![pane],
                 active_pane: 0,
@@ -961,6 +1064,7 @@ fn restore_transactional(
                 if let Some(title) = restored_pane.title {
                     pane.title = title;
                 }
+                pane.blocks.restore_bookmarks(restored_pane.bookmarks);
                 tab.panes.push(pane);
             }
             tab.active_pane = restored.active_pane;
@@ -1296,6 +1400,47 @@ fn prompt_line(content: &RenderableContent) -> PromptLine {
     }
 }
 
+/// Collects full rows between two absolute grid lines, including scrollback.
+/// Rows above the retained history are clamped rather than rejected.
+fn collect_block_lines(content: &RenderableContent, from: i32, to: i32) -> Vec<String> {
+    if to < from {
+        return Vec::new();
+    }
+    let top = content.grid.topmost_line().0.max(from);
+    let mut rows: BTreeMap<i32, Vec<char>> = BTreeMap::new();
+    for indexed in content.grid.iter_from(Point::new(Line(top), Column(0))) {
+        if indexed.point.line.0 > to {
+            break;
+        }
+        rows.entry(indexed.point.line.0)
+            .or_default()
+            .push(indexed.c);
+    }
+    rows.into_values()
+        .map(|chars| chars.into_iter().collect::<String>().trim_end().to_owned())
+        .collect()
+}
+
+/// Drops the command echo and any prompt that raced ahead of the finish marker,
+/// then trims blank rows from both ends.
+fn clean_block_output(mut lines: Vec<String>, command: &str) -> String {
+    while lines
+        .last()
+        .is_some_and(|line| line.trim().is_empty() || crate::blocks::is_prompt_line(line))
+    {
+        lines.pop();
+    }
+    if let Some(first) = lines.first() {
+        let echoed = crate::blocks::split_prompt(first)
+            .map(|(_, rest)| rest.trim() == command.trim())
+            .unwrap_or(false);
+        if echoed || first.trim() == command.trim() {
+            lines.remove(0);
+        }
+    }
+    lines.join("\n").trim_matches('\n').to_owned()
+}
+
 fn terminal_error_line(pane: &mut Pane) -> Option<String> {
     let content = pane.backend.sync();
     let mut lines: BTreeMap<i32, String> = BTreeMap::new();
@@ -1513,10 +1658,12 @@ mod tests {
                     crate::persistence::PaneSnapshot {
                         cwd: None,
                         title: Some("editor".to_owned()),
+                        ..crate::persistence::PaneSnapshot::default()
                     },
                     crate::persistence::PaneSnapshot {
                         cwd: Some(cwd_text),
                         title: None,
+                        ..crate::persistence::PaneSnapshot::default()
                     },
                 ],
                 split: SplitAxis::Horizontal,
@@ -1559,6 +1706,7 @@ mod tests {
                 panes: vec![crate::persistence::PaneSnapshot {
                     cwd: None,
                     title: Some("restored".to_owned()),
+                    ..crate::persistence::PaneSnapshot::default()
                 }],
                 ..crate::persistence::TabSnapshot::default()
             }],

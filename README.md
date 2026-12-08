@@ -22,6 +22,7 @@ A fast, simple terminal emulator built with Rust, egui, and egui_term.
 - OSC 52 clipboard support
 - Local shell history ghost suggestions and `Ctrl+R` fuzzy history search
 - Desktop notifications and red/green tab badges for long-running background commands
+- Command blocks with grouped output, copy, re-run, failure explanations, and bookmarks
 - Configurable shell via the `SHELL` environment variable (Oh My Zsh recommended — see [Shell setup](#shell-setup-oh-my-zsh))
 
 ## Controls
@@ -85,6 +86,22 @@ History is local-only: suggestions and `Ctrl+R` never call the model or any netw
 
 `zsh-autosuggestions` and fish inline suggestions can stay enabled. repterm hides its ghost text while the shell already paints a suggestion at the cursor, so the two never overlap; disable one of them if you prefer a single suggestion source. Right prompts are ignored. repterm's ghost text is painted by the terminal UI and does not modify your prompt, widgets or shell plugins. Other shells have neither a supported history file nor prompt hooks, so they do not get suggestions.
 
+## Command blocks
+
+Each command and its output form a block. A thin left gutter marks every block
+with a green success dot, a red failure dot, or a running spinner. Hover a block
+to see its command, exit code and duration, then copy its output or command,
+re-run it, ask the AI to explain the error, bookmark it, or collapse long output
+(more than 200 lines starts collapsed). Click a status dot to jump between the
+start and end of its block.
+
+Blocks are kept in memory for the active pane (the newest 200 per pane). Only
+bookmarks are written to the workspace file, and command output in bookmarks is
+filtered for credential-like text before saving. With Oh My Zsh and the default
+`robbyrussell` theme, the existing prompt hooks provide exact block boundaries;
+a prompt-line fallback also recognizes that theme for output cleanup when
+markers are unavailable.
+
 ## Session footer
 
 A thin footer at the bottom of the window shows the active tab's directory (`$HOME` abbreviated to `~`), shell name, tab index, active pane position and title, CPU and RAM usage, the AI model while chat is open, the local clock, and the `Ctrl+T` / `Ctrl+W` / `Ctrl+D` hints. It also shows a `BROADCAST` marker while broadcast input is enabled. It is visible by default, never takes focus from the terminal, and hides automatically when the window is narrower than 700 px. Disable it with **Show session footer** in Settings; the choice is stored as `show_footer` in the settings file.
@@ -95,7 +112,7 @@ CPU and resident memory are sampled once per second from `/proc/self` on Linux. 
 
 When a command takes longer than the configured threshold and finishes in a background tab, repterm sends a desktop notification and marks the tab with a red (failure) or green (success) dot until you focus it. A focused tab only notifies for failures. Choose 10, 30 or 60 seconds, or **Never** to disable notifications and badges, under **Notify on long tasks** in Settings; the value is stored as `notify_threshold_secs` (`null` means never). **Focus terminal on notification click** is stored as `focus_on_notification_click`.
 
-Command start and finish markers come from lightweight bash, zsh and fish prompt hooks stored as OSC 633 sequences in a per-tab runtime file; the user's shell and prompt are not replaced. Linux uses `notify-rust` over the XDG/zbus notification backend. macOS and Windows currently log a placeholder, like the non-Linux CPU/RAM placeholders.
+Prompt and command markers come from lightweight bash, zsh and fish prompt hooks stored as OSC 133 sequences in a per-tab runtime file; the user's shell and prompt are not replaced. Linux uses `notify-rust` over the XDG/zbus notification backend. macOS and Windows currently log a placeholder, like the non-Linux CPU/RAM placeholders.
 
 ## Themes and appearance
 

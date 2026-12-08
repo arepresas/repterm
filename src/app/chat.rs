@@ -82,7 +82,7 @@ impl App {
         }
     }
 
-    fn send_chat(&mut self, ctx: &egui::Context, focus_composer: bool) {
+    pub(super) fn send_chat(&mut self, ctx: &egui::Context, focus_composer: bool) {
         if self.chat.input.trim().is_empty()
             || self.chat.rx.is_some()
             || self.chat.running_exec.is_some()

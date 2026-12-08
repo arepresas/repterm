@@ -8,6 +8,7 @@ independent; the UI state and `eframe` integration live under `src/app/`.
 | Module | Owns | Add here when... |
 | --- | --- | --- |
 | `src/app/mod.rs` | `App` struct, construction, shared colors, `eframe::App` loop, tab add/close wiring | A new top-level panel is mounted or the frame lifecycle changes |
+| `src/app/block_ui.rs` | Command-block gutter, hover toolbar, copy/re-run/explain/bookmark actions | Command-block rendering or actions change |
 | `src/app/chat.rs` | `ChatState`, sending, streaming, cancellation, retry, inline agent answers, tool-turn execution loop and `MAX_TOOL_ROUNDS` | The chat request/response lifecycle or tool-round loop changes |
 | `src/app/exec_run.rs` | Approved `exec` runs in the tab PTY, marker extraction, cancellation timeout | PTY command execution or `<exec-output>` capture changes |
 | `src/app/chat_ui.rs` | Chat panel, permission modal, copy toast, chat bubbles | The look or layout of chat, permissions, or copy feedback changes |
@@ -21,7 +22,8 @@ independent; the UI state and `eframe` integration live under `src/app/`.
 
 Supporting modules outside `src/app/` keep their existing responsibilities:
 
-- `src/tabs.rs` owns the PTY tab collection and terminal backends.
+- `src/tabs.rs` owns the PTY tab collection, terminal backends, and command-block capture.
+- `src/blocks.rs` owns the bounded command-block model, bookmark restoration, prompt fallback, and AI failure prompts.
 - `src/llm.rs` owns request building, streaming, and provider transport.
 - `src/exec.rs` owns the opt-in agent command policy, risk levels, session key,
   PTY markers, and audit log.
