@@ -64,12 +64,13 @@ impl Workspace {
                     {
                         return false;
                     }
-                    // Bookmarks are the only block data written to disk. Drop
-                    // captured output that looks like it carries a credential.
-                    if contains_secret(&bookmark.output) {
-                        bookmark.output.clear();
-                        bookmark.output_lines = 0;
-                    }
+                    // Bookmarks are the only block data written to disk, and
+                    // captured output can contain credentials that the command
+                    // itself does not reveal (private keys, exported env, ...).
+                    // Keep bookmark metadata and drop the raw output entirely
+                    // instead of relying on a heuristic after the fact.
+                    bookmark.output.clear();
+                    bookmark.output_lines = 0;
                     true
                 });
             }
@@ -510,7 +511,7 @@ mod tests {
     }
 
     #[test]
-    fn bookmarks_roundtrip_and_secret_output_is_dropped() {
+    fn bookmarks_roundtrip_without_output() {
         let dir = temp_path("bookmarks");
         let bookmark = |command: &str, output: &str| crate::blocks::CommandBlock {
             id: 1,
@@ -538,14 +539,15 @@ mod tests {
         let path = workspace_file_in(&dir, "default");
         let json = std::fs::read_to_string(&path).unwrap();
         assert!(json.contains("cargo test"));
-        assert!(json.contains("tests failed"));
+        assert!(!json.contains("tests failed"));
         assert!(!json.contains("GITHUB_TOKEN"));
         assert!(!json.contains("secret"));
 
         let loaded = load_in(&dir).unwrap();
         let bookmarks = &loaded.workspaces["default"].tabs[0].panes[0].bookmarks;
         assert_eq!(bookmarks.len(), 2);
-        assert_eq!(bookmarks[1].output, "");
+        assert!(bookmarks.iter().all(|bookmark| bookmark.output.is_empty()));
+        assert!(bookmarks.iter().all(|bookmark| bookmark.output_lines == 0));
         std::fs::remove_dir_all(&dir).ok();
     }
 

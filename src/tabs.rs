@@ -34,13 +34,14 @@ struct PromptLine {
     prefix: String,
 }
 
-/// Grid coordinates captured when a command starts. The history size lets the
-/// finish marker translate the start line after output has scrolled.
+/// Grid coordinates captured when a command starts. The monotonic scroll
+/// offset lets the finish marker translate the start line after output has
+/// scrolled, even once the scrollback history is capped and no longer grows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct BlockStart {
     id: u64,
     line: i32,
-    history: usize,
+    scroll: i64,
 }
 
 /// v1 keeps one split direction per tab and divides it into equal panes.
@@ -77,8 +78,14 @@ pub struct Pane {
     event_buffer: MarkerBuffer,
     pub blocks: BlockStore,
     active_block: Option<BlockStart>,
-    /// History size after the last line-coordinate adjustment.
+    /// History size observed when block coordinates were last adjusted.
     block_history: usize,
+    /// Monotonic number of lines the grid has scrolled. Unlike `history_size`
+    /// this keeps advancing after the scrollback cap is reached.
+    block_scroll: i64,
+    /// Fingerprints of the live screen rows at the last adjustment. Used to
+    /// recover the scroll amount once `history_size` stops growing.
+    block_rows: Vec<u64>,
     pub(crate) block_hover: Option<u64>,
     pub(crate) block_toolbar: Option<egui::Rect>,
     pub(crate) block_jump_end: Option<u64>,
@@ -169,6 +176,8 @@ impl Tabs {
             blocks: BlockStore::default(),
             active_block: None,
             block_history: 0,
+            block_scroll: 0,
+            block_rows: Vec::new(),
             block_hover: None,
             block_toolbar: None,
             block_jump_end: None,
@@ -495,27 +504,28 @@ impl Tabs {
             .cwd
             .as_ref()
             .map(|path| path.to_string_lossy().into_owned());
-        let (line, history) = {
+        let (line, history, rows) = {
             let content = pane.backend.sync();
             // Locate the echoed command instead of trusting the poll-time
             // cursor: a fast command can finish between marker polls, leaving
             // the cursor on the next prompt and producing an empty range.
             let cursor = content.grid.cursor.point.line.0;
-            (
-                block_start_line(content, command, cursor),
-                content.grid.history_size(),
-            )
+            let (history, rows) = block_snapshot(content);
+            (block_start_line(content, command, cursor), history, rows)
         };
         // `sync` may be fresher than `last_content` (background panes keep
-        // polling), so compensate older blocks for the history the per-poll
+        // polling), so compensate older blocks for scroll the per-poll
         // adjustment could not see before adopting the fresh baseline.
-        let delta = history as i64 - pane.block_history as i64;
+        let delta = block_scroll_delta(pane.block_history, &pane.block_rows, history, &rows);
+        let scroll = pane.block_scroll + delta;
         if delta != 0 {
             pane.blocks.shift_lines(delta as i32);
         }
         let id = pane.blocks.begin(command, cwd, Some(line), now_millis());
         pane.block_history = history;
-        pane.active_block = Some(BlockStart { id, line, history });
+        pane.block_rows = rows;
+        pane.block_scroll = scroll;
+        pane.active_block = Some(BlockStart { id, line, scroll });
     }
 
     /// Captures the output slice and closes the active block. Grid line numbers
@@ -535,24 +545,21 @@ impl Tabs {
             .block(start.id)
             .map(|block| block.command.clone())
             .unwrap_or_default();
-        let (from, end, output, history) = {
-            let content = pane.backend.sync();
-            let history = content.grid.history_size();
-            let scrolled = history.saturating_sub(start.history) as i32;
-            let cursor = content.grid.cursor.point.line.0;
-            let end = block_end_line(content, next_command, cursor);
-            let mut from = start.line.saturating_sub(scrolled);
-            if from > end {
-                // The start position was lost because the cursor moved back
-                // past it; fall back to the echoed command row.
-                from = block_start_line(content, &command, end);
-            }
-            let lines = collect_block_lines(content, from, end);
-            (from, end, clean_block_output(lines, &command), history)
-        };
-        // Match `start_block`: account for history the last poll did not see
-        // before storing fresh coordinates for the finished block.
-        let delta = history as i64 - pane.block_history as i64;
+        let content = pane.backend.sync();
+        let (history, rows) = block_snapshot(content);
+        let delta = block_scroll_delta(pane.block_history, &pane.block_rows, history, &rows);
+        let scroll = pane.block_scroll + delta;
+        let cursor = content.grid.cursor.point.line.0;
+        let end = block_end_line(content, next_command, cursor);
+        let scrolled = (scroll - start.scroll) as i32;
+        let mut from = start.line.saturating_sub(scrolled);
+        if from > end {
+            // The start position was lost because the cursor moved back past
+            // it; fall back to the echoed command row.
+            from = block_start_line(content, &command, end);
+        }
+        let lines = collect_block_lines(content, from, end);
+        let output = clean_block_output(lines, &command);
         if delta != 0 {
             pane.blocks.shift_lines(delta as i32);
         }
@@ -564,6 +571,8 @@ impl Tabs {
             block.start_line = Some(from);
         }
         pane.block_history = history;
+        pane.block_rows = rows;
+        pane.block_scroll = scroll;
     }
 
     /// Reads the shell marker files and turns completed long tasks into events.
@@ -637,12 +646,17 @@ impl Tabs {
         if let Some(pane) = self.pane_mut(pane_id) {
             // `last_content` is refreshed by the terminal view each frame;
             // avoid cloning the full grid just to read its history size.
-            let history = pane.backend.last_content().grid.history_size();
-            if history != pane.block_history {
-                let delta = history as i64 - pane.block_history as i64;
+            let (history, rows) = {
+                let content = pane.backend.last_content();
+                (content.grid.history_size(), screen_row_hashes(content))
+            };
+            let delta = block_scroll_delta(pane.block_history, &pane.block_rows, history, &rows);
+            if delta != 0 {
                 pane.blocks.shift_lines(delta as i32);
-                pane.block_history = history;
             }
+            pane.block_history = history;
+            pane.block_rows = rows;
+            pane.block_scroll += delta;
         }
         // The shell writes the finish marker before printing the prompt.
         // Comparing the marker's write time with the last key press tells
@@ -1397,6 +1411,7 @@ fn is_exec_wrapper_line(command: &str) -> bool {
     command.contains("__REPTERM_EXEC_BEGIN_")
         || command.contains("__REPTERM_EXEC_END_")
         || command.starts_with("__repterm_status=$?")
+        || command.starts_with("builtin cd -- ")
         || command.starts_with("(exit ")
 }
 
@@ -1473,8 +1488,11 @@ fn block_start_line(content: &RenderableContent, command: &str, fallback: i32) -
         .unwrap_or(fallback)
 }
 
-/// Finds the physical row range where the shell echoed `command` at a prompt.
-/// Rows joined by the terminal's wrap flag are combined before matching, so a
+/// Finds the nearest physical row range at or before `fallback` where the shell
+/// echoed `command` at a prompt. Scanning backwards returns the most recent
+/// occurrence, so running the same command twice binds each block to its own
+/// run, and long sessions avoid building strings for every older row. Rows
+/// joined by the terminal's wrap flag are combined before matching, so a
 /// command longer than the pane width still matches.
 fn command_echo_lines(
     content: &RenderableContent,
@@ -1488,26 +1506,34 @@ fn command_echo_lines(
     let top = content.grid.topmost_line().0;
     let last_column = content.grid.last_column();
     let columns = content.grid.columns();
-    let mut line = top;
-    while line <= fallback {
-        let echo_start = line;
-        let mut text = String::new();
-        loop {
-            let row = &content.grid[Line(line)];
-            for column in 0..columns {
-                text.push(row[Column(column)].c);
-            }
-            let wrapped = row[last_column].flags.contains(Flags::WRAPLINE);
-            if wrapped && line < fallback {
-                line += 1;
+    let mut line = fallback.min(content.grid.bottommost_line().0);
+    while line >= top {
+        let echo_end = line;
+        // Walk up while the previous row wraps into the current one so wrapped
+        // command echoes are matched as a single line.
+        let mut echo_start = line;
+        while echo_start > top {
+            let previous = echo_start - 1;
+            if content.grid[Line(previous)][last_column]
+                .flags
+                .contains(Flags::WRAPLINE)
+            {
+                echo_start -= 1;
             } else {
                 break;
             }
         }
-        if echoed_command(&text, command) {
-            return Some((echo_start, line));
+        let mut text = String::new();
+        for echo_line in echo_start..=echo_end {
+            let row = &content.grid[Line(echo_line)];
+            for column in 0..columns {
+                text.push(row[Column(column)].c);
+            }
         }
-        line += 1;
+        if echoed_command(&text, command) {
+            return Some((echo_start, echo_end));
+        }
+        line = echo_start - 1;
     }
     None
 }
@@ -1535,6 +1561,71 @@ fn echoed_command(text: &str, command: &str) -> bool {
         && ['@', ':', '~', '/']
             .iter()
             .any(|marker| prefix.contains(*marker))
+}
+
+/// Collects the row fingerprints and history size used to track scrolling.
+fn block_snapshot(content: &RenderableContent) -> (usize, Vec<u64>) {
+    (content.grid.history_size(), screen_row_hashes(content))
+}
+
+/// Advances the monotonic scroll offset by the number of lines the grid has
+/// scrolled since the previous snapshot. Before the scrollback cap, the change
+/// in `history_size` is exact. Once the cap is reached `history_size` stops
+/// changing while alacritty keeps rotating rows, so recover the shift by
+/// matching the live screen against the previous one.
+fn block_scroll_delta(prev_history: usize, prev_rows: &[u64], history: usize, rows: &[u64]) -> i64 {
+    if history > prev_history {
+        // Growth in `history_size` normally equals the scroll amount, but the
+        // poll that first reaches the cap can hide the overflow. Aligning the
+        // live screen recovers scroll that happened past the cap in the same
+        // interval, so take whichever count is larger.
+        let by_history = (history - prev_history) as i64;
+        let by_screen = screen_scroll_delta(prev_rows, rows) as i64;
+        return by_history.max(by_screen);
+    }
+    if history < prev_history {
+        return history as i64 - prev_history as i64;
+    }
+    screen_scroll_delta(prev_rows, rows) as i64
+}
+
+/// Hashes the visible screen rows (line 0 through the last screen line) so a
+/// capped-scrollback rotation can be detected without cloning the whole grid.
+fn screen_row_hashes(content: &RenderableContent) -> Vec<u64> {
+    let screen = content.grid.screen_lines();
+    let columns = content.grid.columns();
+    (0..screen as i32)
+        .map(|line| {
+            let row = &content.grid[Line(line)];
+            let mut hash = 0xcbf2_9ce4_8422_2325u64;
+            for column in 0..columns {
+                hash ^= u64::from(row[Column(column)].c as u32);
+                hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+            hash
+        })
+        .collect()
+}
+
+/// Returns how many rows the live screen shifted up between two snapshots.
+/// Content moves up as new output scrolls in, so current row `i` matches
+/// previous row `i + shift`. Only a shift that aligns every overlapping row is
+/// accepted, which avoids treating a redrawn prompt as a scroll.
+fn screen_scroll_delta(prev: &[u64], current: &[u64]) -> usize {
+    let len = prev.len().min(current.len());
+    if len < 2 || prev[..len] == current[..len] {
+        return 0;
+    }
+    for shift in 1..len {
+        let overlap = len - shift;
+        if overlap < 2 {
+            break;
+        }
+        if (0..overlap).all(|index| prev[index + shift] == current[index]) {
+            return shift;
+        }
+    }
+    0
 }
 
 /// Collects full rows between two absolute grid lines, including scrollback.
@@ -2311,7 +2402,47 @@ mod tests {
             " builtin printf '\\n__REPTERM_EXEC_END_1__:%s\\n' \"$__repterm_status\""
         ));
         assert!(is_exec_wrapper_line(" (exit \"$__repterm_status\")"));
+        assert!(is_exec_wrapper_line(
+            " builtin cd -- '/tmp/repo' && cargo test"
+        ));
         assert!(!is_exec_wrapper_line("cargo test"));
         assert!(!is_exec_wrapper_line("echo done"));
+    }
+
+    #[test]
+    fn repeated_command_binds_to_the_most_recent_echo() {
+        let command = "printf 'x\\n'";
+        let content = grid_content(&format!(
+            "user@host:~/repo$ {command}\r\nx\r\nuser@host:~/repo$ {command}\r\nx\r\nuser@host:~/repo$ "
+        ));
+        let cursor = content.grid.cursor.point.line.0;
+        let (echo_start, echo_end) =
+            command_echo_lines(&content, command, cursor).expect("echo should match");
+        // The first run's echo is on row 0 and its output on row 1, so the
+        // second run's echo must be lower than that.
+        assert!(echo_start > 1, "matched the older run at row {echo_start}");
+        assert_eq!(echo_end, echo_start);
+        let from = block_start_line(&content, command, cursor);
+        let output = clean_block_output(collect_block_lines(&content, from, cursor), command);
+        assert_eq!(from, echo_end + 1);
+        assert_eq!(output, "x");
+    }
+
+    #[test]
+    fn screen_scroll_delta_recovers_capped_scrollback_rotation() {
+        let previous: Vec<u64> = (0..8).collect();
+        // Two rows scrolled off the top and two new rows appeared at the bottom.
+        let current: Vec<u64> = vec![2, 3, 4, 5, 6, 7, 8, 9];
+        assert_eq!(screen_scroll_delta(&previous, &current), 2);
+        // Unchanged content must not look like a scroll.
+        assert_eq!(screen_scroll_delta(&previous, &previous), 0);
+        // A redrawn row without scrolling also stays put.
+        let mut redrawn = previous.clone();
+        redrawn[7] = 99;
+        assert_eq!(screen_scroll_delta(&previous, &redrawn), 0);
+        // Reaching the scrollback cap can hide part of a scroll from the
+        // history delta; the screen alignment recovers it.
+        assert_eq!(block_scroll_delta(3, &previous, 4, &current), 2);
+        assert_eq!(block_scroll_delta(3, &previous, 5, &current), 2);
     }
 }

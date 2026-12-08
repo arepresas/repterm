@@ -27,12 +27,12 @@ pub enum BlockStatus {
 }
 
 impl BlockStatus {
-    pub fn is_running(self) -> bool {
-        self == Self::Running
+    pub fn is_running(&self) -> bool {
+        *self == Self::Running
     }
 
-    pub fn is_failure(self) -> bool {
-        self == Self::Failure
+    pub fn is_failure(&self) -> bool {
+        *self == Self::Failure
     }
 
     pub fn label(self) -> &'static str {
@@ -560,7 +560,7 @@ mod tests {
         let persisted: Vec<_> = original.bookmarks().cloned().collect();
 
         let mut restored = BlockStore::default();
-        restored.restore_bookmarks(persisted.clone());
+        restored.restore_bookmarks(persisted);
         assert_eq!(restored.len(), 1);
         let block = restored.bookmarks().next().unwrap();
         assert_eq!(block.command, "cargo test");

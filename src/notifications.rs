@@ -344,7 +344,7 @@ mod tests {
             ]
         );
         assert_eq!(
-            buffer.push(b"\x1b]133;A\x1b\\\\\x1b]133;B\x07\x1b]133;D;0\x1b\\"),
+            buffer.push(b"\x1b]133;A\x1b\\\x1b]133;B\x07\x1b]133;D;0\x1b\\"),
             vec![
                 CommandMarker::PromptStart,
                 CommandMarker::PromptEnd,
