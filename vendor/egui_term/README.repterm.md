@@ -46,16 +46,6 @@ Tests for every patch live in the same files (`prompt_preservation_tests`,
 root at `tests/search.rs` so the root `cargo test` runs them; they use the
 doc-hidden `search_term_for_tests` and `scroll_to_line_for_tests` helpers.
 
-## Font-stack upgrades
-
-egui/eframe bumps can also move the font shaping and rasterization stack; the
-egui 0.38 bump pulls `harfrust` 0.15, `skrifa` 0.49, `vello_cpu` 0.4 and
-`fontique` 0.13. Those crates drive terminal cell metrics and glyph shaping,
-and the automated gates do not cover the rendered result. When merging a bump
-that changes them, check and record in the PR evidence: prompt alignment and
-cell width/height, ligatures on and off, CJK and emoji fallback, window resize,
-mouse selection and scrollback search.
-
 ## Syncing
 
 ```bash
