@@ -463,7 +463,7 @@ impl Tabs {
     ) -> Option<TaskFinished> {
         // A finish marker or a shell exit both close the command block, even
         // when notifications are disabled and no task will be reported.
-        self.finish_block(id, code);
+        self.finish_block(id, code, None);
         let tab_id = self.tab_for_pane(id)?;
         let tab_number = self
             .ids()
@@ -519,8 +519,10 @@ impl Tabs {
 
     /// Captures the output slice and closes the active block. Grid line numbers
     /// shift as output scrolls, so the stored history size is used to translate
-    /// the original start line into the current coordinate space.
-    fn finish_block(&mut self, pane_id: u64, code: Option<i32>) {
+    /// the original start line into the current coordinate space. When the
+    /// marker batch already contains the next command, its first output row is
+    /// an exclusive upper bound so a fast follow-up command is not absorbed.
+    fn finish_block(&mut self, pane_id: u64, code: Option<i32>, next_command: Option<&str>) {
         let Some(pane) = self.pane_mut(pane_id) else {
             return;
         };
@@ -536,7 +538,8 @@ impl Tabs {
             let content = pane.backend.sync();
             let history = content.grid.history_size();
             let scrolled = history.saturating_sub(start.history) as i32;
-            let end = content.grid.cursor.point.line.0;
+            let cursor = content.grid.cursor.point.line.0;
+            let end = block_end_line(content, next_command, cursor);
             let mut from = start.line.saturating_sub(scrolled);
             if from > end {
                 // The start position was lost because the cursor moved back
@@ -654,10 +657,10 @@ impl Tabs {
             .map(read_task_markers)
             .unwrap_or_default();
         let mut saw_finish = false;
-        for marker in markers {
+        for (index, marker) in markers.iter().enumerate() {
             match marker {
                 CommandMarker::Started(command) => {
-                    let name = command.as_deref().unwrap_or("command").to_owned();
+                    let name = command.clone().unwrap_or_else(|| "command".to_owned());
                     // The approved exec wrapper injects several lines that
                     // are not user commands; start_chat_task already
                     // registered the real command.
@@ -687,6 +690,7 @@ impl Tabs {
                 // markers; block capture already keys off command markers.
                 CommandMarker::PromptStart | CommandMarker::PromptEnd => {}
                 CommandMarker::Finished(code) => {
+                    let code = *code;
                     saw_finish = true;
                     if let Some(pane) = self.pane_mut(pane_id) {
                         // Keep the last prompt text; the cursor line may
@@ -699,6 +703,14 @@ impl Tabs {
                             pane.input_since_finish,
                         );
                     }
+                    let next_command = markers[index + 1..].iter().find_map(|marker| {
+                        let CommandMarker::Started(command) = marker else {
+                            return None;
+                        };
+                        let command = command.clone().unwrap_or_else(|| "command".to_owned());
+                        (!is_exec_wrapper_line(&command)).then_some(command)
+                    });
+                    self.finish_block(pane_id, code, next_command.as_deref());
                     if let Some(task) = self.finish_task(pane_id, code, now, threshold) {
                         finished.push(task);
                     }
@@ -1376,9 +1388,9 @@ fn truncate_event_file(path: Option<&Path>, offset: &mut u64, buffer: &mut Marke
     }
 }
 
-/// Lines injected by the approved-exec wrapper are not user commands. Only the
-/// wrapped command itself should become a block; the begin/end printf, status
-/// capture and trailing subshell would otherwise each open a block.
+/// Lines injected by the approved-exec wrapper are not user commands. The
+/// wrapper's output is captured by the exec path instead, so these markers must
+/// not open duplicate command blocks.
 fn is_exec_wrapper_line(command: &str) -> bool {
     let command = command.trim();
     command.contains("__REPTERM_EXEC_BEGIN_")
@@ -1430,6 +1442,19 @@ fn prompt_line(content: &RenderableContent) -> PromptLine {
         column: point.column.0,
         text: text.trim_end().to_owned(),
         prefix: prefix_cells.into_iter().map(|(_, ch)| ch).collect(),
+    }
+}
+
+/// Returns the last row that belongs to a finished block. When the marker batch
+/// already contains the next command, its first output row bounds the block so a
+/// fast follow-up command is not absorbed into the previous one.
+fn block_end_line(content: &RenderableContent, next_command: Option<&str>, cursor: i32) -> i32 {
+    match next_command {
+        Some(next) => {
+            let next_start = block_start_line(content, next, cursor);
+            cursor.min(next_start.saturating_sub(1))
+        }
+        None => cursor,
     }
 }
 
@@ -2171,6 +2196,34 @@ mod tests {
         assert!(
             !output.contains("printf"),
             "echo leaked into output: {output:?}"
+        );
+    }
+
+    #[test]
+    fn next_command_bounds_the_previous_block() {
+        // Both commands start and finish before the marker batch is polled. The
+        // first block must stop before the second command's echo and output.
+        let content = grid_content(concat!(
+            "user@host:~/repo$ printf 'one\\n'\r\n",
+            "one\r\n",
+            "user@host:~/repo$ printf 'two\\n'\r\n",
+            "two\r\n",
+            "user@host:~/repo$ ",
+        ));
+        let cursor = content.grid.cursor.point.line.0;
+        let first = "printf 'one\\n'";
+        let second = "printf 'two\\n'";
+        let from = block_start_line(&content, first, cursor);
+        let next_start = block_start_line(&content, second, cursor);
+        let end = block_end_line(&content, Some(second), cursor);
+        let output = clean_block_output(collect_block_lines(&content, from, end), first);
+
+        assert_eq!(end, next_start - 1);
+        assert!(output.contains("one"), "missing first output: {output:?}");
+        assert!(!output.contains("two"), "second output leaked: {output:?}");
+        assert!(
+            !output.contains(second),
+            "second command echo leaked: {output:?}"
         );
     }
 

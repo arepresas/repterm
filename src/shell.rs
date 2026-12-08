@@ -20,8 +20,9 @@ pub fn shell_name(shell: &str) -> &str {
 }
 
 /// The agent execute wrapper needs both POSIX `printf`/`$?` and the OSC 133
-/// prompt hooks. Hooks are only installed for bash and zsh, so other shells
-/// stay disabled instead of injecting a script whose completion we cannot track.
+/// prompt hooks. The wrapper itself is only enabled for bash and zsh; other
+/// shells stay disabled instead of injecting a script whose completion we
+/// cannot track. Prompt hooks still cover fish for command blocks.
 pub fn supports_exec_wrapper(shell: &str) -> bool {
     #[cfg(windows)]
     {

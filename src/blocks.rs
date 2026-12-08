@@ -249,12 +249,16 @@ impl BlockStore {
     }
 
     /// Keeps the newest blocks while preferring to evict non-bookmarked ones.
+    /// The newest block itself is never evicted, so an all-bookmarked history
+    /// still makes room for each new command.
     fn trim(&mut self) {
         while self.blocks.len() > MAX_BLOCKS {
             let victim = self
                 .blocks
                 .iter()
-                .position(|block| !block.bookmarked)
+                .enumerate()
+                .find(|(index, block)| !block.bookmarked && *index + 1 < self.blocks.len())
+                .map(|(index, _)| index)
                 .unwrap_or(0);
             self.blocks.remove(victim);
         }
@@ -359,15 +363,25 @@ pub fn split_prompt(line: &str) -> Option<(&str, &str)> {
     // Require a prompt-shaped prefix so ordinary output such as `100% done`
     // or a shell snippet is not mistaken for a prompt.
     for (index, ch) in line.char_indices().take_while(|(index, _)| *index < 128) {
-        if matches!(ch, '$' | '#' | '%')
-            && (index == 0 || line[..index].contains('@') || line[..index].contains(':'))
-        {
-            let after = &line[index + ch.len_utf8()..];
-            let rest = after.trim_start_matches([' ', '\t']);
-            if rest.len() != after.len() {
-                let prefix_end = index + ch.len_utf8() + (after.len() - rest.len());
-                return Some((&line[..prefix_end], &line[prefix_end..]));
-            }
+        let prefix = &line[..index];
+        let prompt_shaped = prefix.contains(['@', ':', '~', '/']);
+        let recognized = match ch {
+            '$' | '#' | '%' => index == 0 || prefix.contains('@') || prefix.contains(':'),
+            // Fish's default prompt ends in `>`; zsh themes commonly use `❯`.
+            // Require a prompt-shaped prefix for `>` so diff or markdown output
+            // such as `> quoted` is not mistaken for a prompt.
+            '>' => index > 0 && prefix.contains(['@', ':', '~']),
+            '❯' => index == 0 || prompt_shaped,
+            _ => false,
+        };
+        if !recognized {
+            continue;
+        }
+        let after = &line[index + ch.len_utf8()..];
+        let rest = after.trim_start_matches([' ', '\t']);
+        if rest.len() != after.len() {
+            let prefix_end = index + ch.len_utf8() + (after.len() - rest.len());
+            return Some((&line[..prefix_end], &line[prefix_end..]));
         }
     }
     None
@@ -449,6 +463,23 @@ mod tests {
         assert_eq!(store.len(), MAX_BLOCKS);
         assert!(store.block(first).is_some());
         assert_eq!(store.bookmarks().count(), 1);
+    }
+
+    #[test]
+    fn trimming_keeps_each_new_block_when_older_blocks_are_bookmarked() {
+        let mut store = BlockStore::default();
+        let mut oldest = None;
+        for index in 0..MAX_BLOCKS {
+            let id = store.begin(format!("bookmark {index}"), None, None, index as u64);
+            store.finish(id, Some(0), "", None, index as u64 + 1);
+            store.toggle_bookmark(id);
+            oldest.get_or_insert(id);
+        }
+        let newest = store.begin("new command", None, None, 500);
+        store.finish(newest, Some(0), "", None, 501);
+        assert_eq!(store.len(), MAX_BLOCKS);
+        assert!(store.block(newest).is_some());
+        assert!(store.block(oldest.unwrap()).is_none());
     }
 
     #[test]
@@ -536,9 +567,19 @@ mod tests {
             "cargo test"
         );
         assert_eq!(split_prompt("$ ls").unwrap().1, "ls");
+        assert_eq!(
+            split_prompt("user@host ~> cargo test").unwrap().1,
+            "cargo test"
+        );
+        assert_eq!(split_prompt("~/repo ❯ cargo test").unwrap().1, "cargo test");
+        assert_eq!(split_prompt("❯ ls").unwrap().1, "ls");
         assert!(is_prompt_line("% "));
+        assert!(is_prompt_line("user@host ~> "));
+        assert!(is_prompt_line("❯ "));
         assert!(!is_prompt_line("ls -la"));
         assert!(!is_prompt_line("100% done"));
         assert!(!is_prompt_line("echo $HOME"));
+        assert!(!is_prompt_line("a > b"));
+        assert!(!is_prompt_line("> quoted output"));
     }
 }

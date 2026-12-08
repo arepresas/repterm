@@ -134,7 +134,11 @@ pub(super) fn show(
             let hidden_start = view.start_line + AUTO_COLLAPSE_LINES as i32;
             if hidden_start <= bottom_line {
                 let from = hidden_start.max(top_line);
-                let to = view.end_line.min(bottom_line);
+                // Stop at the last captured output row instead of the block's
+                // cursor row: the latter can already be the next prompt, which
+                // would be covered by the collapsed overlay.
+                let last_output_line = view.start_line + view.output_lines as i32 - 1;
+                let to = last_output_line.min(view.end_line).min(bottom_line);
                 if to >= from {
                     let overlay = egui::Rect::from_min_max(
                         egui::pos2(

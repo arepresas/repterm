@@ -4,5 +4,4 @@
 //! exposes the window-independent execute policy so integration tests such as
 //! `tests/exec_policy.rs` can exercise it directly.
 
-pub mod blocks;
 pub mod exec;
