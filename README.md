@@ -96,8 +96,8 @@ re-run it, ask the AI to explain the error, bookmark it, or collapse long output
 start and end of its block.
 
 Blocks are kept in memory for the active pane (the newest 200 per pane). Only
-bookmarks are written to the workspace file; raw command output is never
-persisted, so bookmarks restore their command and result metadata without
+bookmarks are written to the workspace file. Captured output is cleared
+before save, so bookmarks restore their command and result metadata without
 copying captured output to disk. Prompt hooks are installed for
 every supported shell (bash, zsh and fish) even when notifications and execute
 mode are off, because command blocks use them too. With Oh My Zsh and the default

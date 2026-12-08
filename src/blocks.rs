@@ -252,18 +252,12 @@ impl BlockStore {
     pub fn restore_bookmarks(&mut self, bookmarks: impl IntoIterator<Item = CommandBlock>) {
         let mut restored: VecDeque<CommandBlock> = bookmarks
             .into_iter()
-            .filter(|block| block.bookmarked)
+            .filter(|block| block.bookmarked && block.ended_ms.is_some())
             .map(|mut block| {
                 self.next_id = self.next_id.saturating_add(1).max(1);
                 block.id = self.next_id;
                 block.start_line = None;
                 block.end_line = None;
-                // A block bookmarked while its command was still running would
-                // otherwise restore as a permanent spinner. Treat it as ended
-                // so the restored entry renders as a finished block.
-                if block.ended_ms.is_none() {
-                    block.ended_ms = Some(block.started_ms);
-                }
                 block.collapsed = block.collapse_span() > AUTO_COLLAPSE_LINES;
                 block
             })
@@ -609,9 +603,7 @@ mod tests {
 
         let mut restored = BlockStore::default();
         restored.restore_bookmarks(persisted);
-        let block = restored.bookmarks().next().unwrap();
-        assert_eq!(block.status(), BlockStatus::Failure);
-        assert_eq!(block.ended_ms, Some(1_000));
+        assert!(restored.bookmarks().next().is_none());
     }
 
     #[test]

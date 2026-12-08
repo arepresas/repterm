@@ -1515,8 +1515,17 @@ impl eframe::App for App {
                                 .set_broadcast_targets(targets);
                         }
                         let response = ui.add(terminal);
-                        if let Some(action) = block_ui::show(ui, pane, rect, &theme) {
-                            block_action = Some((pane.backend.id, action));
+                        let modals_open = chat_open
+                            || settings_open
+                            || picker_open
+                            || palette_open
+                            || permission_pending
+                            || pending_close
+                            || search_open;
+                        if !modals_open {
+                            if let Some(action) = block_ui::show(ui, pane, rect, &theme) {
+                                block_action = Some((pane.backend.id, action));
+                            }
                         }
                         if response.clicked() {
                             clicked_pane = Some(index);

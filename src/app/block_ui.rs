@@ -243,7 +243,8 @@ pub(super) fn show(
                 {
                     clicked = Some(BlockAction::Bookmark(hovered));
                 }
-                if block.collapse_span() > AUTO_COLLAPSE_LINES
+                if !block.start_line.is_none()
+                    && block.collapse_span() > AUTO_COLLAPSE_LINES
                     && ui
                         .small_button(if block.collapsed {
                             "Expand"
@@ -313,6 +314,13 @@ impl App {
                         .filter(|block| block.failed())
                         .map(explain_prompt)
                 });
+                let busy = self.chat.rx.is_some()
+                    || self.chat.running_exec.is_some()
+                    || self.chat.pending_exec.is_some();
+                if busy {
+                    log::warn!("command block explain skipped while chat is busy");
+                    return;
+                }
                 if let Some(prompt) = prompt {
                     self.chat.input = prompt;
                     self.open_chat(ctx);
