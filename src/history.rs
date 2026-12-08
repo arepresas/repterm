@@ -23,6 +23,10 @@ struct Entry {
 #[derive(Clone, Debug, Default)]
 pub struct History {
     entries: Vec<Entry>,
+    /// Whether at least one shell history file was readable. When it is, the
+    /// shell already persists commands (and filters space-prefixed ones), so
+    /// marker observations are not replayed into memory.
+    file_available: bool,
 }
 
 /// A completion for the command line currently being edited.
@@ -46,23 +50,27 @@ impl History {
     pub fn load_for(shell: Option<&str>) -> Self {
         let shell = shell.map(crate::shell::shell_name).unwrap_or("");
         let mut raw = Vec::new();
+        let mut file_available = false;
         for path in history_files(shell) {
-            match std::fs::read_to_string(&path) {
-                Ok(text) => raw.extend(parse_history(shell, &text)),
+            match read_history_file(&path) {
+                Ok(text) => {
+                    file_available = true;
+                    raw.extend(parse_history(shell, &text));
+                }
                 Err(err) => log::debug!("could not read history {}: {err}", path.display()),
             }
         }
-        Self::from_raw(raw)
+        Self::from_raw(raw, file_available)
     }
 
     /// Parses a history file body. Kept separate from [`Self::load_for`] so the
     /// formats can be tested without touching the user's home directory.
     #[cfg(test)]
     pub fn from_text(shell: &str, text: &str) -> Self {
-        Self::from_raw(parse_history(crate::shell::shell_name(shell), text))
+        Self::from_raw(parse_history(crate::shell::shell_name(shell), text), true)
     }
 
-    fn from_raw(raw: Vec<RawEntry>) -> Self {
+    fn from_raw(raw: Vec<RawEntry>, file_available: bool) -> Self {
         let mut by_command: HashMap<String, Entry> = HashMap::new();
         for raw in raw.into_iter().rev().take(MAX_ENTRIES).rev() {
             let Some(command) = clean_command(&raw.command) else {
@@ -80,7 +88,10 @@ impl History {
         // suggestions are stable across restarts.
         let mut entries: Vec<_> = by_command.into_values().collect();
         entries.sort_by(|a, b| a.command.cmp(&b.command));
-        Self { entries }
+        Self {
+            entries,
+            file_available,
+        }
     }
 
     pub fn is_empty(&self) -> bool {
@@ -94,7 +105,15 @@ impl History {
 
     /// Adds a command observed in the current session. This is the fallback
     /// when no history file is readable and keeps `Ctrl+R` useful immediately.
+    ///
+    /// When a history file was loaded, the shell already persists commands and
+    /// applies its own `HIST_IGNORE_SPACE` filtering. Replaying marker
+    /// observations would defeat that (bash strips the leading space from
+    /// `$BASH_COMMAND` before the marker is written), so it is skipped.
     pub fn record(&mut self, command: &str) {
+        if self.file_available {
+            return;
+        }
         self.record_at(command, now_secs());
     }
 
@@ -249,6 +268,10 @@ fn clean_command(command: &str) -> Option<String> {
     }
 }
 
+/// Cap the bytes read from one history file. `MAX_ENTRIES` only bounds the
+/// parsed entries, so a huge file would still be read into memory first.
+const MAX_HISTORY_FILE_BYTES: u64 = 4 * 1024 * 1024;
+
 fn history_files(shell: &str) -> Vec<PathBuf> {
     let home = std::env::var_os("HOME").map(PathBuf::from);
     let histfile = std::env::var_os("HISTFILE")
@@ -281,6 +304,26 @@ fn history_files(shell: &str) -> Vec<PathBuf> {
 struct RawEntry {
     command: String,
     when: u64,
+}
+
+fn read_history_file(path: &std::path::Path) -> std::io::Result<String> {
+    use std::io::{Read, Seek, SeekFrom};
+
+    let mut file = std::fs::File::open(path)?;
+    let len = file.metadata()?.len();
+    let mut bytes = Vec::new();
+    if len > MAX_HISTORY_FILE_BYTES {
+        file.seek(SeekFrom::Start(len - MAX_HISTORY_FILE_BYTES))?;
+        file.read_to_end(&mut bytes)?;
+        // Drop the partial first line so the parser does not see a truncated
+        // command.
+        if let Some(newline) = bytes.iter().position(|byte| *byte == b'\n') {
+            bytes.drain(..=newline);
+        }
+    } else {
+        file.read_to_end(&mut bytes)?;
+    }
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
 fn parse_history(shell: &str, text: &str) -> Vec<RawEntry> {
@@ -539,5 +582,24 @@ mod tests {
         let history = History::from_text("/bin/bash", " ls\npwd\n");
         assert_eq!(history.len(), 1);
         assert_eq!(history.search("", 10), vec!["pwd".to_owned()]);
+    }
+
+    #[test]
+    fn marker_history_is_ignored_when_a_history_file_was_loaded() {
+        let mut history = History::from_text("/bin/bash", "ls\n");
+        history.record("secret-token");
+        assert_eq!(history.len(), 1);
+        assert_eq!(history.search("secret", 10), Vec::<String>::new());
+    }
+
+    #[test]
+    fn marker_history_falls_back_when_no_history_file_is_readable() {
+        let mut history = History::default();
+        history.record("secret-token");
+        assert_eq!(history.len(), 1);
+        assert_eq!(
+            history.search("secret", 10),
+            vec!["secret-token".to_owned()]
+        );
     }
 }

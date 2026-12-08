@@ -483,92 +483,130 @@ impl Tabs {
             .flat_map(|tab| tab.panes.iter().map(|pane| pane.backend.id))
             .collect::<Vec<_>>()
         {
-            // The shell writes the finish marker before printing the prompt.
-            // Comparing the marker's write time with the last key press tells
-            // whether the user typed at the fresh prompt before we read it.
-            let marker_time = self.pane_mut(pane_id).and_then(|pane| {
-                pane.event_path
-                    .as_deref()
-                    .and_then(|path| std::fs::metadata(path).ok())
-                    .and_then(|metadata| metadata.modified().ok())
-            });
-            let markers = self
-                .pane_mut(pane_id)
-                .map(read_task_markers)
-                .unwrap_or_default();
-            let mut saw_finish = false;
-            for marker in markers {
-                match marker {
-                    CommandMarker::Started(command) => {
-                        let command = command.unwrap_or_else(|| "command".to_owned());
-                        // The first line of an approved exec wrapper is the
-                        // begin-marker printf; start_chat_task already
-                        // registered the real command.
-                        if command.contains("__REPTERM_EXEC_BEGIN_") {
-                            continue;
-                        }
-                        // Prompt-hook setup lines are shell input too; keep
-                        // them out of suggestions.
-                        if command.contains("REPTERM_EVENTS") || command.contains("__repterm_") {
-                            continue;
-                        }
-                        self.recent_commands.push(command.clone());
-                        let keep_chat_timer = self
-                            .pane_mut(pane_id)
-                            .and_then(|pane| pane.task.as_ref())
-                            .is_some_and(|task| {
-                                task.from_chat && task.command.trim() == command.trim()
-                            });
-                        if !keep_chat_timer {
-                            self.start_task(pane_id, command, false);
-                        }
+            self.poll_pane(pane_id, threshold, now, &mut finished, true);
+        }
+        finished
+    }
+
+    /// Reads one pane's markers immediately, ignoring the normal poll interval.
+    /// History keys use this so a command that started since the last poll is
+    /// never mistaken for an idle prompt. The prompt snapshot is left to the
+    /// regular poll; the fast path only needs the task state.
+    pub fn refresh_task_state(
+        &mut self,
+        pane_id: u64,
+        threshold: Option<Duration>,
+        now: Instant,
+    ) -> Vec<TaskFinished> {
+        let pending = self.pane(pane_id).is_some_and(|pane| {
+            pane.event_path.as_deref().is_some_and(|path| {
+                std::fs::metadata(path)
+                    .map(|metadata| metadata.len() != pane.event_offset)
+                    .unwrap_or(false)
+            })
+        });
+        if !pending {
+            return Vec::new();
+        }
+        let mut finished = Vec::new();
+        self.poll_pane(pane_id, threshold, now, &mut finished, false);
+        finished
+    }
+
+    fn poll_pane(
+        &mut self,
+        pane_id: u64,
+        threshold: Option<Duration>,
+        now: Instant,
+        finished: &mut Vec<TaskFinished>,
+        refresh_prompt: bool,
+    ) {
+        // The shell writes the finish marker before printing the prompt.
+        // Comparing the marker's write time with the last key press tells
+        // whether the user typed at the fresh prompt before we read it.
+        let marker_time = self.pane_mut(pane_id).and_then(|pane| {
+            pane.event_path
+                .as_deref()
+                .and_then(|path| std::fs::metadata(path).ok())
+                .and_then(|metadata| metadata.modified().ok())
+        });
+        let markers = self
+            .pane_mut(pane_id)
+            .map(read_task_markers)
+            .unwrap_or_default();
+        let mut saw_finish = false;
+        for marker in markers {
+            match marker {
+                CommandMarker::Started(command) => {
+                    let name = command.as_deref().unwrap_or("command").to_owned();
+                    // The first line of an approved exec wrapper is the
+                    // begin-marker printf; start_chat_task already registered
+                    // the real command.
+                    if name.contains("__REPTERM_EXEC_BEGIN_") {
+                        continue;
                     }
-                    CommandMarker::Finished(code) => {
-                        saw_finish = true;
-                        if let Some(pane) = self.pane_mut(pane_id) {
-                            // Keep the last prompt text; the cursor line may
-                            // already contain a user keystroke at the new
-                            // prompt. The match below only snapshots a fresh
-                            // prompt with no later input.
-                            pane.input_since_finish = input_after_marker(
-                                pane.last_input,
-                                marker_time,
-                                pane.input_since_finish,
-                            );
-                        }
-                        if let Some(task) = self.finish_task(pane_id, code, now, threshold) {
-                            finished.push(task);
-                        }
+                    // Prompt-hook setup lines are shell input too; keep them
+                    // out of suggestions.
+                    if name.contains("REPTERM_EVENTS") || name.contains("__repterm_") {
+                        continue;
+                    }
+                    if let Some(raw) = command.as_deref().filter(|raw| is_history_command(raw)) {
+                        // Keep the raw text: a leading space still reaches
+                        // `clean_command` so HIST_IGNORE_SPACE is honoured.
+                        self.recent_commands.push(raw.to_owned());
+                    }
+                    let keep_chat_timer = self
+                        .pane_mut(pane_id)
+                        .and_then(|pane| pane.task.as_ref())
+                        .is_some_and(|task| task.from_chat && task.command.trim() == name.trim());
+                    if !keep_chat_timer {
+                        self.start_task(pane_id, name, false);
                     }
                 }
-            }
-            if !saw_finish {
-                if let Some(pane) = self.pane_mut(pane_id) {
-                    if pane.notification_hooks && pane.task.is_none() {
-                        let content = pane.backend.sync();
-                        let current = prompt_line(content);
-                        match pane.prompt_line.as_ref() {
-                            // A stray key pressed and deleted again leaves the
-                            // screen at the recorded prompt, so allow exec again
-                            // without waiting for another command.
-                            Some(expected) if current.text == expected.text => {
-                                pane.input_since_finish = false;
-                                pane.prompt_line = Some(current);
-                            }
-                            Some(_) if !pane.input_since_finish => {
-                                // Refresh line/column after resize or background writes.
-                                pane.prompt_line = Some(current);
-                            }
-                            None if !pane.input_since_finish => {
-                                pane.prompt_line = Some(current);
-                            }
-                            _ => {}
-                        }
+                CommandMarker::Finished(code) => {
+                    saw_finish = true;
+                    if let Some(pane) = self.pane_mut(pane_id) {
+                        // Keep the last prompt text; the cursor line may
+                        // already contain a user keystroke at the new prompt.
+                        // The match below only snapshots a fresh prompt with no
+                        // later input.
+                        pane.input_since_finish = input_after_marker(
+                            pane.last_input,
+                            marker_time,
+                            pane.input_since_finish,
+                        );
+                    }
+                    if let Some(task) = self.finish_task(pane_id, code, now, threshold) {
+                        finished.push(task);
                     }
                 }
             }
         }
-        finished
+        if refresh_prompt && !saw_finish {
+            if let Some(pane) = self.pane_mut(pane_id) {
+                if pane.notification_hooks && pane.task.is_none() {
+                    let content = pane.backend.sync();
+                    let current = prompt_line(content);
+                    match pane.prompt_line.as_ref() {
+                        // A stray key pressed and deleted again leaves the
+                        // screen at the recorded prompt, so allow exec again
+                        // without waiting for another command.
+                        Some(expected) if current.text == expected.text => {
+                            pane.input_since_finish = false;
+                            pane.prompt_line = Some(current);
+                        }
+                        Some(_) if !pane.input_since_finish => {
+                            // Refresh line/column after resize or background writes.
+                            pane.prompt_line = Some(current);
+                        }
+                        None if !pane.input_since_finish => {
+                            pane.prompt_line = Some(current);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
     }
 
     fn clear_tab_badges(&mut self, id: u64) {
@@ -670,9 +708,9 @@ impl Tabs {
     /// last rendered frame instead of cloning the whole grid a second time.
     ///
     /// Unlike the `Ctrl+R` path, this rejects a line where the cursor sits in
-    /// the middle of the command. Only a character directly under the cursor
-    /// counts as mid-line editing; a right prompt farther to the right does not
-    /// suppress the suggestion.
+    /// the middle of the command. A character at the cursor or immediately
+    /// after it counts as mid-line editing; a right prompt farther to the
+    /// right does not suppress the suggestion.
     pub fn pane_ghost_input_line(&self, pane_id: u64) -> Option<String> {
         // Without prompt hooks `pane.task` is never populated, so a foreground
         // command cannot be detected. Keep suggestions off instead of risking
@@ -706,10 +744,17 @@ impl Tabs {
         input_line_from_cells(
             cursor.line.0,
             cursor.column.0,
-            content
-                .grid
-                .display_iter()
-                .map(|indexed| (indexed.point.line.0, indexed.point.column.0, indexed.c)),
+            content.grid.display_iter().map(|indexed| {
+                (
+                    indexed.point.line.0,
+                    indexed.point.column.0,
+                    indexed.c,
+                    indexed
+                        .cell
+                        .flags
+                        .contains(alacritty_terminal::term::cell::Flags::WIDE_CHAR_SPACER),
+                )
+            }),
             require_end,
         )
     }
@@ -963,10 +1008,21 @@ fn history_input_allowed(in_task: bool, terminal_mode: alacritty_terminal::term:
     !in_task && !terminal_mode.contains(alacritty_terminal::term::TermMode::ALT_SCREEN)
 }
 
-/// Extracts the text before the cursor from terminal cells. Only cells on the
-/// cursor line and before the cursor are collected. With `require_end`, a
-/// non-whitespace cell directly under the cursor marks mid-line editing and
-/// returns `None`; cells farther right (a right prompt) are ignored.
+/// Commands that should be offered as history suggestions. Empty markers and
+/// the prompt hooks' own setup lines are skipped, and a leading space is kept
+/// so the caller can honour `HIST_IGNORE_SPACE`.
+fn is_history_command(command: &str) -> bool {
+    !command.trim().is_empty()
+        && !command.contains("__REPTERM_EXEC_BEGIN_")
+        && !command.contains("REPTERM_EVENTS")
+        && !command.contains("__repterm_")
+}
+
+/// Extracts the text before the cursor from terminal cells. Wide characters
+/// occupy one string character but two cells, so the spacer cell is skipped.
+/// With `require_end`, non-whitespace text at or immediately beside the cursor
+/// marks mid-line editing and returns `None`. Text farther right (a right
+/// prompt) is ignored.
 fn input_line_from_cells<I>(
     cursor_line: i32,
     cursor_column: usize,
@@ -974,24 +1030,30 @@ fn input_line_from_cells<I>(
     require_end: bool,
 ) -> Option<String>
 where
-    I: IntoIterator<Item = (i32, usize, char)>,
+    I: IntoIterator<Item = (i32, usize, char, bool)>,
 {
-    let mut line = vec![' '; cursor_column];
-    let mut editing_at_cursor = false;
-    for (line_index, column, ch) in cells {
-        if line_index != cursor_line {
-            continue;
-        }
-        if column < cursor_column {
-            line[column] = ch;
-        } else if column == cursor_column && !ch.is_whitespace() {
-            editing_at_cursor = true;
+    let mut cells: Vec<(usize, char)> = cells
+        .into_iter()
+        .filter(|(line_index, _, _, spacer)| *line_index == cursor_line && !*spacer)
+        .map(|(_, column, ch, _)| (column, ch))
+        .collect();
+    cells.sort_unstable_by_key(|(column, _)| *column);
+    if require_end {
+        let after_cursor = cursor_column.saturating_add(1);
+        let editing_near_cursor = cells.iter().any(|(column, ch)| {
+            *column >= cursor_column && *column <= after_cursor && !ch.is_whitespace()
+        });
+        if editing_near_cursor {
+            return None;
         }
     }
-    if require_end && editing_at_cursor {
-        return None;
-    }
-    Some(line.into_iter().collect())
+    Some(
+        cells
+            .into_iter()
+            .filter(|(column, _)| *column < cursor_column)
+            .map(|(_, ch)| ch)
+            .collect(),
+    )
 }
 
 fn snapshot_cwd(cwd: Option<&str>) -> Option<PathBuf> {
@@ -1310,15 +1372,25 @@ mod tests {
     }
 
     #[test]
+    fn history_command_filter_skips_setup_and_empty_markers() {
+        assert!(is_history_command("git status"));
+        assert!(is_history_command(" secret"));
+        assert!(!is_history_command("   "));
+        assert!(!is_history_command("REPTERM_EVENTS=/tmp/events"));
+        assert!(!is_history_command("__repterm_preexec"));
+        assert!(!is_history_command("printf __REPTERM_EXEC_BEGIN_"));
+    }
+
+    #[test]
     fn ghost_input_line_ignores_text_right_of_the_cursor() {
         let cells = vec![
-            (0, 0, 'l'),
-            (0, 1, 's'),
-            (0, 2, ' '),
-            (0, 20, 'm'),
-            (0, 21, 'a'),
-            (0, 22, 'i'),
-            (0, 23, 'n'),
+            (0, 0, 'l', false),
+            (0, 1, 's', false),
+            (0, 2, ' ', false),
+            (0, 20, 'm', false),
+            (0, 21, 'a', false),
+            (0, 22, 'i', false),
+            (0, 23, 'n', false),
         ];
         assert_eq!(
             input_line_from_cells(0, 3, cells.clone(), true),
@@ -1333,11 +1405,11 @@ mod tests {
     #[test]
     fn ghost_input_line_rejects_text_at_the_cursor() {
         let cells = vec![
-            (0, 0, 'l'),
-            (0, 1, 's'),
-            (0, 2, ' '),
-            (0, 3, '-'),
-            (0, 4, 'l'),
+            (0, 0, 'l', false),
+            (0, 1, 's', false),
+            (0, 2, ' ', false),
+            (0, 3, '-', false),
+            (0, 4, 'l', false),
         ];
         assert_eq!(input_line_from_cells(0, 3, cells.clone(), true), None);
         // Ctrl+R still sees the text before the cursor while the user edits.
@@ -1348,8 +1420,47 @@ mod tests {
     }
 
     #[test]
+    fn ghost_input_line_rejects_text_immediately_after_a_space_cursor() {
+        // `git  status` with the cursor after the first space: the text after
+        // the whitespace cell under the cursor is still mid-line editing.
+        let cells = vec![
+            (0, 0, 'g', false),
+            (0, 1, 'i', false),
+            (0, 2, 't', false),
+            (0, 3, ' ', false),
+            (0, 4, ' ', false),
+            (0, 5, 's', false),
+            (0, 6, 't', false),
+        ];
+        assert_eq!(input_line_from_cells(0, 4, cells, true), None);
+    }
+
+    #[test]
+    fn ghost_input_line_preserves_wide_chars() {
+        // '日' occupies two cells; the spacer cell must not become an extra space.
+        let cells = vec![
+            (0, 0, 'e', false),
+            (0, 1, 'c', false),
+            (0, 2, 'h', false),
+            (0, 3, 'o', false),
+            (0, 4, ' ', false),
+            (0, 5, '日', false),
+            (0, 6, ' ', true),
+        ];
+        assert_eq!(
+            input_line_from_cells(0, 7, cells, true).as_deref(),
+            Some("echo 日")
+        );
+    }
+
+    #[test]
     fn input_line_ignores_other_rows() {
-        let cells = vec![(0, 0, '$'), (0, 1, ' '), (0, 2, 'l'), (1, 0, 'g')];
+        let cells = vec![
+            (0, 0, '$', false),
+            (0, 1, ' ', false),
+            (0, 2, 'l', false),
+            (1, 0, 'g', false),
+        ];
         assert_eq!(
             input_line_from_cells(0, 3, cells, true),
             Some("$ l".to_owned())

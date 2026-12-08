@@ -3126,6 +3126,7 @@ dependencies = [
  "regex",
  "serde",
  "serde_json",
+ "unicode-width",
  "ureq",
 ]
 

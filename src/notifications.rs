@@ -65,7 +65,7 @@ impl TaskFinished {
     }
 
     pub fn title(&self) -> String {
-        let command = clip(&self.command, 48);
+        let command = clip(self.command.trim(), 48);
         let status = if self.failed() { "failed" } else { "finished" };
         format!("repterm: {command} {status} (tab {})", self.tab_number)
     }

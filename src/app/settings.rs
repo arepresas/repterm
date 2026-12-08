@@ -180,6 +180,7 @@ impl App {
             self.settings_show_footer = saved.show_footer;
             self.settings_save_error = None;
         }
+        self.history.set_enabled(self.settings.history_suggestions);
         self.settings_open = false;
     }
 
@@ -531,6 +532,7 @@ impl App {
         preview.notify_threshold_secs = self.settings_notify_threshold;
         preview.focus_on_notification_click = self.settings_focus_on_click;
         self.settings = preview;
+        self.history.set_enabled(self.settings.history_suggestions);
 
         match action {
             SettingsAction::Refresh => self.load_models(ctx),
