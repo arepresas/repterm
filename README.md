@@ -77,13 +77,13 @@ Press `Ctrl+F` (`Ctrl+Shift+F` starts with regex enabled) to search the active p
 
 ## Ghost suggestions and history search
 
-repterm reads the active shell's local history file (`~/.zsh_history` for zsh, `~/.bash_history` for bash, or `~/.local/share/fish/fish_history` for fish; `$HISTFILE` and `$XDG_DATA_HOME` are honored). When the text before the cursor matches the beginning of a previous command, the rest of that command appears as faint ghost text. `Tab` or `→` accepts it and `Esc` dismisses it. Suggestions stay hidden while a command or full-screen app is running and also work when the history file cannot be read: commands observed through the existing prompt markers are kept in memory for the current session.
+repterm reads the active shell's local history file (`~/.zsh_history` for zsh, `~/.bash_history` for bash, or `~/.local/share/fish/fish_history` for fish; `$HISTFILE` and `$XDG_DATA_HOME` are honored). When the text before the cursor matches the beginning of a previous command, the rest of that command appears as faint ghost text. `Tab` or `→` accepts it and `Esc` dismisses it. Suggestions stay hidden while a command or full-screen app is running. When the history file cannot be read, commands observed through the existing prompt hooks (zsh, bash and fish) are kept in memory for the current session.
 
 Press `Ctrl+R` for a fuzzy history palette. Type any subsequence of a command to filter it, use `↑`/`↓` to move, and `Enter` to replace the current input line with the selection. `Shift+Enter` inserts and runs it. The palette also falls back to the typed query when no history entry matches.
 
 History is local-only: suggestions and `Ctrl+R` never call the model or any network service. It is sent only when you explicitly type a `!question`, as described in the AI section. Turn the feature off with **Settings → Local history suggestions**; this disables both ghost text and the palette (`history_suggestions` in the settings file).
 
-`zsh-autosuggestions` can stay enabled. Both features read zsh history independently, so they may show the same suffix; disable one of them if you prefer a single suggestion source. repterm's ghost text is painted by the terminal UI and does not modify your prompt, widgets or shell plugins. Other shells fall back to current-session commands until a supported history file is available.
+`zsh-autosuggestions` and fish inline suggestions can stay enabled. repterm hides its ghost text while the shell already paints a suggestion at the cursor, so the two never overlap; disable one of them if you prefer a single suggestion source. Right prompts are ignored. repterm's ghost text is painted by the terminal UI and does not modify your prompt, widgets or shell plugins. Other shells have neither a supported history file nor prompt hooks, so they do not get suggestions.
 
 ## Session footer
 

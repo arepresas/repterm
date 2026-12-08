@@ -73,6 +73,7 @@ impl App {
             return;
         };
         self.palette.open = false;
+        self.history.palette.open = false;
         self.picker = Some(Picker {
             query: String::new(),
             branches: None,

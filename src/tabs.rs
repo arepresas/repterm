@@ -663,40 +663,54 @@ impl Tabs {
             .map(|pane| pane.shell.as_str())
     }
 
-    /// Text before the cursor on the current terminal line. Used by ghost
-    /// suggestions; returning `None` while a command or a full-screen app is
-    /// running keeps suggestions out of TUIs and interactive prompts.
-    pub fn pane_input_line(&mut self, pane_id: u64) -> Option<String> {
-        let pane = self.pane_mut(pane_id)?;
-        if pane.task.is_some() {
-            return None;
-        }
-        let content = pane.backend.sync();
-        if content
-            .terminal_mode
-            .contains(alacritty_terminal::term::TermMode::ALT_SCREEN)
-        {
+    /// Text before the cursor for ghost suggestions. Returning `None` while a
+    /// command or a full-screen app is running keeps suggestions out of TUIs
+    /// and interactive prompts. The grid is not re-synced here:
+    /// `TerminalView::show` already refreshed `last_content`, so this reads the
+    /// last rendered frame instead of cloning the whole grid a second time.
+    ///
+    /// Unlike the `Ctrl+R` path, this rejects a line where the cursor sits in
+    /// the middle of the command. Only a character directly under the cursor
+    /// counts as mid-line editing; a right prompt farther to the right does not
+    /// suppress the suggestion.
+    pub fn pane_ghost_input_line(&self, pane_id: u64) -> Option<String> {
+        self.pane_input_line_inner(pane_id, true)
+    }
+
+    /// Whether history search may run in this pane: no command is running and
+    /// the pane is not showing a full-screen application.
+    pub fn pane_history_available(&self, pane_id: u64) -> bool {
+        self.pane(pane_id).is_some_and(|pane| {
+            history_input_allowed(
+                pane.task.is_some(),
+                pane.backend.last_content().terminal_mode,
+            )
+        })
+    }
+
+    fn pane_input_line_inner(&self, pane_id: u64, require_end: bool) -> Option<String> {
+        let pane = self.pane(pane_id)?;
+        let content = pane.backend.last_content();
+        if !history_input_allowed(pane.task.is_some(), content.terminal_mode) {
             return None;
         }
         let cursor = content.grid.cursor.point;
-        let width = cursor.column.0;
-        let mut cells = vec![' '; width];
-        let mut text_after_cursor = false;
-        for indexed in content.grid.display_iter() {
-            if indexed.point.line != cursor.line {
-                continue;
-            }
-            let column = indexed.point.column.0;
-            if column < width {
-                cells[column] = indexed.c;
-            } else if !indexed.c.is_whitespace() {
-                text_after_cursor = true;
-            }
-        }
-        if text_after_cursor {
-            return None;
-        }
-        Some(cells.into_iter().collect())
+        input_line_from_cells(
+            cursor.line.0,
+            cursor.column.0,
+            content
+                .grid
+                .display_iter()
+                .map(|indexed| (indexed.point.line.0, indexed.point.column.0, indexed.c)),
+            require_end,
+        )
+    }
+
+    fn pane(&self, pane_id: u64) -> Option<&Pane> {
+        self.entries
+            .values()
+            .flat_map(|tab| tab.panes.iter())
+            .find(|pane| pane.backend.id == pane_id)
     }
 
     /// Drains commands observed by the shell hooks since the last poll.
@@ -933,6 +947,43 @@ impl Tab {
             .map(|pane| pane.title.as_str())
             .unwrap_or("shell")
     }
+}
+
+/// History input is only safe at a normal shell prompt, never while a command
+/// is running or an application owns the alternate screen.
+fn history_input_allowed(in_task: bool, terminal_mode: alacritty_terminal::term::TermMode) -> bool {
+    !in_task && !terminal_mode.contains(alacritty_terminal::term::TermMode::ALT_SCREEN)
+}
+
+/// Extracts the text before the cursor from terminal cells. Only cells on the
+/// cursor line and before the cursor are collected. With `require_end`, a
+/// non-whitespace cell directly under the cursor marks mid-line editing and
+/// returns `None`; cells farther right (a right prompt) are ignored.
+fn input_line_from_cells<I>(
+    cursor_line: i32,
+    cursor_column: usize,
+    cells: I,
+    require_end: bool,
+) -> Option<String>
+where
+    I: IntoIterator<Item = (i32, usize, char)>,
+{
+    let mut line = vec![' '; cursor_column];
+    let mut editing_at_cursor = false;
+    for (line_index, column, ch) in cells {
+        if line_index != cursor_line {
+            continue;
+        }
+        if column < cursor_column {
+            line[column] = ch;
+        } else if column == cursor_column && !ch.is_whitespace() {
+            editing_at_cursor = true;
+        }
+    }
+    if require_end && editing_at_cursor {
+        return None;
+    }
+    Some(line.into_iter().collect())
 }
 
 fn snapshot_cwd(cwd: Option<&str>) -> Option<PathBuf> {
@@ -1240,6 +1291,61 @@ mod tests {
     #[test]
     fn no_tabs_left_means_no_active_tab() {
         assert_eq!(select_active_after_removal(&[], 0, Some(0)), None);
+    }
+
+    #[test]
+    fn history_input_is_disabled_in_tasks_and_full_screen_apps() {
+        use alacritty_terminal::term::TermMode;
+        assert!(history_input_allowed(false, TermMode::empty()));
+        assert!(!history_input_allowed(true, TermMode::empty()));
+        assert!(!history_input_allowed(false, TermMode::ALT_SCREEN));
+    }
+
+    #[test]
+    fn ghost_input_line_ignores_text_right_of_the_cursor() {
+        let cells = vec![
+            (0, 0, 'l'),
+            (0, 1, 's'),
+            (0, 2, ' '),
+            (0, 20, 'm'),
+            (0, 21, 'a'),
+            (0, 22, 'i'),
+            (0, 23, 'n'),
+        ];
+        assert_eq!(
+            input_line_from_cells(0, 3, cells.clone(), true),
+            Some("ls ".to_owned())
+        );
+        assert_eq!(
+            input_line_from_cells(0, 3, cells, false),
+            Some("ls ".to_owned())
+        );
+    }
+
+    #[test]
+    fn ghost_input_line_rejects_text_at_the_cursor() {
+        let cells = vec![
+            (0, 0, 'l'),
+            (0, 1, 's'),
+            (0, 2, ' '),
+            (0, 3, '-'),
+            (0, 4, 'l'),
+        ];
+        assert_eq!(input_line_from_cells(0, 3, cells.clone(), true), None);
+        // Ctrl+R still sees the text before the cursor while the user edits.
+        assert_eq!(
+            input_line_from_cells(0, 3, cells, false),
+            Some("ls ".to_owned())
+        );
+    }
+
+    #[test]
+    fn input_line_ignores_other_rows() {
+        let cells = vec![(0, 0, '$'), (0, 1, ' '), (0, 2, 'l'), (1, 0, 'g')];
+        assert_eq!(
+            input_line_from_cells(0, 3, cells, true),
+            Some("$ l".to_owned())
+        );
     }
 
     #[test]

@@ -194,9 +194,11 @@ fn parse_marker(content: &[u8]) -> Option<CommandMarker> {
                 .map(|field| String::from_utf8_lossy(field))
                 .collect::<Vec<_>>()
                 .join(";");
-            let command = command.trim();
+            // Only trim the trailing newline: a leading space is meaningful
+            // (HIST_IGNORE_SPACE), and history filtering needs to see it.
+            let command = command.trim_end();
             Some(CommandMarker::Started(
-                (!command.is_empty()).then(|| command.to_owned()),
+                (!command.trim().is_empty()).then(|| command.to_owned()),
             ))
         }
         b"D" => {

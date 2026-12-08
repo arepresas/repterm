@@ -1270,7 +1270,11 @@ impl eframe::App for App {
             if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
                 self.resolve_permission(PermissionDecision::Deny, ctx);
             }
-        } else if !self.settings_open && !self.palette.open && !pending_close {
+        } else if !self.settings_open
+            && !self.palette.open
+            && !self.history.palette.open
+            && !pending_close
+        {
             if ctx.input_mut(|i| {
                 i.consume_key(
                     egui::Modifiers::CTRL | egui::Modifiers::SHIFT,

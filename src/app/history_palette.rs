@@ -74,7 +74,14 @@ impl App {
         if !self.history.palette.open {
             return;
         }
-        if self.crash_snapshot.is_some() || !self.settings.history_suggestions {
+        if self.crash_snapshot.is_some()
+            || !self.settings.history_suggestions
+            || self.tabs.chat_open()
+            || self.settings_open
+            || self.picker.is_some()
+            || self.chat.pending_exec.is_some()
+            || self.pending_close_pane.is_some()
+        {
             self.history.palette.open = false;
             return;
         }
@@ -210,9 +217,13 @@ impl App {
             return None;
         }
         let pane_id = self.tabs.active_pane_id()?;
-        let input = self.tabs.pane_input_line(pane_id)?;
 
-        if ctx.input_mut(|input| input.consume_key(egui::Modifiers::COMMAND, egui::Key::R)) {
+        // Check Ctrl+R before reading the input line: a right prompt or an
+        // inline shell suggestion after the cursor must not disable the
+        // palette. Only a running task or a full-screen app falls through.
+        if self.tabs.pane_history_available(pane_id)
+            && ctx.input_mut(|input| input.consume_key(egui::Modifiers::COMMAND, egui::Key::R))
+        {
             ctx.input_mut(|input| {
                 input.events.retain(|event| {
                     !matches!(event, egui::Event::Text(text) if text.eq_ignore_ascii_case("r"))
@@ -221,6 +232,8 @@ impl App {
             self.open_history_palette(ctx);
             return None;
         }
+
+        let input = self.tabs.pane_ghost_input_line(pane_id)?;
 
         if self
             .history

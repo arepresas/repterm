@@ -227,6 +227,12 @@ fn matching_suffix_len(line: &str, command: &str) -> Option<usize> {
 }
 
 fn clean_command(command: &str) -> Option<String> {
+    // A leading space is the shell's HIST_IGNORE_SPACE convention: the user
+    // asked for the command to stay out of history. Never retain it here,
+    // even if it arrived through an OSC 633 marker before the shell filtered it.
+    if command.chars().next().is_some_and(char::is_whitespace) {
+        return None;
+    }
     let command = command.trim();
     // Multi-line entries would execute immediately when inserted into the PTY.
     // Commands are still fully usable from the shell's own history.
@@ -511,5 +517,21 @@ mod tests {
         history.record_at("echo café", 1);
         let suggestion = history.suggest("$ echo caf").unwrap();
         assert_eq!(suggestion.suffix, "é");
+    }
+
+    #[test]
+    fn commands_with_a_leading_space_are_never_recorded() {
+        let mut history = History::default();
+        history.record_at(" secret-token", 1);
+        history.record_at("\tsecret-token", 2);
+        assert_eq!(history.len(), 0);
+        assert!(history.search("", 10).is_empty());
+    }
+
+    #[test]
+    fn history_files_with_leading_space_entries_are_skipped() {
+        let history = History::from_text("/bin/bash", " ls\npwd\n");
+        assert_eq!(history.len(), 1);
+        assert_eq!(history.search("", 10), vec!["pwd".to_owned()]);
     }
 }

@@ -56,6 +56,7 @@ impl App {
         self.chat_focus = true;
         self.inline_agent_open = false;
         self.picker = None;
+        self.history.palette.open = false;
         ctx.request_repaint();
     }
 
