@@ -327,14 +327,17 @@ pub fn explain_prompt(block: &CommandBlock) -> String {
             .map(|code| code.to_string())
             .unwrap_or_else(|| "signal".to_owned())
     ));
-    prompt.push_str("Output:\n```\n");
-    let output = block.output.trim();
+    prompt.push_str("Output:\n<exec-output>\n");
+    let output = block
+        .output
+        .trim()
+        .replace("<exec-output>", "<exec-output >");
     if output.is_empty() {
         prompt.push_str("(no output captured)");
     } else {
-        prompt.push_str(&tail_chars(output, MAX_TERMINAL_CONTEXT_CHARS));
+        prompt.push_str(&tail_chars(&output, MAX_TERMINAL_CONTEXT_CHARS));
     }
-    prompt.push_str("\n```\n");
+    prompt.push_str("\n</exec-output>\n");
     prompt
 }
 
@@ -430,9 +433,7 @@ pub fn is_prompt_only_line(line: &str) -> bool {
     let bare = |text: &str| {
         split_prompt(text).is_some_and(|(prefix, rest)| {
             let prefix = prefix.trim();
-            rest.trim().is_empty()
-                && !prefix.starts_with("progress:")
-                && !prefix.starts_with("usage:")
+            rest.trim().is_empty() && !prefix.contains(':')
         })
     };
     bare(line) || bare(&format!("{line} "))
@@ -641,6 +642,7 @@ mod tests {
         );
         assert!(!is_prompt_only_line("progress: 100%"));
         assert!(!is_prompt_only_line("usage: foo <bar>"));
+        assert!(!is_prompt_only_line("coverage: 100%"));
     }
 
     #[test]

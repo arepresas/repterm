@@ -243,7 +243,7 @@ pub(super) fn show(
                 {
                     clicked = Some(BlockAction::Bookmark(hovered));
                 }
-                if !block.start_line.is_none()
+                if block.start_line.is_some()
                     && block.collapse_span() > AUTO_COLLAPSE_LINES
                     && ui
                         .small_button(if block.collapsed {
