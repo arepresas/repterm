@@ -2,6 +2,18 @@
 
 All notable changes to this project are documented here.
 
+## [0.7.0](https://github.com/arepresas/repterm/compare/v0.6.0...v0.7.0) (2026-12-08)
+
+
+### Features
+
+* **ci:** agent perf tracker size build startup regression comments ([#83](https://github.com/arepresas/repterm/issues/83)) ([#107](https://github.com/arepresas/repterm/issues/107)) ([77b0bbb](https://github.com/arepresas/repterm/commit/77b0bbbd306382eb3046acb228156924caa525be))
+* **ci:** agent repro builder confirm bugs before todo ([#84](https://github.com/arepresas/repterm/issues/84)) ([#106](https://github.com/arepresas/repterm/issues/106)) ([2d6aaec](https://github.com/arepresas/repterm/commit/2d6aaec2e0e6e76ce0c8a19ff87b3e65913acda5))
+* **llm:** agent execute mode with per command approval gate ([#78](https://github.com/arepresas/repterm/issues/78)) ([#108](https://github.com/arepresas/repterm/issues/108)) ([c3c8db3](https://github.com/arepresas/repterm/commit/c3c8db39cfdd7520ae36c5453ad01d873f99539e))
+* **tabs:** command blocks group output copy re run explain error ([#70](https://github.com/arepresas/repterm/issues/70)) ([#117](https://github.com/arepresas/repterm/issues/117)) ([5f7b605](https://github.com/arepresas/repterm/commit/5f7b6057b90aed90f35de0c8233b70018d220077))
+* **tabs:** ghost autocomplete and fuzzy history search ctrl r ([#71](https://github.com/arepresas/repterm/issues/71)) ([#116](https://github.com/arepresas/repterm/issues/116)) ([a7b9a3c](https://github.com/arepresas/repterm/commit/a7b9a3c10797c754fe7c039cab02d5675bbe1557))
+* **tabs:** session restore and named workspaces ([#75](https://github.com/arepresas/repterm/issues/75)) ([#109](https://github.com/arepresas/repterm/issues/109)) ([d38d517](https://github.com/arepresas/repterm/commit/d38d517e6d33c15e477e91a5b63b608b0b77b7dc))
+
 ## [0.6.0](https://github.com/arepresas/repterm/compare/v0.5.0...v0.6.0) (2026-12-04)
 
 
