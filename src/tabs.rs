@@ -61,8 +61,8 @@ pub struct Pane {
     pub backend: TerminalBackend,
     pub title: String,
     pub running: bool,
-    /// Directory the PTY was started in. Used by session snapshots when the
-    /// shell never emits a path-shaped OSC title.
+    /// Last known shell directory: the spawn directory, refreshed whenever a
+    /// path-shaped OSC title arrives. Used by session snapshots and blocks.
     pub cwd: Option<PathBuf>,
     shell: String,
     notification_hooks: bool,
@@ -505,6 +505,13 @@ impl Tabs {
                 content.grid.history_size(),
             )
         };
+        // `sync` may be fresher than `last_content` (background panes keep
+        // polling), so compensate older blocks for the history the per-poll
+        // adjustment could not see before adopting the fresh baseline.
+        let delta = history as i64 - pane.block_history as i64;
+        if delta != 0 {
+            pane.blocks.shift_lines(delta as i32);
+        }
         let id = pane.blocks.begin(command, cwd, Some(line), now_millis());
         pane.block_history = history;
         pane.active_block = Some(BlockStart { id, line, history });
@@ -539,6 +546,12 @@ impl Tabs {
             let lines = collect_block_lines(content, from, end);
             (from, end, clean_block_output(lines, &command), history)
         };
+        // Match `start_block`: account for history the last poll did not see
+        // before storing fresh coordinates for the finished block.
+        let delta = history as i64 - pane.block_history as i64;
+        if delta != 0 {
+            pane.blocks.shift_lines(delta as i32);
+        }
         pane.blocks
             .finish(start.id, code, output, Some(end), now_millis());
         if let Some(block) = pane.blocks.block_mut(start.id) {
@@ -645,10 +658,10 @@ impl Tabs {
             match marker {
                 CommandMarker::Started(command) => {
                     let name = command.as_deref().unwrap_or("command").to_owned();
-                    // The first line of an approved exec wrapper is the
-                    // begin-marker printf; start_chat_task already registered
-                    // the real command.
-                    if name.contains("__REPTERM_EXEC_BEGIN_") {
+                    // The approved exec wrapper injects several lines that
+                    // are not user commands; start_chat_task already
+                    // registered the real command.
+                    if is_exec_wrapper_line(&name) {
                         continue;
                     }
                     // Prompt-hook setup lines are shell input too; keep them
@@ -1361,6 +1374,17 @@ fn truncate_event_file(path: Option<&Path>, offset: &mut u64, buffer: &mut Marke
     if let Ok(file) = std::fs::OpenOptions::new().write(true).open(path) {
         let _ = file.set_len(0);
     }
+}
+
+/// Lines injected by the approved-exec wrapper are not user commands. Only the
+/// wrapped command itself should become a block; the begin/end printf, status
+/// capture and trailing subshell would otherwise each open a block.
+fn is_exec_wrapper_line(command: &str) -> bool {
+    let command = command.trim();
+    command.contains("__REPTERM_EXEC_BEGIN_")
+        || command.contains("__REPTERM_EXEC_END_")
+        || command.starts_with("__repterm_status=$?")
+        || command.starts_with("(exit ")
 }
 
 fn input_after_marker(
@@ -2157,5 +2181,19 @@ mod tests {
         assert!(echoed_command("➜  repo cargo test", "cargo test"));
         assert!(echoed_command("user@host:~/repo$ cargo test", "cargo test"));
         assert!(echoed_command("user@host ~> cargo test", "cargo test"));
+    }
+
+    #[test]
+    fn exec_wrapper_lines_do_not_create_command_blocks() {
+        assert!(is_exec_wrapper_line(
+            " builtin printf '\\n__REPTERM_EXEC_BEGIN_1__\\n'"
+        ));
+        assert!(is_exec_wrapper_line(" __repterm_status=$?"));
+        assert!(is_exec_wrapper_line(
+            " builtin printf '\\n__REPTERM_EXEC_END_1__:%s\\n' \"$__repterm_status\""
+        ));
+        assert!(is_exec_wrapper_line(" (exit \"$__repterm_status\")"));
+        assert!(!is_exec_wrapper_line("cargo test"));
+        assert!(!is_exec_wrapper_line("echo done"));
     }
 }

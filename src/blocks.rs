@@ -214,11 +214,6 @@ impl BlockStore {
         self.blocks.is_empty()
     }
 
-    /// Most recent non-zero block, which is what "Explain last failure" uses.
-    pub fn last_failure(&self) -> Option<&CommandBlock> {
-        self.blocks.iter().rev().find(|block| block.failed())
-    }
-
     pub fn bookmarks(&self) -> impl Iterator<Item = &CommandBlock> {
         self.blocks.iter().filter(|block| block.bookmarked)
     }
@@ -273,17 +268,19 @@ pub fn now_millis() -> u64 {
         .unwrap_or(0)
 }
 
-fn truncate_output(mut output: String) -> String {
+fn truncate_output(output: String) -> String {
     if output.len() <= MAX_BLOCK_OUTPUT_BYTES {
         return output;
     }
-    let mut end = MAX_BLOCK_OUTPUT_BYTES;
-    while !output.is_char_boundary(end) {
-        end -= 1;
+    // Keep the tail: failures report their real error at the end of the
+    // output, and `explain_prompt` truncates the tail again for the AI.
+    let mut start = output.len() - MAX_BLOCK_OUTPUT_BYTES;
+    while !output.is_char_boundary(start) {
+        start += 1;
     }
-    output.truncate(end);
-    output.push_str("\n[output truncated]");
-    output
+    let mut tail = String::from("[output truncated]\n");
+    tail.push_str(&output[start..]);
+    tail
 }
 
 /// Builds the AI prompt for a failed block. The output is tail-truncated to
@@ -314,10 +311,6 @@ pub fn explain_prompt(block: &CommandBlock) -> String {
     }
     prompt.push_str("\n```\n");
     prompt
-}
-
-pub fn last_failure_prompt(store: &BlockStore) -> Option<String> {
-    store.last_failure().map(explain_prompt)
 }
 
 fn tail_chars(text: &str, max: usize) -> String {
@@ -488,16 +481,6 @@ mod tests {
     }
 
     #[test]
-    fn last_failure_skips_successful_blocks() {
-        let mut store = BlockStore::default();
-        for (command, code) in [("ok", 0), ("bad", 1), ("also ok", 0)] {
-            let id = store.begin(command, None, None, 0);
-            store.finish(id, Some(code), command, None, 1);
-        }
-        assert_eq!(store.last_failure().unwrap().command, "bad");
-    }
-
-    #[test]
     fn explain_prompt_keeps_the_tail_of_the_output() {
         let prefix = "DISCARDED_FIRST_LINES";
         let output = format!("{prefix}\n{}", "x".repeat(MAX_TERMINAL_CONTEXT_CHARS + 100));
@@ -507,6 +490,22 @@ mod tests {
         assert!(prompt.contains("Exit code: 101"));
         assert!(!prompt.contains(prefix));
         assert!(prompt.contains("```"));
+    }
+
+    #[test]
+    fn stored_output_is_truncated_from_the_front_so_explain_sees_the_error_tail() {
+        let mut store = BlockStore::default();
+        let id = store.begin("cargo test", Some("/repo".to_owned()), None, 1_000);
+        let output = format!(
+            "HEAD_MARKER\n{}\nTAIL_MARKER",
+            "x".repeat(MAX_BLOCK_OUTPUT_BYTES + 100)
+        );
+        store.finish(id, Some(101), output, None, 1_500);
+        let block = store.block(id).unwrap();
+        assert!(block.output.contains("TAIL_MARKER"));
+        assert!(!block.output.contains("HEAD_MARKER"));
+        let prompt = explain_prompt(block);
+        assert!(prompt.contains("TAIL_MARKER"));
     }
 
     #[test]

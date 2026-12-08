@@ -1,9 +1,7 @@
 //! Thin command-block gutter and hover toolbar.
 
 use super::App;
-use crate::blocks::{
-    explain_prompt, last_failure_prompt, now_millis, BlockStatus, CommandBlock, AUTO_COLLAPSE_LINES,
-};
+use crate::blocks::{explain_prompt, now_millis, BlockStatus, CommandBlock, AUTO_COLLAPSE_LINES};
 use crate::tabs::Pane;
 use crate::theme::Theme;
 use alacritty_terminal::grid::Dimensions;
@@ -214,7 +212,7 @@ pub(super) fn show(
                 if ui.small_button("Re-run").clicked() {
                     clicked = Some(BlockAction::Rerun(hovered));
                 }
-                if ui.small_button("Explain error").clicked() {
+                if block.failed() && ui.small_button("Explain error").clicked() {
                     clicked = Some(BlockAction::Explain(hovered));
                 }
                 if ui
@@ -293,7 +291,6 @@ impl App {
                         .block(id)
                         .filter(|block| block.failed())
                         .map(explain_prompt)
-                        .or_else(|| last_failure_prompt(&pane.blocks))
                 });
                 if let Some(prompt) = prompt {
                     self.chat.input = prompt;
