@@ -15,9 +15,13 @@ pub(super) struct HistoryState {
 }
 
 impl HistoryState {
-    pub(super) fn new() -> Self {
+    pub(super) fn new(enabled: bool) -> Self {
         Self {
-            history: History::load(),
+            history: if enabled {
+                History::load()
+            } else {
+                History::default()
+            },
             dismissed: None,
             palette: HistoryPalette::default(),
         }
@@ -31,6 +35,7 @@ impl HistoryState {
 #[derive(Default)]
 pub(super) struct HistoryPalette {
     pub(super) open: bool,
+    pane_id: Option<u64>,
     query: String,
     focus: bool,
     selected: usize,
@@ -61,6 +66,7 @@ impl App {
         self.picker = None;
         self.palette.open = false;
         self.history.palette.open = true;
+        self.history.palette.pane_id = self.tabs.active_pane_id();
         self.history.palette.query.clear();
         self.history.palette.focus = true;
         self.history.palette.selected = 0;
@@ -155,6 +161,9 @@ impl App {
                                 index == selected,
                                 egui::RichText::new(command).monospace(),
                             );
+                            if index == selected {
+                                response.scroll_to_me(Some(egui::Align::Center));
+                            }
                             if response.clicked() {
                                 selected = index;
                                 clicked = Some(command.clone());
@@ -183,19 +192,31 @@ impl App {
     }
 
     fn apply_history_command(&mut self, command: &str, run: bool, ctx: &egui::Context) {
-        if let Some(pane_id) = self.tabs.active_pane_id() {
-            if let Some(pane) = self.tabs.pane_mut(pane_id) {
-                // Replace any half-typed command instead of appending to it.
-                pane.backend
-                    .process_command(BackendCommand::Write(vec![0x15]));
-                let mut text = command.to_owned();
-                if run {
-                    text.push('\n');
-                }
-                pane.backend
-                    .process_command(BackendCommand::Write(text.into_bytes()));
-            }
+        // The palette is not modal: only write into the pane it opened on, and
+        // only while that pane is still the active one at a shell prompt.
+        let Some(pane_id) = self.history.palette.pane_id else {
+            self.history.palette.open = false;
+            return;
+        };
+        if self.tabs.active_pane_id() != Some(pane_id) || !self.tabs.pane_history_available(pane_id)
+        {
+            self.history.palette.open = false;
+            ctx.request_repaint();
+            return;
         }
+        if let Some(pane) = self.tabs.pane_mut(pane_id) {
+            // Clear the whole readline buffer from any cursor position, not
+            // just the part before the cursor like Ctrl+U.
+            pane.backend
+                .process_command(BackendCommand::Write(vec![0x01, 0x0b]));
+            let mut text = command.to_owned();
+            if run {
+                text.push('\n');
+            }
+            pane.backend
+                .process_command(BackendCommand::Write(text.into_bytes()));
+        }
+        self.tabs.note_user_input(pane_id);
         self.history.palette.open = false;
         ctx.request_repaint();
     }
@@ -221,7 +242,8 @@ impl App {
         // Check Ctrl+R before reading the input line: a right prompt or an
         // inline shell suggestion after the cursor must not disable the
         // palette. Only a running task or a full-screen app falls through.
-        if self.tabs.pane_history_available(pane_id)
+        if !self.history.history.is_empty()
+            && self.tabs.pane_history_available(pane_id)
             && ctx.input_mut(|input| input.consume_key(egui::Modifiers::COMMAND, egui::Key::R))
         {
             ctx.input_mut(|input| {
@@ -230,6 +252,19 @@ impl App {
                 });
             });
             self.open_history_palette(ctx);
+            return None;
+        }
+
+        // The input line is read from the previous frame. Skip ghost handling
+        // on frames that type or paste so `Tab` / `→` can never accept a
+        // suffix computed before this frame's text landed.
+        let line_changing = ctx.input(|input| {
+            input
+                .events
+                .iter()
+                .any(|event| matches!(event, egui::Event::Text(_) | egui::Event::Paste(_)))
+        });
+        if line_changing {
             return None;
         }
 

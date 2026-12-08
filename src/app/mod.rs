@@ -241,7 +241,7 @@ impl App {
             last_autosave: None,
             exit_saved: false,
             palette: PaletteState::default(),
-            history: HistoryState::new(),
+            history: HistoryState::new(settings.history_suggestions),
         };
         app.apply_appearance(&cc.egui_ctx);
         Ok(app)

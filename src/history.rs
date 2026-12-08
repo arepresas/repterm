@@ -76,9 +76,15 @@ impl History {
             entry.count = entry.count.saturating_add(1);
             entry.last_used = entry.last_used.max(raw.when);
         }
-        Self {
-            entries: by_command.into_values().collect(),
-        }
+        // `HashMap` iteration order is unspecified; sort so equal-frecency
+        // suggestions are stable across restarts.
+        let mut entries: Vec<_> = by_command.into_values().collect();
+        entries.sort_by(|a, b| a.command.cmp(&b.command));
+        Self { entries }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
     }
 
     #[cfg(test)]

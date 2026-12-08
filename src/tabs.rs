@@ -674,17 +674,25 @@ impl Tabs {
     /// counts as mid-line editing; a right prompt farther to the right does not
     /// suppress the suggestion.
     pub fn pane_ghost_input_line(&self, pane_id: u64) -> Option<String> {
+        // Without prompt hooks `pane.task` is never populated, so a foreground
+        // command cannot be detected. Keep suggestions off instead of risking
+        // stale ghost text or writes into a running process.
+        if !self.pane(pane_id)?.notification_hooks {
+            return None;
+        }
         self.pane_input_line_inner(pane_id, true)
     }
 
-    /// Whether history search may run in this pane: no command is running and
-    /// the pane is not showing a full-screen application.
+    /// Whether history search may run in this pane: prompt hooks are active,
+    /// no command is running and the pane is not showing a full-screen
+    /// application.
     pub fn pane_history_available(&self, pane_id: u64) -> bool {
         self.pane(pane_id).is_some_and(|pane| {
-            history_input_allowed(
-                pane.task.is_some(),
-                pane.backend.last_content().terminal_mode,
-            )
+            pane.notification_hooks
+                && history_input_allowed(
+                    pane.task.is_some(),
+                    pane.backend.last_content().terminal_mode,
+                )
         })
     }
 
