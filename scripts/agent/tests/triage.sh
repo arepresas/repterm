@@ -489,6 +489,49 @@ else
   fail "run fetches the issue, classifies it, and never closes or queues it (rc=$RC): $OUTPUT"
 fi
 
+# The lock must be claimed before the issue fetch, label writes, and agent
+# call, and must stay held until the comment lands. A concurrent
+# issues.opened claim then cannot take a Todo issue during the intake window.
+GH_LABEL_MODE="ok"
+GH_STATUS_MODE="ok"
+GH_COMMENT_MODE="ok"
+GH_LOCK_MODE="ok"
+GH_STATUS="Todo"
+TRIAGE_SKIP_DUPLICATES="1"
+run_triage "run-lock" run --issue 80 --title '[Bug]: stale tab output' \
+  --body-file "$TMP/bug-missing.md" --skip-agent
+GATE_LOCK_LINE="$(grep -n 'ref=refs/agent-locks/issue-80' "$GH_LOG" | head -n 1 | cut -d: -f1 || true)"
+GATE_LABEL_LINE="$(grep -n 'labels\[\]=agent:triaged' "$GH_LOG" | head -n 1 | cut -d: -f1 || true)"
+GATE_STATUS_LINE="$(grep -n 'status=needs-info' "$GH_LOG" | head -n 1 | cut -d: -f1 || true)"
+GATE_COMMENT_LINE="$(grep -n 'comments' "$GH_LOG" | head -n 1 | cut -d: -f1 || true)"
+GATE_RELEASE_LINE="$(grep -n -- '-X DELETE.*agent-locks' "$GH_LOG" | head -n 1 | cut -d: -f1 || true)"
+if [ "$RC" -eq 0 ] \
+  && [ -n "$GATE_LOCK_LINE" ] && [ -n "$GATE_LABEL_LINE" ] \
+  && [ -n "$GATE_STATUS_LINE" ] && [ -n "$GATE_COMMENT_LINE" ] \
+  && [ -n "$GATE_RELEASE_LINE" ] \
+  && [ "$GATE_LOCK_LINE" -lt "$GATE_LABEL_LINE" ] \
+  && [ "$GATE_LABEL_LINE" -lt "$GATE_STATUS_LINE" ] \
+  && [ "$GATE_STATUS_LINE" -lt "$GATE_COMMENT_LINE" ] \
+  && [ "$GATE_COMMENT_LINE" -lt "$GATE_RELEASE_LINE" ]; then
+  pass "run claims the agent lock before the gate writes and holds it through the comment"
+else
+  fail "run does not hold the agent lock across the gate writes (rc=$RC lock=${GATE_LOCK_LINE:-none} label=${GATE_LABEL_LINE:-none} status=${GATE_STATUS_LINE:-none} comment=${GATE_COMMENT_LINE:-none} release=${GATE_RELEASE_LINE:-none}): $OUTPUT"
+fi
+
+GH_LOCK_MODE="fail"
+GH_STATUS="Todo"
+run_triage "run-lock-busy" run --issue 80 --title '[Bug]: stale tab output' \
+  --body-file "$TMP/bug-missing.md" --skip-agent
+GH_LOCK_MODE="ok"
+if [ "$RC" -eq 0 ] \
+  && logged "labels[]=needs-info" \
+  && ! logged "status=needs-info" \
+  && logged "comments"; then
+  pass "run leaves the status alone when a concurrent claim already holds the lock"
+else
+  fail "run changes the status when a concurrent claim holds the lock (rc=$RC): $OUTPUT"
+fi
+
 GH_ISSUE_FILE="$TMP/issue.json"
 GH_SEARCH_MODE="fail"
 TRIAGE_SKIP_DUPLICATES="0"

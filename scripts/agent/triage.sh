@@ -1,4 +1,8 @@
 #!/usr/bin/env bash
+# shellcheck disable=SC2016
+# The single-quoted jq and awk programs intentionally reference their own
+# variables such as $title and $0 instead of shell expansions.
+#
 # Read-only issue intake gate for the agent workflows.
 #
 # The helper classifies a new or edited issue, applies intake labels, and posts
@@ -81,11 +85,12 @@ gh_api() {
   gh api -H "X-GitHub-Api-Version: ${API_VERSION}" "$@"
 }
 
-# Claim the same compare-and-swap ref agent-todo uses. Triage holds it around
-# the status read and PATCH so an issues.opened claim cannot race the intake
-# gate and leave a needs-info issue in Todo.
+# Claim the same compare-and-swap ref agent-todo uses. `run` claims it before
+# fetching the issue and holds it through the agent call, label writes, status
+# read/PATCH, and comment, so a concurrent issues.opened claim either loses the
+# ref or keeps triage from mutating the status.
 lock_issue() {
-  local issue="$1" base_sha="$2" tree lock_sha existing age
+  local issue="$1" base_sha="$2" tree lock_sha existing age age_epoch
   [ -n "$REPO" ] || return 0
   [ -n "$base_sha" ] || return 1
   if ! tree="$(gh_api "repos/${REPO}/git/commits/${base_sha}" --jq '.tree.sha' 2>/dev/null)"; then
@@ -104,7 +109,12 @@ lock_issue() {
       return 1
     fi
     age="$(gh_api "repos/${REPO}/git/commits/${existing}" --jq '.committer.date' 2>/dev/null || true)"
-    if [ -z "$age" ] || [ "$(( $(date +%s) - $(date -d "$age" +%s) ))" -lt 4200 ]; then
+    # Fail closed when the host date cannot parse the ISO timestamp (for
+    # example macOS date without GNU coreutils) so triage never steals a lock.
+    if [ -z "$age" ] || ! age_epoch="$(date -u -d "$age" +%s 2>/dev/null)"; then
+      return 1
+    fi
+    if [ "$(( $(date +%s) - age_epoch ))" -lt 4200 ]; then
       return 1
     fi
     if ! gh_api -X PATCH "repos/${REPO}/git/refs/agent-locks/issue-${issue}" \
@@ -697,7 +707,7 @@ apply_triage_labels() {
 }
 
 publish_result() {
-  local issue="$1" dry_run="$2" comment current base_sha
+  local issue="$1" dry_run="$2" comment current base_sha acquired_here=0
   ensure_workdir
   comment="${WORK_DIR}/comment.md"
   build_comment "$comment"
@@ -720,10 +730,17 @@ publish_result() {
   fi
 
   if [ "$NEEDS_INFO" -eq 1 ]; then
-    base_sha="$(git -C "$REPO_ROOT" rev-parse HEAD 2>/dev/null || true)"
-    if [ -z "$base_sha" ] || ! lock_issue "$issue" "$base_sha"; then
-      echo "::warning::Could not claim the agent lock for #${issue}; leaving its status unchanged" >&2
-    else
+    # `run` already claimed the lock before fetching the issue. Only the
+    # standalone `publish` command needs to claim it here.
+    if [ "$LOCK_HELD" -ne 1 ]; then
+      base_sha="$(git -C "$REPO_ROOT" rev-parse HEAD 2>/dev/null || true)"
+      if [ -z "$base_sha" ] || ! lock_issue "$issue" "$base_sha"; then
+        echo "::warning::Could not claim the agent lock for #${issue}; leaving its status unchanged" >&2
+      else
+        acquired_here=1
+      fi
+    fi
+    if [ "$LOCK_HELD" -eq 1 ]; then
       current="$(gh_api "repos/${REPO}/issues/${issue}" \
         --jq '.status.name // ""' 2>/dev/null)" \
         || die "could not read the status of #${issue}; refusing to publish"
@@ -740,13 +757,16 @@ publish_result() {
           echo "::warning::Issue #${issue} status is '${current}'; leaving it unchanged" >&2
           ;;
       esac
-      release_lock
     fi
   fi
 
   if ! gh_api "repos/${REPO}/issues/${issue}/comments" \
       -F body=@"$comment" >/dev/null; then
     die "could not post the triage comment on #${issue}"
+  fi
+
+  if [ "$acquired_here" -eq 1 ]; then
+    release_lock
   fi
 
   echo "Triaged #${issue}: kind=${KIND} area=${AREA_LABEL} needs_info=${NEEDS_INFO} duplicate=${DUP_NUMBER:-none} security=${SECURITY}."
@@ -970,6 +990,18 @@ case "$COMMAND" in
     LABELS="$OPT_LABELS"
     RUN_STARTED=$SECONDS
     ensure_workdir
+    # Claim the agent lock before the issue fetch, duplicate search, and agent
+    # run so a concurrent issues.opened claim cannot take a Todo issue while
+    # triage is still deciding whether to park it in needs-info. The lock stays
+    # held through the label writes, status update, and comment below.
+    if [ "$OPT_DRY_RUN" -eq 0 ]; then
+      GATE_SHA="$(git -C "$REPO_ROOT" rev-parse HEAD 2>/dev/null || true)"
+      if [ -n "$GATE_SHA" ] && [ -n "$REPO" ]; then
+        if ! lock_issue "$ISSUE" "$GATE_SHA"; then
+          echo "::warning::Triage lock busy for #${ISSUE}; leaving its status unchanged" >&2
+        fi
+      fi
+    fi
     if [ "$OPT_BODY_SET" -eq 0 ]; then
       fetch_issue "$ISSUE"
       # fetch_issue reads the issue title, but an explicit --title wins.
@@ -1006,6 +1038,7 @@ case "$COMMAND" in
 
     write_summary "$candidates" "$((SECONDS - RUN_STARTED))"
     publish_result "$ISSUE" "$OPT_DRY_RUN"
+    release_lock
     ;;
   -h|--help)
     usage

@@ -188,10 +188,13 @@ What the helper does:
   continues. The `security` label is applied automatically.
 - **Status gate.** When `needs_info` is true, triage applies the `needs-info`
   label and moves the issue to the `needs-info` status, but never to `Todo`.
-  Before reading and patching the status, it claims the same
-  `refs/agent-locks/issue-N` compare-and-swap ref as `agent-todo`, so an
-  `issues.opened` claim cannot race the intake gate. If the lock is already
-  held, triage leaves the status unchanged and lets the lock holder finish.
+  `run` claims the same `refs/agent-locks/issue-N` compare-and-swap ref as
+  `agent-todo` before it fetches the issue, runs duplicate search, or invokes
+  the agent, and holds it through the label writes, status read/PATCH, and
+  comment. A later concurrent `issues.opened` claim loses the ref. If
+  `agent-todo` already holds the lock, triage leaves the status unchanged and
+  lets the lock holder finish; the maintainer-owned `agent-todo` poll still
+  needs a `needs-info` filter before the gate is fully race-free.
   `agent-todo` only polls issues whose status is `Todo`, so missing reproduction
   steps or success criteria block the transition until a maintainer (or the
   repro gate) moves the issue. When an edit fills the fields, triage replaces
