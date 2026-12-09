@@ -70,6 +70,144 @@ Wire it around the existing status transitions in the workflow bookkeeping
 step, for example after `set_status "$ISSUE_NUMBER" "In progress"` and before
 the branch is released.
 
+## Todo retry policy
+
+`agent-todo` makes at most `MAX_TODO_ATTEMPTS` attempts per failed issue
+(default 3). The counter is the number of comments by the marker authors
+(`github-actions[bot]` by default, override with `TODO_MARKER_AUTHOR`) carrying
+the exact marker `<!-- agent-todo-failed -->` on its own line, so no new storage
+is needed and the count survives across workflow runs. `TODO_MARKER_AUTHOR`
+accepts a comma-separated list; include every identity that posts the marker
+(for example `github-actions[bot],my-agent-bot`) or failures posted by the
+omitted identity are not counted. Do not match the
+`OpenCode Go agent failed` prefix alone: the legacy publish message
+`OpenCode Go agent failed to publish` must not consume the budget, and an
+untrusted commenter must not be able to post the marker and force an early
+"stuck" result.
+
+`scripts/agent/todo-retry.sh` implements the policy:
+
+```bash
+scripts/agent/todo-retry.sh count --issue 65
+scripts/agent/todo-retry.sh fail --issue 65 --reason "validation failed"
+```
+
+Below the cap it applies `agent:failed`, records the attempt, releases the
+lock, comments with the reason, returns the issue to `Todo`, and asks for an
+immediate `workflow_dispatch` retry. At the cap it applies `agent:stuck`,
+restores `agent:repro-confirmed` for `bug` issues, records `stuck`, posts
+`OpenCode Go agent needs-human: <reason>`, sets the status to `stuck` (create
+that status option before enabling the helper; do not silently fall back to
+`In progress`), and does not dispatch. The counter is a hard stop, not a loop.
+
+Below the cap, if the `bug` repro labels cannot be read or
+`agent:repro-confirmed` cannot be restored after `labels.sh` replaces the
+`agent:*` labels, the helper leaves the issue `In progress`, does not queue a
+retry or dispatch, and exits nonzero. Fix the label API access and retry the
+issue manually; do not return an unlabelled bug to `Todo`, because the poll
+filter will never claim it. If the failure comment itself cannot be recorded,
+the helper parks the issue as `agent:stuck`/`stuck` instead: without the
+marker line the attempt consumes no budget, so it must not be retried.
+
+The helper ships in this repository, but it has no effect until a maintainer
+applies the following workflow changes. Until then the resolve job's
+`fail_issue` still returns the issue to `Todo` unconditionally, so keep the PR
+body at `Refs #112` (not `Fixes #112`) and do not close issue #112 on the
+strength of this PR alone. The workflow YAML is maintainer-owned because agents
+cannot edit `.github/workflows/*`. Merge the helper to `main` before wiring it,
+because `agent-todo` restores `scripts/agent/` from the pre-agent base SHA.
+
+Replace the body of the resolve job's `fail_issue`:
+
+```yaml
+fail_issue() {
+  local issue="$1"
+  local reason="$2"
+  echo "::error::Issue #$issue: $reason"
+  scripts/agent/todo-retry.sh fail --issue "$issue" --reason "$reason"
+  exit 1
+}
+```
+
+Also route the resolve job's no-changes branch (the `git diff --cached --quiet`
+case that currently comments, sets status `Todo`, and removes labels) through
+the helper directly with a reason such as `produced no changes`, then
+`continue` so one no-changes issue does not abort the rest of the resolve
+queue. Append `|| true` to the helper call, like the publish path: `fail`
+exits 1 on the parked, status, and repro-failure paths, and the resolve step
+runs under `set -e`. Do not route it through `fail_issue`: that helper ends
+with `exit 1`, which would abort the queue. Otherwise a non-bug issue that
+repeatedly yields no changes bypasses the counter and requeues forever.
+
+Also route the publish job's `fail_issue`, which returns the issue to `Todo`
+after a push failure, through the same helper. Keep `FAILED=1` so the rest of
+the publish queue still runs. The helper adds the standard marker, so publish
+failures consume the same budget and cannot loop forever:
+
+```yaml
+fail_issue() {
+  local issue="$1"
+  local reason="$2"
+  echo "::error::Issue #$issue: $reason"
+  scripts/agent/todo-retry.sh fail --issue "$issue" --reason "publish failed: $reason" || true
+  FAILED=1
+}
+```
+
+Leave the publish job's `fail_publish` unchanged: it keeps the issue
+`In progress` for manual review instead of returning it to `Todo`. If the
+publish job uses `AGENT_PAT`, include that account in the comma-separated
+`TODO_MARKER_AUTHOR` list (for example `github-actions[bot],my-agent-bot`) so
+the shared budget counts both comment identities. Ensure that PAT has Actions
+write; the job's `actions: write` permission only covers `GITHUB_TOKEN`, so
+`gh workflow run` from the publish helper still needs the PAT scope (or that
+call must dispatch with `GITHUB_TOKEN`).
+
+Add `actions: write` to the resolve job permissions (and to the publish job if
+its `fail_issue` is wired) to make the immediate dispatch work. Without it,
+`gh workflow run` returns a permission error; the helper logs a warning and
+leaves the issue in `Todo`, so the existing 15-minute schedule remains the
+fallback (subject to the dropped slots in #103). No new secret is required: the
+dispatch uses the job's existing `GH_TOKEN`.
+
+Give the model run its own 45-minute cap so a hung agent still leaves time for
+this bookkeeping inside the 60-minute job. Wrap the existing `opencode`
+invocation; do not add an early `fail_issue` on the timeout path:
+
+```yaml
+OPENCODE_RC=0
+timeout --kill-after=60 2700 env -u GH_TOKEN opencode --standalone run \
+  ... || OPENCODE_RC=$?
+```
+
+`fail_issue` executes `scripts/agent/` helpers, so it must only run after the
+existing trusted-helper restore (`git checkout "$BASE_SHA" --
+scripts/agent/ ...`) and token handling. Classify the timeout codes inside
+the existing post-restore block, after the tokens are re-exported:
+
+```yaml
+if [ "$OPENCODE_RC" -ne 0 ]; then
+  export GH_TOKEN="$GH_TOKEN_SAVED" OPENCODE_API_KEY="$OPENCODE_API_KEY_SAVED"
+  if [ "$OPENCODE_RC" -eq 124 ] || [ "$OPENCODE_RC" -eq 137 ]; then
+    fail_issue "$ISSUE_NUMBER" "opencode timed out after 45m"
+  else
+    fail_issue "$ISSUE_NUMBER" "opencode run failed"
+  fi
+fi
+```
+
+Calling `fail_issue` before the restore would execute agent-modified helper
+code with `GH_TOKEN` in the environment.
+
+The helper also appends `#N: attempt N/3 - retry queued`,
+`#N: attempt N/3 - retry blocked, manual repair needed`,
+`#N: attempt N/3 - needs human`, or
+`#N: attempt N/3 - comment failed, parked for human` to
+`$GITHUB_STEP_SUMMARY` for each failure.
+Deterministic guard failures (`validation failed`, protected paths,
+credential-like strings) follow the same path and stop after the cap instead of
+retrying forever.
+
 ## Metrics
 
 Record one entry per issue run after validation:
@@ -495,9 +633,15 @@ output format.
   `main` artifact as `--base`. Nightly `main` refreshes the trend.
 - `agent-todo`: use **Actions → agent-todo → Run workflow**
   (`workflow_dispatch`). It also runs every 15 minutes, fires on newly opened
-  or reopened issues, and polls `Todo` status each run. To retry one issue, set
-  its status back to `Todo`, remove any stale lock with the janitor, and clear
-  `agent:failed`/`agent:stuck`.
+  or reopened issues, and polls `Todo` status each run. Once the maintainer
+  wiring above is applied, failures are attempted automatically up to
+  `MAX_TODO_ATTEMPTS` (default 3) through `scripts/agent/todo-retry.sh`; at the
+  cap the issue is marked `agent:stuck` with a needs-human comment. To retry one
+  issue manually after that, set its status back to `Todo`, remove any stale
+  lock with the janitor, clear `agent:failed`/`agent:stuck`, re-add
+  `agent:repro-confirmed` for `bug` issues if it is missing, and delete the
+  `<!-- agent-todo-failed -->` comments (or raise `MAX_TODO_ATTEMPTS` above
+  the recorded count + 1) so the next attempt is below the cap.
 - `agent-todo` schedule reliability: GitHub starts `schedule` runs
   best-effort and has been observed to drop most 15-minute slots (issue
   #103), so the cron is a backstop, not a guarantee. For a strict cadence,
@@ -528,7 +672,8 @@ output format.
 ### `AGENT_PAT`
 
 `AGENT_PAT` is a fine-grained personal access token scoped to
-`arepresas/repterm` with Contents, Pull requests, and Issues read/write. It is
+`arepresas/repterm` with Contents, Pull requests, Issues, and Actions
+read/write. It is
 used only for publishing agent PRs and pushes that must trigger downstream CI.
 
 1. Create the replacement token with the same fine-grained scopes and a short
