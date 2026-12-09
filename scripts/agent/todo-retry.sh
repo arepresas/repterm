@@ -107,14 +107,17 @@ apply_label() {
 
 # labels.sh replaces every agent:* label, including the bug repro handoff the
 # poll filter requires. Restore it so a dispatched bug retry can be claimed.
+# A read or write failure is fatal for the retry path: queueing a bug without
+# the handoff would leave it in Todo where the poll can never claim it.
 restore_repro_label() {
   local labels
-  labels="$(gh_api --paginate --slurp "repos/${REPO}/issues/${ISSUE}/labels")" || return 0
+  labels="$(gh_api --paginate --slurp "repos/${REPO}/issues/${ISSUE}/labels")" \
+    || { echo "::warning::Could not read labels on #${ISSUE}; bug repro label not restored" >&2; return 1; }
   [ -n "$labels" ] || return 0
   if printf '%s' "$labels" | jq -e 'any(.. | objects; .name == "bug")' >/dev/null 2>&1; then
     gh_api -X POST "repos/${REPO}/issues/${ISSUE}/labels" \
       -f 'labels[]=agent:repro-confirmed' >/dev/null \
-      || echo "::warning::Could not restore agent:repro-confirmed on #${ISSUE}" >&2
+      || { echo "::warning::Could not restore agent:repro-confirmed on #${ISSUE}" >&2; return 1; }
   fi
 }
 
@@ -151,26 +154,34 @@ ATTEMPT=$((COUNT + 1))
 STATUS_ERROR=0
 
 if ((ATTEMPT < MAX_ATTEMPTS)); then
-  post_comment "OpenCode Go agent failed: ${REASON}. Attempt ${ATTEMPT}/${MAX_ATTEMPTS}. Retry queued.
+  post_comment "OpenCode Go agent failed: ${REASON}. Attempt ${ATTEMPT}/${MAX_ATTEMPTS}.
 
 ${MARKER}"
   apply_label failed
-  restore_repro_label
   record_metrics failed
   release_lock
-  if set_status "Todo"; then
+  if ! restore_repro_label; then
+    echo "::error::Could not restore the bug repro handoff on #${ISSUE}; leaving it In progress instead of queueing an unclaimable retry." >&2
+    STATUS_ERROR=1
+  elif set_status "Todo"; then
     dispatch_retry
   else
     echo "::warning::Could not return #${ISSUE} to Todo; the scheduled poll will not claim it until the status is fixed." >&2
   fi
-  RESULT="attempt ${ATTEMPT}/${MAX_ATTEMPTS} - retry queued"
+  if ((STATUS_ERROR)); then
+    RESULT="attempt ${ATTEMPT}/${MAX_ATTEMPTS} - retry blocked, manual repair needed"
+  else
+    RESULT="attempt ${ATTEMPT}/${MAX_ATTEMPTS} - retry queued"
+  fi
 else
   ATTEMPT="$MAX_ATTEMPTS"
   post_comment "OpenCode Go agent needs-human: ${REASON}. Retry cap reached (${MAX_ATTEMPTS}/${MAX_ATTEMPTS}).
 
 ${MARKER}"
   apply_label stuck
-  restore_repro_label
+  # No dispatch follows, so a failed repro restore only needs to surface the
+  # warning; do not let it skip the stuck transition and lock release.
+  restore_repro_label || true
   record_metrics stuck
   release_lock
   if ! set_status "stuck"; then

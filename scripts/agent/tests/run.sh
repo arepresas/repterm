@@ -185,7 +185,22 @@ case "$args" in
     ;;
   *"-X DELETE"*"issues/"*"/labels/"*)
     ;;
+  *"-X POST"*"issues/"*"/labels"*"agent:repro-confirmed"*)
+    if [ "${GH_REPRO_MODE:-ok}" = "fail" ]; then
+      echo "gh: HTTP 500: could not add label" >&2
+      exit 1
+    fi
+    ;;
   *"-X POST"*"issues/"*"/labels"*)
+    ;;
+  *"--slurp"*"issues/"*"/labels"*)
+    if [ "${GH_LABELS_MODE:-ok}" = "fail" ]; then
+      echo "gh: HTTP 500: could not list labels" >&2
+      exit 1
+    fi
+    if [ -n "${GH_LABELS:-}" ]; then
+      printf '%s\n' "$GH_LABELS"
+    fi
     ;;
   *"issues/"*"/labels"*)
     if [ -n "${GH_LABELS:-}" ]; then
@@ -234,6 +249,8 @@ run_todo_case() {
     METRICS_FILE="$TMP/todo-$name-metrics.json" \
     GH_COMMENTS_JSON="${GH_COMMENTS_JSON:-[[]]}" \
     GH_LABELS="${GH_LABELS:-}" \
+    GH_LABELS_MODE="${GH_LABELS_MODE:-ok}" \
+    GH_REPRO_MODE="${GH_REPRO_MODE:-ok}" \
     GH_STATUS_MODE="${GH_STATUS_MODE:-ok}" \
     GH_DISPATCH_MODE="${GH_DISPATCH_MODE:-ok}" \
     bash "$TODO_RETRY" "$@" 2>&1)"
@@ -291,8 +308,42 @@ else
   fail "todo retry restores the bug repro handoff before dispatching (rc=$RC): $OUTPUT"
 fi
 
+GH_COMMENTS_JSON='[[]]'
+GH_LABELS='[{"name":"bug"}]'
+GH_LABELS_MODE=ok
+GH_REPRO_MODE=fail
+GH_STATUS_MODE=ok
+GH_DISPATCH_MODE=ok
+run_todo_case "bug-repro-fail" fail --issue 65 --reason "validation failed"
+if [ "$RC" -eq 1 ] \
+  && ! logged "status=Todo" \
+  && ! logged "workflow run" \
+  && contains "$OUTPUT" "unclaimable retry"; then
+  pass "todo retry does not queue a bug when the repro label cannot be restored"
+else
+  fail "todo retry does not queue a bug when the repro label cannot be restored (rc=$RC): $OUTPUT"
+fi
+
+GH_COMMENTS_JSON='[[]]'
+GH_LABELS='[{"name":"bug"}]'
+GH_LABELS_MODE=fail
+GH_REPRO_MODE=ok
+GH_STATUS_MODE=ok
+GH_DISPATCH_MODE=ok
+run_todo_case "bug-labels-fail" fail --issue 65 --reason "validation failed"
+if [ "$RC" -eq 1 ] \
+  && ! logged "status=Todo" \
+  && ! logged "workflow run" \
+  && contains "$OUTPUT" "Could not read labels on #65"; then
+  pass "todo retry does not queue a bug when labels cannot be read"
+else
+  fail "todo retry does not queue a bug when labels cannot be read (rc=$RC): $OUTPUT"
+fi
+
 GH_COMMENTS_JSON='[[{"user":{"login":"github-actions[bot]"},"body":"<!-- agent-todo-failed -->"},{"user":{"login":"github-actions[bot]"},"body":"<!-- agent-todo-failed -->"}]]'
 GH_LABELS='[{"name":"bug"}]'
+GH_LABELS_MODE=ok
+GH_REPRO_MODE=ok
 GH_STATUS_MODE=ok
 GH_DISPATCH_MODE=ok
 run_todo_case "cap" fail --issue 65 --reason "validation failed"

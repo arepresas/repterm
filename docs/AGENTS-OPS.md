@@ -100,13 +100,20 @@ restores `agent:repro-confirmed` for `bug` issues, records `stuck`, posts
 that status option before enabling the helper; do not silently fall back to
 `In progress`), and does not dispatch. The counter is a hard stop, not a loop.
 
+Below the cap, if the `bug` repro labels cannot be read or
+`agent:repro-confirmed` cannot be restored after `labels.sh` replaces the
+`agent:*` labels, the helper leaves the issue `In progress`, does not queue a
+retry or dispatch, and exits nonzero. Fix the label API access and retry the
+issue manually; do not return an unlabelled bug to `Todo`, because the poll
+filter will never claim it.
+
 The helper ships in this repository, but it has no effect until a maintainer
 applies the following workflow changes. Until then the resolve job's
-`fail_issue` still returns the issue to `Todo` unconditionally, so do not close
-issue #112 on the strength of this PR alone. The workflow YAML is
-maintainer-owned because agents cannot edit `.github/workflows/*`. Merge the
-helper to `main` before wiring it, because `agent-todo` restores
-`scripts/agent/` from the pre-agent base SHA.
+`fail_issue` still returns the issue to `Todo` unconditionally, so keep the PR
+body at `Refs #112` (not `Fixes #112`) and do not close issue #112 on the
+strength of this PR alone. The workflow YAML is maintainer-owned because agents
+cannot edit `.github/workflows/*`. Merge the helper to `main` before wiring it,
+because `agent-todo` restores `scripts/agent/` from the pre-agent base SHA.
 
 Replace the body of the resolve job's `fail_issue`:
 
@@ -169,7 +176,8 @@ if [ "$OPENCODE_RC" -eq 124 ] || [ "$OPENCODE_RC" -eq 137 ]; then
 fi
 ```
 
-The helper also appends `#N: attempt N/3 - retry queued` or
+The helper also appends `#N: attempt N/3 - retry queued`,
+`#N: attempt N/3 - retry blocked, manual repair needed`, or
 `#N: attempt N/3 - needs human` to `$GITHUB_STEP_SUMMARY` for each failure.
 Deterministic guard failures (`validation failed`, protected paths,
 credential-like strings) follow the same path and stop after the cap instead of
