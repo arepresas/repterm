@@ -169,20 +169,39 @@ fallback (subject to the dropped slots in #103). No new secret is required: the
 dispatch uses the job's existing `GH_TOKEN`.
 
 Give the model run its own 45-minute cap so a hung agent still leaves time for
-this bookkeeping inside the 60-minute job:
+this bookkeeping inside the 60-minute job. Wrap the existing `opencode`
+invocation; do not add an early `fail_issue` on the timeout path:
 
 ```yaml
 OPENCODE_RC=0
 timeout --kill-after=60 2700 env -u GH_TOKEN opencode --standalone run \
   ... || OPENCODE_RC=$?
-if [ "$OPENCODE_RC" -eq 124 ] || [ "$OPENCODE_RC" -eq 137 ]; then
-  fail_issue "$ISSUE_NUMBER" "opencode timed out after 45m"
+```
+
+`fail_issue` executes `scripts/agent/` helpers, so it must only run after the
+existing trusted-helper restore (`git checkout "$BASE_SHA" --
+scripts/agent/ ...`) and token handling. Classify the timeout codes inside
+the existing post-restore block, after the tokens are re-exported:
+
+```yaml
+if [ "$OPENCODE_RC" -ne 0 ]; then
+  export GH_TOKEN="$GH_TOKEN_SAVED" OPENCODE_API_KEY="$OPENCODE_API_KEY_SAVED"
+  if [ "$OPENCODE_RC" -eq 124 ] || [ "$OPENCODE_RC" -eq 137 ]; then
+    fail_issue "$ISSUE_NUMBER" "opencode timed out after 45m"
+  else
+    fail_issue "$ISSUE_NUMBER" "opencode run failed"
+  fi
 fi
 ```
 
+Calling `fail_issue` before the restore would execute agent-modified helper
+code with `GH_TOKEN` in the environment.
+
 The helper also appends `#N: attempt N/3 - retry queued`,
-`#N: attempt N/3 - retry blocked, manual repair needed`, or
-`#N: attempt N/3 - needs human` to `$GITHUB_STEP_SUMMARY` for each failure.
+`#N: attempt N/3 - retry blocked, manual repair needed`,
+`#N: attempt N/3 - needs human`, or
+`#N: attempt N/3 - comment failed, parked for human` to
+`$GITHUB_STEP_SUMMARY` for each failure.
 Deterministic guard failures (`validation failed`, protected paths,
 credential-like strings) follow the same path and stop after the cap instead of
 retrying forever.

@@ -178,13 +178,13 @@ set -euo pipefail
 printf '%s\n' "$*" >> "${GH_LOG:?GH_LOG must be set}"
 args="$*"
 case "$args" in
-  *"-X POST"*"issues/"*"/comments"*)
-    ;;
-  *"issues/"*"/comments"*)
-    if [[ "$args" == *"-f body="* && "${GH_COMMENT_MODE:-ok}" = "fail" ]]; then
+  *"issues/"*"/comments"*"-f body="*)
+    if [ "${GH_COMMENT_MODE:-ok}" = "fail" ]; then
       echo "gh: HTTP 500: could not post comment" >&2
       exit 1
     fi
+    ;;
+  *"issues/"*"/comments"*)
     printf '%s\n' "${GH_COMMENTS_JSON:-[[]]}"
     ;;
   *"-X DELETE"*"issues/"*"/labels/"*)
