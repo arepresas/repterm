@@ -168,7 +168,27 @@ dispatch_retry() {
   fi
 }
 
-COUNT="$(count_failures)"
+finish() {
+  echo "#${ISSUE}: ${RESULT}"
+  if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+    printf '#%s: %s\n' "$ISSUE" "$RESULT" >> "$GITHUB_STEP_SUMMARY"
+  fi
+  if ((STATUS_ERROR)); then
+    exit 1
+  fi
+}
+
+if ! COUNT="$(count_failures)"; then
+  echo "::error::Could not count failure comments on #${ISSUE}; parking to avoid an uncounted retry." >&2
+  apply_label stuck
+  release_lock
+  if ! set_status "stuck"; then
+    echo "::error::Could not set #${ISSUE} to 'stuck'." >&2
+  fi
+  RESULT="count failed, parked for human"
+  STATUS_ERROR=1
+  finish
+fi
 ATTEMPT=$((COUNT + 1))
 STATUS_ERROR=0
 
@@ -217,11 +237,4 @@ ${MARKER}"; then
   fi
 fi
 
-echo "#${ISSUE}: ${RESULT}"
-if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
-  printf '#%s: %s\n' "$ISSUE" "$RESULT" >> "$GITHUB_STEP_SUMMARY"
-fi
-
-if ((STATUS_ERROR)); then
-  exit 1
-fi
+finish

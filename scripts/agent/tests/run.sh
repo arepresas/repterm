@@ -185,6 +185,10 @@ case "$args" in
     fi
     ;;
   *"issues/"*"/comments"*)
+    if [ "${GH_COMMENTS_MODE:-ok}" = "fail" ]; then
+      echo "gh: HTTP 500: could not list comments" >&2
+      exit 1
+    fi
     printf '%s\n' "${GH_COMMENTS_JSON:-[[]]}"
     ;;
   *"-X DELETE"*"issues/"*"/labels/"*)
@@ -252,6 +256,7 @@ run_todo_case() {
     TODO_MARKER_AUTHOR="${TODO_MARKER_AUTHOR:-github-actions[bot]}" \
     METRICS_FILE="$TMP/todo-$name-metrics.json" \
     GH_COMMENTS_JSON="${GH_COMMENTS_JSON:-[[]]}" \
+    GH_COMMENTS_MODE="${GH_COMMENTS_MODE:-ok}" \
     GH_COMMENT_MODE="${GH_COMMENT_MODE:-ok}" \
     GH_LABELS="${GH_LABELS:-}" \
     GH_LABELS_MODE="${GH_LABELS_MODE:-ok}" \
@@ -275,6 +280,21 @@ if [ "$RC" -eq 0 ] && [ "$OUTPUT" = "3" ]; then
   pass "todo retry counts only exact trusted failure markers"
 else
   fail "todo retry counts only exact trusted failure markers (rc=$RC): $OUTPUT"
+fi
+
+GH_COMMENTS_MODE=fail
+run_todo_case "count-fail" fail --issue 65 --reason "validation failed"
+GH_COMMENTS_MODE=ok
+if [ "$RC" -eq 1 ] \
+  && logged "labels[]=agent:stuck" \
+  && logged "status=stuck" \
+  && logged "git/refs/agent-locks/issue-65" \
+  && ! logged "workflow run" \
+  && contains "$OUTPUT" "parking to avoid an uncounted retry" \
+  && summary_contains "#65: count failed, parked for human"; then
+  pass "todo retry parks when the failure count cannot be read"
+else
+  fail "todo retry parks when the failure count cannot be read (rc=$RC): $OUTPUT"
 fi
 
 GH_COMMENTS_JSON='[[]]'

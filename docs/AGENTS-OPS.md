@@ -133,9 +133,11 @@ Also route the resolve job's no-changes branch (the `git diff --cached --quiet`
 case that currently comments, sets status `Todo`, and removes labels) through
 the helper directly with a reason such as `produced no changes`, then
 `continue` so one no-changes issue does not abort the rest of the resolve
-queue. Do not route it through `fail_issue`: that helper ends with `exit 1`,
-which would abort the queue. Otherwise a non-bug issue that repeatedly yields
-no changes bypasses the counter and requeues forever.
+queue. Append `|| true` to the helper call, like the publish path: `fail`
+exits 1 on the parked, status, and repro-failure paths, and the resolve step
+runs under `set -e`. Do not route it through `fail_issue`: that helper ends
+with `exit 1`, which would abort the queue. Otherwise a non-bug issue that
+repeatedly yields no changes bypasses the counter and requeues forever.
 
 Also route the publish job's `fail_issue`, which returns the issue to `Todo`
 after a push failure, through the same helper. Keep `FAILED=1` so the rest of
@@ -670,7 +672,8 @@ output format.
 ### `AGENT_PAT`
 
 `AGENT_PAT` is a fine-grained personal access token scoped to
-`arepresas/repterm` with Contents, Pull requests, and Issues read/write. It is
+`arepresas/repterm` with Contents, Pull requests, Issues, and Actions
+read/write. It is
 used only for publishing agent PRs and pushes that must trigger downstream CI.
 
 1. Create the replacement token with the same fine-grained scopes and a short
