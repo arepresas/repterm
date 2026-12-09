@@ -86,11 +86,13 @@ the branch is released.
 
 ## Issue triage
 
-`scripts/agent/triage.sh` implements the intake gate for #79. It is designed to
-run on `issues.opened` and `issues.edited`, classify the report, apply labels,
-and post one comment. It never sets `Todo` and never closes an issue. The helper
-also ships [`scripts/agent/triage-prompt.md`](../scripts/agent/triage-prompt.md)
-for the read-only OpenCode agent.
+`scripts/agent/triage.sh` implements the intake gate tracked by #79. It is
+designed to run on `issues.opened` and `issues.edited`, classify the report,
+apply labels, and post one comment. It never sets `Todo` and never closes an
+issue. The helper also ships
+[`scripts/agent/triage-prompt.md`](../scripts/agent/triage-prompt.md) for the
+read-only OpenCode agent. The helper, prompt, and tests land first; #79 stays
+open until the maintainer-owned workflow below is active.
 
 The workflow YAML is maintainer-owned because agents cannot edit
 `.github/workflows/*`, so activation requires a maintainer to add
@@ -105,8 +107,13 @@ on:
   issues:
     types: [opened, edited]
 permissions:
-  contents: read
+  # contents: write is required by the refs/agent-locks/issue-N
+  # compare-and-swap around the needs-info status gate.
+  contents: write
   issues: write
+concurrency:
+  group: agent-triage-${{ github.event.issue.number }}
+  cancel-in-progress: false
 jobs:
   triage:
     runs-on: ubuntu-latest
@@ -153,7 +160,8 @@ What the helper does:
   reverse) is reported as a template mismatch instead of being forced into the
   wrong template.
 - **Area and priority.** It maps the issue's `Area` field when present, then
-  falls back to title/body keywords. The label is one of `area:tabs`,
+  falls back to whole-token title/body keywords so words such as "digit" and
+  "register" do not select `area:git`. The label is one of `area:tabs`,
   `area:git`, `area:llm`, `area:clipboard`, `area:shell`, `area:build`, or
   `area:other`. Priority is a suggestion (`P0`-`P3`); the helper does not
   create a priority label.
@@ -171,6 +179,10 @@ What the helper does:
   continues. The `security` label is applied automatically.
 - **Status gate.** When `needs_info` is true, triage applies the `needs-info`
   label and moves the issue to the `needs-info` status, but never to `Todo`.
+  Before reading and patching the status, it claims the same
+  `refs/agent-locks/issue-N` compare-and-swap ref as `agent-todo`, so an
+  `issues.opened` claim cannot race the intake gate. If the lock is already
+  held, triage leaves the status unchanged and lets the lock holder finish.
   `agent-todo` only polls issues whose status is `Todo`, so missing reproduction
   steps or success criteria block the transition until a maintainer (or the
   repro gate) moves the issue. When an edit fills the fields, triage replaces
@@ -183,11 +195,14 @@ What the helper does:
   claims an unconfirmed precision.
 
 Every write is delegated to the trusted helper with `issues: write`; the agent
-itself gets read-only permissions and no shell, edit, network, or subagent
-access. A failed label write stops before the status update and comment, so the
-issue is not left with a comment that describes labels it does not have.
+itself gets read-only permissions with env-file reads and both env-file globs
+denied, and no grep, shell, edit, network, or subagent access. Agent notes are
+redacted with the repro credential patterns before publication. A failed label
+add or removal stops before the status update and comment, so the issue is not
+left with a comment that describes labels it does not have.
 `scripts/agent/tests/triage.sh` covers classification, duplicates, RUSTSEC,
-the dry-run gate, and the no-close/no-Todo invariant.
+whole-token area matching, redaction, the lock gate, the dry-run gate, and the
+no-close/no-Todo invariant.
 
 ## Todo retry policy
 

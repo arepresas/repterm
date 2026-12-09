@@ -26,7 +26,9 @@ fail() {
 }
 
 if command -v shellcheck >/dev/null 2>&1; then
-  if shellcheck -x "$ROOT"/scripts/agent/*.sh "$ROOT"/scripts/agent/tests/*.sh; then
+  # SC2016 fires on the single-quoted jq and awk programs that intentionally
+  # contain jq/awk variables such as $title instead of shell expansions.
+  if shellcheck -e SC2016 -x "$ROOT"/scripts/agent/*.sh "$ROOT"/scripts/agent/tests/*.sh; then
     pass "shellcheck"
   else
     fail "shellcheck"

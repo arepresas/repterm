@@ -84,6 +84,21 @@ case "$args" in
       exit 1
     fi
     ;;
+  *"git/commits"*)
+    printf 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\n'
+    ;;
+  *"-X POST"*"git/refs"*)
+    if [ "${GH_LOCK_MODE:-ok}" = "fail" ]; then
+      echo "gh: reference already exists" >&2
+      exit 1
+    fi
+    ;;
+  *"git/ref/agent-locks/"*)
+    ;;
+  *"-X PATCH"*"git/refs"*)
+    ;;
+  *"-X DELETE"*"git/refs"*)
+    ;;
   *"repos/"*"issues/"*"--jq"*)
     printf '%s\n' "${GH_STATUS:-}"
     ;;
@@ -118,6 +133,7 @@ run_triage() {
     GH_LABEL_MODE="${GH_LABEL_MODE:-ok}" \
     GH_STATUS_MODE="${GH_STATUS_MODE:-ok}" \
     GH_COMMENT_MODE="${GH_COMMENT_MODE:-ok}" \
+    GH_LOCK_MODE="${GH_LOCK_MODE:-ok}" \
     GH_SEARCH_MODE="${GH_SEARCH_MODE:-ok}" \
     GH_SEARCH_FILE="${GH_SEARCH_FILE:-}" \
     GH_ISSUE_FILE="${GH_ISSUE_FILE:-}" \
@@ -214,6 +230,22 @@ else
   fail "detects a title/body template mismatch (rc=$RC): $OUTPUT"
 fi
 
+cat > "$TMP/area-token.md" <<'EOF'
+### Description
+
+The digit register overflows.
+EOF
+
+run_triage "area-token" analyze --issue 84 --title '[Bug]: digit register overflow' \
+  --body-file "$TMP/area-token.md"
+if [ "$RC" -eq 0 ] \
+  && contains "$OUTPUT" "area=area:other" \
+  && ! contains "$OUTPUT" "area=area:git"; then
+  pass "area matching uses whole tokens instead of substrings"
+else
+  fail "area matching uses whole tokens instead of substrings (rc=$RC): $OUTPUT"
+fi
+
 cat > "$TMP/candidates.json" <<'EOF'
 [
   {
@@ -279,6 +311,31 @@ if [ "$RC" -eq 0 ] \
   pass "renders the issue and safety rules into the agent prompt"
 else
   fail "renders the issue and safety rules into the agent prompt (rc=$RC): $OUTPUT"
+fi
+
+sed -n '/^agent_config() {/,/^}/p' "$TRIAGE" > "$TMP/agent-config.sh"
+AGENT_CONFIG="$(MODEL="opencode-go/test" bash -c 'source "$1"; agent_config 84' _ "$TMP/agent-config.sh")"
+if jq -e '
+  (.permissions | any(.action == "read" and .resource == ".env*" and .effect == "deny")) and
+  (.permissions | any(.action == "read" and .resource == "*.env*" and .effect == "deny")) and
+  (.permissions | any(.action == "glob" and .resource == ".env*" and .effect == "deny")) and
+  (.permissions | any(.action == "glob" and .resource == "*.env*" and .effect == "deny")) and
+  (.permissions | any(.action == "grep" and .resource == "*" and .effect == "deny"))
+' >/dev/null <<<"$AGENT_CONFIG"; then
+  pass "the triage agent cannot read or enumerate env files"
+else
+  fail "the triage agent has ineffective env-file controls: $AGENT_CONFIG"
+fi
+
+sed -n '/^redact_stream() {/,/^}/p' "$TRIAGE" > "$TMP/redact.sh"
+REDACTED="$(printf 'token ghp_abcdefghijklmnopqrstuvwxyz123456\npassword=hunter2\n' \
+  | bash -c 'source "$1"; redact_stream' _ "$TMP/redact.sh")"
+if contains "$REDACTED" "[REDACTED]" \
+  && ! contains "$REDACTED" "ghp_abcdefghijklmnopqrstuvwxyz123456" \
+  && ! contains "$REDACTED" "hunter2"; then
+  pass "redacts credentials before publishing agent notes"
+else
+  fail "does not redact credentials from agent notes: $REDACTED"
 fi
 
 run_triage "dry-run" publish --issue 80 --title '[Bug]: stale tab output' \
@@ -347,6 +404,21 @@ if [ "$RC" -ne 0 ] \
   pass "a failed status update stops before the comment"
 else
   fail "a failed status update stops before the comment (rc=$RC): $OUTPUT"
+fi
+
+GH_STATUS_MODE="ok"
+GH_LOCK_MODE="fail"
+GH_STATUS="Todo"
+run_triage "lock-fail" publish --issue 80 --title '[Bug]: stale tab output' \
+  --body-file "$TMP/bug-missing.md"
+GH_LOCK_MODE="ok"
+if [ "$RC" -eq 0 ] \
+  && logged "labels[]=needs-info" \
+  && ! logged "status=needs-info" \
+  && logged "comments"; then
+  pass "an unavailable agent lock leaves the status unchanged"
+else
+  fail "an unavailable agent lock still changes the status (rc=$RC): $OUTPUT"
 fi
 
 cat > "$TMP/issue.json" <<'EOF'

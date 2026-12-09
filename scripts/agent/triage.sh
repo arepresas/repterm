@@ -8,6 +8,7 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd -- "${SCRIPT_DIR}/../.." && pwd)"
 REPO="${GITHUB_REPOSITORY:-}"
 API_VERSION="2026-03-10"
 MODEL="${MODEL_SELECTOR:-opencode-go/deepseek-v4.1-flash}"
@@ -17,10 +18,13 @@ TITLE_THRESHOLD="${TRIAGE_TITLE_THRESHOLD:-0.50}"
 LOOKUP_SEVERITY="${TRIAGE_LOOKUP_SEVERITY:-0}"
 AGENT_TIMEOUT="${TRIAGE_AGENT_TIMEOUT:-300}"
 WORK_DIR=""
+LOCK_ISSUE=""
+LOCK_HELD=0
 
 AREA_LABELS=(area:tabs area:git area:llm area:clipboard area:shell area:build area:other)
 
 cleanup() {
+  release_lock || true
   if [ -n "${WORK_DIR:-}" ] && [ -d "$WORK_DIR" ]; then
     rm -rf -- "$WORK_DIR"
   fi
@@ -77,6 +81,51 @@ gh_api() {
   gh api -H "X-GitHub-Api-Version: ${API_VERSION}" "$@"
 }
 
+# Claim the same compare-and-swap ref agent-todo uses. Triage holds it around
+# the status read and PATCH so an issues.opened claim cannot race the intake
+# gate and leave a needs-info issue in Todo.
+lock_issue() {
+  local issue="$1" base_sha="$2" tree lock_sha existing age
+  [ -n "$REPO" ] || return 0
+  [ -n "$base_sha" ] || return 1
+  if ! tree="$(gh_api "repos/${REPO}/git/commits/${base_sha}" --jq '.tree.sha' 2>/dev/null)"; then
+    return 1
+  fi
+  if ! lock_sha="$(gh_api -X POST "repos/${REPO}/git/commits" \
+      -f message="agent-triage-lock issue ${issue} run ${GITHUB_RUN_ID:-0}" \
+      -f tree="$tree" --jq '.sha' 2>/dev/null)"; then
+    return 1
+  fi
+  if ! gh_api -X POST "repos/${REPO}/git/refs" \
+      -f ref="refs/agent-locks/issue-${issue}" \
+      -f sha="$lock_sha" >/dev/null 2>&1; then
+    existing="$(gh_api "repos/${REPO}/git/ref/agent-locks/issue-${issue}" --jq '.object.sha' 2>/dev/null || true)"
+    if [ -z "$existing" ]; then
+      return 1
+    fi
+    age="$(gh_api "repos/${REPO}/git/commits/${existing}" --jq '.committer.date' 2>/dev/null || true)"
+    if [ -z "$age" ] || [ "$(( $(date +%s) - $(date -d "$age" +%s) ))" -lt 4200 ]; then
+      return 1
+    fi
+    if ! gh_api -X PATCH "repos/${REPO}/git/refs/agent-locks/issue-${issue}" \
+        -f sha="$lock_sha" -F force=true >/dev/null 2>&1; then
+      return 1
+    fi
+  fi
+  LOCK_ISSUE="$issue"
+  LOCK_HELD=1
+  return 0
+}
+
+release_lock() {
+  [ "${LOCK_HELD:-0}" -eq 1 ] || return 0
+  local issue="$LOCK_ISSUE"
+  LOCK_HELD=0
+  LOCK_ISSUE=""
+  [ -n "$REPO" ] || return 0
+  gh_api -X DELETE "repos/${REPO}/git/refs/agent-locks/issue-${issue}" >/dev/null 2>&1 || true
+}
+
 require_issue() {
   [[ "${1:-}" =~ ^[0-9]+$ ]] || die "--issue must be numeric"
 }
@@ -91,11 +140,35 @@ lower() {
   printf '%s' "$1" | tr '[:upper:]' '[:lower:]'
 }
 
+# Match a keyword as a whole token. Substring globs made "digit" and
+# "register" select area:git because both contain the letters "git".
+area_matches() {
+  grep -Eqi -- "$2" <<< "$1"
+}
+
 trim() {
   local value="$1"
   value="${value#"${value%%[![:space:]]*}"}"
   value="${value%"${value##*[![:space:]]}"}"
   printf '%s' "$value"
+}
+
+# Redact common credential shapes from stdin. Agent notes can echo the issue
+# text or a readable file, so the public comment must never contain a live
+# token. Keep these patterns in sync with scripts/repro/repro.sh.
+redact_stream() {
+  sed -E \
+    -e 's/github[_]pat_[A-Za-z0-9_]{20,}/[REDACTED]/g' \
+    -e 's/gh[pousr]_[A-Za-z0-9]{20,}/[REDACTED]/g' \
+    -e 's/(sk-(ant-)?)[A-Za-z0-9_-]{16,}/\1[REDACTED]/g' \
+    -e 's/AKIA[0-9A-Z]{16}/[REDACTED]/g' \
+    -e 's/([Bb][Ee][Aa][Rr][Ee][Rr][[:space:]]+)[A-Za-z0-9._~+\/=-]+/\1[REDACTED]/g' \
+    -e 's/("[^"]*([Pp][Aa][Ss][Ss][Ww][Oo][Rr][Dd]|[Tt][Oo][Kk][Ee][Nn]|[Ss][Ee][Cc][Rr][Ee][Tt]|[Aa][Pp][Ii][_-]?[Kk][Ee][Yy])[^"]*"[[:space:]]*:[[:space:]]*)"[^"]*"/\1"[REDACTED]"/g' \
+    -e "s/(([Pp][Aa][Ss][Ss][Ww][Oo][Rr][Dd]|[Pp][Aa][Ss][Ss][Ww][Dd]|[Ss][Ee][Cc][Rr][Ee][Tt]|[Tt][Oo][Kk][Ee][Nn]|[Aa][Pp][Ii][_-]?[Kk][Ee][Yy]|[Aa][Cc][Cc][Ee][Ss][Ss][_-]?[Kk][Ee][Yy])[[:space:]]*[:=][[:space:]]*)(\"[^\"]*\"|'[^']*')/\1[REDACTED]/g" \
+    -e 's/(([Pp][Aa][Ss][Ss][Ww][Oo][Rr][Dd]|[Pp][Aa][Ss][Ss][Ww][Dd]|[Ss][Ee][Cc][Rr][Ee][Tt]|[Tt][Oo][Kk][Ee][Nn]|[Aa][Pp][Ii][_-]?[Kk][Ee][Yy]|[Aa][Cc][Cc][Ee][Ss][Ss][_-]?[Kk][Ee][Yy])[[:space:]]*[:=][[:space:]]*)[^[:space:]]+/\1[REDACTED]/g' \
+    -e 's/([A-Z0-9_]*(KEY|TOKEN|SECRET|PASSWORD|PASSWD)[A-Z0-9_]*=)[^[:space:]]+/\1[REDACTED]/g' \
+    -e 's#(https?://)[^/@[:space:]]+@#\1[REDACTED]@#g' \
+    -e 's/(--(token|password|api-key)[ =]+)[^[:space:]]+/\1[REDACTED]/g'
 }
 
 strip_title_prefix() {
@@ -346,15 +419,21 @@ analyze_issue() {
     area_text="$title $body_text"
   fi
   area_text="$(lower "$area_text")"
-  case "$area_text" in
-    *tabs*|*pty*) AREA_LABEL="area:tabs" ;;
-    *git*) AREA_LABEL="area:git" ;;
-    *"ai chat"*|*litellm*|*llm*) AREA_LABEL="area:llm" ;;
-    *clipboard*|*"osc 52"*) AREA_LABEL="area:clipboard" ;;
-    *shell*|*zsh*|*bash*) AREA_LABEL="area:shell" ;;
-    *build*|*install*|*cargo*) AREA_LABEL="area:build" ;;
-    *) AREA_LABEL="area:other" ;;
-  esac
+  if area_matches "$area_text" '(^|[^a-z0-9])(tabs?|pty)([^a-z0-9]|$)'; then
+    AREA_LABEL="area:tabs"
+  elif area_matches "$area_text" '(^|[^a-z0-9])(git|github)([^a-z0-9]|$)'; then
+    AREA_LABEL="area:git"
+  elif area_matches "$area_text" '(^|[^a-z0-9])(ai chat|litellm|llm)([^a-z0-9]|$)'; then
+    AREA_LABEL="area:llm"
+  elif area_matches "$area_text" '(^|[^a-z0-9])(clipboard|osc 52)([^a-z0-9]|$)'; then
+    AREA_LABEL="area:clipboard"
+  elif area_matches "$area_text" '(^|[^a-z0-9])(shell|zsh|bash)([^a-z0-9]|$)'; then
+    AREA_LABEL="area:shell"
+  elif area_matches "$area_text" '(^|[^a-z0-9])(build|install|cargo)([^a-z0-9]|$)'; then
+    AREA_LABEL="area:build"
+  else
+    AREA_LABEL="area:other"
+  fi
 
   advisory="$(advisory_id "$body_file")"
   if [ -z "$advisory" ]; then
@@ -444,7 +523,7 @@ build_comment() {
   fi
   agent_notes=""
   if [ -n "${AGENT_NOTES:-}" ]; then
-    agent_notes="$(printf '%s' "$AGENT_NOTES" | head -c 8000)"
+    agent_notes="$(printf '%s' "$AGENT_NOTES" | redact_stream | head -c 8000)"
   fi
 
   jq -nr \
@@ -556,9 +635,16 @@ ensure_label() {
 }
 
 remove_label() {
-  local issue="$1" label="$2"
-  gh_api -X DELETE "repos/${REPO}/issues/${issue}/labels/${label}" \
-    >/dev/null 2>&1 || true
+  local issue="$1" label="$2" out
+  if ! out="$(gh_api -X DELETE "repos/${REPO}/issues/${issue}/labels/${label}" 2>&1)"; then
+    case "$out" in
+      *"HTTP 404"*|*"Not Found"*) ;;
+      *)
+        echo "::warning::could not remove ${label} from #${issue}: ${out}" >&2
+        return 1
+        ;;
+    esac
+  fi
 }
 
 target_labels() {
@@ -595,7 +681,7 @@ apply_triage_labels() {
   # apply. Missing labels return 404, which is safe to ignore.
   for label in "${AREA_LABELS[@]}" needs-info duplicate security; do
     if ! printf '%s\n' "${desired[@]}" | grep -Fxq "$label"; then
-      remove_label "$issue" "$label"
+      remove_label "$issue" "$label" || return 1
     fi
   done
 
@@ -606,7 +692,7 @@ apply_triage_labels() {
 }
 
 publish_result() {
-  local issue="$1" dry_run="$2" comment current
+  local issue="$1" dry_run="$2" comment current base_sha
   ensure_workdir
   comment="${WORK_DIR}/comment.md"
   build_comment "$comment"
@@ -629,22 +715,28 @@ publish_result() {
   fi
 
   if [ "$NEEDS_INFO" -eq 1 ]; then
-    current="$(gh_api "repos/${REPO}/issues/${issue}" \
-      --jq '.status.name // ""' 2>/dev/null)" \
-      || die "could not read the status of #${issue}; refusing to publish"
-    case "$current" in
-      ""|Todo|needs-info)
-        if [ "$current" != "needs-info" ]; then
-          if ! gh_api -X PATCH "repos/${REPO}/issues/${issue}" \
-              -f status=needs-info --jq '.status.name' >/dev/null; then
-            die "could not update #${issue} status to needs-info; refusing to post a comment"
+    base_sha="$(git -C "$REPO_ROOT" rev-parse HEAD 2>/dev/null || true)"
+    if [ -z "$base_sha" ] || ! lock_issue "$issue" "$base_sha"; then
+      echo "::warning::Could not claim the agent lock for #${issue}; leaving its status unchanged" >&2
+    else
+      current="$(gh_api "repos/${REPO}/issues/${issue}" \
+        --jq '.status.name // ""' 2>/dev/null)" \
+        || die "could not read the status of #${issue}; refusing to publish"
+      case "$current" in
+        ""|Todo|needs-info)
+          if [ "$current" != "needs-info" ]; then
+            if ! gh_api -X PATCH "repos/${REPO}/issues/${issue}" \
+                -f status=needs-info --jq '.status.name' >/dev/null; then
+              die "could not update #${issue} status to needs-info; refusing to post a comment"
+            fi
           fi
-        fi
-        ;;
-      *)
-        echo "::warning::Issue #${issue} status is '${current}'; leaving it unchanged" >&2
-        ;;
-    esac
+          ;;
+        *)
+          echo "::warning::Issue #${issue} status is '${current}'; leaving it unchanged" >&2
+          ;;
+      esac
+      release_lock
+    fi
   fi
 
   if ! gh_api "repos/${REPO}/issues/${issue}/comments" \
@@ -698,8 +790,11 @@ agent_config() {
         {"action": "external_directory", "resource": "*", "effect": "deny"},
         {"action": "read", "resource": "*", "effect": "allow"},
         {"action": "read", "resource": ".env*", "effect": "deny"},
+        {"action": "read", "resource": "*.env*", "effect": "deny"},
         {"action": "glob", "resource": "*", "effect": "allow"},
-        {"action": "grep", "resource": "*", "effect": "allow"}
+        {"action": "glob", "resource": ".env*", "effect": "deny"},
+        {"action": "glob", "resource": "*.env*", "effect": "deny"},
+        {"action": "grep", "resource": "*", "effect": "deny"}
       ]
     }'
 }
