@@ -12,14 +12,18 @@ tooling as the workflows and do not require a local checkout of any other
 service.
 
 > **Scope note:** `agent-todo` rejects agent changes under `.github/`,
-> `.env*`, `scripts/agent/`, `scripts/perf/`, `scripts/repro/`, `AGENTS.md`,
-> and `commitlint.config.js`, so maintainers wire the helpers from the
-> protected workflow YAML. The repro helper runs with `GH_TOKEN`, so
-> `scripts/repro/` sits in the same protected list and restore/clean paths as
-> the other helpers. Helpers run with tokens in env, so the workflow restores
-> tracked `scripts/agent/`, `scripts/perf/`, and `scripts/repro/` helpers from
-> the pre-agent base SHA, removes untracked helpers with `git clean`, and fails
-> closed when restore fails, to discard prompt-injected edits. The lock
+> `.env*`, `scripts/agent/`, `scripts/ci/`, `scripts/perf/`,
+> `scripts/repro/`, `AGENTS.md`, and `commitlint.config.js`, so maintainers
+> wire the helpers from the protected workflow YAML. The repro helper runs
+> with `GH_TOKEN`, so `scripts/repro/` sits in the same protected list and
+> restore/clean paths as the other helpers; the check-run helper runs with
+> `GH_TOKEN` and `checks: write`, so `scripts/ci/` follows the same trust
+> model. Helpers run with tokens in env, so the workflow restores tracked
+> `scripts/agent/`, `scripts/ci/`, `scripts/perf/`, and `scripts/repro/`
+> helpers from the pre-agent base SHA, removes untracked helpers with
+> `git clean`, and fails closed when restore fails, to discard
+> prompt-injected edits. Mirror the `scripts/ci/` entries in
+> `agent-todo.yml`'s protected-path regex and restore/clean lists. The lock
 > janitor requires `contents: write` because it deletes stale refs. Helper
 > calls stay best-effort and never block an agent run.
 
@@ -116,6 +120,9 @@ the PR head SHA so the PR shows live review/fix progress and links back to the
 trusted run. The helper reads only trusted metadata: pass the head SHA resolved
 by the workflow, or a PR number for `issue_comment` and `workflow_dispatch`.
 
+> **Activation:** this helper is inert until the protected workflow YAML is
+> updated. Keep #111 open until a maintainer wires the two jobs.
+
 The workflow YAML is maintainer-owned (see the scope note above), so wire the
 helper into the privileged `agent-review` job and the `agent-fix-review` `fix`
 job. Both jobs need `checks: write`. The check-run steps only touch trusted
@@ -138,13 +145,15 @@ helper to `$RUNNER_TEMP` while the checkout is still trusted, then use that copy
 for the completion step too:
 
 ```yaml
+      - name: Stage check-run helper
+        run: cp scripts/ci/check-run.sh "$RUNNER_TEMP/check-run.sh"
+
       - name: Start review check
         id: check
         if: steps.pr.outputs.resolved == 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          cp scripts/ci/check-run.sh "$RUNNER_TEMP/check-run.sh"
           "$RUNNER_TEMP/check-run.sh" start \
             --name agent-review \
             --head-sha "${{ steps.pr.outputs.head_sha }}" \
@@ -165,13 +174,14 @@ skips the comment.
           CHECK_RUN_ID: ${{ steps.check.outputs.check_run_id }}
           JOB_STATUS: ${{ job.status }}
           REVIEW_COMMENT_URL: ${{ steps.comment.outputs.url }}
+          REVIEW_FILE: /tmp/review-cut.md
         run: |
           case "$JOB_STATUS" in
             success) conclusion=success ;;
             cancelled) conclusion=cancelled ;;
             *) conclusion=failure ;;
           esac
-          verdict="$(awk '/^## Verdict$/{getline; getline; print; exit}' /tmp/review-cut.md 2>/dev/null | tr -d '\r' || true)"
+          verdict="$(awk '/^## Verdict$/{getline; getline; print; exit}' "${REVIEW_FILE:-/tmp/review-cut.md}" 2>/dev/null | tr -d '\r' || true)"
           [ -n "$verdict" ] || verdict="$conclusion"
           "$RUNNER_TEMP/check-run.sh" finish \
             --name agent-review \
@@ -193,7 +203,8 @@ treat a missing check run as an error instead.
 
 For `agent-fix-review`, add `checks: write` to the `fix` job and use the same
 two steps with `--name agent-fix-review` and `--head-sha "$REVIEWED_SHA"` (or
-`--pr "$PR_NUMBER"`). Pass `--attempt "$NEXT_ATTEMPT"
+`--pr "$PR_NUMBER"`). Set `REVIEW_FILE: /tmp/review.md` in its completion step
+because `agent-fix-review` writes its review there. Pass `--attempt "$NEXT_ATTEMPT"
 --max-attempts "$MAX_ATTEMPTS"` once the counter is known to put `(attempt
 N/M)` in the title. The helper only writes the base repository check run; fork
 PRs never run auto-fix, and the review check still appears on the base repo.

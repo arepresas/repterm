@@ -129,8 +129,9 @@ fi
 
 attempt_suffix=""
 if [ -n "$attempt" ] || [ -n "$max_attempts" ]; then
-  [ -n "$attempt" ] && [ -n "$max_attempts" ] ||
+  if [ -z "$attempt" ] || [ -z "$max_attempts" ]; then
     die "--attempt and --max-attempts must be used together"
+  fi
   [[ "$attempt" =~ ^[1-9][0-9]*$ ]] || die "invalid attempt: $attempt"
   [[ "$max_attempts" =~ ^[1-9][0-9]*$ ]] || die "invalid max attempts: $max_attempts"
   attempt_suffix=" (attempt $attempt/$max_attempts)"
@@ -185,7 +186,6 @@ if [ "$action" = "start" ]; then
   fi
   [[ "$head_sha" =~ ^[0-9a-fA-F]{40}$ || "$head_sha" =~ ^[0-9a-fA-F]{64}$ ]] ||
     die "invalid head SHA: $head_sha"
-  head_sha="${head_sha,,}"
 else
   if [ -z "$check_run_id" ] && [ -n "$id_file" ] && [ -s "$id_file" ]; then
     check_run_id="$(tr -dc '0-9' < "$id_file" | head -c 20)"
