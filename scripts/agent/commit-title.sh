@@ -43,7 +43,7 @@ while (($#)); do
   case "$1" in
     --issue) need_value "$1" "${2:-}"; ISSUE="$2"; shift 2 ;;
     --title) need_value "$1" "${2:-}"; TITLE="$2"; shift 2 ;;
-    --area) need_value "$1" "${2:-}"; AREA="$2"; shift 2 ;;
+    --area) AREA="${2:-}"; shift 2 ;;
     --type) need_value "$1" "${2:-}"; TYPE="$2"; shift 2 ;;
     --scope) need_value "$1" "${2:-}"; SCOPE="$2"; shift 2 ;;
     --max) need_value "$1" "${2:-}"; MAX_HEADER="$2"; shift 2 ;;
