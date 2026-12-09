@@ -833,6 +833,13 @@ impl Tabs {
         }
     }
 
+    /// Whether the pane installed OSC 133 prompt hooks, so
+    /// [`Self::pane_at_prompt`] can prove the shell is idle.
+    pub fn prompt_hooks_active(&self, pane_id: u64) -> bool {
+        self.pane(pane_id)
+            .is_some_and(|pane| pane.notification_hooks)
+    }
+
     /// Best-effort idle check from the OSC 133 command markers consumed by
     /// [`Self::poll_tasks`]. Without notification hooks no markers are emitted,
     /// so the shell cannot be proven idle and exec refuses to inject keystrokes.

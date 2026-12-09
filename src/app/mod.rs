@@ -96,6 +96,9 @@ pub struct App {
     stats: SessionStats,
     pane_prefix: bool,
     pending_close_pane: Option<u64>,
+    /// Idle-prompt snapshot taken before this frame's key handling, so UI
+    /// actions can tell whether the shell was at a clean prompt.
+    active_pane_at_prompt: bool,
     search: SearchState,
     search_anchor: Option<egui::Rect>,
     session: SessionState,
@@ -232,6 +235,7 @@ impl App {
             stats: SessionStats::new(),
             pane_prefix: false,
             pending_close_pane: None,
+            active_pane_at_prompt: false,
             search: SearchState::default(),
             search_anchor: None,
             session,
@@ -300,6 +304,17 @@ impl App {
     /// installed even when desktop notifications and execute mode are off.
     fn prompt_hooks_enabled(&self) -> bool {
         true
+    }
+
+    fn palette_available(&self) -> bool {
+        palette_available(
+            self.crash_snapshot.is_some(),
+            self.chat.rx.is_some(),
+            self.chat.turn.is_some(),
+            self.inline_agent_open,
+            self.agent_conversation,
+            self.settings_open,
+        )
     }
 
     fn snapshot_workspace(&self) -> Workspace {
@@ -1103,15 +1118,17 @@ impl eframe::App for App {
         // Capture Ctrl+K's prompt state before the invalidation below marks the
         // pane busy for this same key press. Otherwise the gate would always
         // see a dirty pane and Ctrl+K could never open the palette.
+        let active_pane_at_prompt = self
+            .tabs
+            .active_pane_id()
+            .is_some_and(|id| self.tabs.pane_at_prompt(id));
+        self.active_pane_at_prompt = active_pane_at_prompt;
         let ctrl_k_at_prompt = ctx.input(|i| {
             i.modifiers.command
                 && !i.modifiers.shift
                 && !i.modifiers.alt
                 && i.key_pressed(egui::Key::K)
-        }) && self
-            .tabs
-            .active_pane_id()
-            .is_some_and(|id| self.tabs.pane_at_prompt(id));
+        }) && active_pane_at_prompt;
 
         // Invalidate the idle-prompt snapshot before the tool loop runs: a key
         // pressed in the same frame must mark the active pane busy before
@@ -1174,6 +1191,7 @@ impl eframe::App for App {
             let palette_open = self.palette.open;
             let ctrl_k_allowed = ctrl_k_shortcut_allowed(
                 palette_open,
+                self.palette_available(),
                 ctrl_k_at_prompt,
                 self.tabs.chat_open(),
                 search_open,
@@ -1684,18 +1702,42 @@ fn user_input_event(ctx: &egui::Context) -> bool {
     })
 }
 
+/// States that take over the keyboard and also make `open_palette` a no-op.
+fn palette_available(
+    crash_snapshot: bool,
+    chat_reply_pending: bool,
+    chat_turn_pending: bool,
+    inline_agent_open: bool,
+    agent_conversation: bool,
+    settings_open: bool,
+) -> bool {
+    !crash_snapshot
+        && !chat_reply_pending
+        && !chat_turn_pending
+        && !inline_agent_open
+        && !agent_conversation
+        && !settings_open
+}
+
 /// `Ctrl+K` opens the palette only when the terminal owns the keyboard and the
 /// shell shows an empty prompt. The open palette always accepts the shortcut
 /// so the same key can close it.
 fn ctrl_k_shortcut_allowed(
     palette_open: bool,
+    palette_available: bool,
     at_prompt: bool,
     chat_open: bool,
     search_open: bool,
     picker_open: bool,
     history_open: bool,
 ) -> bool {
-    palette_open || (at_prompt && !chat_open && !search_open && !picker_open && !history_open)
+    palette_open
+        || (palette_available
+            && at_prompt
+            && !chat_open
+            && !search_open
+            && !picker_open
+            && !history_open)
 }
 
 fn is_link_modifier(modifiers: egui::Modifiers) -> bool {
@@ -1808,7 +1850,8 @@ fn pane_rect(area: egui::Rect, split: SplitAxis, index: usize, count: usize) -> 
 mod tests {
     use super::{
         agent_pane_is_active, clip_title, ctrl_k_shortcut_allowed, is_link_modifier,
-        pane_cwd_from_title, pointer_grid_point, safe_title, tab_label, GridPoint,
+        palette_available, pane_cwd_from_title, pointer_grid_point, safe_title, tab_label,
+        GridPoint,
     };
 
     #[test]
@@ -1864,26 +1907,40 @@ mod tests {
     #[test]
     fn ctrl_k_requires_an_empty_prompt_and_terminal_focus() {
         assert!(ctrl_k_shortcut_allowed(
-            false, true, false, false, false, false
+            false, true, true, false, false, false, false
         ));
         assert!(ctrl_k_shortcut_allowed(
-            true, false, false, false, false, false
+            true, false, false, false, false, false, false
         ));
         assert!(!ctrl_k_shortcut_allowed(
-            false, false, false, false, false, false
+            false, true, false, false, false, false, false
         ));
         assert!(!ctrl_k_shortcut_allowed(
-            false, true, true, false, false, false
+            false, false, true, false, false, false, false
         ));
         assert!(!ctrl_k_shortcut_allowed(
-            false, true, false, true, false, false
+            false, true, true, true, false, false, false
         ));
         assert!(!ctrl_k_shortcut_allowed(
-            false, true, false, false, true, false
+            false, true, true, false, true, false, false
         ));
         assert!(!ctrl_k_shortcut_allowed(
-            false, true, false, false, false, true
+            false, true, true, false, false, true, false
         ));
+        assert!(!ctrl_k_shortcut_allowed(
+            false, true, true, false, false, false, true
+        ));
+    }
+
+    #[test]
+    fn palette_is_unavailable_in_keyboard_owning_states() {
+        assert!(palette_available(false, false, false, false, false, false));
+        assert!(!palette_available(true, false, false, false, false, false));
+        assert!(!palette_available(false, true, false, false, false, false));
+        assert!(!palette_available(false, false, true, false, false, false));
+        assert!(!palette_available(false, false, false, true, false, false));
+        assert!(!palette_available(false, false, false, false, true, false));
+        assert!(!palette_available(false, false, false, false, false, true));
     }
 
     #[test]

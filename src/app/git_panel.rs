@@ -98,6 +98,16 @@ impl App {
         if branch.is_current {
             return;
         }
+        let Some(pane_id) = self.tabs.active_pane_id() else {
+            return;
+        };
+        // With prompt hooks a foreground process is detectable, so never inject
+        // a checkout into it. Shells without hooks keep the old fallback. The
+        // snapshot was taken before this frame's keys, so the Enter that picks
+        // the branch does not count as typing into the shell.
+        if self.tabs.prompt_hooks_active(pane_id) && !self.active_pane_at_prompt {
+            return;
+        }
         if let Some(tab) = self.tabs.active_tab_mut() {
             tab.backend_mut()
                 .process_command(BackendCommand::Write(checkout_command(branch).into_bytes()));
