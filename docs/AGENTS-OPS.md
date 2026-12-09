@@ -1,9 +1,10 @@
 # Agent CI operations runbook
 
 This runbook covers the GitHub-native automation around `agent-repro`,
-`agent-perf`, `agent-todo`, `agent-review`, and `agent-fix-review`: repro
-gating, performance budgets, status labels, timing metrics, commit titles, lock
-hygiene, retriggering, and secret rotation.
+`agent-perf`, `agent-todo`, `agent-review`, `agent-fix-review`, and the
+flaky-test hunter: repro gating, performance budgets, status labels, timing
+metrics, commit titles, lock hygiene, flaky quarantine, retriggering, and
+secret rotation.
 
 Helper scripts live in [`scripts/agent/`](../scripts/agent/),
 [`scripts/ci/`](../scripts/ci/), [`scripts/perf/`](../scripts/perf/), and
@@ -28,7 +29,9 @@ service.
 > workflow calls it, the maintainer change must add `^scripts/ci/` to the
 > protected-path regex in `agent-todo.yml` and add `scripts/ci/` to every
 > restore and `git clean` list. Until that lands, keep the helper unwired and
-> #111 open.
+> #111 open. The flaky helper in `scripts/ci/flaky.sh` is in the same protected
+> directory and needs the same restore/clean treatment before `agent-flaky.yml`
+> calls it.
 
 ## Labels
 
@@ -367,6 +370,119 @@ scripts/ci/check-run.sh start --name agent-review --pr 111 --title "Review runni
 scripts/ci/check-run.sh finish --name agent-review --check-run-id 12345 \
   --conclusion success --title "Verdict: Approve"
 ```
+
+## Flaky-test hunter
+
+`cargo test` flakes from PTY timing, headless `egui`, and git races turn CI red
+without a real code change. Do not add a blind retry or a `fix(ci)` loop:
+retries hide the flake and make `agent-fix-review` edit code that is not
+broken. `scripts/ci/flaky.sh` distinguishes deterministic failures from flakes
+and quarantines the flakes behind an issue.
+
+```bash
+# Extract failures from the failed cargo test or nextest log.
+scripts/ci/flaky.sh failed --log test.log --output failed.txt
+
+# Rerun the failed cases three times; each round keeps JUnit output.
+scripts/ci/flaky.sh rerun --failed-tests failed.txt --junit-dir junit \
+  --rounds 3 --retries 3 --partition count:1/1 --seed "$GITHUB_RUN_ID"
+
+# deterministic == failed every round; flaky == failed some rounds or recovered.
+scripts/ci/flaky.sh classify --failed-tests failed.txt --junit-dir junit
+
+# On a PR: classification, seed, redacted log slice, RUST_BACKTRACE=1 repro.
+scripts/ci/flaky.sh comment --pr 83 --classification classification.tsv \
+  --log test.log --seed "$GITHUB_RUN_ID"
+
+# On main: reuse or open `flaky-test: <name>` with the flaky label and prepare a
+# quarantine PR that adds #[ignore] + TODO(#N) and applies agent:quarantine.
+# Add --apply to make the edit and open the PR for a human to merge.
+scripts/ci/flaky.sh quarantine --test tests::pty_resize --apply
+
+# History artifact, trend, and `flaky: N open` badge for the job summary.
+scripts/ci/flaky.sh history summary --file flaky-history.json \
+  --summary --open 2
+```
+
+`run` chains the pieces for the workflow. It exits 1 only when at least one
+test is deterministic, so a flaky-only failure can be reported without
+triggering `agent-fix-review`. `flaky-history.json` is an artifact (git-ignored
+like `agent-metrics.json`); keep it as the source of truth and chart the trend
+from it. Target less than 5% flaky classifications.
+
+The workflow YAML is maintainer-owned because agents cannot edit
+`.github/workflows/*`. `agent-flaky.yml` should run after a failed `ci` run on `main` or a pull
+request. It must check out the trusted default branch with
+`persist-credentials: false`, download the failed run's log artifact, and never
+execute PR code with `issues: write` in scope. The `ci` test job needs to upload
+its `test.log` (or a failed-test list) as an artifact; if it does not, the job
+should warn and stop rather than re-run untrusted code. Keep the helper
+restore/clean rules from the scope note above. A minimal shape is:
+
+```yaml
+name: agent-flaky
+on:
+  workflow_run:
+    workflows: [ci]
+    types: [completed]
+permissions: {}
+jobs:
+  triage:
+    if: github.event.workflow_run.conclusion == 'failure'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      actions: read
+      issues: write
+      pull-requests: write
+    env:
+      GH_TOKEN: ${{ secrets.AGENT_PAT || secrets.GITHUB_TOKEN }}
+      GITHUB_REPOSITORY: ${{ github.repository }}
+      FLAKY_SEED: ${{ github.event.workflow_run.id }}
+    steps:
+      # Trusted default-branch helper only; never run the failed PR checkout.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: 1.99.1
+      - run: cargo install cargo-nextest --locked
+      - run: |
+          set -euo pipefail
+          mkdir -p artifacts
+          if ! gh run download "${{ github.event.workflow_run.id }}" \
+            -n test-log -D artifacts; then
+            echo "::warning::ci did not upload a test-log artifact; flaky triage skipped."
+            exit 0
+          fi
+          scripts/ci/flaky.sh failed \
+            --log artifacts/test.log --output failed.txt
+          [ -s failed.txt ] || exit 0
+          args=(--failed-tests failed.txt --junit-dir junit --log artifacts/test.log)
+          pr="${{ github.event.workflow_run.pull_requests[0].number }}"
+          if [ -n "$pr" ]; then
+            args+=(--pr "$pr")
+          fi
+          if [ "${{ github.event.workflow_run.head_branch }}" = "main" ]; then
+            args+=(--on-main)
+          else
+            args+=(--no-quarantine)
+          fi
+          scripts/ci/flaky.sh run "${args[@]}"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: always()
+        with:
+          name: flaky-history
+          path: |
+            flaky-history.json
+            junit/
+          if-no-files-found: ignore
+```
+
+The helper is inert until a maintainer adds `scripts/ci/` to the protected and
+restore/clean lists and wires this workflow. Keep #80 open until that lands.
+Quarantine PRs are opened for human review and never auto-merged.
 
 ## Performance tracker
 
@@ -731,6 +847,9 @@ activity.
 | Review skipped entirely | `TINYFISH_API_KEY` unset or Dependabot actor | Set the secret; Dependabot PRs intentionally skip automatic review, use `/review` as a collaborator |
 | Fork PR review is pending | GitHub approval for first-time contributor workflow runs | Approve the `agent-review-request` run; the trusted review follows automatically |
 | Review does not run after a push | PR has a merge conflict | Resolve the conflict, approve a pending first-time-contributor run, or post `/review` as a collaborator |
+| Flaky triage says no JUnit files | `ci` did not upload the test log or the rerun failed to start | Upload `test.log`, then re-run `scripts/ci/flaky.sh run`; do not replace it with a blind retry |
+| Flaky test issue already exists | Open `flaky-test:` issues with the `flaky` label | Reuse it; the helper does not open duplicates |
+| Quarantine PR is missing | `scripts/ci/flaky.sh quarantine` ran without `--apply` | Re-run with `--apply` and confirm `AGENT_PAT`/`contents: write` access |
 
 When in doubt, prefer leaving the lock in place and asking a human over
 stealing active work. A released lock only removes the compare-and-swap guard;

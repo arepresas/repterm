@@ -1,0 +1,258 @@
+#!/usr/bin/env bash
+# Exercise scripts/ci/flaky.sh without network access.
+#
+# The rerun case uses a stub cargo binary so the command line, round count, and
+# JUnit paths stay deterministic. The classification, history, comment, and
+# quarantine cases use synthetic JUnit files and a temporary source file.
+command -v jq >/dev/null 2>&1 || { echo "jq not installed; skipping flaky helper tests"; exit 0; }
+set -euo pipefail
+
+ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../../.." && pwd)"
+HELPER="$ROOT/scripts/ci/flaky.sh"
+TMP="$(mktemp -d)"
+trap 'rm -rf -- "$TMP"' EXIT
+
+FAIL=0
+
+pass() {
+  echo "ok - $*"
+}
+
+fail() {
+  echo "not ok - $*" >&2
+  FAIL=1
+}
+
+contains() {
+  case "$1" in
+    *"$2"*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+if command -v shellcheck >/dev/null 2>&1; then
+  if shellcheck -x "$HELPER" "$ROOT"/scripts/ci/flaky-tests/*.sh; then
+    pass "shellcheck"
+  else
+    fail "shellcheck"
+  fi
+else
+  echo "shellcheck not installed; skipping lint"
+fi
+
+mkdir -p "$TMP/junit"
+cat > "$TMP/failed.txt" <<'EOF'
+tests::flaky_one
+tests::stable_one
+tests::recovered_one
+EOF
+
+cat > "$TMP/junit/round-1.xml" <<'EOF'
+<testsuites><testsuite name="repterm">
+<testcase name="tests::flaky_one" classname="repterm"><failure message="boom">x</failure></testcase>
+<testcase name="tests::stable_one" classname="repterm"><failure message="boom">x</failure></testcase>
+<testcase name="tests::recovered_one" classname="repterm"><failure message="boom">x</failure></testcase>
+</testsuite></testsuites>
+EOF
+cat > "$TMP/junit/round-2.xml" <<'EOF'
+<testsuites><testsuite name="repterm">
+<testcase name="tests::flaky_one" classname="repterm"><failure message="boom">x</failure></testcase>
+<testcase name="tests::stable_one" classname="repterm"><failure message="boom">x</failure></testcase>
+<testcase name="tests::recovered_one" classname="repterm"/>
+</testsuite></testsuites>
+EOF
+cat > "$TMP/junit/round-3.xml" <<'EOF'
+<testsuites><testsuite name="repterm">
+<testcase name="tests::flaky_one" classname="repterm"/>
+<testcase name="tests::stable_one" classname="repterm"><failure message="boom">x</failure></testcase>
+<testcase name="tests::recovered_one" classname="repterm"/>
+</testsuite></testsuites>
+EOF
+
+cat > "$TMP/cargo-test.log" <<'EOF'
+running 3 tests
+test tests::flaky_one ... FAILED
+test tests::stable_one ... FAILED
+test tests::recovered_one ... FAILED
+FAIL [   0.12s] repterm::tests tests::flaky_one
+EOF
+bash "$HELPER" failed --log "$TMP/cargo-test.log" --output "$TMP/extracted.txt"
+if grep -Fq "tests::flaky_one" "$TMP/extracted.txt" &&
+  grep -Fq "tests::stable_one" "$TMP/extracted.txt" &&
+  grep -Fq "tests::recovered_one" "$TMP/extracted.txt"; then
+  pass "failed extracts cargo test and nextest failure lines"
+else
+  fail "failed extracts cargo test and nextest failure lines"
+fi
+
+bash "$HELPER" classify --failed-tests "$TMP/failed.txt" --junit-dir "$TMP/junit" \
+  --output "$TMP/classification.tsv"
+if grep -Fq $'flaky\t2\t3\ttests::flaky_one' "$TMP/classification.tsv" &&
+  grep -Fq $'flaky\t1\t3\ttests::recovered_one' "$TMP/classification.tsv" &&
+  grep -Fq $'deterministic\t3\t3\ttests::stable_one' "$TMP/classification.tsv"; then
+  pass "classify separates flaky, recovered, and deterministic tests"
+else
+  fail "classify separates flaky, recovered, and deterministic tests"
+fi
+
+bash "$HELPER" classify --failed-tests "$TMP/failed.txt" --junit-dir "$TMP/junit" \
+  --format json --output "$TMP/classification.json"
+if jq -e '
+  length == 3
+  and (map(select(.test == "tests::stable_one" and .status == "deterministic")) | length == 1)
+  and (map(select(.test == "tests::flaky_one" and .status == "flaky" and .failures == 2)) | length == 1)
+' "$TMP/classification.json" >/dev/null 2>&1; then
+  pass "classify JSON output keeps status and failure counts"
+else
+  fail "classify JSON output keeps status and failure counts"
+fi
+
+bash "$HELPER" history import --file "$TMP/history.json" \
+  --classification "$TMP/classification.tsv" --seed 42 --pr 80
+bash "$HELPER" history summary --file "$TMP/history.json" --open 2 \
+  --output "$TMP/summary.md"
+if contains "$(cat "$TMP/summary.md")" "\`flaky: 2 open\`" &&
+  contains "$(cat "$TMP/summary.md")" "66.7%" &&
+  contains "$(cat "$TMP/summary.md")" "target <5%"; then
+  pass "history summary renders the trend, rate, and badge"
+else
+  fail "history summary renders the trend, rate, and badge"
+fi
+if jq -e 'length == 3 and .[0].seed == "42" and .[0].pr == 80' "$TMP/history.json" >/dev/null 2>&1; then
+  pass "history import records the seed and PR"
+else
+  fail "history import records the seed and PR"
+fi
+
+printf 'running test\nAuthorization: Bearer ghp_abcdefghijklmnopqrstuvwxyz123456\n' > "$TMP/log.txt"
+bash "$HELPER" comment --pr 80 --classification "$TMP/classification.tsv" \
+  --log "$TMP/log.txt" --seed 1234 --junit-dir "$TMP/junit" \
+  --dry-run --output "$TMP/comment.md" >/dev/null
+COMMENT="$(cat "$TMP/comment.md")"
+if contains "$COMMENT" "Deterministic failures (1)" &&
+  contains "$COMMENT" "Flaky failures (2)" &&
+  contains "$COMMENT" "Failing seed: \`1234\`" &&
+  contains "$COMMENT" "RUST_BACKTRACE=1" &&
+  contains "$COMMENT" "Authorization: Bearer [REDACTED]"; then
+  pass "comment separates flaky and deterministic failures and redacts logs"
+else
+  fail "comment separates flaky and deterministic failures and redacts logs"
+fi
+
+cat > "$TMP/sample.rs" <<'EOF'
+#[test]
+fn flaky_one() {
+    assert!(true);
+}
+EOF
+bash "$HELPER" quarantine --test tests::flaky_one --file "$TMP/sample.rs" \
+  --issue 42 --dry-run >/dev/null 2> "$TMP/quarantine-dry.err"
+if grep -Fq 'TODO(#42)' "$TMP/quarantine-dry.err" &&
+  ! grep -Fq '#[ignore' "$TMP/sample.rs" &&
+  ! find "$TMP" -name '*.quarantine.*' -print -quit | grep -q .; then
+  pass "quarantine dry-run shows the TODO without editing the source"
+else
+  fail "quarantine dry-run shows the TODO without editing the source"
+fi
+
+bash "$HELPER" quarantine --test tests::flaky_one --file "$TMP/sample.rs" \
+  --issue 42 --apply --no-pr >/dev/null 2>&1
+if grep -Fq '#[ignore = "flaky: #42"]' "$TMP/sample.rs" &&
+  grep -Fq 'TODO(#42)' "$TMP/sample.rs"; then
+  pass "quarantine apply adds #[ignore] and the issue TODO"
+else
+  fail "quarantine apply adds #[ignore] and the issue TODO"
+fi
+
+bash "$HELPER" rerun --failed-tests "$TMP/failed.txt" --junit-dir "$TMP/dry-junit" \
+  --rounds 3 --retries 3 --partition count:1/1 --seed 42 --dry-run \
+  > "$TMP/rerun-dry.out"
+if [ "$(grep -c 'cargo nextest run' "$TMP/rerun-dry.out")" -eq 3 ] &&
+  grep -Fq -- '--retries 3 --partition count:1/1' "$TMP/rerun-dry.out" &&
+  grep -Fq -- '--junit-path' "$TMP/rerun-dry.out"; then
+  pass "rerun dry-run plans three nextest rounds with retries and partition"
+else
+  fail "rerun dry-run plans three nextest rounds with retries and partition"
+fi
+
+cat > "$TMP/cargo" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+printf '%s\n' "$*" >> "${CARGO_LOG:?CARGO_LOG must be set}"
+junit=""
+prev=""
+for arg in "$@"; do
+  if [ "$prev" = "--junit-path" ]; then
+    junit="$arg"
+  fi
+  prev="$arg"
+done
+[ -n "$junit" ] || { echo "missing --junit-path" >&2; exit 1; }
+printf '%s\n' '<testsuites><testsuite name="repterm"></testsuite></testsuites>' > "$junit"
+EOF
+chmod +x "$TMP/cargo"
+CARGO_LOG="$TMP/cargo.log" FLAKY_CARGO="$TMP/cargo" \
+  bash "$HELPER" rerun --failed-tests "$TMP/failed.txt" \
+  --junit-dir "$TMP/fake-junit" --rounds 3 --retries 3 \
+  --partition count:1/1 --seed 42 >/dev/null 2>&1
+if [ "$(wc -l < "$TMP/cargo.log")" -eq 3 ] &&
+  [ -f "$TMP/fake-junit/round-1.xml" ] &&
+  [ -f "$TMP/fake-junit/round-2.xml" ] &&
+  [ -f "$TMP/fake-junit/round-3.xml" ]; then
+  pass "rerun invokes cargo three times and keeps JUnit per round"
+else
+  fail "rerun invokes cargo three times and keeps JUnit per round"
+fi
+
+set +e
+bash "$HELPER" run --failed-tests "$TMP/failed.txt" --junit-dir "$TMP/junit" \
+  --history "$TMP/run-history.json" --dry-run --no-quarantine >/dev/null 2>&1
+RC=$?
+set -e
+if [ "$RC" -eq 1 ]; then
+  pass "run exits 1 when a deterministic failure remains"
+else
+  fail "run exits 1 when a deterministic failure remains (rc=$RC)"
+fi
+
+mkdir -p "$TMP/flaky-junit"
+printf '%s\n' '<testsuites><testsuite name="repterm"></testsuite></testsuites>' \
+  > "$TMP/flaky-junit/round-1.xml"
+printf '%s\n' '<testsuites><testsuite name="repterm"></testsuite></testsuites>' \
+  > "$TMP/flaky-junit/round-2.xml"
+printf '%s\n' '<testsuites><testsuite name="repterm"></testsuite></testsuites>' \
+  > "$TMP/flaky-junit/round-3.xml"
+printf '%s\n' 'tests::flaky_one' > "$TMP/flaky-only.txt"
+set +e
+bash "$HELPER" run --failed-tests "$TMP/flaky-only.txt" --junit-dir "$TMP/flaky-junit" \
+  --history "$TMP/run-history.json" --dry-run --no-quarantine >/dev/null 2>&1
+RC=$?
+set -e
+if [ "$RC" -eq 0 ]; then
+  pass "run exits 0 for a flaky-only failure so agent-fix-review is skipped"
+else
+  fail "run exits 0 for a flaky-only failure (rc=$RC)"
+fi
+
+: > "$TMP/step-summary.md"
+CARGO_LOG="$TMP/run-cargo.log" FLAKY_CARGO="$TMP/cargo" \
+  GITHUB_STEP_SUMMARY="$TMP/step-summary.md" \
+  bash "$HELPER" run --failed-tests "$TMP/flaky-only.txt" \
+  --junit-dir "$TMP/run-junit" --history "$TMP/run-summary-history.json" \
+  --seed 42 --no-quarantine >/dev/null 2>&1
+RC=$?
+if [ "$RC" -eq 0 ] &&
+  grep -Fq "Flaky test history" "$TMP/step-summary.md" &&
+  grep -Fq "flaky: 1 open" "$TMP/step-summary.md" &&
+  jq -e 'length == 1 and .[0].status == "flaky" and .[0].test == "tests::flaky_one"' \
+    "$TMP/run-summary-history.json" >/dev/null 2>&1; then
+  pass "run records history and appends the trend to the job summary"
+else
+  fail "run records history and appends the trend to the job summary (rc=$RC)"
+fi
+
+if [ "$FAIL" -ne 0 ]; then
+  exit 1
+fi
+
+echo "All flaky helper tests passed."

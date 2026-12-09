@@ -36,9 +36,37 @@ cargo build
 
 The toolchain is pinned in `rust-toolchain.toml` (1.99.1 with rustfmt and clippy).
 `cargo test` also runs `scripts/agent/tests/run.sh`,
-`scripts/ci/tests/run.sh`, `scripts/perf/tests/run.sh`, and
-`scripts/repro/tests/run.sh`, which exercise the helper scripts and run
-`shellcheck` when it is installed.
+`scripts/ci/tests/run.sh`, `scripts/ci/flaky-tests/run.sh`,
+`scripts/perf/tests/run.sh`, and `scripts/repro/tests/run.sh`, which exercise
+the helper scripts and run `shellcheck` when it is installed.
+
+## Flaky tests
+
+Never treat a flaky test as a code bug or start a `fix(ci)` retry loop. A retry
+loop hides the flake, burns CI minutes, and makes `agent-fix-review` edit code
+that is not broken. Use the flaky protocol instead:
+
+1. Rerun the failed tests three times with nextest and keep the JUnit output:
+   `scripts/ci/flaky.sh rerun --failed-tests failed.txt --junit-dir junit`.
+2. Classify the reruns. A test that fails every round is **deterministic** and
+   is a real failure. A test that fails only some rounds (or recovers) is
+   **flaky**. `cargo nextest run --retries 3` alone is not a diagnosis: it hides
+   the difference.
+3. On a pull request, `scripts/ci/flaky.sh comment` posts the classification,
+   the failing seed, a redacted log slice, and a `RUST_BACKTRACE=1` repro
+   command. Only deterministic failures should reach `agent-fix-review`.
+4. On `main`, a flaky test gets a `flaky-test: <name>` issue with the `flaky`
+   label. The quarantine PR adds `#[ignore]` plus a `TODO(#N)` link, references
+   the issue, and is labeled `agent:quarantine`; a human merges it. The test
+   keeps its signal and history instead of disappearing.
+5. Remove the `#[ignore]` only after the race is fixed. Record all outcomes in
+   `flaky-history.json` and keep the flaky rate below 5%; the workflow summary
+   renders the trend and the `flaky: N open` badge.
+
+The helper is `scripts/ci/flaky.sh`; the maintainer-owned `agent-flaky.yml`
+workflow is the only missing activation piece because agents cannot edit
+`.github/workflows/*`. The exact wiring and workflow snippet live in
+[docs/AGENTS-OPS.md](docs/AGENTS-OPS.md).
 
 ## Coverage
 
