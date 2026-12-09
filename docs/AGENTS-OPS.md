@@ -72,11 +72,14 @@ the branch is released.
 
 ## Todo retry policy
 
-`agent-todo` retries a failed issue at most `MAX_TODO_ATTEMPTS` times (default
-3). The counter is the number of comments by the marker author
+`agent-todo` makes at most `MAX_TODO_ATTEMPTS` attempts per failed issue
+(default 3). The counter is the number of comments by the marker authors
 (`github-actions[bot]` by default, override with `TODO_MARKER_AUTHOR`) carrying
-the exact marker `<!-- agent-todo-failed -->` on the issue, so no new storage is
-needed and the count survives across workflow runs. Do not match the
+the exact marker `<!-- agent-todo-failed -->` on its own line, so no new storage
+is needed and the count survives across workflow runs. `TODO_MARKER_AUTHOR`
+accepts a comma-separated list; include every identity that posts the marker
+(for example `github-actions[bot],my-agent-bot`) or failures posted by the
+omitted identity are not counted. Do not match the
 `OpenCode Go agent failed` prefix alone: the legacy publish message
 `OpenCode Go agent failed to publish` must not consume the budget, and an
 untrusted commenter must not be able to post the marker and force an early
@@ -134,8 +137,12 @@ fail_issue() {
 
 Leave the publish job's `fail_publish` unchanged: it keeps the issue
 `In progress` for manual review instead of returning it to `Todo`. If the
-publish job uses `AGENT_PAT`, set `TODO_MARKER_AUTHOR` to that account's login
-so its marker comments still count.
+publish job uses `AGENT_PAT`, include that account in the comma-separated
+`TODO_MARKER_AUTHOR` list (for example `github-actions[bot],my-agent-bot`) so
+the shared budget counts both comment identities. Ensure that PAT has Actions
+write; the job's `actions: write` permission only covers `GITHUB_TOKEN`, so
+`gh workflow run` from the publish helper still needs the PAT scope (or that
+call must dispatch with `GITHUB_TOKEN`).
 
 Add `actions: write` to the resolve job permissions (and to the publish job if
 its `fail_issue` is wired) to make the immediate dispatch work. Without it,
@@ -588,7 +595,7 @@ output format.
 - `agent-todo`: use **Actions → agent-todo → Run workflow**
   (`workflow_dispatch`). It also runs every 15 minutes, fires on newly opened
   or reopened issues, and polls `Todo` status each run. Once the maintainer
-  wiring above is applied, failures retry automatically up to
+  wiring above is applied, failures are attempted automatically up to
   `MAX_TODO_ATTEMPTS` (default 3) through `scripts/agent/todo-retry.sh`; at the
   cap the issue is marked `agent:stuck` with a needs-human comment. To retry one
   issue manually after that, set its status back to `Todo`, remove any stale

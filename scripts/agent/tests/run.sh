@@ -230,6 +230,7 @@ run_todo_case() {
   OUTPUT="$(PATH="$TMP/todo-bin:$PATH" \
     GITHUB_REPOSITORY="owner/repo" \
     MAX_TODO_ATTEMPTS="${MAX_ATTEMPTS_TEST:-3}" \
+    TODO_MARKER_AUTHOR="${TODO_MARKER_AUTHOR:-github-actions[bot]}" \
     METRICS_FILE="$TMP/todo-$name-metrics.json" \
     GH_COMMENTS_JSON="${GH_COMMENTS_JSON:-[[]]}" \
     GH_LABELS="${GH_LABELS:-}" \
@@ -241,14 +242,17 @@ run_todo_case() {
 }
 
 # The publish job comments "OpenCode Go agent failed to publish", which must
-# not consume the resolve retry budget. Only the exact marker posted by the
-# workflow bot counts; an untrusted commenter cannot spend the budget.
-GH_COMMENTS_JSON='[[{"user":{"login":"github-actions[bot]"},"body":"broken\n<!-- agent-todo-failed -->"},{"user":{"login":"github-actions[bot]"},"body":"OpenCode Go agent failed to publish: denied"},{"user":{"login":"github-actions[bot]"},"body":"again\n<!-- agent-todo-failed -->"},{"user":{"login":"random-user"},"body":"<!-- agent-todo-failed -->"}]]'
+# not consume the resolve retry budget. Only the exact marker line posted by a
+# configured workflow identity counts; an untrusted commenter or a quoted
+# marker cannot spend the budget. Both the GITHUB_TOKEN and PAT identities count.
+GH_COMMENTS_JSON='[[{"user":{"login":"github-actions[bot]"},"body":"broken\n<!-- agent-todo-failed -->"},{"user":{"login":"github-actions[bot]"},"body":"OpenCode Go agent failed to publish: denied"},{"user":{"login":"github-actions[bot]"},"body":"again\n<!-- agent-todo-failed -->"},{"user":{"login":"agent-pat-bot"},"body":"publish\n<!-- agent-todo-failed -->"},{"user":{"login":"github-actions[bot]"},"body":"quoted marker <!-- agent-todo-failed --> in prose"},{"user":{"login":"random-user"},"body":"<!-- agent-todo-failed -->"}]]'
+TODO_MARKER_AUTHOR='github-actions[bot], agent-pat-bot'
 run_todo_case "count" count --issue 65
-if [ "$RC" -eq 0 ] && [ "$OUTPUT" = "2" ]; then
-  pass "todo retry counts only trusted failure markers"
+unset TODO_MARKER_AUTHOR
+if [ "$RC" -eq 0 ] && [ "$OUTPUT" = "3" ]; then
+  pass "todo retry counts only exact trusted failure markers"
 else
-  fail "todo retry counts only trusted failure markers (rc=$RC): $OUTPUT"
+  fail "todo retry counts only exact trusted failure markers (rc=$RC): $OUTPUT"
 fi
 
 GH_COMMENTS_JSON='[[]]'
@@ -287,7 +291,7 @@ else
   fail "todo retry restores the bug repro handoff before dispatching (rc=$RC): $OUTPUT"
 fi
 
-GH_COMMENTS_JSON='[[{"user":{"login":"github-actions[bot]"},"body":"<!-- agent-todo-failed -->"},{"user":{"login":"github-actions[bot]"},"body":"<!-- agent-todo-failed -->"},{"user":{"login":"github-actions[bot]"},"body":"<!-- agent-todo-failed -->"}]]'
+GH_COMMENTS_JSON='[[{"user":{"login":"github-actions[bot]"},"body":"<!-- agent-todo-failed -->"},{"user":{"login":"github-actions[bot]"},"body":"<!-- agent-todo-failed -->"}]]'
 GH_LABELS=''
 GH_STATUS_MODE=ok
 GH_DISPATCH_MODE=ok
@@ -312,7 +316,7 @@ else
   fail "todo retry records the cap attempt"
 fi
 
-GH_COMMENTS_JSON='[[{"user":{"login":"github-actions[bot]"},"body":"<!-- agent-todo-failed -->"},{"user":{"login":"github-actions[bot]"},"body":"<!-- agent-todo-failed -->"},{"user":{"login":"github-actions[bot]"},"body":"<!-- agent-todo-failed -->"}]]'
+GH_COMMENTS_JSON='[[{"user":{"login":"github-actions[bot]"},"body":"<!-- agent-todo-failed -->"},{"user":{"login":"github-actions[bot]"},"body":"<!-- agent-todo-failed -->"}]]'
 GH_LABELS=''
 GH_STATUS_MODE=fail
 GH_DISPATCH_MODE=ok

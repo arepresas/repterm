@@ -5,8 +5,8 @@
 #   scripts/agent/todo-retry.sh count --issue 65
 #   scripts/agent/todo-retry.sh fail --issue 65 --reason "validation failed"
 #
-# The retry counter is the number of comments by the marker author containing
-# the exact marker below. It needs no extra storage and survives across
+# The retry counter is the number of comments by the marker authors containing
+# the exact marker line below. It needs no extra storage and survives across
 # workflow runs. The legacy publish message does not contain the marker, so it
 # cannot consume the budget, and another commenter cannot forge one.
 set -euo pipefail
@@ -16,7 +16,7 @@ API_VERSION="2026-03-10"
 MAX_ATTEMPTS="${MAX_TODO_ATTEMPTS:-3}"
 WORKFLOW="${TODO_WORKFLOW:-agent-todo.yml}"
 MARKER='<!-- agent-todo-failed -->'
-MARKER_AUTHOR="${TODO_MARKER_AUTHOR:-github-actions[bot]}"
+MARKER_AUTHORS="${TODO_MARKER_AUTHOR:-github-actions[bot]}"
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 
 usage() {
@@ -26,9 +26,9 @@ Usage: scripts/agent/todo-retry.sh count --issue N [--repo OWNER/REPO]
 
 Environment:
   GITHUB_REPOSITORY    Owner/repo when --repo is not supplied.
-  MAX_TODO_ATTEMPTS    Retry cap (default: 3).
-  TODO_MARKER_AUTHOR   Login that owns the failure marker (default:
-                       github-actions[bot]).
+  MAX_TODO_ATTEMPTS    Attempt cap (default: 3).
+  TODO_MARKER_AUTHOR   Comma-separated logins that own the failure marker
+                       (default: github-actions[bot]).
   GH_TOKEN             Token used by `gh api` and `gh workflow run`.
   GITHUB_STEP_SUMMARY  Optional job summary path for the attempt line.
 
@@ -91,8 +91,8 @@ count_failures() {
   comments_json="$(gh_api --paginate --slurp "repos/${REPO}/issues/${ISSUE}/comments")" \
     || die "could not list comments on #${ISSUE}"
   printf '%s' "$comments_json" \
-    | jq -r --arg marker "$MARKER" --arg author "$MARKER_AUTHOR" \
-      '[add // [] | .[] | select(.user.login == $author) | select((.body // "") | contains($marker))] | length'
+    | jq -r --arg marker "$MARKER" --arg authors "$MARKER_AUTHORS" \
+      '[add // [] | .[] | select(.user.login as $login | ($authors | split(",") | map(gsub("^\\s+|\\s+$"; "")) | index($login)) != null) | select((.body // "") | split("\n") | index($marker) != null)] | length'
 }
 
 if [ "$COMMAND" = "count" ]; then
@@ -150,7 +150,7 @@ COUNT="$(count_failures)"
 ATTEMPT=$((COUNT + 1))
 STATUS_ERROR=0
 
-if ((ATTEMPT <= MAX_ATTEMPTS)); then
+if ((ATTEMPT < MAX_ATTEMPTS)); then
   post_comment "OpenCode Go agent failed: ${REASON}. Attempt ${ATTEMPT}/${MAX_ATTEMPTS}. Retry queued.
 
 ${MARKER}"
