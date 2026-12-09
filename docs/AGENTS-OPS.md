@@ -92,7 +92,10 @@ apply labels, and post one comment. It never sets `Todo` and never closes an
 issue. The helper also ships
 [`scripts/agent/triage-prompt.md`](../scripts/agent/triage-prompt.md) for the
 read-only OpenCode agent. The helper, prompt, and tests land first; #79 stays
-open until the maintainer-owned workflow below is active.
+open until the maintainer-owned workflow below is active. Once active, it runs
+on every opened or edited issue: a misclassification can replace the `area:*`
+label and post one comment on any report. It only clears `area:*` and
+`needs-info`; `duplicate` and `security` stay for a maintainer to remove.
 
 The workflow YAML is maintainer-owned because agents cannot edit
 `.github/workflows/*`, so activation requires a maintainer to add
@@ -106,13 +109,19 @@ name: agent-triage
 on:
   issues:
     types: [opened, edited]
+  workflow_dispatch:
+    inputs:
+      issue:
+        description: Issue number
+        required: true
+        type: string
 permissions:
   # contents: write is required by the refs/agent-locks/issue-N
   # compare-and-swap around the needs-info status gate.
   contents: write
   issues: write
 concurrency:
-  group: agent-triage-${{ github.event.issue.number }}
+  group: agent-triage-${{ github.event.issue.number || inputs.issue }}
   cancel-in-progress: false
 jobs:
   triage:
@@ -131,7 +140,7 @@ jobs:
         run: |
           npm install --global @opencode/cli@2.4.2
           opencode --version
-      - run: scripts/agent/triage.sh run --issue "${{ github.event.issue.number }}"
+      - run: scripts/agent/triage.sh run --issue "${{ github.event.issue.number || inputs.issue }}"
 ```
 
 Create the `needs-info` status option before enabling the workflow, as the
@@ -195,14 +204,14 @@ What the helper does:
   claims an unconfirmed precision.
 
 Every write is delegated to the trusted helper with `issues: write`; the agent
-itself gets read-only permissions with env-file reads and both env-file globs
-denied, and no grep, shell, edit, network, or subagent access. Agent notes are
+itself gets read-only permissions with env-file reads denied, all glob and grep
+access denied, and no shell, edit, network, or subagent access. Agent notes are
 redacted with the repro credential patterns before publication. A failed label
 add or removal stops before the status update and comment, so the issue is not
 left with a comment that describes labels it does not have.
 `scripts/agent/tests/triage.sh` covers classification, duplicates, RUSTSEC,
-whole-token area matching, redaction, the lock gate, the dry-run gate, and the
-no-close/no-Todo invariant.
+whole-token area matching, redaction, the agent invocation, the lock gate, the
+dry-run gate, and the no-close/no-Todo invariant.
 
 ## Todo retry policy
 
@@ -1013,7 +1022,7 @@ output format.
 
 - `agent-triage`: edit the issue to emit another `issues.edited` event, or use
   **Actions → agent-triage → Run workflow** with the issue number once the
-  maintainer workflow is wired. Re-run
+  maintainer workflow with the `workflow_dispatch` input above is wired. Re-run
   `scripts/agent/triage.sh run --issue N --skip-agent` locally (or with
   `--dry-run`) to inspect the deterministic decision.
 - `agent-repro`: use **Actions → agent-repro → Run workflow** with the issue

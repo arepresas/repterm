@@ -117,6 +117,27 @@ esac
 EOF
 chmod +x "$TMP/bin/gh"
 
+cat > "$TMP/bin/opencode" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+log="${OPENCODE_LOG:-/dev/null}"
+{
+  printf 'ARGS=%s\n' "$*"
+  printf 'GH_TOKEN=%s\n' "${GH_TOKEN-unset}"
+  printf 'GITHUB_TOKEN=%s\n' "${GITHUB_TOKEN-unset}"
+  printf 'AGENT_PAT=%s\n' "${AGENT_PAT-unset}"
+  printf 'CONFIG=%s\n' "${OPENCODE_CONFIG_CONTENT:-unset}"
+  printf 'DISABLE_PROJECT_CONFIG=%s\n' "${OPENCODE_DISABLE_PROJECT_CONFIG:-unset}"
+} >> "$log"
+if [ "${OPENCODE_SLEEP:-0}" = "1" ]; then
+  exec sleep 3
+fi
+printf 'agent note token ghp_abcdefghijklmnopqrstuvwxyz123456\n'
+printf 'x%.0s' {1..9000}
+printf '\n'
+EOF
+chmod +x "$TMP/bin/opencode"
+
 run_triage() {
   local name="$1"
   shift
@@ -137,6 +158,10 @@ run_triage() {
     GH_SEARCH_MODE="${GH_SEARCH_MODE:-ok}" \
     GH_SEARCH_FILE="${GH_SEARCH_FILE:-}" \
     GH_ISSUE_FILE="${GH_ISSUE_FILE:-}" \
+    GH_TOKEN="${GH_TOKEN:-}" \
+    OPENCODE_LOG="${OPENCODE_LOG:-}" \
+    OPENCODE_SLEEP="${OPENCODE_SLEEP:-0}" \
+    TRIAGE_AGENT_TIMEOUT="${TRIAGE_AGENT_TIMEOUT:-300}" \
     TRIAGE_SKIP_DUPLICATES="${TRIAGE_SKIP_DUPLICATES:-1}" \
     bash "$TRIAGE" "$@" 2>&1)"
   RC=$?
@@ -318,8 +343,8 @@ AGENT_CONFIG="$(MODEL="opencode-go/test" bash -c 'source "$1"; agent_config 84' 
 if jq -e '
   (.permissions | any(.action == "read" and .resource == ".env*" and .effect == "deny")) and
   (.permissions | any(.action == "read" and .resource == "*.env*" and .effect == "deny")) and
-  (.permissions | any(.action == "glob" and .resource == ".env*" and .effect == "deny")) and
-  (.permissions | any(.action == "glob" and .resource == "*.env*" and .effect == "deny")) and
+  (.permissions | any(.action == "glob" and .resource == "*" and .effect == "deny")) and
+  ([.permissions[] | select(.action == "glob" and .effect == "allow")] | length == 0) and
   (.permissions | any(.action == "grep" and .resource == "*" and .effect == "deny"))
 ' >/dev/null <<<"$AGENT_CONFIG"; then
   pass "the triage agent cannot read or enumerate env files"
@@ -336,6 +361,13 @@ if contains "$REDACTED" "[REDACTED]" \
   pass "redacts credentials before publishing agent notes"
 else
   fail "does not redact credentials from agent notes: $REDACTED"
+fi
+
+sed -n '/^redact_stream() {/,/^}/p' "$ROOT/scripts/repro/repro.sh" > "$TMP/repro-redact.sh"
+if [ -s "$TMP/repro-redact.sh" ] && cmp -s "$TMP/redact.sh" "$TMP/repro-redact.sh"; then
+  pass "triage keeps the repro credential patterns in sync"
+else
+  fail "triage redaction drifted from scripts/repro/repro.sh"
 fi
 
 run_triage "dry-run" publish --issue 80 --title '[Bug]: stale tab output' \
@@ -365,6 +397,8 @@ if [ "$RC" -eq 0 ] \
   && logged "comments" \
   && ! logged "status=Todo" \
   && ! logged "state=closed" \
+  && ! logged "labels/duplicate" \
+  && ! logged "labels/security" \
   && contains "$(cat "$GH_COMMENT_OUT")" "### Needs info" \
   && contains "$(cat "$GH_COMMENT_OUT")" "Steps to reproduce"; then
   pass "publish applies intake labels, parks in needs-info, and posts one comment"
@@ -466,6 +500,51 @@ if [ "$RC" -eq 0 ] \
   pass "a failed duplicate search does not block triage"
 else
   fail "a failed duplicate search does not block triage (rc=$RC): $OUTPUT"
+fi
+
+GH_ISSUE_FILE="$TMP/issue.json"
+TRIAGE_SKIP_DUPLICATES="1"
+run_triage "title-override" run --issue 83 \
+  --title '[Bug]: custom triage title' --skip-agent --dry-run
+unset GH_ISSUE_FILE
+if [ "$RC" -eq 0 ] \
+  && contains "$OUTPUT" "Kind: \`bug\`" \
+  && contains "$OUTPUT" "Template mismatch"; then
+  pass "run keeps an explicit --title when it fetches the issue body"
+else
+  fail "run overwrote the explicit --title during the body fetch (rc=$RC): $OUTPUT"
+fi
+
+GH_ISSUE_FILE="$TMP/issue.json"
+TRIAGE_SKIP_DUPLICATES="1"
+GH_TOKEN="supersecret-token"
+OPENCODE_LOG="$TMP/opencode.log"
+: > "$OPENCODE_LOG"
+run_triage "agent" run --issue 83 --dry-run
+unset GH_TOKEN OPENCODE_LOG GH_ISSUE_FILE
+if [ "$RC" -eq 0 ] \
+  && contains "$(cat "$TMP/opencode.log")" "GH_TOKEN=unset" \
+  && contains "$(cat "$TMP/opencode.log")" "DISABLE_PROJECT_CONFIG=1" \
+  && contains "$OUTPUT" "Agent notes" \
+  && contains "$OUTPUT" "[REDACTED]" \
+  && ! contains "$OUTPUT" "ghp_abcdefghijklmnopqrstuvwxyz123456" \
+  && [ "${#OUTPUT}" -lt 20000 ]; then
+  pass "run invokes the agent with a scrubbed environment and publishes redacted notes"
+else
+  fail "run does not safely capture the agent output (rc=$RC): $OUTPUT"
+fi
+
+GH_ISSUE_FILE="$TMP/issue.json"
+TRIAGE_SKIP_DUPLICATES="1"
+OPENCODE_LOG="$TMP/opencode-timeout.log"
+OPENCODE_SLEEP="1"
+TRIAGE_AGENT_TIMEOUT="1"
+run_triage "agent-timeout" run --issue 83 --dry-run
+unset OPENCODE_LOG OPENCODE_SLEEP TRIAGE_AGENT_TIMEOUT GH_ISSUE_FILE
+if [ "$RC" -eq 0 ] && contains "$OUTPUT" "triage agent exited 124"; then
+  pass "a timed-out agent falls back to the deterministic triage decision"
+else
+  fail "a timed-out agent does not fall back cleanly (rc=$RC): $OUTPUT"
 fi
 
 if [ "$FAIL" -ne 0 ]; then

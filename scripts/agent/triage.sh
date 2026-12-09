@@ -523,7 +523,10 @@ build_comment() {
   fi
   agent_notes=""
   if [ -n "${AGENT_NOTES:-}" ]; then
-    agent_notes="$(printf '%s' "$AGENT_NOTES" | redact_stream | head -c 8000)"
+    # Truncate from a file: piping into `head -c` closes the pipe early and
+    # raises SIGPIPE under pipefail for long agent notes.
+    printf '%s' "$AGENT_NOTES" | redact_stream > "${WORK_DIR}/agent-notes.md"
+    agent_notes="$(head -c 8000 "${WORK_DIR}/agent-notes.md")"
   fi
 
   jq -nr \
@@ -677,9 +680,11 @@ apply_triage_labels() {
   ensure_label 'area:build' 'C2E0C6' 'Build / install'
   ensure_label 'area:other' 'C2E0C6' 'Other area'
 
-  # Replace the previous area label and clear intake labels that no longer
-  # apply. Missing labels return 404, which is safe to ignore.
-  for label in "${AREA_LABELS[@]}" needs-info duplicate security; do
+  # Replace the previous area label and clear the stale needs-info gate. Leave
+  # duplicate and security to maintainers: they are advisory and a later edit
+  # must not erase a confirmed link or a maintainer-applied security label.
+  # Missing labels return 404, which is safe to ignore.
+  for label in "${AREA_LABELS[@]}" needs-info; do
     if ! printf '%s\n' "${desired[@]}" | grep -Fxq "$label"; then
       remove_label "$issue" "$label" || return 1
     fi
@@ -791,9 +796,7 @@ agent_config() {
         {"action": "read", "resource": "*", "effect": "allow"},
         {"action": "read", "resource": ".env*", "effect": "deny"},
         {"action": "read", "resource": "*.env*", "effect": "deny"},
-        {"action": "glob", "resource": "*", "effect": "allow"},
-        {"action": "glob", "resource": ".env*", "effect": "deny"},
-        {"action": "glob", "resource": "*.env*", "effect": "deny"},
+        {"action": "glob", "resource": "*", "effect": "deny"},
         {"action": "grep", "resource": "*", "effect": "deny"}
       ]
     }'
@@ -962,12 +965,17 @@ case "$COMMAND" in
     parse_issue_options "$@"
     require_issue "$OPT_ISSUE"
     ISSUE="$OPT_ISSUE"
+    PROVIDED_TITLE="$OPT_TITLE"
     TITLE="$OPT_TITLE"
     LABELS="$OPT_LABELS"
     RUN_STARTED=$SECONDS
     ensure_workdir
     if [ "$OPT_BODY_SET" -eq 0 ]; then
       fetch_issue "$ISSUE"
+      # fetch_issue reads the issue title, but an explicit --title wins.
+      if [ -n "$PROVIDED_TITLE" ]; then
+        TITLE="$PROVIDED_TITLE"
+      fi
     else
       BODY_FILE="$(resolve_body "$OPT_BODY" "$OPT_BODY_SET" "$OPT_BODY_FILE")"
     fi
@@ -976,6 +984,9 @@ case "$COMMAND" in
       fetch_issue "$ISSUE"
       if [ -n "$PROVIDED_BODY" ]; then
         BODY_FILE="$PROVIDED_BODY"
+      fi
+      if [ -n "$PROVIDED_TITLE" ]; then
+        TITLE="$PROVIDED_TITLE"
       fi
     fi
     [ -n "$TITLE" ] || die "the issue has no title"
