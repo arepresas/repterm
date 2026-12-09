@@ -70,6 +70,64 @@ Wire it around the existing status transitions in the workflow bookkeeping
 step, for example after `set_status "$ISSUE_NUMBER" "In progress"` and before
 the branch is released.
 
+## Todo retry policy
+
+`agent-todo` retries a failed issue at most `MAX_TODO_ATTEMPTS` times (default
+3). The counter is the number of `OpenCode Go agent failed` comments on the
+issue, so no new storage is needed and the count survives across workflow runs.
+`scripts/agent/todo-retry.sh` implements the policy:
+
+```bash
+scripts/agent/todo-retry.sh count --issue 65
+scripts/agent/todo-retry.sh fail --issue 65 --reason "validation failed"
+```
+
+On attempts 1 and 2 it applies `agent:failed`, records the attempt, releases the
+lock, comments with the reason, returns the issue to `Todo`, and asks for an
+immediate `workflow_dispatch` retry. At the cap it applies `agent:stuck`,
+records `stuck`, posts `OpenCode Go agent needs-human: <reason>`, sets the
+status to `stuck` (or `In progress` if that status option does not exist), and
+does not dispatch. The counter is a hard stop, not a loop.
+
+The workflow YAML is maintainer-owned because agents cannot edit
+`.github/workflows/*`. Wire the helper from the protected `agent-todo.yml` by
+replacing the body of the resolve job's `fail_issue` (the publish job keeps its
+current behavior):
+
+```yaml
+fail_issue() {
+  local issue="$1"
+  local reason="$2"
+  echo "::error::Issue #$issue: $reason"
+  scripts/agent/todo-retry.sh fail --issue "$issue" --reason "$reason"
+  exit 1
+}
+```
+
+Add `actions: write` to the resolve job permissions to make the immediate
+dispatch work. Without it, `gh workflow run` returns a permission error; the
+helper logs a warning and leaves the issue in `Todo`, so the existing 15-minute
+schedule remains the fallback (subject to the dropped slots in #103). No new
+secret is required: the dispatch uses `GITHUB_TOKEN`.
+
+Give the model run its own 45-minute cap so a hung agent still leaves time for
+this bookkeeping inside the 60-minute job:
+
+```yaml
+OPENCODE_RC=0
+timeout --kill-after=60 2700 env -u GH_TOKEN opencode --standalone run \
+  ... || OPENCODE_RC=$?
+if [ "$OPENCODE_RC" -eq 124 ] || [ "$OPENCODE_RC" -eq 137 ]; then
+  fail_issue "$ISSUE_NUMBER" "opencode timed out after 45m"
+fi
+```
+
+The helper also appends `#N: attempt N/3 - retry queued` or
+`#N: attempt N/3 - needs human` to `$GITHUB_STEP_SUMMARY` for each failure.
+Deterministic guard failures (`validation failed`, protected paths,
+credential-like strings) follow the same path and stop after the cap instead of
+retrying forever.
+
 ## Metrics
 
 Record one entry per issue run after validation:
@@ -495,8 +553,11 @@ output format.
   `main` artifact as `--base`. Nightly `main` refreshes the trend.
 - `agent-todo`: use **Actions → agent-todo → Run workflow**
   (`workflow_dispatch`). It also runs every 15 minutes, fires on newly opened
-  or reopened issues, and polls `Todo` status each run. To retry one issue, set
-  its status back to `Todo`, remove any stale lock with the janitor, and clear
+  or reopened issues, and polls `Todo` status each run. Failures retry
+  automatically up to `MAX_TODO_ATTEMPTS` (default 3) through
+  `scripts/agent/todo-retry.sh`; at the cap the issue is marked `agent:stuck`
+  with a needs-human comment. To retry one issue manually after that, set its
+  status back to `Todo`, remove any stale lock with the janitor, and clear
   `agent:failed`/`agent:stuck`.
 - `agent-todo` schedule reliability: GitHub starts `schedule` runs
   best-effort and has been observed to drop most 15-minute slots (issue
