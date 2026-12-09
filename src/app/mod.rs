@@ -1153,9 +1153,24 @@ impl eframe::App for App {
         let search_open = self.search.open;
 
         if !self.settings_open && !permission_pending && !pending_close {
-            // Keep Ctrl+Shift+P as the workspace-palette shortcut and add the
-            // Warp-style Ctrl+K / Ctrl+P command-palette aliases. The shifted
-            // binding is checked first so consume_key cannot treat it as Ctrl+P.
+            // Keep Ctrl+Shift+P as the always-on palette shortcut. Only claim
+            // Ctrl+K at an empty shell prompt (or while the palette is open)
+            // so readline/TUI Ctrl+K keep editing instead of opening the UI.
+            // The shifted binding is checked first because consume_key ignores
+            // extra Shift/Alt modifiers.
+            let palette_open = self.palette.open;
+            let ctrl_k = ctx.input(|i| {
+                i.modifiers.command
+                    && !i.modifiers.shift
+                    && !i.modifiers.alt
+                    && i.key_pressed(egui::Key::K)
+            });
+            let ctrl_k_allowed = ctrl_k
+                && (palette_open
+                    || self
+                        .tabs
+                        .active_pane_id()
+                        .is_some_and(|id| self.tabs.pane_at_prompt(id)));
             let typed = if ctx.input_mut(|i| {
                 i.consume_key(
                     egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
@@ -1163,10 +1178,10 @@ impl eframe::App for App {
                 )
             }) {
                 Some("p")
-            } else if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::K)) {
+            } else if ctrl_k_allowed
+                && ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::K))
+            {
                 Some("k")
-            } else if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::P)) {
-                Some("p")
             } else {
                 None
             };

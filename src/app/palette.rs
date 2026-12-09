@@ -122,11 +122,11 @@ impl App {
                        search: &str,
                        action: PaletteAction| {
             entries.push(PaletteEntry {
+                search: format!("{label} {search}"),
                 id: id.to_owned(),
                 section,
                 label,
                 hint: hint.to_owned(),
-                search: search.to_owned(),
                 action,
             });
         };
@@ -459,7 +459,7 @@ impl App {
                             }
                             let response =
                                 ui.selectable_label(index == selected, palette_row(ui, entry));
-                            if index == selected {
+                            if (up || down) && index == selected {
                                 response.scroll_to_me(Some(egui::Align::Center));
                             }
                             if response.clicked() {
@@ -521,11 +521,9 @@ fn ranked_entries(entries: &[PaletteEntry], query: &str, history: &[String]) -> 
                 })
             })
             .collect();
-        matches.sort_by(|a, b| {
-            a.0.cmp(&b.0)
-                .then_with(|| b.1.cmp(&a.1))
-                .then_with(|| a.2.label.cmp(&b.2.label))
-        });
+        // Stable sort: ties keep insertion order, so an empty query with no
+        // history preselects the first entry ("New tab"), never "Close pane".
+        matches.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.cmp(&a.1)));
         ranked.extend(matches.into_iter().map(|(_, _, entry)| entry.clone()));
     }
     ranked
@@ -648,6 +646,26 @@ mod tests {
         ];
         let ranked = ranked_entries(&entries, "new", &["command.new-window".to_owned()]);
         assert_eq!(ranked[0].id, "command.new-window");
+    }
+
+    #[test]
+    fn empty_history_keeps_insertion_order() {
+        let entries = vec![
+            entry(
+                "command.new-tab",
+                PaletteSection::Commands,
+                "New tab",
+                "new tab",
+            ),
+            entry(
+                "command.close-pane",
+                PaletteSection::Commands,
+                "Close pane",
+                "close pane",
+            ),
+        ];
+        let ranked = ranked_entries(&entries, "", &[]);
+        assert_eq!(ranked[0].id, "command.new-tab");
     }
 
     #[test]
