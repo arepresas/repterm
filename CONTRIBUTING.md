@@ -184,8 +184,11 @@ titles, the stale-lock janitor, parallel worktrees, retriggering, and secret
 rotation: [docs/AGENTS-OPS.md](docs/AGENTS-OPS.md).
 
 Use `scripts/agent/commit-title.sh` to build a `type(scope): subject` title
-from an issue, `scripts/agent/labels.sh` for `agent:*` labels, and
-`scripts/agent/lock-janitor.sh` for stale `refs/agent-locks/issue-N` refs.
+from an issue, `scripts/agent/labels.sh` for `agent:*` labels,
+`scripts/agent/lock-janitor.sh` for stale `refs/agent-locks/issue-N` refs, and
+`scripts/agent/triage.sh` for the read-only intake gate that applies
+`area:*`, `needs-info`, `duplicate`, and `security` labels without closing an
+issue.
 
 ## Releases
 

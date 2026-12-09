@@ -1,10 +1,10 @@
 # Agent CI operations runbook
 
-This runbook covers the GitHub-native automation around `agent-repro`,
-`agent-perf`, `agent-todo`, `agent-review`, `agent-fix-review`, and the
-flaky-test hunter: repro gating, performance budgets, status labels, timing
-metrics, commit titles, lock hygiene, flaky quarantine, retriggering, and
-secret rotation.
+This runbook covers the GitHub-native automation around `agent-triage`,
+`agent-repro`, `agent-perf`, `agent-todo`, `agent-review`, `agent-fix-review`,
+and the flaky-test hunter: issue intake, repro gating, performance budgets,
+status labels, timing metrics, commit titles, lock hygiene, flaky quarantine,
+retriggering, and secret rotation.
 
 Helper scripts live in [`scripts/agent/`](../scripts/agent/),
 [`scripts/ci/`](../scripts/ci/), [`scripts/perf/`](../scripts/perf/), and
@@ -15,14 +15,15 @@ service.
 > **Scope note:** `agent-todo` rejects agent changes under `.github/`,
 > `.env*`, `scripts/agent/`, `scripts/perf/`, `scripts/repro/`, `AGENTS.md`,
 > and `commitlint.config.js`, so maintainers wire the helpers from the
-> protected workflow YAML. The repro helper runs with `GH_TOKEN`, so
-> `scripts/repro/` sits in the same protected list and restore/clean paths as
-> the other helpers. Helpers run with tokens in env, so the workflow restores
-> tracked `scripts/agent/`, `scripts/perf/`, and `scripts/repro/` helpers from
-> the pre-agent base SHA, removes untracked helpers with `git clean`, and fails
-> closed when restore fails, to discard prompt-injected edits. The lock
-> janitor requires `contents: write` because it deletes stale refs. Helper
-> calls stay best-effort and never block an agent run.
+> protected workflow YAML. The triage and repro helpers run with `GH_TOKEN`, so
+> `scripts/agent/` and `scripts/repro/` sit in the same protected list and
+> restore/clean paths as the other helpers. Helpers run with tokens in env, so
+> the workflow restores tracked `scripts/agent/`, `scripts/perf/`, and
+> `scripts/repro/` helpers from the pre-agent base SHA, removes untracked
+> helpers with `git clean`, and fails closed when restore fails, to discard
+> prompt-injected edits. The lock janitor requires `contents: write` because it
+> deletes stale refs. Helper calls stay best-effort and never block an agent
+> run.
 >
 > **`scripts/ci/` is not covered yet.** The check-run helper runs with
 > `GH_TOKEN` and `checks: write`, so it needs the same trust model. Before any
@@ -45,6 +46,16 @@ These labels mirror the issue status and make queue depth visible:
 | `agent:repro-confirmed` | A repro attempt is `CONFIRMED` | The issue leaves `Todo`, or a later attempt is not confirmed |
 | `agent:failed` | A run cannot resolve the issue | A later run claims it again |
 | `agent:stuck` | A stale lock or blocked run needs attention | The issue is claimed or closed |
+| `agent:triaged` | `agent-triage` classified a new or edited issue | A later `labels.sh` status transition replaces `agent:*` labels, or a maintainer removes it |
+| `needs-info` | Triage found missing template fields or a duplicate | The reporter fills the checklist or a maintainer removes it |
+| `duplicate` | Triage linked a duplicate candidate | A maintainer confirms the link or removes the label |
+| `security` | Triage detected a RUSTSEC/GHSA report | The advisory is fixed or a maintainer removes the label |
+| `area:*` | Triage inferred `area:tabs`, `area:git`, `area:llm`, `area:clipboard`, `area:shell`, `area:build`, or `area:other` | Triage replaces it on the next edit; a maintainer may correct it |
+
+`agent:triaged`, `needs-info`, `duplicate`, `security`, and `area:*` are written
+by `agent-triage`. The unprefixed `needs-info` label is the intake gate;
+`agent:needs-info` remains the repro gate owned by `scripts/repro/repro.sh`.
+The two labels can coexist when both gates are waiting.
 
 `agent:in-progress` is cleared when a run fails or reaches review, and a
 skipped run clears all `agent:*` labels. `agent:failed` and `agent:stuck` stay
@@ -72,6 +83,107 @@ in-progress and in-review.
 Wire it around the existing status transitions in the workflow bookkeeping
 step, for example after `set_status "$ISSUE_NUMBER" "In progress"` and before
 the branch is released.
+
+## Issue triage
+
+`scripts/agent/triage.sh` implements the intake gate for #79. It is designed to
+run on `issues.opened` and `issues.edited`, classify the report, apply labels,
+and post one comment. It never sets `Todo` and never closes an issue. The helper
+also ships [`scripts/agent/triage-prompt.md`](../scripts/agent/triage-prompt.md)
+for the read-only OpenCode agent.
+
+The workflow YAML is maintainer-owned because agents cannot edit
+`.github/workflows/*`, so activation requires a maintainer to add
+`agent-triage.yml`. The helper, prompt, and tests land first, and `run --issue N`
+also works from a manual dispatch or local checkout. A minimal wiring uses the
+same `MODEL_SELECTOR` and `OPENCODE_API_KEY` as the other agents, checks out
+with `persist-credentials: false`, and grants only the intake writes:
+
+```yaml
+name: agent-triage
+on:
+  issues:
+    types: [opened, edited]
+permissions:
+  contents: read
+  issues: write
+jobs:
+  triage:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
+      MODEL_SELECTOR: opencode-go/deepseek-v4.1-flash
+      TRIAGE_LOOKUP_SEVERITY: '1'
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      # Install the pinned OpenCode CLI the same way agent-todo does.
+      - run: scripts/agent/triage.sh run --issue "${{ github.event.issue.number }}"
+```
+
+Create the `needs-info` status option before enabling the workflow, as the
+repro gate also requires. A failed status update stops the triage run before it
+posts the comment, so the issue never shows a checklist that was not applied.
+
+Run the helper directly while tuning a decision:
+
+```bash
+scripts/agent/triage.sh analyze --issue 79 --title '[Feature]: Auto-triage' \
+  --body-file /tmp/issue-79.md --labels enhancement
+scripts/agent/triage.sh duplicates --issue 79 --title 'Auto-triage' \
+  --body-file /tmp/issue-79.md --candidates /tmp/search.json
+scripts/agent/triage.sh prompt --issue 79 --title 'Auto-triage' \
+  --body-file /tmp/issue-79.md --candidates /tmp/search.json
+scripts/agent/triage.sh publish --issue 79 --title 'Auto-triage' \
+  --body-file /tmp/issue-79.md --dry-run
+scripts/agent/triage.sh run --issue 79 --skip-agent
+```
+
+What the helper does:
+
+- **Template and kind.** It reads the bug and feature issue-form headings. A
+  report that skips required fields gets a checklist comment and the
+  `needs-info` label. A `[Bug]` title with a feature-request body (or the
+  reverse) is reported as a template mismatch instead of being forced into the
+  wrong template.
+- **Area and priority.** It maps the issue's `Area` field when present, then
+  falls back to title/body keywords. The label is one of `area:tabs`,
+  `area:git`, `area:llm`, `area:clipboard`, `area:shell`, `area:build`, or
+  `area:other`. Priority is a suggestion (`P0`-`P3`); the helper does not
+  create a priority label.
+- **Duplicates.** It calls `gh search issues` for the title, then compares
+  title and body tokens with a conservative Dice score. There is no embedding
+  service in the trusted runner, so token similarity is the documented
+  assumption. The default threshold is `TRIAGE_DUPLICATE_THRESHOLD=0.55`; a
+  duplicate is only reported when the title also overlaps strongly. The
+  comment says `Duplicate of #N`, the `duplicate` label is applied, and nothing
+  is closed.
+- **RUSTSEC.** It extracts `RUSTSEC-YYYY-NNNN`, crate, affected version, and
+  patched version, emits a `cargo update -p <crate> --precise <version>` hint,
+  and looks up the GHSA CVSS/severity when `TRIAGE_LOOKUP_SEVERITY=1`. If the
+  lookup is unavailable the severity is reported as unknown and triage
+  continues. The `security` label is applied automatically.
+- **Status gate.** When `needs_info` is true, triage applies the `needs-info`
+  label and moves the issue to the `needs-info` status, but never to `Todo`.
+  `agent-todo` only polls issues whose status is `Todo`, so missing reproduction
+  steps or success criteria block the transition until a maintainer (or the
+  repro gate) moves the issue. When an edit fills the fields, triage replaces
+  the stale `needs-info` label but leaves the status for a human or the repro
+  workflow to advance. This is why the unprefixed `needs-info` label and
+  status are separate from the repro-owned `agent:needs-info` label.
+- **Metrics.** Each run appends triage latency, candidate count, and the
+  selected duplicate score to `$GITHUB_STEP_SUMMARY`. Duplicate precision is
+  advisory until a maintainer confirms the `duplicate` label; the summary never
+  claims an unconfirmed precision.
+
+Every write is delegated to the trusted helper with `issues: write`; the agent
+itself gets read-only permissions and no shell, edit, network, or subagent
+access. A failed label write stops before the status update and comment, so the
+issue is not left with a comment that describes labels it does not have.
+`scripts/agent/tests/triage.sh` covers classification, duplicates, RUSTSEC,
+the dry-run gate, and the no-close/no-Todo invariant.
 
 ## Todo retry policy
 
@@ -880,6 +992,11 @@ output format.
 
 ## Retriggering
 
+- `agent-triage`: edit the issue to emit another `issues.edited` event, or use
+  **Actions → agent-triage → Run workflow** with the issue number once the
+  maintainer workflow is wired. Re-run
+  `scripts/agent/triage.sh run --issue N --skip-agent` locally (or with
+  `--dry-run`) to inspect the deterministic decision.
 - `agent-repro`: use **Actions → agent-repro → Run workflow** with the issue
   number. The workflow's own 15-minute poll dispatches it automatically for
   `bug` issues in `Todo`, so a manual run is only for a retry. Re-run
@@ -961,7 +1078,7 @@ either into the agent config.
 
 ### `OPENCODE_API_KEY`
 
-`OPENCODE_API_KEY` is used by `agent-review`, `agent-todo`, and
+`OPENCODE_API_KEY` is used by `agent-triage`, `agent-review`, `agent-todo`, and
 `agent-fix-review`. Use the same update-then-revoke sequence. The agent model runs
 through `OPENCODE_API_KEY`; run PR-controlled cargo gates with
 `env -u OPENCODE_API_KEY -u GH_TOKEN`, as `agent-fix-review` does. Rotate the key
@@ -974,6 +1091,8 @@ activity.
 
 | Symptom | Check | Action |
 | --- | --- | --- |
+| Issue stays in `needs-info` after triage | Agent triage comment and `needs-info` label | Fill the missing template fields, then let the repro gate or a maintainer move it to `Todo`; triage never sets `Todo` |
+| Duplicate link looks wrong | `duplicate` label and the triage similarity scores | Remove the label and correct the comment; no issue was closed automatically |
 | Bug stays in `needs-info` | `Repro attempt` comment and `agent:needs-info` label | Answer the questions or mark the duplicate, then set status `Todo` |
 | Repro comment contains a secret | Artifact log and redaction patterns | Rotate the credential, remove the artifact, and extend `redact_stream` |
 | Perf job is red | `perf:regression` comment and `perf.json` artifact | Fix growth over 20% or startup growth over 100 ms, or document an accepted budget change |
