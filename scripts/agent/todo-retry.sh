@@ -35,7 +35,10 @@ Environment:
 Below the cap, `fail` applies agent:failed, records the attempt, releases the
 lock, returns the issue to Todo, and dispatches agent-todo.yml. At the cap it
 applies agent:stuck, restores agent:repro-confirmed for bug issues, posts a
-needs-human comment, sets status stuck, and does not dispatch.
+needs-human comment, sets status stuck, and does not dispatch. If the failure
+comment itself cannot be recorded, `fail` parks the issue as agent:stuck/stuck
+instead, because an unmarked attempt must not be retried without consuming
+the cap.
 EOF
 }
 
@@ -140,7 +143,22 @@ set_status() {
 
 post_comment() {
   gh_api "repos/${REPO}/issues/${ISSUE}/comments" \
-    -f body="$1" >/dev/null || die "could not comment on #${ISSUE}"
+    -f body="$1" >/dev/null || return 1
+}
+
+# A failure comment that cannot be recorded carries no marker, so the attempt
+# consumes no budget. Park the issue instead of leaving it In progress with
+# the lock held, where the janitor could reset it into an uncounted loop.
+park_unrecorded() {
+  echo "::error::Could not record the failure comment on #${ISSUE}; parking it instead of queueing an uncounted retry." >&2
+  apply_label stuck
+  record_metrics stuck
+  release_lock
+  if ! set_status "stuck"; then
+    echo "::error::Could not set #${ISSUE} to 'stuck'. Create the 'stuck' status option before enabling this helper; refusing to fall back to In progress." >&2
+  fi
+  STATUS_ERROR=1
+  RESULT="attempt ${ATTEMPT}/${MAX_ATTEMPTS} - comment failed, parked for human"
 }
 
 dispatch_retry() {
@@ -154,41 +172,48 @@ ATTEMPT=$((COUNT + 1))
 STATUS_ERROR=0
 
 if ((ATTEMPT < MAX_ATTEMPTS)); then
-  post_comment "OpenCode Go agent failed: ${REASON}. Attempt ${ATTEMPT}/${MAX_ATTEMPTS}.
+  if post_comment "OpenCode Go agent failed: ${REASON}. Attempt ${ATTEMPT}/${MAX_ATTEMPTS}.
 
-${MARKER}"
-  apply_label failed
-  record_metrics failed
-  release_lock
-  if ! restore_repro_label; then
-    echo "::error::Could not restore the bug repro handoff on #${ISSUE}; leaving it In progress instead of queueing an unclaimable retry." >&2
-    STATUS_ERROR=1
-  elif set_status "Todo"; then
-    dispatch_retry
+${MARKER}"; then
+    apply_label failed
+    record_metrics failed
+    release_lock
+    if ! restore_repro_label; then
+      echo "::error::Could not restore the bug repro handoff on #${ISSUE}; leaving it In progress instead of queueing an unclaimable retry." >&2
+      STATUS_ERROR=1
+    elif set_status "Todo"; then
+      dispatch_retry
+    else
+      echo "::warning::Could not return #${ISSUE} to Todo; the scheduled poll will not claim it until the status is fixed." >&2
+      STATUS_ERROR=1
+    fi
+    if ((STATUS_ERROR)); then
+      RESULT="attempt ${ATTEMPT}/${MAX_ATTEMPTS} - retry blocked, manual repair needed"
+    else
+      RESULT="attempt ${ATTEMPT}/${MAX_ATTEMPTS} - retry queued"
+    fi
   else
-    echo "::warning::Could not return #${ISSUE} to Todo; the scheduled poll will not claim it until the status is fixed." >&2
-  fi
-  if ((STATUS_ERROR)); then
-    RESULT="attempt ${ATTEMPT}/${MAX_ATTEMPTS} - retry blocked, manual repair needed"
-  else
-    RESULT="attempt ${ATTEMPT}/${MAX_ATTEMPTS} - retry queued"
+    park_unrecorded
   fi
 else
   ATTEMPT="$MAX_ATTEMPTS"
-  post_comment "OpenCode Go agent needs-human: ${REASON}. Retry cap reached (${MAX_ATTEMPTS}/${MAX_ATTEMPTS}).
+  if post_comment "OpenCode Go agent needs-human: ${REASON}. Retry cap reached (${MAX_ATTEMPTS}/${MAX_ATTEMPTS}).
 
-${MARKER}"
-  apply_label stuck
-  # No dispatch follows, so a failed repro restore only needs to surface the
-  # warning; do not let it skip the stuck transition and lock release.
-  restore_repro_label || true
-  record_metrics stuck
-  release_lock
-  if ! set_status "stuck"; then
-    echo "::error::Could not set #${ISSUE} to 'stuck'. Create the 'stuck' status option before enabling this helper; refusing to fall back to In progress." >&2
-    STATUS_ERROR=1
+${MARKER}"; then
+    apply_label stuck
+    # No dispatch follows, so a failed repro restore only needs to surface the
+    # warning; do not let it skip the stuck transition and lock release.
+    restore_repro_label || true
+    record_metrics stuck
+    release_lock
+    if ! set_status "stuck"; then
+      echo "::error::Could not set #${ISSUE} to 'stuck'. Create the 'stuck' status option before enabling this helper; refusing to fall back to In progress." >&2
+      STATUS_ERROR=1
+    fi
+    RESULT="attempt ${MAX_ATTEMPTS}/${MAX_ATTEMPTS} - needs human"
+  else
+    park_unrecorded
   fi
-  RESULT="attempt ${MAX_ATTEMPTS}/${MAX_ATTEMPTS} - needs human"
 fi
 
 echo "#${ISSUE}: ${RESULT}"

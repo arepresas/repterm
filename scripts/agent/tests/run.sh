@@ -181,6 +181,10 @@ case "$args" in
   *"-X POST"*"issues/"*"/comments"*)
     ;;
   *"issues/"*"/comments"*)
+    if [[ "$args" == *"-f body="* && "${GH_COMMENT_MODE:-ok}" = "fail" ]]; then
+      echo "gh: HTTP 500: could not post comment" >&2
+      exit 1
+    fi
     printf '%s\n' "${GH_COMMENTS_JSON:-[[]]}"
     ;;
   *"-X DELETE"*"issues/"*"/labels/"*)
@@ -248,6 +252,7 @@ run_todo_case() {
     TODO_MARKER_AUTHOR="${TODO_MARKER_AUTHOR:-github-actions[bot]}" \
     METRICS_FILE="$TMP/todo-$name-metrics.json" \
     GH_COMMENTS_JSON="${GH_COMMENTS_JSON:-[[]]}" \
+    GH_COMMENT_MODE="${GH_COMMENT_MODE:-ok}" \
     GH_LABELS="${GH_LABELS:-}" \
     GH_LABELS_MODE="${GH_LABELS_MODE:-ok}" \
     GH_REPRO_MODE="${GH_REPRO_MODE:-ok}" \
@@ -387,13 +392,51 @@ GH_LABELS=''
 GH_STATUS_MODE=fail
 GH_DISPATCH_MODE=ok
 run_todo_case "status-fail" fail --issue 65 --reason "validation failed"
-if [ "$RC" -eq 0 ] \
+if [ "$RC" -eq 1 ] \
   && logged "status=Todo" \
   && ! logged "workflow run" \
-  && contains "$OUTPUT" "Could not return #65 to Todo"; then
-  pass "todo retry does not dispatch while the issue is still in progress"
+  && contains "$OUTPUT" "Could not return #65 to Todo" \
+  && summary_contains "#65: attempt 1/3 - retry blocked, manual repair needed"; then
+  pass "todo retry reports a failed Todo reset instead of a queued retry"
 else
-  fail "todo retry does not dispatch while the issue is still in progress (rc=$RC): $OUTPUT"
+  fail "todo retry reports a failed Todo reset instead of a queued retry (rc=$RC): $OUTPUT"
+fi
+
+GH_COMMENTS_JSON='[[]]'
+GH_LABELS=''
+GH_COMMENT_MODE=fail
+GH_STATUS_MODE=ok
+GH_DISPATCH_MODE=ok
+run_todo_case "comment-fail" fail --issue 65 --reason "validation failed"
+GH_COMMENT_MODE=ok
+if [ "$RC" -eq 1 ] \
+  && logged "labels[]=agent:stuck" \
+  && logged "status=stuck" \
+  && logged "git/refs/agent-locks/issue-65" \
+  && ! logged "workflow run" \
+  && contains "$OUTPUT" "parking it instead of queueing an uncounted retry" \
+  && summary_contains "#65: attempt 1/3 - comment failed, parked for human"; then
+  pass "todo retry parks the issue when the failure comment cannot be recorded"
+else
+  fail "todo retry parks the issue when the failure comment cannot be recorded (rc=$RC): $OUTPUT"
+fi
+
+GH_COMMENTS_JSON='[[{"user":{"login":"github-actions[bot]"},"body":"<!-- agent-todo-failed -->"},{"user":{"login":"github-actions[bot]"},"body":"<!-- agent-todo-failed -->"}]]'
+GH_LABELS=''
+GH_COMMENT_MODE=fail
+GH_STATUS_MODE=ok
+GH_DISPATCH_MODE=ok
+run_todo_case "cap-comment-fail" fail --issue 65 --reason "validation failed"
+GH_COMMENT_MODE=ok
+if [ "$RC" -eq 1 ] \
+  && logged "labels[]=agent:stuck" \
+  && logged "status=stuck" \
+  && ! logged "workflow run" \
+  && contains "$OUTPUT" "parking it instead of queueing an uncounted retry" \
+  && summary_contains "#65: attempt 3/3 - comment failed, parked for human"; then
+  pass "todo retry parks the issue when the cap comment cannot be recorded"
+else
+  fail "todo retry parks the issue when the cap comment cannot be recorded (rc=$RC): $OUTPUT"
 fi
 
 GH_COMMENTS_JSON='[[]]'

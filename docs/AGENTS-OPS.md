@@ -105,7 +105,9 @@ Below the cap, if the `bug` repro labels cannot be read or
 `agent:*` labels, the helper leaves the issue `In progress`, does not queue a
 retry or dispatch, and exits nonzero. Fix the label API access and retry the
 issue manually; do not return an unlabelled bug to `Todo`, because the poll
-filter will never claim it.
+filter will never claim it. If the failure comment itself cannot be recorded,
+the helper parks the issue as `agent:stuck`/`stuck` instead: without the
+marker line the attempt consumes no budget, so it must not be retried.
 
 The helper ships in this repository, but it has no effect until a maintainer
 applies the following workflow changes. Until then the resolve job's
@@ -615,8 +617,8 @@ output format.
   issue manually after that, set its status back to `Todo`, remove any stale
   lock with the janitor, clear `agent:failed`/`agent:stuck`, re-add
   `agent:repro-confirmed` for `bug` issues if it is missing, and delete the
-  `<!-- agent-todo-failed -->` comments (or raise `MAX_TODO_ATTEMPTS`) so the
-  counter is below the cap.
+  `<!-- agent-todo-failed -->` comments (or raise `MAX_TODO_ATTEMPTS` above
+  the recorded count + 1) so the next attempt is below the cap.
 - `agent-todo` schedule reliability: GitHub starts `schedule` runs
   best-effort and has been observed to drop most 15-minute slots (issue
   #103), so the cron is a backstop, not a guarantee. For a strict cadence,
