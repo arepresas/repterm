@@ -96,9 +96,6 @@ pub struct App {
     stats: SessionStats,
     pane_prefix: bool,
     pending_close_pane: Option<u64>,
-    /// Idle-prompt snapshot taken before this frame's key handling, so UI
-    /// actions can tell whether the shell was at a clean prompt.
-    active_pane_at_prompt: bool,
     search: SearchState,
     search_anchor: Option<egui::Rect>,
     session: SessionState,
@@ -235,7 +232,6 @@ impl App {
             stats: SessionStats::new(),
             pane_prefix: false,
             pending_close_pane: None,
-            active_pane_at_prompt: false,
             search: SearchState::default(),
             search_anchor: None,
             session,
@@ -1115,20 +1111,29 @@ impl eframe::App for App {
         self.show_crash_banner(ui);
         self.show_lock_notice(ui);
 
-        // Capture Ctrl+K's prompt state before the invalidation below marks the
-        // pane busy for this same key press. Otherwise the gate would always
-        // see a dirty pane and Ctrl+K could never open the palette.
-        let active_pane_at_prompt = self
-            .tabs
-            .active_pane_id()
-            .is_some_and(|id| self.tabs.pane_at_prompt(id));
-        self.active_pane_at_prompt = active_pane_at_prompt;
-        let ctrl_k_at_prompt = ctx.input(|i| {
+        // Capture the shell prompt state only when a palette shortcut is
+        // actually pressed. `pane_at_prompt` clones the terminal grid, so it
+        // must not run every frame. This happens before the invalidation below
+        // marks the pane busy for the same key press, so opening the palette
+        // does not itself make the shell look dirty.
+        let ctrl_k_pressed = ctx.input(|i| {
             i.modifiers.command
                 && !i.modifiers.shift
                 && !i.modifiers.alt
                 && i.key_pressed(egui::Key::K)
-        }) && active_pane_at_prompt;
+        });
+        let ctrl_shift_p_pressed =
+            ctx.input(|i| i.modifiers.command && i.modifiers.shift && i.key_pressed(egui::Key::P));
+        let pre_key_prompt = if ctrl_k_pressed || ctrl_shift_p_pressed {
+            self.tabs.active_pane_id().map(|id| {
+                let at_prompt = self.tabs.pane_at_prompt(id);
+                (id, at_prompt)
+            })
+        } else {
+            None
+        };
+        let ctrl_k_at_prompt =
+            ctrl_k_pressed && pre_key_prompt.is_some_and(|(_, at_prompt)| at_prompt);
 
         // Invalidate the idle-prompt snapshot before the tool loop runs: a key
         // pressed in the same frame must mark the active pane busy before
@@ -1225,7 +1230,7 @@ impl eframe::App for App {
                 if self.palette.open {
                     self.palette.open = false;
                 } else {
-                    self.open_palette(ctx);
+                    self.open_palette(ctx, pre_key_prompt);
                 }
             }
         }
@@ -1431,7 +1436,7 @@ impl eframe::App for App {
         if let Some(repo) = self.repo.clone().filter(|repo| repo.git.is_some()) {
             let (branch, changes) = show_repo_bar(ui, &repo, &self.theme);
             if branch {
-                self.open_picker(ctx);
+                self.open_picker(ctx, None);
             }
             if changes {
                 self.toggle_changes();

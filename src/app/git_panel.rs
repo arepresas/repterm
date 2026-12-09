@@ -24,6 +24,9 @@ pub(super) struct Picker {
     branches: Option<Vec<BranchInfo>>,
     selected: usize,
     focus: bool,
+    /// `(pane id, at prompt)` captured when the picker opens, so typing in the
+    /// picker does not count as input to the shell.
+    prompt: Option<(u64, bool)>,
 }
 
 impl App {
@@ -59,6 +62,8 @@ impl App {
             self.repo_path = cwd.clone();
             self.repo = None;
             self.last_probe = None;
+            self.palette.branches = None;
+            self.palette.branches_path = None;
         }
         let due = self
             .last_probe
@@ -71,17 +76,24 @@ impl App {
         }
         ctx.request_repaint_after(PROBE_INTERVAL);
     }
-    pub(super) fn open_picker(&mut self, ctx: &egui::Context) {
+    pub(super) fn open_picker(&mut self, ctx: &egui::Context, prompt: Option<(u64, bool)>) {
         let Some(path) = self.repo_path.clone() else {
             return;
         };
         self.palette.open = false;
         self.history.palette.open = false;
+        let prompt = prompt.or_else(|| {
+            self.tabs.active_pane_id().map(|id| {
+                let at_prompt = self.tabs.pane_at_prompt(id);
+                (id, at_prompt)
+            })
+        });
         self.picker = Some(Picker {
             query: String::new(),
             branches: None,
             selected: 0,
             focus: true,
+            prompt,
         });
         let tx = self.branch_tx.clone();
         let ctx = ctx.clone();
@@ -94,7 +106,12 @@ impl App {
 
     /// Writes the same checkout command used by the branch picker. The command
     /// palette calls this too, so both entry points share one dispatch path.
-    pub(super) fn checkout_branch(&mut self, branch: &BranchInfo, ctx: &egui::Context) {
+    pub(super) fn checkout_branch(
+        &mut self,
+        branch: &BranchInfo,
+        prompt: Option<(u64, bool)>,
+        ctx: &egui::Context,
+    ) {
         if branch.is_current {
             return;
         }
@@ -102,10 +119,10 @@ impl App {
             return;
         };
         // With prompt hooks a foreground process is detectable, so never inject
-        // a checkout into it. Shells without hooks keep the old fallback. The
-        // snapshot was taken before this frame's keys, so the Enter that picks
-        // the branch does not count as typing into the shell.
-        if self.tabs.prompt_hooks_active(pane_id) && !self.active_pane_at_prompt {
+        // a checkout into it. Shells without hooks keep the old fallback. Use
+        // the snapshot captured when the modal opened and only trust it for the
+        // same pane, so typing in the palette/picker is not counted as input.
+        if self.tabs.prompt_hooks_active(pane_id) && !snapshot_at_prompt(prompt, pane_id) {
             return;
         }
         if let Some(tab) = self.tabs.active_tab_mut() {
@@ -207,7 +224,8 @@ impl App {
             let Some(b) = picker.as_ref().and_then(|p| p.branches.as_ref()?.get(i)) else {
                 return;
             };
-            self.checkout_branch(b, ctx);
+            let prompt = picker.as_ref().and_then(|p| p.prompt);
+            self.checkout_branch(b, prompt, ctx);
         }
     }
 
@@ -391,6 +409,12 @@ fn classify_diff_line(line: &str) -> DiffLine {
     } else {
         DiffLine::Context
     }
+}
+
+/// Whether the modal's open-time snapshot proves the given pane was idle.
+/// Later keystrokes in the palette/picker must not invalidate it.
+fn snapshot_at_prompt(prompt: Option<(u64, bool)>, pane_id: u64) -> bool {
+    matches!(prompt, Some((id, true)) if id == pane_id)
 }
 
 fn matches_query(name: &str, query: &str) -> bool {

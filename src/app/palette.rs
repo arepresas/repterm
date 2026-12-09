@@ -77,10 +77,13 @@ pub(super) struct PaletteState {
     selected: usize,
     pub(super) branches: Option<Vec<BranchInfo>>,
     pub(super) branches_path: Option<String>,
+    /// `(pane id, at prompt)` captured when the palette opens, so typing in
+    /// the palette does not count as input to the shell.
+    prompt: Option<(u64, bool)>,
 }
 
 impl App {
-    pub(super) fn open_palette(&mut self, ctx: &egui::Context) {
+    pub(super) fn open_palette(&mut self, ctx: &egui::Context, prompt: Option<(u64, bool)>) {
         if !self.palette_available() {
             return;
         }
@@ -95,6 +98,12 @@ impl App {
         self.palette.selected = 0;
         self.palette.branches = None;
         self.palette.branches_path = self.repo_path.clone();
+        self.palette.prompt = prompt.or_else(|| {
+            self.tabs.active_pane_id().map(|id| {
+                let at_prompt = self.tabs.pane_at_prompt(id);
+                (id, at_prompt)
+            })
+        });
         if let Some(path) = self.repo_path.clone() {
             let tx = self.branch_tx.clone();
             let ctx = ctx.clone();
@@ -210,8 +219,9 @@ impl App {
             && typed != self.workspace
             && crate::persistence::valid_workspace_name(typed).is_some()
         {
+            let id = format!("new-workspace.{typed}");
             add(
-                "workspace.create",
+                &id,
                 PaletteSection::Workspaces,
                 format!("Create workspace “{typed}”"),
                 "Enter",
@@ -362,8 +372,18 @@ impl App {
             PaletteAction::SwitchWorkspace(name) => {
                 self.switch_workspace(ctx, &name);
             }
-            PaletteAction::CheckoutBranch(branch) => self.checkout_branch(&branch, ctx),
-            PaletteAction::OpenBranchPicker => self.open_picker(ctx),
+            PaletteAction::CheckoutBranch(branch) => {
+                // The branch list belongs to the repository it was loaded from.
+                // Never inject a branch checkout into a different repository.
+                if self.palette.branches_path == self.repo_path {
+                    let prompt = self.palette.prompt;
+                    self.checkout_branch(&branch, prompt, ctx);
+                }
+            }
+            PaletteAction::OpenBranchPicker => {
+                let prompt = self.palette.prompt;
+                self.open_picker(ctx, prompt);
+            }
             PaletteAction::ToggleChanges => self.toggle_changes(),
             PaletteAction::OpenPullRequest(url) => {
                 if !open_url(&url) {
@@ -373,9 +393,11 @@ impl App {
             PaletteAction::AskAi => self.open_chat(ctx),
             PaletteAction::ExplainLastError => self.explain_last_error(ctx),
             PaletteAction::GenerateCommitMessage => {
-                self.chat.input = COMMIT_MESSAGE_PROMPT.to_owned();
                 self.open_chat(ctx);
-                self.send_chat(ctx, true);
+                if self.chat.input.trim().is_empty() {
+                    self.chat.input = COMMIT_MESSAGE_PROMPT.to_owned();
+                    self.send_chat(ctx, true);
+                }
             }
             PaletteAction::OpenSettings => self.open_settings(ctx),
         }
@@ -415,16 +437,8 @@ impl App {
 
         let entries = self.palette_entries(&self.palette.query);
         let history = self.settings.palette_history.clone();
-        let mut visible = ranked_entries(&entries, &self.palette.query, &history);
+        let visible = ranked_entries(&entries, &self.palette.query, &history);
         let mut selected = move_selection(self.palette.selected, visible.len(), up, down);
-        let typed = self.palette.query.trim().to_owned();
-        if let Some(index) = prioritize_typed_workspace(&mut visible, &typed) {
-            if index == selected {
-                selected = 0;
-            } else if index < selected {
-                selected -= 1;
-            }
-        }
         let mut clicked = None;
         let mut query_changed = false;
 
@@ -464,7 +478,7 @@ impl App {
                             }
                             let response =
                                 ui.selectable_label(index == selected, palette_row(ui, entry));
-                            if (up || down) && index == selected {
+                            if (up || down || query_changed) && index == selected {
                                 response.scroll_to_me(Some(egui::Align::Center));
                             }
                             if response.clicked() {
@@ -488,25 +502,6 @@ impl App {
             self.apply_palette_action(entry.action, ctx);
         }
     }
-}
-
-/// An exact workspace name (existing or the typed create row) wins over a
-/// fuzzy command match such as `clean` → `Close pane`, so Enter creates the
-/// workspace instead of running the highlighted command. Returns the original
-/// index so the caller can keep the selection on the same row.
-fn prioritize_typed_workspace(visible: &mut Vec<PaletteEntry>, typed: &str) -> Option<usize> {
-    if typed.is_empty() {
-        return None;
-    }
-    let index = visible.iter().position(|entry| {
-        matches!(
-            &entry.action,
-            PaletteAction::SwitchWorkspace(name) if name == typed
-        )
-    })?;
-    let entry = visible.remove(index);
-    visible.insert(0, entry);
-    Some(index)
 }
 
 /// Branch ids embed a user-controlled branch name. Run them through the same
@@ -710,55 +705,24 @@ mod tests {
     }
 
     #[test]
-    fn typed_new_workspace_beats_a_command_match() {
+    fn typed_query_keeps_command_rows_first() {
         let entries = vec![
             entry(
-                "command.close-pane",
+                "command.new-tab",
                 PaletteSection::Commands,
-                "Close pane",
-                "close pane",
+                "New tab",
+                "new tab",
             ),
             entry_with(
-                "workspace.create",
+                "new-workspace.tab",
                 PaletteSection::Workspaces,
-                "Create workspace “clean”",
-                "create workspace clean",
-                PaletteAction::SwitchWorkspace("clean".to_owned()),
+                "Create workspace “tab”",
+                "create workspace tab",
+                PaletteAction::SwitchWorkspace("tab".to_owned()),
             ),
         ];
-        let mut ranked = ranked_entries(&entries, "clean", &[]);
-        assert_eq!(ranked[0].id, "command.close-pane");
-        prioritize_typed_workspace(&mut ranked, "clean");
-        assert!(matches!(
-            &ranked[0].action,
-            PaletteAction::SwitchWorkspace(name) if name == "clean"
-        ));
-    }
-
-    #[test]
-    fn existing_workspace_beats_a_command_match() {
-        let entries = vec![
-            entry(
-                "command.close-tab",
-                PaletteSection::Commands,
-                "Close tab",
-                "close remove tab",
-            ),
-            entry_with(
-                "workspace.close",
-                PaletteSection::Workspaces,
-                "Switch to workspace: close",
-                "workspace close",
-                PaletteAction::SwitchWorkspace("close".to_owned()),
-            ),
-        ];
-        let mut ranked = ranked_entries(&entries, "close", &[]);
-        assert_eq!(ranked[0].id, "command.close-tab");
-        prioritize_typed_workspace(&mut ranked, "close");
-        assert!(matches!(
-            &ranked[0].action,
-            PaletteAction::SwitchWorkspace(name) if name == "close"
-        ));
+        let ranked = ranked_entries(&entries, "tab", &[]);
+        assert_eq!(ranked[0].id, "command.new-tab");
     }
 
     #[test]
