@@ -1,0 +1,403 @@
+#!/usr/bin/env bash
+# Exercise the read-only triage helper without network access.
+command -v jq >/dev/null 2>&1 || { echo "jq not installed; skipping triage helper tests"; exit 0; }
+set -euo pipefail
+
+ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../../.." && pwd)"
+TRIAGE="$ROOT/scripts/agent/triage.sh"
+TMP="$(mktemp -d)"
+trap 'rm -rf -- "$TMP"' EXIT
+
+FAIL=0
+
+pass() {
+  echo "ok - $*"
+}
+
+fail() {
+  echo "not ok - $*" >&2
+  FAIL=1
+}
+
+contains() {
+  case "$1" in
+    *"$2"*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+logged() {
+  contains "$(cat "$GH_LOG")" "$1"
+}
+
+mkdir -p "$TMP/bin"
+cat > "$TMP/bin/gh" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+printf '%s\n' "$*" >> "${GH_LOG:?GH_LOG must be set}"
+args="$*"
+case "$args" in
+  label\ create*)
+    ;;
+  *"search issues"*)
+    if [ "${GH_SEARCH_MODE:-ok}" = "fail" ]; then
+      echo "gh: search failed" >&2
+      exit 1
+    fi
+    if [ -n "${GH_SEARCH_FILE:-}" ]; then
+      cat "$GH_SEARCH_FILE"
+    else
+      printf '[]\n'
+    fi
+    ;;
+  *"-X DELETE"*"/labels/"*)
+    if [ "${GH_LABEL_MODE:-ok}" = "fail" ]; then
+      echo "gh: label update failed" >&2
+      exit 1
+    fi
+    ;;
+  *"-X POST"*"/labels"*)
+    if [ "${GH_LABEL_MODE:-ok}" = "fail" ]; then
+      echo "gh: label update failed" >&2
+      exit 1
+    fi
+    ;;
+  *"-X PATCH"*"issues/"*)
+    if [ "${GH_STATUS_MODE:-ok}" = "fail" ]; then
+      echo "gh: status update failed" >&2
+      exit 1
+    fi
+    case "$args" in
+      *"status=needs-info"*) printf 'needs-info\n' ;;
+      *"status=Todo"*) printf 'Todo\n' ;;
+      *) printf 'ok\n' ;;
+    esac
+    ;;
+  *"comments"*"-F body=@"*)
+    body="${args#*-F body=@}"
+    body="${body%% *}"
+    if [ -n "${GH_COMMENT_OUT:-}" ]; then
+      cp "$body" "$GH_COMMENT_OUT"
+    fi
+    if [ "${GH_COMMENT_MODE:-ok}" = "fail" ]; then
+      echo "gh: comment failed" >&2
+      exit 1
+    fi
+    ;;
+  *"repos/"*"issues/"*"--jq"*)
+    printf '%s\n' "${GH_STATUS:-}"
+    ;;
+  *"repos/"*"issues/"*)
+    if [ -n "${GH_ISSUE_FILE:-}" ]; then
+      cat "$GH_ISSUE_FILE"
+    else
+      printf '%s\n' "${GH_ISSUE_JSON:-{\}}"
+    fi
+    ;;
+  *)
+    echo "unexpected gh call: $args" >&2
+    exit 1
+    ;;
+esac
+EOF
+chmod +x "$TMP/bin/gh"
+
+run_triage() {
+  local name="$1"
+  shift
+  export GH_LOG="$TMP/$name.gh.log"
+  : > "$GH_LOG"
+  export GH_COMMENT_OUT="$TMP/$name.comment.md"
+  : > "$GH_COMMENT_OUT"
+  export GITHUB_STEP_SUMMARY="$TMP/$name-summary.md"
+  : > "$GITHUB_STEP_SUMMARY"
+  set +e
+  OUTPUT="$(PATH="$TMP/bin:$PATH" \
+    GITHUB_REPOSITORY="${GH_REPO:-owner/repo}" \
+    GH_STATUS="${GH_STATUS:-Todo}" \
+    GH_LABEL_MODE="${GH_LABEL_MODE:-ok}" \
+    GH_STATUS_MODE="${GH_STATUS_MODE:-ok}" \
+    GH_COMMENT_MODE="${GH_COMMENT_MODE:-ok}" \
+    GH_SEARCH_MODE="${GH_SEARCH_MODE:-ok}" \
+    GH_SEARCH_FILE="${GH_SEARCH_FILE:-}" \
+    GH_ISSUE_FILE="${GH_ISSUE_FILE:-}" \
+    TRIAGE_SKIP_DUPLICATES="${TRIAGE_SKIP_DUPLICATES:-1}" \
+    bash "$TRIAGE" "$@" 2>&1)"
+  RC=$?
+  set -e
+}
+
+cat > "$TMP/feature.md" <<'EOF'
+### Problem / motivation
+
+Issue intake is manual and inconsistent.
+
+### Proposed solution
+
+Add an agent-triage helper.
+
+### Area
+
+Build / install
+
+### Success criteria
+
+- [ ] Every new issue gets an area label
+EOF
+
+run_triage "feature" analyze --issue 79 --title '[Feature]: Auto-triage' \
+  --body-file "$TMP/feature.md" --labels enhancement
+if [ "$RC" -eq 0 ] \
+  && contains "$OUTPUT" "kind=feature" \
+  && contains "$OUTPUT" "area=area:build" \
+  && contains "$OUTPUT" "needs_info=0" \
+  && contains "$OUTPUT" "template_mismatch=0" \
+  && contains "$OUTPUT" "priority=P3"; then
+  pass "classifies a complete feature request"
+else
+  fail "classifies a complete feature request (rc=$RC): $OUTPUT"
+fi
+
+cat > "$TMP/bug-missing.md" <<'EOF'
+### Description
+
+Switching tabs leaves stale output.
+
+### Steps to reproduce
+
+### Expected behavior
+
+The new tab renders.
+
+### Actual behavior
+
+The previous tab's output stays on screen.
+
+### Area
+
+Tabs / PTY
+
+### Operating system
+
+Linux
+
+### Host terminal emulator
+
+Ghostty 1.2.0
+
+### repterm version or commit
+
+a1b2c3d
+EOF
+
+run_triage "bug-missing" analyze --issue 80 --title '[Bug]: stale tab output' \
+  --body-file "$TMP/bug-missing.md"
+if [ "$RC" -eq 0 ] \
+  && contains "$OUTPUT" "kind=bug" \
+  && contains "$OUTPUT" "area=area:tabs" \
+  && contains "$OUTPUT" "needs_info=1" \
+  && contains "$OUTPUT" "Steps to reproduce" \
+  && contains "$OUTPUT" "priority=P2"; then
+  pass "flags an empty required bug field as needs-info"
+else
+  fail "flags an empty required bug field as needs-info (rc=$RC): $OUTPUT"
+fi
+
+run_triage "mismatch" analyze --issue 81 --title '[Bug]: add a new shortcut' \
+  --body-file "$TMP/feature.md"
+if [ "$RC" -eq 0 ] \
+  && contains "$OUTPUT" "kind=bug" \
+  && contains "$OUTPUT" "template_mismatch=1" \
+  && contains "$OUTPUT" "needs_info=1"; then
+  pass "detects a title/body template mismatch"
+else
+  fail "detects a title/body template mismatch (rc=$RC): $OUTPUT"
+fi
+
+cat > "$TMP/candidates.json" <<'EOF'
+[
+  {
+    "number": 42,
+    "title": "Auto-triage area duplicates needs info",
+    "body": "### Problem / motivation\n\nIssue intake is manual.\n\n### Proposed solution\n\nAdd an agent-triage helper.\n\n### Area\n\nBuild / install\n\n### Success criteria\n\n- [ ] Every new issue gets an area label\n",
+    "url": "https://example.test/issues/42",
+    "state": "open"
+  },
+  {
+    "number": 43,
+    "title": "Unrelated renderer bug",
+    "body": "The tab renderer draws a wrong cursor in a nested shell.",
+    "url": "https://example.test/issues/43",
+    "state": "open"
+  }
+]
+EOF
+
+run_triage "duplicate" analyze --issue 79 --title '[Feature]: Auto-triage area duplicates needs info' \
+  --body-file "$TMP/feature.md" --candidates "$TMP/candidates.json"
+if [ "$RC" -eq 0 ] \
+  && contains "$OUTPUT" "duplicate=#42" \
+  && ! contains "$OUTPUT" "duplicate=#43"; then
+  pass "links the strongest duplicate candidate without false positives"
+else
+  fail "links the strongest duplicate candidate without false positives (rc=$RC): $OUTPUT"
+fi
+
+cat > "$TMP/security.md" <<'EOF'
+### Description
+
+cargo audit reports RUSTSEC-2023-0071 in the rsa crate.
+
+Package: rsa
+Version: 0.9.2
+Patched versions: >= 0.9.4
+Severity: high
+EOF
+
+run_triage "security" analyze --issue 82 --title '[Bug]: RUSTSEC-2023-0071 in rsa' \
+  --body-file "$TMP/security.md"
+if [ "$RC" -eq 0 ] \
+  && contains "$OUTPUT" "security=1" \
+  && contains "$OUTPUT" "advisory=RUSTSEC-2023-0071" \
+  && contains "$OUTPUT" "crate=rsa" \
+  && contains "$OUTPUT" "affected=0.9.2" \
+  && contains "$OUTPUT" "patched=0.9.4" \
+  && contains "$OUTPUT" "hint=cargo update -p rsa --precise 0.9.4" \
+  && contains "$OUTPUT" "priority=P0"; then
+  pass "extracts RUSTSEC details and the cargo update hint"
+else
+  fail "extracts RUSTSEC details and the cargo update hint (rc=$RC): $OUTPUT"
+fi
+
+run_triage "prompt" prompt --issue 79 --title '[Feature]: Auto-triage' \
+  --body-file "$TMP/feature.md" --candidates "$TMP/candidates.json"
+if [ "$RC" -eq 0 ] \
+  && contains "$OUTPUT" "Issue #79: [Feature]: Auto-triage" \
+  && contains "$OUTPUT" "Issue intake is manual" \
+  && contains "$OUTPUT" "Do not close or reopen an issue" \
+  && ! contains "$OUTPUT" "{{BODY}}"; then
+  pass "renders the issue and safety rules into the agent prompt"
+else
+  fail "renders the issue and safety rules into the agent prompt (rc=$RC): $OUTPUT"
+fi
+
+run_triage "dry-run" publish --issue 80 --title '[Bug]: stale tab output' \
+  --body-file "$TMP/bug-missing.md" --dry-run
+if [ "$RC" -eq 0 ] \
+  && contains "$OUTPUT" "## Agent triage" \
+  && contains "$OUTPUT" "Labels: agent:triaged,area:tabs,needs-info" \
+  && contains "$OUTPUT" "Status: needs-info" \
+  && ! contains "$OUTPUT" "Status: Todo" \
+  && [ ! -s "$GH_LOG" ]; then
+  pass "the dry-run gate never writes and never sets Todo"
+else
+  fail "the dry-run gate never writes and never sets Todo (rc=$RC): $OUTPUT"
+fi
+
+GH_STATUS="Todo"
+GH_LABEL_MODE="ok"
+GH_STATUS_MODE="ok"
+GH_COMMENT_MODE="ok"
+run_triage "publish" publish --issue 80 --title '[Bug]: stale tab output' \
+  --body-file "$TMP/bug-missing.md"
+if [ "$RC" -eq 0 ] \
+  && logged "labels[]=agent:triaged" \
+  && logged "labels[]=area:tabs" \
+  && logged "labels[]=needs-info" \
+  && logged "status=needs-info" \
+  && logged "comments" \
+  && ! logged "status=Todo" \
+  && ! logged "state=closed" \
+  && contains "$(cat "$GH_COMMENT_OUT")" "### Needs info" \
+  && contains "$(cat "$GH_COMMENT_OUT")" "Steps to reproduce"; then
+  pass "publish applies intake labels, parks in needs-info, and posts one comment"
+else
+  fail "publish applies intake labels, parks in needs-info, and posts one comment (rc=$RC): $OUTPUT"
+fi
+
+PATCH_LINE="$(grep -n -- 'status=needs-info' "$GH_LOG" | head -n 1 | cut -d: -f1 || true)"
+COMMENT_LINE="$(grep -n 'comments' "$GH_LOG" | head -n 1 | cut -d: -f1 || true)"
+if [ -n "$PATCH_LINE" ] && [ -n "$COMMENT_LINE" ] \
+  && [ "$PATCH_LINE" -lt "$COMMENT_LINE" ]; then
+  pass "publish updates the status before posting the comment"
+else
+  fail "publish updates the status before posting the comment (patch=${PATCH_LINE:-none} comment=${COMMENT_LINE:-none})"
+fi
+
+GH_LABEL_MODE="fail"
+GH_STATUS="Todo"
+run_triage "label-fail" publish --issue 80 --title '[Bug]: stale tab output' \
+  --body-file "$TMP/bug-missing.md"
+if [ "$RC" -ne 0 ] \
+  && ! logged "status=needs-info" \
+  && ! logged "comments"; then
+  pass "a failed label write stops before the status update and comment"
+else
+  fail "a failed label write stops before the status update and comment (rc=$RC): $OUTPUT"
+fi
+
+GH_LABEL_MODE="ok"
+GH_STATUS_MODE="fail"
+GH_STATUS="Todo"
+run_triage "status-fail" publish --issue 80 --title '[Bug]: stale tab output' \
+  --body-file "$TMP/bug-missing.md"
+if [ "$RC" -ne 0 ] \
+  && logged "labels[]=needs-info" \
+  && ! logged "comments"; then
+  pass "a failed status update stops before the comment"
+else
+  fail "a failed status update stops before the comment (rc=$RC): $OUTPUT"
+fi
+
+cat > "$TMP/issue.json" <<'EOF'
+{
+  "number": 83,
+  "title": "[Feature]: Add a tab badge",
+  "body": "### Problem / motivation\n\nI cannot see progress.\n\n### Proposed solution\n\nShow a badge.\n\n### Area\n\nTabs / PTY\n\n### Success criteria\n\n- [ ] Badge is visible\n",
+  "labels": [{"name": "enhancement"}],
+  "state": "open"
+}
+EOF
+
+GH_ISSUE_FILE="$TMP/issue.json"
+GH_SEARCH_FILE="$TMP/candidates.json"
+GH_LABEL_MODE="ok"
+GH_STATUS_MODE="ok"
+GH_COMMENT_MODE="ok"
+GH_STATUS="Todo"
+TRIAGE_SKIP_DUPLICATES="0"
+run_triage "run" run --issue 83 --skip-agent
+unset GH_ISSUE_FILE GH_SEARCH_FILE
+if [ "$RC" -eq 0 ] \
+  && logged "labels[]=agent:triaged" \
+  && logged "labels[]=area:tabs" \
+  && ! logged "labels[]=needs-info" \
+  && ! logged "status=Todo" \
+  && ! logged "state=closed" \
+  && logged "comments" \
+  && contains "$(cat "$GH_COMMENT_OUT")" "Kind: \`feature\`" \
+  && contains "$(cat "$GITHUB_STEP_SUMMARY")" "### agent-triage" \
+  && contains "$(cat "$GITHUB_STEP_SUMMARY")" "Duplicate candidates: 2"; then
+  pass "run fetches the issue, classifies it, and never closes or queues it"
+else
+  fail "run fetches the issue, classifies it, and never closes or queues it (rc=$RC): $OUTPUT"
+fi
+
+GH_ISSUE_FILE="$TMP/issue.json"
+GH_SEARCH_MODE="fail"
+TRIAGE_SKIP_DUPLICATES="0"
+run_triage "search-fail" run --issue 83 --skip-agent
+unset GH_ISSUE_FILE
+if [ "$RC" -eq 0 ] \
+  && contains "$OUTPUT" "duplicate search failed" \
+  && logged "comments"; then
+  pass "a failed duplicate search does not block triage"
+else
+  fail "a failed duplicate search does not block triage (rc=$RC): $OUTPUT"
+fi
+
+if [ "$FAIL" -ne 0 ]; then
+  exit 1
+fi
+
+echo "All triage helper tests passed."

@@ -472,6 +472,15 @@ else
   fail "todo retry keeps the issue queued when dispatch fails (rc=$RC): $OUTPUT"
 fi
 
+# Triage tests live in their own file to keep the lock-janitor and retry
+# fixtures together; run them from this shared entry point so `cargo test`
+# exercises the intake gate too.
+if bash "$ROOT/scripts/agent/tests/triage.sh"; then
+  pass "triage helper"
+else
+  fail "triage helper"
+fi
+
 if [ "$FAIL" -ne 0 ]; then
   exit 1
 fi

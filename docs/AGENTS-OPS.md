@@ -116,10 +116,14 @@ jobs:
       MODEL_SELECTOR: opencode-go/deepseek-v4.1-flash
       TRIAGE_LOOKUP_SEVERITY: '1'
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
       # Install the pinned OpenCode CLI the same way agent-todo does.
+      - name: Setup OpenCode CLI
+        run: |
+          npm install --global @opencode/cli@2.4.2
+          opencode --version
       - run: scripts/agent/triage.sh run --issue "${{ github.event.issue.number }}"
 ```
 
