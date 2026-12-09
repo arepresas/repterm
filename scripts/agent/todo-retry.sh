@@ -34,8 +34,8 @@ Environment:
 
 Below the cap, `fail` applies agent:failed, records the attempt, releases the
 lock, returns the issue to Todo, and dispatches agent-todo.yml. At the cap it
-applies agent:stuck, posts a needs-human comment, sets status stuck, and does
-not dispatch.
+applies agent:stuck, restores agent:repro-confirmed for bug issues, posts a
+needs-human comment, sets status stuck, and does not dispatch.
 EOF
 }
 
@@ -158,10 +158,11 @@ ${MARKER}"
   restore_repro_label
   record_metrics failed
   release_lock
-  if ! set_status "Todo"; then
+  if set_status "Todo"; then
+    dispatch_retry
+  else
     echo "::warning::Could not return #${ISSUE} to Todo; the scheduled poll will not claim it until the status is fixed." >&2
   fi
-  dispatch_retry
   RESULT="attempt ${ATTEMPT}/${MAX_ATTEMPTS} - retry queued"
 else
   ATTEMPT="$MAX_ATTEMPTS"
@@ -169,6 +170,7 @@ else
 
 ${MARKER}"
   apply_label stuck
+  restore_repro_label
   record_metrics stuck
   release_lock
   if ! set_status "stuck"; then

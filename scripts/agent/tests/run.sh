@@ -292,12 +292,13 @@ else
 fi
 
 GH_COMMENTS_JSON='[[{"user":{"login":"github-actions[bot]"},"body":"<!-- agent-todo-failed -->"},{"user":{"login":"github-actions[bot]"},"body":"<!-- agent-todo-failed -->"}]]'
-GH_LABELS=''
+GH_LABELS='[{"name":"bug"}]'
 GH_STATUS_MODE=ok
 GH_DISPATCH_MODE=ok
 run_todo_case "cap" fail --issue 65 --reason "validation failed"
 if [ "$RC" -eq 0 ] \
   && logged "labels[]=agent:stuck" \
+  && logged "labels[]=agent:repro-confirmed" \
   && logged "OpenCode Go agent needs-human: validation failed" \
   && logged "status=stuck" \
   && ! logged "workflow run"; then
@@ -328,6 +329,20 @@ if [ "$RC" -eq 1 ] \
   pass "todo retry refuses to fall back when the stuck status is missing"
 else
   fail "todo retry refuses to fall back when the stuck status is missing (rc=$RC): $OUTPUT"
+fi
+
+GH_COMMENTS_JSON='[[]]'
+GH_LABELS=''
+GH_STATUS_MODE=fail
+GH_DISPATCH_MODE=ok
+run_todo_case "status-fail" fail --issue 65 --reason "validation failed"
+if [ "$RC" -eq 0 ] \
+  && logged "status=Todo" \
+  && ! logged "workflow run" \
+  && contains "$OUTPUT" "Could not return #65 to Todo"; then
+  pass "todo retry does not dispatch while the issue is still in progress"
+else
+  fail "todo retry does not dispatch while the issue is still in progress (rc=$RC): $OUTPUT"
 fi
 
 GH_COMMENTS_JSON='[[]]'

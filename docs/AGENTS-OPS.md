@@ -95,10 +95,10 @@ scripts/agent/todo-retry.sh fail --issue 65 --reason "validation failed"
 Below the cap it applies `agent:failed`, records the attempt, releases the
 lock, comments with the reason, returns the issue to `Todo`, and asks for an
 immediate `workflow_dispatch` retry. At the cap it applies `agent:stuck`,
-records `stuck`, posts `OpenCode Go agent needs-human: <reason>`, sets the
-status to `stuck` (create that status option before enabling the helper; do not
-silently fall back to `In progress`), and does not dispatch. The counter is a
-hard stop, not a loop.
+restores `agent:repro-confirmed` for `bug` issues, records `stuck`, posts
+`OpenCode Go agent needs-human: <reason>`, sets the status to `stuck` (create
+that status option before enabling the helper; do not silently fall back to
+`In progress`), and does not dispatch. The counter is a hard stop, not a loop.
 
 The helper ships in this repository, but it has no effect until a maintainer
 applies the following workflow changes. Until then the resolve job's
@@ -119,6 +119,12 @@ fail_issue() {
   exit 1
 }
 ```
+
+Also route the resolve job's no-changes branch (the `git diff --cached --quiet`
+case that currently comments, sets status `Todo`, and removes labels) through
+the same `fail_issue` helper with a reason such as `produced no changes`.
+Otherwise a non-bug issue that repeatedly yields no changes bypasses the
+counter and requeues forever.
 
 Also route the publish job's `fail_issue`, which returns the issue to `Todo`
 after a push failure, through the same helper. Keep `FAILED=1` so the rest of
@@ -599,7 +605,8 @@ output format.
   `MAX_TODO_ATTEMPTS` (default 3) through `scripts/agent/todo-retry.sh`; at the
   cap the issue is marked `agent:stuck` with a needs-human comment. To retry one
   issue manually after that, set its status back to `Todo`, remove any stale
-  lock with the janitor, clear `agent:failed`/`agent:stuck`, and delete the
+  lock with the janitor, clear `agent:failed`/`agent:stuck`, re-add
+  `agent:repro-confirmed` for `bug` issues if it is missing, and delete the
   `<!-- agent-todo-failed -->` comments (or raise `MAX_TODO_ATTEMPTS`) so the
   counter is below the cap.
 - `agent-todo` schedule reliability: GitHub starts `schedule` runs
