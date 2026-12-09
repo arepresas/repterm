@@ -47,7 +47,7 @@ These labels mirror the issue status and make queue depth visible:
 | `agent:failed` | A run cannot resolve the issue | A later run claims it again |
 | `agent:stuck` | A stale lock or blocked run needs attention | The issue is claimed or closed |
 | `agent:triaged` | `agent-triage` classified a new or edited issue | A later `labels.sh` status transition replaces `agent:*` labels, or a maintainer removes it |
-| `needs-info` | Triage found missing template fields or a duplicate | The reporter fills the checklist or a maintainer removes it |
+| `needs-info` | Triage found missing template fields | The reporter fills the checklist or a maintainer removes it |
 | `duplicate` | Triage linked a duplicate candidate | A maintainer confirms the link or removes the label |
 | `security` | Triage detected a RUSTSEC/GHSA report | The advisory is fixed or a maintainer removes the label |
 | `area:*` | Triage inferred `area:tabs`, `area:git`, `area:llm`, `area:clipboard`, `area:shell`, `area:build`, or `area:other` | Triage replaces it on the next edit; a maintainer may correct it |
@@ -185,7 +185,11 @@ What the helper does:
   patched version, emits a `cargo update -p <crate> --precise <version>` hint,
   and looks up the GHSA CVSS/severity when `TRIAGE_LOOKUP_SEVERITY=1`. If the
   lookup is unavailable the severity is reported as unknown and triage
-  continues. The `security` label is applied automatically.
+  continues. The `security` label is applied automatically. An issue that
+  already carries the `security` label, such as the scheduled audit workflow's
+  `Dependency audit failed` report, is treated as a security report even when
+  the body has no RUSTSEC id; it gets `P0`, an unknown severity, and no
+  crate/fix hint until someone adds the advisory details.
 - **Status gate.** When `needs_info` is true, triage applies the `needs-info`
   label and moves the issue to the `needs-info` status, but never to `Todo`.
   `run` claims the same `refs/agent-locks/issue-N` compare-and-swap ref as
@@ -961,9 +965,10 @@ scripts/agent/lock-janitor.sh --mark-stuck
 
 The script only matches `refs/agent-locks/issue-<number>`, compares the lock
 commit date with the current time, deletes stale refs, resets the issue status
-to `Todo`, and posts a comment with the lock age. It exits non-zero if a ref
-could not be read or released, so a red janitor job means manual inspection is
-needed.
+to `Todo`, and posts a comment with the lock age. An open issue that carries
+the `needs-info` label keeps that status, so a stale triage lock cannot put it
+back in the `Todo` queue. The script exits non-zero if a ref could not be read
+or released, so a red janitor job means manual inspection is needed.
 
 An owner-managed daily schedule can call it like this (the workflow file is
 protected from agent edits):

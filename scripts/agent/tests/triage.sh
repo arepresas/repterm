@@ -199,6 +199,14 @@ else
   fail "classifies a complete feature request (rc=$RC): $OUTPUT"
 fi
 
+run_triage "labels-flag" analyze --issue 79 --title '[Feature]: Auto-triage' \
+  --body-file "$TMP/feature.md" --labels --dry-run
+if [ "$RC" -eq 2 ] && contains "$OUTPUT" "--labels needs a value"; then
+  pass "--labels rejects a flag as its value"
+else
+  fail "--labels consumed a flag as its value (rc=$RC): $OUTPUT"
+fi
+
 cat > "$TMP/bug-missing.md" <<'EOF'
 ### Description
 
@@ -242,6 +250,49 @@ if [ "$RC" -eq 0 ] \
   pass "flags an empty required bug field as needs-info"
 else
   fail "flags an empty required bug field as needs-info (rc=$RC): $OUTPUT"
+fi
+
+cat > "$TMP/area-wrong.md" <<'EOF'
+### Description
+
+Copying text with OSC 52 fails in the clipboard.
+
+### Steps to reproduce
+
+1. Select text.
+
+### Expected behavior
+
+The clipboard receives the text.
+
+### Actual behavior
+
+Nothing is copied.
+
+### Area
+
+Git / GitHub status bar
+
+### Operating system
+
+Linux
+
+### Host terminal emulator
+
+Ghostty 1.2.0
+
+### repterm version or commit
+
+a1b2c3d
+EOF
+
+run_triage "area-wrong" analyze --issue 85 --title '[Bug]: clipboard OSC 52 copy fails' \
+  --body-file "$TMP/area-wrong.md"
+if [ "$RC" -eq 0 ] \
+  && contains "$OUTPUT" "area=area:clipboard"; then
+  pass "title/body keywords correct a conflicting Area dropdown"
+else
+  fail "title/body keywords correct a conflicting Area dropdown (rc=$RC): $OUTPUT"
 fi
 
 run_triage "mismatch" analyze --issue 81 --title '[Bug]: add a new shortcut' \
@@ -324,6 +375,24 @@ if [ "$RC" -eq 0 ] \
   pass "extracts RUSTSEC details and the cargo update hint"
 else
   fail "extracts RUSTSEC details and the cargo update hint (rc=$RC): $OUTPUT"
+fi
+
+cat > "$TMP/audit.md" <<'EOF'
+Scheduled `cargo audit` failed.
+
+Run: https://github.com/owner/repo/actions/runs/123456
+EOF
+
+run_triage "audit" analyze --issue 86 --title 'Dependency audit failed' \
+  --body-file "$TMP/audit.md" --labels security
+if [ "$RC" -eq 0 ] \
+  && contains "$OUTPUT" "security=1" \
+  && contains "$OUTPUT" "advisory=security label (RUSTSEC id absent from body)" \
+  && contains "$OUTPUT" "severity=unknown" \
+  && contains "$OUTPUT" "priority=P0"; then
+  pass "treats an audit issue with the security label as a security report"
+else
+  fail "treats an audit issue with the security label as a security report (rc=$RC): $OUTPUT"
 fi
 
 run_triage "prompt" prompt --issue 79 --title '[Feature]: Auto-triage' \

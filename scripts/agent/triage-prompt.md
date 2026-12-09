@@ -57,4 +57,5 @@ Decide these fields:
 
 Finish with a short summary containing the kind, area, priority, missing
 fields, duplicate candidate, and any security advisory. The helper appends its
-own deterministic decision and metrics to the final comment.
+own deterministic decision to the final comment and writes the metrics to the
+job summary.

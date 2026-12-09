@@ -81,6 +81,13 @@ need_value() {
   [ -n "${2:-}" ] || die "$1 needs a value"
 }
 
+need_nonflag_value() {
+  need_value "$1" "${2:-}"
+  case "${2:-}" in
+    -*) die "$1 needs a value" ;;
+  esac
+}
+
 gh_api() {
   gh api -H "X-GitHub-Api-Version: ${API_VERSION}" "$@"
 }
@@ -246,6 +253,50 @@ has_section() {
   ' "$file"
 }
 
+# Print the file without the named issue-form section, so title/body keyword
+# inference is not influenced by the reporter's Area dropdown.
+body_without_section() {
+  local file="$1" heading="$2"
+  awk -v want="$heading" '
+    function norm(value) {
+      value = tolower(value)
+      sub(/^[[:space:]]+/, "", value)
+      sub(/[[:space:]]+$/, "", value)
+      return value
+    }
+    /^###[[:space:]]/ {
+      heading = $0
+      sub(/^###[[:space:]]*/, "", heading)
+      skip = (norm(heading) == norm(want))
+      if (skip) {
+        next
+      }
+    }
+    !skip { print }
+  ' "$file"
+}
+
+# Print the area label inferred from text. The order is deliberate: specific
+# matches win over generic ones.
+infer_area() {
+  local text="$1"
+  if area_matches "$text" '(^|[^a-z0-9])(tabs?|pty)([^a-z0-9]|$)'; then
+    printf 'area:tabs\n'
+  elif area_matches "$text" '(^|[^a-z0-9])(git|github)([^a-z0-9]|$)'; then
+    printf 'area:git\n'
+  elif area_matches "$text" '(^|[^a-z0-9])(ai chat|litellm|llm)([^a-z0-9]|$)'; then
+    printf 'area:llm\n'
+  elif area_matches "$text" '(^|[^a-z0-9])(clipboard|osc 52)([^a-z0-9]|$)'; then
+    printf 'area:clipboard\n'
+  elif area_matches "$text" '(^|[^a-z0-9])(shell|zsh|bash)([^a-z0-9]|$)'; then
+    printf 'area:shell\n'
+  elif area_matches "$text" '(^|[^a-z0-9])(build|install|cargo)([^a-z0-9]|$)'; then
+    printf 'area:build\n'
+  else
+    printf 'area:other\n'
+  fi
+}
+
 is_blank_text() {
   local value
   value="$(printf '%s' "$1" \
@@ -326,7 +377,7 @@ find_duplicate() {
 # Populate the analysis globals from the issue text.
 analyze_issue() {
   local title="$1" body_file="$2" labels="$3" candidates_file="$4"
-  local body_text has_bug has_feature heading area_text normalized
+  local body_text has_bug has_feature heading area_field area_keywords normalized
   local advisory ghsa lookup severity_line crate_line
 
   KIND="other"
@@ -424,25 +475,18 @@ analyze_issue() {
     NEEDS_INFO=1
   fi
 
-  area_text="$(section_first "$body_file" "Area")"
-  if is_blank_text "$area_text"; then
-    area_text="$title $body_text"
-  fi
-  area_text="$(lower "$area_text")"
-  if area_matches "$area_text" '(^|[^a-z0-9])(tabs?|pty)([^a-z0-9]|$)'; then
-    AREA_LABEL="area:tabs"
-  elif area_matches "$area_text" '(^|[^a-z0-9])(git|github)([^a-z0-9]|$)'; then
-    AREA_LABEL="area:git"
-  elif area_matches "$area_text" '(^|[^a-z0-9])(ai chat|litellm|llm)([^a-z0-9]|$)'; then
-    AREA_LABEL="area:llm"
-  elif area_matches "$area_text" '(^|[^a-z0-9])(clipboard|osc 52)([^a-z0-9]|$)'; then
-    AREA_LABEL="area:clipboard"
-  elif area_matches "$area_text" '(^|[^a-z0-9])(shell|zsh|bash)([^a-z0-9]|$)'; then
-    AREA_LABEL="area:shell"
-  elif area_matches "$area_text" '(^|[^a-z0-9])(build|install|cargo)([^a-z0-9]|$)'; then
-    AREA_LABEL="area:build"
+  area_field="$(section_first "$body_file" "Area")"
+  if is_blank_text "$area_field"; then
+    AREA_LABEL="$(infer_area "$(lower "$title $body_text")")"
   else
-    AREA_LABEL="area:other"
+    AREA_LABEL="$(infer_area "$(lower "$area_field")")"
+    # Trust title/body keywords over a conflicting dropdown only when they
+    # point at a specific area. A generic body must not erase the reporter's
+    # choice, but a clearly wrong Area should not be propagated.
+    area_keywords="$(infer_area "$(lower "$title $(body_without_section "$body_file" "Area")")")"
+    if [ "$area_keywords" != "area:other" ] && [ "$area_keywords" != "$AREA_LABEL" ]; then
+      AREA_LABEL="$area_keywords"
+    fi
   fi
 
   advisory="$(advisory_id "$body_file")"
@@ -485,6 +529,17 @@ analyze_issue() {
     if [ -z "$SEVERITY" ]; then
       SEVERITY="unknown"
     fi
+  fi
+
+  # The scheduled audit workflow opens "Dependency audit failed" with only a
+  # run URL and the security label, so no advisory id is present. Treat that
+  # as a security report, but keep the severity unknown and omit the crate/fix
+  # hint until someone adds the advisory details.
+  if [ "$SECURITY" -eq 0 ] \
+    && printf '%s' "$labels" | tr ',' '\n' | tr -d '[:space:]' | grep -Fxq security; then
+    SECURITY=1
+    ADVISORY="security label (RUSTSEC id absent from body)"
+    SEVERITY="${SEVERITY:-unknown}"
   fi
 
   if [ "$SECURITY" -eq 1 ]; then
@@ -676,7 +731,9 @@ target_labels() {
 apply_triage_labels() {
   local issue="$1" label
   local -a desired=()
-  mapfile -t desired < <(target_labels)
+  while IFS= read -r label; do
+    desired+=("$label")
+  done < <(target_labels)
 
   ensure_label 'agent:triaged' '1D76DB' 'agent-triage classified this issue'
   ensure_label 'needs-info' 'D4C5F9' 'Triage needs more information before Todo'
@@ -920,7 +977,7 @@ parse_issue_options() {
     case "$1" in
       --issue) need_value "$1" "${2:-}"; OPT_ISSUE="$2"; shift 2 ;;
       --title) need_value "$1" "${2:-}"; OPT_TITLE="$2"; shift 2 ;;
-      --labels) OPT_LABELS="${2:-}"; shift 2 ;;
+      --labels) need_nonflag_value "$1" "${2:-}"; OPT_LABELS="$2"; shift 2 ;;
       --candidates) need_value "$1" "${2:-}"; OPT_CANDIDATES="$2"; shift 2 ;;
       --body-file) need_value "$1" "${2:-}"; OPT_BODY_FILE="$2"; OPT_BODY_SET=1; shift 2 ;;
       --body) need_value "$1" "${2:-}"; OPT_BODY="$2"; OPT_BODY_SET=2; shift 2 ;;
