@@ -67,6 +67,8 @@ A fast, simple terminal emulator built with Rust, egui, and egui_term.
 
 Press `Ctrl+Shift+P`, or `Ctrl+K` at an empty shell prompt, to open the command palette. Type to filter actions by fuzzy subsequence, use `↑`/`↓` to move, `Enter` to run and `Esc` to close. Entries are grouped into Commands, Workspaces, Tabs, Git, AI and Settings, and each row shows the matching shortcut or UI location. The palette matches tab titles and directories, current and local/remote git branches, and the listed actions. The last 20 picks are ranked first and stored as `palette_history` in `settings.json`. Every entry calls the same handler as its shortcut, button or menu action, and closing the palette returns focus to the active terminal.
 
+### Split panes
+
 Split panes are equal-sized and share the tab's directory and git bar; switching focus updates both to the focused pane. A new pane starts in the active pane's directory. Up to four panes are supported per tab. Broadcast mode sends keyboard input to every pane in the tab and is shown in the tab bar and footer; press `Esc` or `Ctrl+D`, `B` to leave it. Closing a pane whose process is still running asks for confirmation. `Ctrl+D` is the pane prefix, so run `exit` in the shell instead of using it as end-of-file.
 
 ## Sessions and workspaces

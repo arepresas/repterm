@@ -1100,6 +1100,19 @@ impl eframe::App for App {
         self.show_crash_banner(ui);
         self.show_lock_notice(ui);
 
+        // Capture Ctrl+K's prompt state before the invalidation below marks the
+        // pane busy for this same key press. Otherwise the gate would always
+        // see a dirty pane and Ctrl+K could never open the palette.
+        let ctrl_k_at_prompt = ctx.input(|i| {
+            i.modifiers.command
+                && !i.modifiers.shift
+                && !i.modifiers.alt
+                && i.key_pressed(egui::Key::K)
+        }) && self
+            .tabs
+            .active_pane_id()
+            .is_some_and(|id| self.tabs.pane_at_prompt(id));
+
         // Invalidate the idle-prompt snapshot before the tool loop runs: a key
         // pressed in the same frame must mark the active pane busy before
         // start_exec can inject the wrapper. Over-marking (e.g. keys typed
@@ -1159,18 +1172,14 @@ impl eframe::App for App {
             // The shifted binding is checked first because consume_key ignores
             // extra Shift/Alt modifiers.
             let palette_open = self.palette.open;
-            let ctrl_k = ctx.input(|i| {
-                i.modifiers.command
-                    && !i.modifiers.shift
-                    && !i.modifiers.alt
-                    && i.key_pressed(egui::Key::K)
-            });
-            let ctrl_k_allowed = ctrl_k
-                && (palette_open
-                    || self
-                        .tabs
-                        .active_pane_id()
-                        .is_some_and(|id| self.tabs.pane_at_prompt(id)));
+            let ctrl_k_allowed = ctrl_k_shortcut_allowed(
+                palette_open,
+                ctrl_k_at_prompt,
+                self.tabs.chat_open(),
+                search_open,
+                self.picker.is_some(),
+                self.history.palette.open,
+            );
             let typed = if ctx.input_mut(|i| {
                 i.consume_key(
                     egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
@@ -1675,6 +1684,20 @@ fn user_input_event(ctx: &egui::Context) -> bool {
     })
 }
 
+/// `Ctrl+K` opens the palette only when the terminal owns the keyboard and the
+/// shell shows an empty prompt. The open palette always accepts the shortcut
+/// so the same key can close it.
+fn ctrl_k_shortcut_allowed(
+    palette_open: bool,
+    at_prompt: bool,
+    chat_open: bool,
+    search_open: bool,
+    picker_open: bool,
+    history_open: bool,
+) -> bool {
+    palette_open || (at_prompt && !chat_open && !search_open && !picker_open && !history_open)
+}
+
 fn is_link_modifier(modifiers: egui::Modifiers) -> bool {
     modifiers.command_only()
 }
@@ -1784,8 +1807,8 @@ fn pane_rect(area: egui::Rect, split: SplitAxis, index: usize, count: usize) -> 
 #[cfg(test)]
 mod tests {
     use super::{
-        agent_pane_is_active, clip_title, is_link_modifier, pane_cwd_from_title,
-        pointer_grid_point, safe_title, tab_label, GridPoint,
+        agent_pane_is_active, clip_title, ctrl_k_shortcut_allowed, is_link_modifier,
+        pane_cwd_from_title, pointer_grid_point, safe_title, tab_label, GridPoint,
     };
 
     #[test]
@@ -1836,6 +1859,31 @@ mod tests {
             egui::Modifiers::COMMAND | egui::Modifiers::ALT
         ));
         assert!(!is_link_modifier(egui::Modifiers::CTRL));
+    }
+
+    #[test]
+    fn ctrl_k_requires_an_empty_prompt_and_terminal_focus() {
+        assert!(ctrl_k_shortcut_allowed(
+            false, true, false, false, false, false
+        ));
+        assert!(ctrl_k_shortcut_allowed(
+            true, false, false, false, false, false
+        ));
+        assert!(!ctrl_k_shortcut_allowed(
+            false, false, false, false, false, false
+        ));
+        assert!(!ctrl_k_shortcut_allowed(
+            false, true, true, false, false, false
+        ));
+        assert!(!ctrl_k_shortcut_allowed(
+            false, true, false, true, false, false
+        ));
+        assert!(!ctrl_k_shortcut_allowed(
+            false, true, false, false, true, false
+        ));
+        assert!(!ctrl_k_shortcut_allowed(
+            false, true, false, false, false, true
+        ));
     }
 
     #[test]

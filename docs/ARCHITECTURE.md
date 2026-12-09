@@ -17,7 +17,7 @@ independent; the UI state and `eframe` integration live under `src/app/`.
 | `src/app/git_panel.rs` | Branch picker, changes panel, diff cache (`DiffKey`, `MAX_DIFF_LINES`), repo polling | Git status, branch switching, or diff rendering changes |
 | `src/app/footer.rs` | Session footer labels and the CPU/RAM/clock sampling hook | Footer contents or layout change |
 | `src/app/keymap.rs` | Shortcuts, clipboard translation, PTY `events::Action` dispatch | A keyboard shortcut or PTY event response is added |
-| `src/app/palette.rs` | Workspace palette and workspace switching | Workspace selection or palette commands change |
+| `src/app/palette.rs` | Command palette for workspaces, tabs, git, AI and settings | Palette selection changes workspace, tab, branch or app state |
 | `src/app/settings.rs` | Settings dialog/form, model loading, save/cancel flow | Settings fields or validation change |
 
 Supporting modules outside `src/app/` keep their existing responsibilities:
