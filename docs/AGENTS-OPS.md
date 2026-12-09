@@ -131,9 +131,11 @@ fail_issue() {
 
 Also route the resolve job's no-changes branch (the `git diff --cached --quiet`
 case that currently comments, sets status `Todo`, and removes labels) through
-the same `fail_issue` helper with a reason such as `produced no changes`.
-Otherwise a non-bug issue that repeatedly yields no changes bypasses the
-counter and requeues forever.
+the helper directly with a reason such as `produced no changes`, then
+`continue` so one no-changes issue does not abort the rest of the resolve
+queue. Do not route it through `fail_issue`: that helper ends with `exit 1`,
+which would abort the queue. Otherwise a non-bug issue that repeatedly yields
+no changes bypasses the counter and requeues forever.
 
 Also route the publish job's `fail_issue`, which returns the issue to `Todo`
 after a push failure, through the same helper. Keep `FAILED=1` so the rest of

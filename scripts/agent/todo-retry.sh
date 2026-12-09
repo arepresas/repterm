@@ -93,6 +93,7 @@ count_failures() {
   local comments_json
   comments_json="$(gh_api --paginate --slurp "repos/${REPO}/issues/${ISSUE}/comments")" \
     || die "could not list comments on #${ISSUE}"
+  # shellcheck disable=SC2016 # $variables belong to the single-quoted jq filter, not the shell
   printf '%s' "$comments_json" \
     | jq -r --arg marker "$MARKER" --arg authors "$MARKER_AUTHORS" \
       '[add // [] | .[] | select(.user.login as $login | ($authors | split(",") | map(gsub("^\\s+|\\s+$"; "")) | index($login)) != null) | select((.body // "") | split("\n") | index($marker) != null)] | length'
