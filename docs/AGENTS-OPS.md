@@ -12,20 +12,23 @@ tooling as the workflows and do not require a local checkout of any other
 service.
 
 > **Scope note:** `agent-todo` rejects agent changes under `.github/`,
-> `.env*`, `scripts/agent/`, `scripts/ci/`, `scripts/perf/`,
-> `scripts/repro/`, `AGENTS.md`, and `commitlint.config.js`, so maintainers
-> wire the helpers from the protected workflow YAML. The repro helper runs
-> with `GH_TOKEN`, so `scripts/repro/` sits in the same protected list and
-> restore/clean paths as the other helpers; the check-run helper runs with
-> `GH_TOKEN` and `checks: write`, so `scripts/ci/` follows the same trust
-> model. Helpers run with tokens in env, so the workflow restores tracked
-> `scripts/agent/`, `scripts/ci/`, `scripts/perf/`, and `scripts/repro/`
-> helpers from the pre-agent base SHA, removes untracked helpers with
-> `git clean`, and fails closed when restore fails, to discard
-> prompt-injected edits. Mirror the `scripts/ci/` entries in
-> `agent-todo.yml`'s protected-path regex and restore/clean lists. The lock
+> `.env*`, `scripts/agent/`, `scripts/perf/`, `scripts/repro/`, `AGENTS.md`,
+> and `commitlint.config.js`, so maintainers wire the helpers from the
+> protected workflow YAML. The repro helper runs with `GH_TOKEN`, so
+> `scripts/repro/` sits in the same protected list and restore/clean paths as
+> the other helpers. Helpers run with tokens in env, so the workflow restores
+> tracked `scripts/agent/`, `scripts/perf/`, and `scripts/repro/` helpers from
+> the pre-agent base SHA, removes untracked helpers with `git clean`, and fails
+> closed when restore fails, to discard prompt-injected edits. The lock
 > janitor requires `contents: write` because it deletes stale refs. Helper
 > calls stay best-effort and never block an agent run.
+>
+> **`scripts/ci/` is not covered yet.** The check-run helper runs with
+> `GH_TOKEN` and `checks: write`, so it needs the same trust model. Before any
+> workflow calls it, the maintainer change must add `^scripts/ci/` to the
+> protected-path regex in `agent-todo.yml` and add `scripts/ci/` to every
+> restore and `git clean` list. Until that lands, keep the helper unwired and
+> #111 open.
 
 ## Labels
 
@@ -121,7 +124,8 @@ trusted run. The helper reads only trusted metadata: pass the head SHA resolved
 by the workflow, or a PR number for `issue_comment` and `workflow_dispatch`.
 
 > **Activation:** this helper is inert until the protected workflow YAML is
-> updated. Keep #111 open until a maintainer wires the two jobs.
+> updated. Keep #111 open until a maintainer wires the two jobs and adds
+> `scripts/ci/` to the protected and restore/clean lists.
 
 The workflow YAML is maintainer-owned (see the scope note above), so wire the
 helper into the privileged `agent-review` job and the `agent-fix-review` `fix`
@@ -173,6 +177,7 @@ skips the comment.
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           CHECK_RUN_ID: ${{ steps.check.outputs.check_run_id }}
           JOB_STATUS: ${{ job.status }}
+          REVIEWED: ${{ steps.review.outputs.reviewed }}
           REVIEW_COMMENT_URL: ${{ steps.comment.outputs.url }}
           REVIEW_FILE: /tmp/review-cut.md
         run: |
@@ -181,7 +186,13 @@ skips the comment.
             cancelled) conclusion=cancelled ;;
             *) conclusion=failure ;;
           esac
-          verdict="$(awk '/^## Verdict$/{getline; getline; print; exit}' "${REVIEW_FILE:-/tmp/review-cut.md}" 2>/dev/null | tr -d '\r' || true)"
+          if [ "$conclusion" = "success" ] && [ "$REVIEWED" != "true" ]; then
+            conclusion=neutral
+          fi
+          verdict=""
+          if [ "$JOB_STATUS" = "success" ] && [ "$REVIEWED" = "true" ]; then
+            verdict="$(awk '/^## Verdict$/{getline; getline; print; exit}' "${REVIEW_FILE:-/tmp/review-cut.md}" 2>/dev/null | tr -d '\r' || true)"
+          fi
           [ -n "$verdict" ] || verdict="$conclusion"
           "$RUNNER_TEMP/check-run.sh" finish \
             --name agent-review \
@@ -204,10 +215,12 @@ treat a missing check run as an error instead.
 For `agent-fix-review`, add `checks: write` to the `fix` job and use the same
 two steps with `--name agent-fix-review` and `--head-sha "$REVIEWED_SHA"` (or
 `--pr "$PR_NUMBER"`). Set `REVIEW_FILE: /tmp/review.md` in its completion step
-because `agent-fix-review` writes its review there. Pass `--attempt "$NEXT_ATTEMPT"
---max-attempts "$MAX_ATTEMPTS"` once the counter is known to put `(attempt
-N/M)` in the title. The helper only writes the base repository check run; fork
-PRs never run auto-fix, and the review check still appears on the base repo.
+because `agent-fix-review` writes its review there. The attempt counter is a
+local of the long fix step, so expose `next_attempt` and `max_attempts` as step
+outputs before calling `start`, then pass `--attempt "$NEXT_ATTEMPT"
+--max-attempts "$MAX_ATTEMPTS"` to include `(attempt N/M)` in the title. The
+helper only writes the base repository check run; fork PRs never run auto-fix,
+and the review check still appears on the base repo.
 
 Run the helper directly while tuning a workflow:
 
