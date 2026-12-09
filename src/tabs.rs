@@ -400,6 +400,15 @@ impl Tabs {
         self.entries.get(&id).map(Tab::title)
     }
 
+    /// Directory of the tab's active pane, used by the command palette to
+    /// match tabs by cwd as well as by title.
+    pub fn tab_cwd(&self, id: u64) -> Option<&Path> {
+        let tab = self.entries.get(&id)?;
+        tab.panes
+            .get(tab.active_pane.min(tab.panes.len().saturating_sub(1)))
+            .and_then(|pane| pane.cwd.as_deref())
+    }
+
     /// Tab badge aggregates its panes: a failed pane wins over a successful
     /// one, so background failures stay visible in the tab bar.
     pub fn badge(&self, id: u64) -> Option<TaskBadge> {

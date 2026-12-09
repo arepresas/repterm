@@ -34,8 +34,11 @@ impl App {
         while let Ok((path, list)) = self.branch_rx.try_recv() {
             if let Some(picker) = self.picker.as_mut() {
                 if self.repo_path.as_deref() == Some(path.as_str()) {
-                    picker.branches = Some(list);
+                    picker.branches = Some(list.clone());
                 }
+            }
+            if self.palette.branches_path.as_deref() == Some(path.as_str()) {
+                self.palette.branches = Some(list);
             }
         }
         while let Ok((id, key, lines)) = self.diff_rx.try_recv() {
@@ -87,6 +90,28 @@ impl App {
             let _ = tx.send((path, list));
             ctx.request_repaint();
         });
+    }
+
+    /// Writes the same checkout command used by the branch picker. The command
+    /// palette calls this too, so both entry points share one dispatch path.
+    pub(super) fn checkout_branch(&mut self, branch: &BranchInfo, ctx: &egui::Context) {
+        if branch.is_current {
+            return;
+        }
+        if let Some(tab) = self.tabs.active_tab_mut() {
+            tab.backend_mut()
+                .process_command(BackendCommand::Write(checkout_command(branch).into_bytes()));
+        }
+        self.last_probe = None;
+        ctx.request_repaint();
+    }
+
+    /// Toggles the uncommitted-changes panel for the active tab.
+    pub(super) fn toggle_changes(&mut self) {
+        if let Some(id) = self.tabs.active() {
+            let state = self.changes.entry(id).or_default();
+            state.open = !state.open;
+        }
     }
 
     pub(super) fn show_picker(&mut self, ctx: &egui::Context) {
@@ -172,14 +197,7 @@ impl App {
             let Some(b) = picker.as_ref().and_then(|p| p.branches.as_ref()?.get(i)) else {
                 return;
             };
-            if !b.is_current {
-                if let Some(tab) = self.tabs.active_tab_mut() {
-                    tab.backend_mut()
-                        .process_command(BackendCommand::Write(checkout_command(b).into_bytes()));
-                }
-                self.last_probe = None;
-            }
-            ctx.request_repaint();
+            self.checkout_branch(b, ctx);
         }
     }
 

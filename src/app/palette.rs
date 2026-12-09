@@ -1,10 +1,82 @@
-use super::App;
+use super::block_ui::BlockAction;
+use super::keymap::close_tab;
+use super::{clip_title, App};
+use crate::gitinfo::{branches, open_url, BranchInfo};
+use crate::tabs::SplitAxis;
+
+const PALETTE_HISTORY_LIMIT: usize = 20;
+const COMMIT_MESSAGE_PROMPT: &str = "Generate a Conventional Commit message for the current changes. Return only the commit message, without code fences.";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PaletteSection {
+    Commands,
+    Workspaces,
+    Tabs,
+    Git,
+    Ai,
+    Settings,
+}
+
+impl PaletteSection {
+    const ALL: [Self; 6] = [
+        Self::Commands,
+        Self::Workspaces,
+        Self::Tabs,
+        Self::Git,
+        Self::Ai,
+        Self::Settings,
+    ];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Commands => "Commands",
+            Self::Workspaces => "Workspaces",
+            Self::Tabs => "Tabs",
+            Self::Git => "Git",
+            Self::Ai => "AI",
+            Self::Settings => "Settings",
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+enum PaletteAction {
+    NewTab,
+    CloseTab,
+    SplitVertical,
+    SplitHorizontal,
+    ClosePane,
+    ToggleChat,
+    SelectTab(u64),
+    SwitchWorkspace(String),
+    CheckoutBranch(BranchInfo),
+    OpenBranchPicker,
+    ToggleChanges,
+    OpenPullRequest(String),
+    AskAi,
+    ExplainLastError,
+    GenerateCommitMessage,
+    OpenSettings,
+}
+
+#[derive(Clone, Debug)]
+struct PaletteEntry {
+    id: String,
+    section: PaletteSection,
+    label: String,
+    hint: String,
+    search: String,
+    action: PaletteAction,
+}
 
 #[derive(Default)]
 pub(super) struct PaletteState {
     pub(super) open: bool,
     query: String,
     focus: bool,
+    selected: usize,
+    pub(super) branches: Option<Vec<BranchInfo>>,
+    pub(super) branches_path: Option<String>,
 }
 
 impl App {
@@ -14,6 +86,7 @@ impl App {
             || self.chat.turn.is_some()
             || self.inline_agent_open
             || self.agent_conversation
+            || self.settings_open
         {
             return;
         }
@@ -25,23 +98,317 @@ impl App {
         self.palette.open = true;
         self.palette.query.clear();
         self.palette.focus = true;
+        self.palette.selected = 0;
+        self.palette.branches = None;
+        self.palette.branches_path = self.repo_path.clone();
+        if let Some(path) = self.repo_path.clone() {
+            let tx = self.branch_tx.clone();
+            let ctx = ctx.clone();
+            std::thread::spawn(move || {
+                let list = branches(&path);
+                let _ = tx.send((path, list));
+                ctx.request_repaint();
+            });
+        }
         ctx.request_repaint();
     }
 
-    /// `Ctrl+Shift+P` opens this small palette. Existing workspaces are listed
-    /// for switching; a new name creates an empty workspace on selection.
+    fn palette_entries(&self, query: &str) -> Vec<PaletteEntry> {
+        let mut entries = Vec::new();
+        let mut add = |id: &str,
+                       section: PaletteSection,
+                       label: String,
+                       hint: &str,
+                       search: &str,
+                       action: PaletteAction| {
+            entries.push(PaletteEntry {
+                id: id.to_owned(),
+                section,
+                label,
+                hint: hint.to_owned(),
+                search: search.to_owned(),
+                action,
+            });
+        };
+
+        add(
+            "command.new-tab",
+            PaletteSection::Commands,
+            "New tab".to_owned(),
+            "Ctrl+T",
+            "new tab terminal shell",
+            PaletteAction::NewTab,
+        );
+        add(
+            "command.close-tab",
+            PaletteSection::Commands,
+            "Close tab".to_owned(),
+            "Ctrl+W",
+            "close remove tab",
+            PaletteAction::CloseTab,
+        );
+        add(
+            "command.split-vertical",
+            PaletteSection::Commands,
+            "Split pane vertically".to_owned(),
+            "Ctrl+D V",
+            "split pane vertical side by side",
+            PaletteAction::SplitVertical,
+        );
+        add(
+            "command.split-horizontal",
+            PaletteSection::Commands,
+            "Split pane horizontally".to_owned(),
+            "Ctrl+D H",
+            "split pane horizontal stacked",
+            PaletteAction::SplitHorizontal,
+        );
+        add(
+            "command.close-pane",
+            PaletteSection::Commands,
+            "Close pane".to_owned(),
+            "Ctrl+D X",
+            "close pane",
+            PaletteAction::ClosePane,
+        );
+        add(
+            "command.toggle-chat",
+            PaletteSection::Commands,
+            "Toggle AI chat".to_owned(),
+            "Ctrl+Shift+Enter",
+            "toggle ai chat assistant terminal",
+            PaletteAction::ToggleChat,
+        );
+        add(
+            "command.api-key",
+            PaletteSection::Commands,
+            "Insert or update API key…".to_owned(),
+            "Settings",
+            "insert key api key model credentials settings",
+            PaletteAction::OpenSettings,
+        );
+
+        let mut workspaces: Vec<String> = self.session.workspaces.keys().cloned().collect();
+        if !workspaces.contains(&self.workspace) {
+            workspaces.push(self.workspace.clone());
+        }
+        workspaces.sort();
+        workspaces.dedup();
+        for name in workspaces {
+            let current = name == self.workspace;
+            let label = if current {
+                format!("✓ Workspace: {name}")
+            } else {
+                format!("Switch to workspace: {name}")
+            };
+            add(
+                &format!("workspace.{name}"),
+                PaletteSection::Workspaces,
+                label,
+                if current { "current" } else { "" },
+                &format!("workspace {name}"),
+                PaletteAction::SwitchWorkspace(name),
+            );
+        }
+        let typed = query.trim();
+        if !typed.is_empty()
+            && !self.session.workspaces.contains_key(typed)
+            && typed != self.workspace
+            && crate::persistence::valid_workspace_name(typed).is_some()
+        {
+            add(
+                "workspace.create",
+                PaletteSection::Workspaces,
+                format!("Create workspace “{typed}”"),
+                "Enter",
+                &format!("create workspace {typed}"),
+                PaletteAction::SwitchWorkspace(typed.to_owned()),
+            );
+        }
+
+        for (index, id) in self.tabs.ids().into_iter().enumerate() {
+            let title = self.tabs.title(id).unwrap_or("shell");
+            let cwd = self
+                .tabs
+                .tab_cwd(id)
+                .map(|path| path.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let current = self.tabs.active() == Some(id);
+            add(
+                &format!("tab.{id}"),
+                PaletteSection::Tabs,
+                format!(
+                    "{}Tab {}: {}",
+                    if current { "✓ " } else { "" },
+                    index + 1,
+                    clip_title(title, 56)
+                ),
+                if current { "current" } else { "" },
+                &format!("tab {title} {cwd}"),
+                PaletteAction::SelectTab(id),
+            );
+        }
+
+        if let Some(git) = self.repo.as_ref().and_then(|repo| repo.git.as_ref()) {
+            add(
+                "git.switch-branch",
+                PaletteSection::Git,
+                format!("Switch branch… (current: {})", git.branch),
+                "Branch chip",
+                &format!("git checkout branch {}", git.branch),
+                PaletteAction::OpenBranchPicker,
+            );
+        }
+        add(
+            "git.changes",
+            PaletteSection::Git,
+            "Show uncommitted changes and diff".to_owned(),
+            "Changes chip",
+            "git diff changes staged unstaged status",
+            PaletteAction::ToggleChanges,
+        );
+        if let Some(pr) = self.repo.as_ref().and_then(|repo| repo.pr.as_ref()) {
+            add(
+                "git.open-pr",
+                PaletteSection::Git,
+                format!("Open pull request #{}: {}", pr.number, pr.title),
+                "Git bar",
+                &format!("git pull request pr {} {}", pr.number, pr.title),
+                PaletteAction::OpenPullRequest(pr.url.clone()),
+            );
+        }
+        if let Some(branches) = &self.palette.branches {
+            for branch in branches.iter().filter(|branch| !branch.is_current) {
+                add(
+                    &format!("git.branch.{}", branch.name),
+                    PaletteSection::Git,
+                    format!("Checkout branch: {}", branch.name),
+                    "Branch picker",
+                    &format!(
+                        "git checkout branch {} {}",
+                        branch.name,
+                        if branch.is_remote { "remote" } else { "local" }
+                    ),
+                    PaletteAction::CheckoutBranch(branch.clone()),
+                );
+            }
+        }
+
+        add(
+            "ai.ask",
+            PaletteSection::Ai,
+            "Ask AI…".to_owned(),
+            "Ctrl+Shift+Enter",
+            "ask ai chat assistant question",
+            PaletteAction::AskAi,
+        );
+        add(
+            "ai.explain-error",
+            PaletteSection::Ai,
+            "Explain last error".to_owned(),
+            "Block toolbar",
+            "ai explain last error failure fix",
+            PaletteAction::ExplainLastError,
+        );
+        add(
+            "ai.commit-message",
+            PaletteSection::Ai,
+            "Generate commit message".to_owned(),
+            "AI chat",
+            "ai generate commit message conventional commits",
+            PaletteAction::GenerateCommitMessage,
+        );
+
+        add(
+            "settings.open",
+            PaletteSection::Settings,
+            "Open settings".to_owned(),
+            "AI chat → Settings",
+            "settings preferences theme font model session",
+            PaletteAction::OpenSettings,
+        );
+
+        entries
+    }
+
+    fn explain_last_error(&mut self, ctx: &egui::Context) {
+        let Some(pane_id) = self.tabs.active_pane_id() else {
+            return;
+        };
+        let block_id = self.tabs.pane_mut(pane_id).and_then(|pane| {
+            pane.blocks
+                .iter()
+                .rev()
+                .find(|block| block.failed())
+                .map(|block| block.id)
+        });
+        if let Some(id) = block_id {
+            self.apply_block_action(pane_id, BlockAction::Explain(id), ctx);
+        } else {
+            self.chat.error = Some("No failed command to explain".to_owned());
+            self.open_chat(ctx);
+        }
+    }
+
+    /// Both the palette and the keyboard shortcuts call this method, so a
+    /// palette entry never carries its own copy of an action's behaviour.
+    fn apply_palette_action(&mut self, action: PaletteAction, ctx: &egui::Context) {
+        match action {
+            PaletteAction::NewTab => self.add_tab(ctx),
+            PaletteAction::CloseTab => {
+                if let Some(id) = self.tabs.active() {
+                    close_tab(ctx, &mut self.tabs, id);
+                }
+            }
+            PaletteAction::SplitVertical => self.split_pane(ctx, SplitAxis::Vertical),
+            PaletteAction::SplitHorizontal => self.split_pane(ctx, SplitAxis::Horizontal),
+            PaletteAction::ClosePane => self.close_active_pane(ctx),
+            PaletteAction::ToggleChat => self.toggle_chat(ctx),
+            PaletteAction::SelectTab(id) => self.tabs.set_active(id),
+            PaletteAction::SwitchWorkspace(name) => {
+                self.switch_workspace(ctx, &name);
+            }
+            PaletteAction::CheckoutBranch(branch) => self.checkout_branch(&branch, ctx),
+            PaletteAction::OpenBranchPicker => self.open_picker(ctx),
+            PaletteAction::ToggleChanges => self.toggle_changes(),
+            PaletteAction::OpenPullRequest(url) => {
+                if !open_url(&url) {
+                    log::warn!("failed to open pull request");
+                }
+            }
+            PaletteAction::AskAi => self.open_chat(ctx),
+            PaletteAction::ExplainLastError => self.explain_last_error(ctx),
+            PaletteAction::GenerateCommitMessage => {
+                self.chat.input = COMMIT_MESSAGE_PROMPT.to_owned();
+                self.open_chat(ctx);
+                self.send_chat(ctx, true);
+            }
+            PaletteAction::OpenSettings => self.open_settings(ctx),
+        }
+        ctx.request_repaint();
+    }
+
+    fn remember_palette_pick(&mut self, id: &str) {
+        remember_pick(&mut self.settings.palette_history, id);
+        if let Err(err) = self.settings.save() {
+            log::warn!("failed to save palette history: {err}");
+        }
+    }
+
     pub(super) fn show_palette(&mut self, ctx: &egui::Context) {
         if !self.palette.open {
             return;
         }
-        if self.crash_snapshot.is_some() {
+        if self.crash_snapshot.is_some() || self.settings_open || self.picker.is_some() {
             self.palette.open = false;
             return;
         }
-        let (escape, enter) = ctx.input_mut(|input| {
+        let (escape, enter, up, down) = ctx.input_mut(|input| {
             (
                 input.consume_key(egui::Modifiers::NONE, egui::Key::Escape),
                 input.consume_key(egui::Modifiers::NONE, egui::Key::Enter),
+                input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp),
+                input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown),
             )
         });
         if escape {
@@ -49,72 +416,263 @@ impl App {
             return;
         }
 
-        let current = self.workspace.clone();
-        let mut names: Vec<String> = self.session.workspaces.keys().cloned().collect();
-        names.sort();
-        let query = self.palette.query.trim().to_lowercase();
-        let matches: Vec<String> = names
-            .iter()
-            .filter(|name| query.is_empty() || name.to_lowercase().contains(&query))
-            .cloned()
-            .collect();
-        let mut switch = None;
+        let entries = self.palette_entries(&self.palette.query);
+        let history = self.settings.palette_history.clone();
+        let visible = ranked_entries(&entries, &self.palette.query, &history);
+        let mut selected = move_selection(self.palette.selected, visible.len(), up, down);
+        let mut clicked = None;
+        let mut query_changed = false;
 
         egui::Window::new("Command palette")
             .title_bar(false)
             .collapsible(false)
             .resizable(false)
             .anchor(egui::Align2::CENTER_TOP, [0.0, 56.0])
-            .fixed_size([360.0, 280.0])
+            .fixed_size([620.0, 420.0])
             .show(ctx, |ui| {
                 let edit = ui.add(
                     egui::TextEdit::singleline(&mut self.palette.query)
-                        .hint_text("Switch or create a workspace…")
+                        .hint_text("Search commands, tabs, branches and AI actions…")
                         .desired_width(f32::INFINITY),
                 );
                 if self.palette.focus {
                     edit.request_focus();
                     self.palette.focus = false;
                 }
+                query_changed = edit.changed();
+                if query_changed {
+                    selected = 0;
+                }
                 ui.separator();
-                ui.label("Workspaces");
-                if matches.is_empty() {
-                    ui.weak("No matching workspace");
+                if visible.is_empty() {
+                    ui.weak("No matching action");
                 }
-                for name in &matches {
-                    let label = if *name == current {
-                        format!("✓ {name}")
-                    } else {
-                        name.clone()
-                    };
-                    if ui.selectable_label(*name == current, label).clicked() {
-                        switch = Some(name.clone());
-                    }
-                }
-                let typed = self.palette.query.trim();
-                if !typed.is_empty()
-                    && !names.iter().any(|name| name == typed)
-                    && ui.button(format!("Create workspace \"{typed}\"")).clicked()
-                {
-                    switch = Some(typed.to_owned());
-                }
+                egui::ScrollArea::vertical()
+                    .max_height(340.0)
+                    .show(ui, |ui| {
+                        for (index, entry) in visible.iter().enumerate() {
+                            if index == 0 || visible[index - 1].section != entry.section {
+                                ui.add_space(4.0);
+                                ui.label(
+                                    egui::RichText::new(entry.section.label()).strong().small(),
+                                );
+                            }
+                            let response =
+                                ui.selectable_label(index == selected, palette_row(ui, entry));
+                            if index == selected {
+                                response.scroll_to_me(Some(egui::Align::Center));
+                            }
+                            if response.clicked() {
+                                selected = index;
+                                clicked = Some(entry.clone());
+                            }
+                        }
+                    });
+                ui.weak("Enter runs · ↑/↓ selects · Esc closes");
             });
 
-        if enter {
-            let typed = self.palette.query.trim();
-            switch = matches
-                .iter()
-                .find(|name| name.as_str() == typed)
-                .cloned()
-                .or_else(|| (matches.len() == 1).then(|| matches[0].clone()))
-                .or_else(|| (!typed.is_empty()).then(|| typed.to_owned()));
+        let chosen = clicked.or_else(|| {
+            (!query_changed && enter)
+                .then(|| visible.get(selected).cloned())
+                .flatten()
+        });
+        self.palette.selected = selected;
+        if let Some(entry) = chosen {
+            self.palette.open = false;
+            self.remember_palette_pick(&entry.id);
+            self.apply_palette_action(entry.action, ctx);
         }
-        if let Some(name) = switch {
-            if crate::persistence::valid_workspace_name(&name).is_some()
-                && self.switch_workspace(ctx, &name)
-            {
-                self.palette.open = false;
+    }
+}
+
+fn remember_pick(history: &mut Vec<String>, id: &str) {
+    history.retain(|item| item != id);
+    history.insert(0, id.to_owned());
+    history.truncate(PALETTE_HISTORY_LIMIT);
+}
+
+fn move_selection(selected: usize, len: usize, up: bool, down: bool) -> usize {
+    let mut selected = selected.min(len.saturating_sub(1));
+    if up {
+        selected = selected.saturating_sub(1);
+    }
+    if down {
+        selected = selected.saturating_add(1).min(len.saturating_sub(1));
+    }
+    selected
+}
+
+/// Groups matches by section and orders each section by recent picks first,
+/// then by fuzzy score. Removed or renamed actions simply disappear from the
+/// history instead of breaking the palette.
+fn ranked_entries(entries: &[PaletteEntry], query: &str, history: &[String]) -> Vec<PaletteEntry> {
+    let mut ranked = Vec::new();
+    for section in PaletteSection::ALL {
+        let mut matches: Vec<(usize, i32, &PaletteEntry)> = entries
+            .iter()
+            .filter(|entry| entry.section == section)
+            .filter_map(|entry| {
+                fuzzy_score(&entry.search, query).map(|score| {
+                    let recent = history
+                        .iter()
+                        .position(|id| id == &entry.id)
+                        .unwrap_or(usize::MAX);
+                    (recent, score, entry)
+                })
+            })
+            .collect();
+        matches.sort_by(|a, b| {
+            a.0.cmp(&b.0)
+                .then_with(|| b.1.cmp(&a.1))
+                .then_with(|| a.2.label.cmp(&b.2.label))
+        });
+        ranked.extend(matches.into_iter().map(|(_, _, entry)| entry.clone()));
+    }
+    ranked
+}
+
+/// Case-insensitive subsequence match. Every whitespace-separated token must
+/// match; contiguous characters and word starts score higher so "new tab"
+/// ranks "New tab" above an incidental subsequence in a longer label.
+fn fuzzy_score(haystack: &str, needle: &str) -> Option<i32> {
+    let needle = needle.trim();
+    if needle.is_empty() {
+        return Some(0);
+    }
+    let mut total = 0;
+    for token in needle.split_whitespace() {
+        total += fuzzy_token_score(haystack, token)?;
+    }
+    Some(total)
+}
+
+fn fuzzy_token_score(haystack: &str, needle: &str) -> Option<i32> {
+    let hay: Vec<char> = haystack.chars().flat_map(char::to_lowercase).collect();
+    let needle: Vec<char> = needle.chars().flat_map(char::to_lowercase).collect();
+    if needle.is_empty() {
+        return Some(0);
+    }
+    let mut cursor = 0;
+    let mut last: Option<usize> = None;
+    let mut score = 0;
+    for wanted in needle {
+        let mut found = None;
+        while cursor < hay.len() {
+            let at = cursor;
+            cursor += 1;
+            if hay[at] == wanted {
+                found = Some(at);
+                break;
             }
         }
+        let at = found?;
+        score += 10;
+        if at == 0 || !hay[at - 1].is_alphanumeric() {
+            score += 20;
+        }
+        if let Some(previous) = last {
+            if at == previous + 1 {
+                score += 15;
+            } else {
+                score -= (at - previous - 1).min(8) as i32;
+            }
+        }
+        last = Some(at);
+    }
+    score -= (hay.len() / 20) as i32;
+    Some(score)
+}
+
+fn palette_row(ui: &egui::Ui, entry: &PaletteEntry) -> egui::text::LayoutJob {
+    let normal = ui.visuals().text_color();
+    let dim = ui.visuals().weak_text_color();
+    let mut job = egui::text::LayoutJob::default();
+    job.append(&entry.label, 0.0, palette_text_format(ui, normal));
+    if !entry.hint.is_empty() {
+        job.append("   ", 0.0, palette_text_format(ui, dim));
+        job.append(&entry.hint, 0.0, palette_text_format(ui, dim));
+    }
+    job
+}
+
+fn palette_text_format(ui: &egui::Ui, color: egui::Color32) -> egui::TextFormat {
+    egui::TextFormat {
+        font_id: egui::TextStyle::Body.resolve(ui.style()),
+        color,
+        ..Default::default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entry(id: &str, section: PaletteSection, label: &str, search: &str) -> PaletteEntry {
+        PaletteEntry {
+            id: id.to_owned(),
+            section,
+            label: label.to_owned(),
+            hint: String::new(),
+            search: search.to_owned(),
+            action: PaletteAction::NewTab,
+        }
+    }
+
+    #[test]
+    fn fuzzy_matching_is_case_insensitive_and_ordered() {
+        assert!(fuzzy_score("New tab Ctrl+T", "nt").is_some());
+        assert!(fuzzy_score("New tab Ctrl+T", "NEW TAB").is_some());
+        assert!(fuzzy_score("git checkout branch feature", "git feature").is_some());
+        assert!(fuzzy_score("Switch branch", "zzz").is_none());
+        assert!(
+            fuzzy_score("New tab", "newtab").unwrap()
+                > fuzzy_score("New extra tab", "newtab").unwrap()
+        );
+    }
+
+    #[test]
+    fn recent_picks_rank_before_other_matches() {
+        let entries = vec![
+            entry(
+                "command.new-tab",
+                PaletteSection::Commands,
+                "New tab",
+                "new tab",
+            ),
+            entry(
+                "command.new-window",
+                PaletteSection::Commands,
+                "New window",
+                "new window",
+            ),
+        ];
+        let ranked = ranked_entries(&entries, "new", &["command.new-window".to_owned()]);
+        assert_eq!(ranked[0].id, "command.new-window");
+    }
+
+    #[test]
+    fn history_keeps_the_last_twenty_unique_picks() {
+        let mut history = Vec::new();
+        for index in 0..25 {
+            remember_pick(&mut history, &format!("action.{index}"));
+        }
+        assert_eq!(history.len(), PALETTE_HISTORY_LIMIT);
+        assert_eq!(history[0], "action.24");
+        assert!(!history.contains(&"action.0".to_owned()));
+
+        remember_pick(&mut history, "action.10");
+        assert_eq!(history.len(), PALETTE_HISTORY_LIMIT);
+        assert_eq!(history[0], "action.10");
+        assert_eq!(history.iter().filter(|id| *id == "action.10").count(), 1);
+    }
+
+    #[test]
+    fn selection_clamps_and_moves() {
+        assert_eq!(move_selection(0, 3, false, true), 1);
+        assert_eq!(move_selection(2, 3, false, true), 2);
+        assert_eq!(move_selection(0, 3, true, false), 0);
+        assert_eq!(move_selection(2, 3, true, false), 1);
+        assert_eq!(move_selection(9, 3, true, false), 1);
+        assert_eq!(move_selection(0, 0, false, true), 0);
     }
 }

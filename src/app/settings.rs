@@ -24,6 +24,7 @@ pub(super) struct SettingsForm {
     pub editor_command: String,
     pub remember_session: bool,
     pub history_suggestions: bool,
+    pub palette_history: Vec<String>,
     pub agent_exec: bool,
     pub exec_allowlist: String,
 }
@@ -47,6 +48,7 @@ impl SettingsForm {
             editor_command: settings.editor_command.clone(),
             remember_session: settings.remember_session,
             history_suggestions: settings.history_suggestions,
+            palette_history: settings.palette_history.clone(),
             agent_exec: settings.agent_exec,
             exec_allowlist: settings.exec_allowlist.join("\n"),
         }
@@ -83,6 +85,7 @@ impl SettingsForm {
             editor_command: self.editor_command.clone(),
             remember_session: self.remember_session,
             history_suggestions: self.history_suggestions,
+            palette_history: self.palette_history.clone(),
             agent_exec: self.agent_exec,
             exec_allowlist: self
                 .exec_allowlist
@@ -595,6 +598,7 @@ mod tests {
             editor_command: String::new(),
             remember_session: true,
             history_suggestions: false,
+            palette_history: vec!["command.new-tab".into()],
             agent_exec: true,
             exec_allowlist: "ls\nmake test\n".into(),
         };
@@ -606,6 +610,7 @@ mod tests {
         assert_eq!(settings.model, "m");
         assert!(settings.agent_exec);
         assert!(!settings.history_suggestions);
+        assert_eq!(settings.palette_history, vec!["command.new-tab".to_owned()]);
         assert_eq!(
             settings.exec_allowlist,
             vec!["ls".to_owned(), "make test".to_owned()]

@@ -1152,25 +1152,39 @@ impl eframe::App for App {
         self.update_search(ctx);
         let search_open = self.search.open;
 
-        if !self.settings_open
-            && !permission_pending
-            && !pending_close
-            && ctx.input_mut(|i| {
+        if !self.settings_open && !permission_pending && !pending_close {
+            // Keep Ctrl+Shift+P as the workspace-palette shortcut and add the
+            // Warp-style Ctrl+K / Ctrl+P command-palette aliases. The shifted
+            // binding is checked first so consume_key cannot treat it as Ctrl+P.
+            let typed = if ctx.input_mut(|i| {
                 i.consume_key(
                     egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
                     egui::Key::P,
                 )
-            })
-        {
-            ctx.input_mut(|input| {
-                input.events.retain(|event| {
-                    !matches!(event, egui::Event::Text(text) if text.eq_ignore_ascii_case("p"))
-                });
-            });
-            if self.palette.open {
-                self.palette.open = false;
+            }) {
+                Some("p")
+            } else if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::K)) {
+                Some("k")
+            } else if ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::P)) {
+                Some("p")
             } else {
-                self.open_palette(ctx);
+                None
+            };
+            if let Some(typed) = typed {
+                ctx.input_mut(|input| {
+                    input.events.retain(|event| {
+                        !matches!(
+                            event,
+                            egui::Event::Text(text)
+                                if text.eq_ignore_ascii_case(typed)
+                        )
+                    });
+                });
+                if self.palette.open {
+                    self.palette.open = false;
+                } else {
+                    self.open_palette(ctx);
+                }
             }
         }
 
@@ -1378,10 +1392,7 @@ impl eframe::App for App {
                 self.open_picker(ctx);
             }
             if changes {
-                if let Some(id) = self.tabs.active() {
-                    let state = self.changes.entry(id).or_default();
-                    state.open = !state.open;
-                }
+                self.toggle_changes();
             }
         }
         if self.settings.show_footer && ui.available_width() >= FOOTER_MIN_WIDTH {
