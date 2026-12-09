@@ -241,13 +241,14 @@ run_todo_case() {
 }
 
 # The publish job comments "OpenCode Go agent failed to publish", which must
-# not consume the resolve retry budget. Only the exact marker counts.
-GH_COMMENTS_JSON='[[{"body":"broken\n<!-- agent-todo-failed -->"},{"body":"OpenCode Go agent failed to publish: denied"},{"body":"again\n<!-- agent-todo-failed -->"}]]'
+# not consume the resolve retry budget. Only the exact marker posted by the
+# workflow bot counts; an untrusted commenter cannot spend the budget.
+GH_COMMENTS_JSON='[[{"user":{"login":"github-actions[bot]"},"body":"broken\n<!-- agent-todo-failed -->"},{"user":{"login":"github-actions[bot]"},"body":"OpenCode Go agent failed to publish: denied"},{"user":{"login":"github-actions[bot]"},"body":"again\n<!-- agent-todo-failed -->"},{"user":{"login":"random-user"},"body":"<!-- agent-todo-failed -->"}]]'
 run_todo_case "count" count --issue 65
 if [ "$RC" -eq 0 ] && [ "$OUTPUT" = "2" ]; then
-  pass "todo retry counts only the failure marker"
+  pass "todo retry counts only trusted failure markers"
 else
-  fail "todo retry counts only the failure marker (rc=$RC): $OUTPUT"
+  fail "todo retry counts only trusted failure markers (rc=$RC): $OUTPUT"
 fi
 
 GH_COMMENTS_JSON='[[]]'
@@ -272,7 +273,21 @@ else
   fail "todo retry below the cap writes the summary"
 fi
 
-GH_COMMENTS_JSON='[[{"body":"<!-- agent-todo-failed -->"},{"body":"<!-- agent-todo-failed -->"},{"body":"<!-- agent-todo-failed -->"}]]'
+GH_COMMENTS_JSON='[[]]'
+GH_LABELS='[{"name":"bug"}]'
+GH_STATUS_MODE=ok
+GH_DISPATCH_MODE=ok
+run_todo_case "bug-retry" fail --issue 65 --reason "validation failed"
+if [ "$RC" -eq 0 ] \
+  && logged "labels[]=agent:failed" \
+  && logged "labels[]=agent:repro-confirmed" \
+  && logged "workflow run agent-todo.yml"; then
+  pass "todo retry restores the bug repro handoff before dispatching"
+else
+  fail "todo retry restores the bug repro handoff before dispatching (rc=$RC): $OUTPUT"
+fi
+
+GH_COMMENTS_JSON='[[{"user":{"login":"github-actions[bot]"},"body":"<!-- agent-todo-failed -->"},{"user":{"login":"github-actions[bot]"},"body":"<!-- agent-todo-failed -->"},{"user":{"login":"github-actions[bot]"},"body":"<!-- agent-todo-failed -->"}]]'
 GH_LABELS=''
 GH_STATUS_MODE=ok
 GH_DISPATCH_MODE=ok
@@ -291,8 +306,13 @@ if summary_contains "#65: attempt 3/3 - needs human"; then
 else
   fail "todo retry at the cap writes the summary"
 fi
+if jq -e 'length == 1 and .[0].attempt == 3' "$TMP/todo-cap-metrics.json" >/dev/null 2>&1; then
+  pass "todo retry records the cap attempt"
+else
+  fail "todo retry records the cap attempt"
+fi
 
-GH_COMMENTS_JSON='[[{"body":"<!-- agent-todo-failed -->"},{"body":"<!-- agent-todo-failed -->"},{"body":"<!-- agent-todo-failed -->"}]]'
+GH_COMMENTS_JSON='[[{"user":{"login":"github-actions[bot]"},"body":"<!-- agent-todo-failed -->"},{"user":{"login":"github-actions[bot]"},"body":"<!-- agent-todo-failed -->"},{"user":{"login":"github-actions[bot]"},"body":"<!-- agent-todo-failed -->"}]]'
 GH_LABELS=''
 GH_STATUS_MODE=fail
 GH_DISPATCH_MODE=ok

@@ -5,10 +5,10 @@
 #   scripts/agent/todo-retry.sh count --issue 65
 #   scripts/agent/todo-retry.sh fail --issue 65 --reason "validation failed"
 #
-# The retry counter is the number of issue comments containing the exact
-# marker below. It needs no extra storage and survives across workflow runs.
-# The publish job's "OpenCode Go agent failed to publish" message does not
-# contain the marker, so publish failures never consume the resolve budget.
+# The retry counter is the number of comments by the marker author containing
+# the exact marker below. It needs no extra storage and survives across
+# workflow runs. The legacy publish message does not contain the marker, so it
+# cannot consume the budget, and another commenter cannot forge one.
 set -euo pipefail
 
 REPO="${GITHUB_REPOSITORY:-}"
@@ -16,6 +16,7 @@ API_VERSION="2026-03-10"
 MAX_ATTEMPTS="${MAX_TODO_ATTEMPTS:-3}"
 WORKFLOW="${TODO_WORKFLOW:-agent-todo.yml}"
 MARKER='<!-- agent-todo-failed -->'
+MARKER_AUTHOR="${TODO_MARKER_AUTHOR:-github-actions[bot]}"
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 
 usage() {
@@ -26,6 +27,8 @@ Usage: scripts/agent/todo-retry.sh count --issue N [--repo OWNER/REPO]
 Environment:
   GITHUB_REPOSITORY    Owner/repo when --repo is not supplied.
   MAX_TODO_ATTEMPTS    Retry cap (default: 3).
+  TODO_MARKER_AUTHOR   Login that owns the failure marker (default:
+                       github-actions[bot]).
   GH_TOKEN             Token used by `gh api` and `gh workflow run`.
   GITHUB_STEP_SUMMARY  Optional job summary path for the attempt line.
 
@@ -88,8 +91,8 @@ count_failures() {
   comments_json="$(gh_api --paginate --slurp "repos/${REPO}/issues/${ISSUE}/comments")" \
     || die "could not list comments on #${ISSUE}"
   printf '%s' "$comments_json" \
-    | jq -r --arg marker "$MARKER" \
-      '[add // [] | .[] | select((.body // "") | contains($marker))] | length'
+    | jq -r --arg marker "$MARKER" --arg author "$MARKER_AUTHOR" \
+      '[add // [] | .[] | select(.user.login == $author) | select((.body // "") | contains($marker))] | length'
 }
 
 if [ "$COMMAND" = "count" ]; then
@@ -100,6 +103,19 @@ fi
 apply_label() {
   GITHUB_REPOSITORY="$REPO" "$SCRIPT_DIR/labels.sh" apply "$ISSUE" "$1" >/dev/null \
     || echo "::warning::Could not apply the agent:$1 label to #${ISSUE}" >&2
+}
+
+# labels.sh replaces every agent:* label, including the bug repro handoff the
+# poll filter requires. Restore it so a dispatched bug retry can be claimed.
+restore_repro_label() {
+  local labels
+  labels="$(gh_api --paginate --slurp "repos/${REPO}/issues/${ISSUE}/labels")" || return 0
+  [ -n "$labels" ] || return 0
+  if printf '%s' "$labels" | jq -e 'any(.. | objects; .name == "bug")' >/dev/null 2>&1; then
+    gh_api -X POST "repos/${REPO}/issues/${ISSUE}/labels" \
+      -f 'labels[]=agent:repro-confirmed' >/dev/null \
+      || echo "::warning::Could not restore agent:repro-confirmed on #${ISSUE}" >&2
+  fi
 }
 
 record_metrics() {
@@ -139,6 +155,7 @@ if ((ATTEMPT <= MAX_ATTEMPTS)); then
 
 ${MARKER}"
   apply_label failed
+  restore_repro_label
   record_metrics failed
   release_lock
   if ! set_status "Todo"; then
@@ -147,6 +164,7 @@ ${MARKER}"
   dispatch_retry
   RESULT="attempt ${ATTEMPT}/${MAX_ATTEMPTS} - retry queued"
 else
+  ATTEMPT="$MAX_ATTEMPTS"
   post_comment "OpenCode Go agent needs-human: ${REASON}. Retry cap reached (${MAX_ATTEMPTS}/${MAX_ATTEMPTS}).
 
 ${MARKER}"

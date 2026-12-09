@@ -73,11 +73,14 @@ the branch is released.
 ## Todo retry policy
 
 `agent-todo` retries a failed issue at most `MAX_TODO_ATTEMPTS` times (default
-3). The counter is the number of comments carrying the exact marker
-`<!-- agent-todo-failed -->` on the issue, so no new storage is needed and the
-count survives across workflow runs. Do not match the `OpenCode Go agent failed`
-prefix, because the publish job also comments
-`OpenCode Go agent failed to publish`.
+3). The counter is the number of comments by the marker author
+(`github-actions[bot]` by default, override with `TODO_MARKER_AUTHOR`) carrying
+the exact marker `<!-- agent-todo-failed -->` on the issue, so no new storage is
+needed and the count survives across workflow runs. Do not match the
+`OpenCode Go agent failed` prefix alone: the legacy publish message
+`OpenCode Go agent failed to publish` must not consume the budget, and an
+untrusted commenter must not be able to post the marker and force an early
+"stuck" result.
 
 `scripts/agent/todo-retry.sh` implements the policy:
 
@@ -95,12 +98,14 @@ silently fall back to `In progress`), and does not dispatch. The counter is a
 hard stop, not a loop.
 
 The helper ships in this repository, but it has no effect until a maintainer
-applies the following workflow change. Until then the resolve job's
-`fail_issue` still returns the issue to `Todo` unconditionally. The workflow
-YAML is maintainer-owned because agents cannot edit `.github/workflows/*`.
-Merge the helper to `main` before wiring it, because `agent-todo` restores
-`scripts/agent/` from the pre-agent base SHA. Replace the body of the resolve
-job's `fail_issue` (the publish job keeps its current behavior):
+applies the following workflow changes. Until then the resolve job's
+`fail_issue` still returns the issue to `Todo` unconditionally, so do not close
+issue #112 on the strength of this PR alone. The workflow YAML is
+maintainer-owned because agents cannot edit `.github/workflows/*`. Merge the
+helper to `main` before wiring it, because `agent-todo` restores
+`scripts/agent/` from the pre-agent base SHA.
+
+Replace the body of the resolve job's `fail_issue`:
 
 ```yaml
 fail_issue() {
@@ -112,11 +117,32 @@ fail_issue() {
 }
 ```
 
-Add `actions: write` to the resolve job permissions to make the immediate
-dispatch work. Without it, `gh workflow run` returns a permission error; the
-helper logs a warning and leaves the issue in `Todo`, so the existing 15-minute
-schedule remains the fallback (subject to the dropped slots in #103). No new
-secret is required: the dispatch uses `GITHUB_TOKEN`.
+Also route the publish job's `fail_issue`, which returns the issue to `Todo`
+after a push failure, through the same helper. Keep `FAILED=1` so the rest of
+the publish queue still runs. The helper adds the standard marker, so publish
+failures consume the same budget and cannot loop forever:
+
+```yaml
+fail_issue() {
+  local issue="$1"
+  local reason="$2"
+  echo "::error::Issue #$issue: $reason"
+  scripts/agent/todo-retry.sh fail --issue "$issue" --reason "publish failed: $reason" || true
+  FAILED=1
+}
+```
+
+Leave the publish job's `fail_publish` unchanged: it keeps the issue
+`In progress` for manual review instead of returning it to `Todo`. If the
+publish job uses `AGENT_PAT`, set `TODO_MARKER_AUTHOR` to that account's login
+so its marker comments still count.
+
+Add `actions: write` to the resolve job permissions (and to the publish job if
+its `fail_issue` is wired) to make the immediate dispatch work. Without it,
+`gh workflow run` returns a permission error; the helper logs a warning and
+leaves the issue in `Todo`, so the existing 15-minute schedule remains the
+fallback (subject to the dropped slots in #103). No new secret is required: the
+dispatch uses the job's existing `GH_TOKEN`.
 
 Give the model run its own 45-minute cap so a hung agent still leaves time for
 this bookkeeping inside the 60-minute job:
