@@ -6,7 +6,7 @@ gating, performance budgets, status labels, timing metrics, commit titles, lock
 hygiene, retriggering, and secret rotation.
 
 Helper scripts live in [`scripts/agent/`](../scripts/agent/),
-[`scripts/perf/`](../scripts/perf/), and
+[`scripts/ci/`](../scripts/ci/), [`scripts/perf/`](../scripts/perf/), and
 [`scripts/repro/`](../scripts/repro/). They use the same `gh api` and `jq`
 tooling as the workflows and do not require a local checkout of any other
 service.
@@ -22,6 +22,13 @@ service.
 > closed when restore fails, to discard prompt-injected edits. The lock
 > janitor requires `contents: write` because it deletes stale refs. Helper
 > calls stay best-effort and never block an agent run.
+>
+> **`scripts/ci/` is not covered yet.** The check-run helper runs with
+> `GH_TOKEN` and `checks: write`, so it needs the same trust model. Before any
+> workflow calls it, the maintainer change must add `^scripts/ci/` to the
+> protected-path regex in `agent-todo.yml` and add `scripts/ci/` to every
+> restore and `git clean` list. Until that lands, keep the helper unwired and
+> #111 open.
 
 ## Labels
 
@@ -106,6 +113,122 @@ Recommended fields for triage are already in the summary: issue, model,
 attempt, status, and the four gate timings. A long `test` time with a short
 `build` usually means the agent is blocked in the Rust test suite; a long total
 with empty gate timings usually means the model run itself is slow.
+
+## PR check runs
+
+`agent-review` and `agent-fix-review` run from the default branch on a
+`workflow_run`, so GitHub attaches their jobs to `main`, not the pull request.
+[`scripts/ci/check-run.sh`](../scripts/ci/check-run.sh) publishes a Check Run on
+the PR head SHA so the PR shows live review/fix progress and links back to the
+trusted run. The helper reads only trusted metadata: pass the head SHA resolved
+by the workflow, or a PR number for `issue_comment` and `workflow_dispatch`.
+
+> **Activation:** this helper is inert until the protected workflow YAML is
+> updated. Keep #111 open until a maintainer wires the two jobs and adds
+> `scripts/ci/` to the protected and restore/clean lists.
+
+The workflow YAML is maintainer-owned (see the scope note above), so wire the
+helper into the privileged `agent-review` job and the `agent-fix-review` `fix`
+job. Both jobs need `checks: write`. The check-run steps only touch trusted
+metadata; start the check after the PR resolves, then complete it from an
+`if: always()` step so failures and cancellations never leave an in-progress
+check behind.
+
+Add `checks: write` to the job permissions:
+
+```yaml
+permissions:
+  contents: read
+  pull-requests: write
+  issues: write
+  checks: write
+```
+
+Start the review check after the existing `Resolve PR number` step. Copy the
+helper to `$RUNNER_TEMP` while the checkout is still trusted, then use that copy
+for the completion step too:
+
+```yaml
+      - name: Stage check-run helper
+        run: cp scripts/ci/check-run.sh "$RUNNER_TEMP/check-run.sh"
+
+      - name: Start review check
+        id: check
+        if: steps.pr.outputs.resolved == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          "$RUNNER_TEMP/check-run.sh" start \
+            --name agent-review \
+            --head-sha "${{ steps.pr.outputs.head_sha }}" \
+            --pr "${{ steps.pr.outputs.pr_number }}" \
+            --title "Review running" \
+            --summary "Trusted review for PR #${{ steps.pr.outputs.pr_number }} is running."
+```
+
+Complete it after the comment step. Add `id: comment` to the comment step and
+write its URL to `$GITHUB_OUTPUT` as `url`; an empty URL is fine when the run
+skips the comment.
+
+```yaml
+      - name: Complete review check
+        if: always()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          CHECK_RUN_ID: ${{ steps.check.outputs.check_run_id }}
+          JOB_STATUS: ${{ job.status }}
+          REVIEWED: ${{ steps.review.outputs.reviewed }}
+          REVIEW_COMMENT_URL: ${{ steps.comment.outputs.url }}
+          REVIEW_FILE: /tmp/review-cut.md
+        run: |
+          case "$JOB_STATUS" in
+            success) conclusion=success ;;
+            cancelled) conclusion=cancelled ;;
+            *) conclusion=failure ;;
+          esac
+          if [ "$conclusion" = "success" ] && [ "$REVIEWED" != "true" ]; then
+            conclusion=neutral
+          fi
+          verdict=""
+          if [ "$JOB_STATUS" = "success" ] && [ "$REVIEWED" = "true" ]; then
+            verdict="$(awk '/^## Verdict$/{getline; getline; print; exit}' "${REVIEW_FILE:-/tmp/review-cut.md}" 2>/dev/null | tr -d '\r' || true)"
+          fi
+          [ -n "$verdict" ] || verdict="$conclusion"
+          "$RUNNER_TEMP/check-run.sh" finish \
+            --name agent-review \
+            --check-run-id "$CHECK_RUN_ID" \
+            --conclusion "$conclusion" \
+            --title "Verdict: $verdict" \
+            --summary "Review finished for PR #${{ steps.pr.outputs.pr_number }}." \
+            --review-comment-url "$REVIEW_COMMENT_URL"
+```
+
+The fix job checks out the PR head inside its long step, so copy the helper to
+`$RUNNER_TEMP` in the start step (before that checkout) and invoke the copy from
+the `if: always()` step. Never execute a helper from a PR checkout while
+`checks: write` is available.
+
+`finish` exits 0 with a warning when `start` was skipped, so an unresolved or
+moved PR does not fail the job. Pass `--require-check` when the workflow should
+treat a missing check run as an error instead.
+
+For `agent-fix-review`, add `checks: write` to the `fix` job and use the same
+two steps with `--name agent-fix-review` and `--head-sha "$REVIEWED_SHA"` (or
+`--pr "$PR_NUMBER"`). Set `REVIEW_FILE: /tmp/review.md` in its completion step
+because `agent-fix-review` writes its review there. The attempt counter is a
+local of the long fix step, so expose `next_attempt` and `max_attempts` as step
+outputs before calling `start`, then pass `--attempt "$NEXT_ATTEMPT"
+--max-attempts "$MAX_ATTEMPTS"` to include `(attempt N/M)` in the title. The
+helper only writes the base repository check run; fork PRs never run auto-fix,
+and the review check still appears on the base repo.
+
+Run the helper directly while tuning a workflow:
+
+```bash
+scripts/ci/check-run.sh start --name agent-review --pr 111 --title "Review running"
+scripts/ci/check-run.sh finish --name agent-review --check-run-id 12345 \
+  --conclusion success --title "Verdict: Approve"
+```
 
 ## Performance tracker
 
