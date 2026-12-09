@@ -73,8 +73,12 @@ the branch is released.
 ## Todo retry policy
 
 `agent-todo` retries a failed issue at most `MAX_TODO_ATTEMPTS` times (default
-3). The counter is the number of `OpenCode Go agent failed` comments on the
-issue, so no new storage is needed and the count survives across workflow runs.
+3). The counter is the number of comments carrying the exact marker
+`<!-- agent-todo-failed -->` on the issue, so no new storage is needed and the
+count survives across workflow runs. Do not match the `OpenCode Go agent failed`
+prefix, because the publish job also comments
+`OpenCode Go agent failed to publish`.
+
 `scripts/agent/todo-retry.sh` implements the policy:
 
 ```bash
@@ -82,17 +86,21 @@ scripts/agent/todo-retry.sh count --issue 65
 scripts/agent/todo-retry.sh fail --issue 65 --reason "validation failed"
 ```
 
-On attempts 1 and 2 it applies `agent:failed`, records the attempt, releases the
+Below the cap it applies `agent:failed`, records the attempt, releases the
 lock, comments with the reason, returns the issue to `Todo`, and asks for an
 immediate `workflow_dispatch` retry. At the cap it applies `agent:stuck`,
 records `stuck`, posts `OpenCode Go agent needs-human: <reason>`, sets the
-status to `stuck` (or `In progress` if that status option does not exist), and
-does not dispatch. The counter is a hard stop, not a loop.
+status to `stuck` (create that status option before enabling the helper; do not
+silently fall back to `In progress`), and does not dispatch. The counter is a
+hard stop, not a loop.
 
-The workflow YAML is maintainer-owned because agents cannot edit
-`.github/workflows/*`. Wire the helper from the protected `agent-todo.yml` by
-replacing the body of the resolve job's `fail_issue` (the publish job keeps its
-current behavior):
+The helper ships in this repository, but it has no effect until a maintainer
+applies the following workflow change. Until then the resolve job's
+`fail_issue` still returns the issue to `Todo` unconditionally. The workflow
+YAML is maintainer-owned because agents cannot edit `.github/workflows/*`.
+Merge the helper to `main` before wiring it, because `agent-todo` restores
+`scripts/agent/` from the pre-agent base SHA. Replace the body of the resolve
+job's `fail_issue` (the publish job keeps its current behavior):
 
 ```yaml
 fail_issue() {
@@ -553,12 +561,14 @@ output format.
   `main` artifact as `--base`. Nightly `main` refreshes the trend.
 - `agent-todo`: use **Actions → agent-todo → Run workflow**
   (`workflow_dispatch`). It also runs every 15 minutes, fires on newly opened
-  or reopened issues, and polls `Todo` status each run. Failures retry
-  automatically up to `MAX_TODO_ATTEMPTS` (default 3) through
-  `scripts/agent/todo-retry.sh`; at the cap the issue is marked `agent:stuck`
-  with a needs-human comment. To retry one issue manually after that, set its
-  status back to `Todo`, remove any stale lock with the janitor, and clear
-  `agent:failed`/`agent:stuck`.
+  or reopened issues, and polls `Todo` status each run. Once the maintainer
+  wiring above is applied, failures retry automatically up to
+  `MAX_TODO_ATTEMPTS` (default 3) through `scripts/agent/todo-retry.sh`; at the
+  cap the issue is marked `agent:stuck` with a needs-human comment. To retry one
+  issue manually after that, set its status back to `Todo`, remove any stale
+  lock with the janitor, clear `agent:failed`/`agent:stuck`, and delete the
+  `<!-- agent-todo-failed -->` comments (or raise `MAX_TODO_ATTEMPTS`) so the
+  counter is below the cap.
 - `agent-todo` schedule reliability: GitHub starts `schedule` runs
   best-effort and has been observed to drop most 15-minute slots (issue
   #103), so the cron is a backstop, not a guarantee. For a strict cadence,

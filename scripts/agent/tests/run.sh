@@ -10,6 +10,7 @@ set -euo pipefail
 
 ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../../.." && pwd)"
 JANITOR="$ROOT/scripts/agent/lock-janitor.sh"
+TODO_RETRY="$ROOT/scripts/agent/todo-retry.sh"
 TMP="$(mktemp -d)"
 trap 'rm -rf -- "$TMP"' EXIT
 
@@ -168,6 +169,154 @@ if [ "$RC" -eq 1 ] && logged "-X PATCH"; then
   pass "state read failure still attempts reset"
 else
   fail "state read failure still attempts reset (rc=$RC): $OUTPUT"
+fi
+
+mkdir -p "$TMP/todo-bin"
+cat > "$TMP/todo-bin/gh" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+printf '%s\n' "$*" >> "${GH_LOG:?GH_LOG must be set}"
+args="$*"
+case "$args" in
+  *"-X POST"*"issues/"*"/comments"*)
+    ;;
+  *"issues/"*"/comments"*)
+    printf '%s\n' "${GH_COMMENTS_JSON:-[[]]}"
+    ;;
+  *"-X DELETE"*"issues/"*"/labels/"*)
+    ;;
+  *"-X POST"*"issues/"*"/labels"*)
+    ;;
+  *"issues/"*"/labels"*)
+    if [ -n "${GH_LABELS:-}" ]; then
+      printf '%s\n' "$GH_LABELS"
+    fi
+    ;;
+  *"-X DELETE"*"git/refs/agent-locks/"*)
+    ;;
+  *"-X PATCH"*"issues/"*)
+    if [ "${GH_STATUS_MODE:-ok}" = "fail" ]; then
+      echo "gh: status option not found" >&2
+      exit 1
+    fi
+    printf '%s\n' "ok"
+    ;;
+  *"workflow run"*)
+    if [ "${GH_DISPATCH_MODE:-ok}" = "fail" ]; then
+      echo "gh: HTTP 403: Resource not accessible by integration" >&2
+      exit 1
+    fi
+    ;;
+  *)
+    echo "unexpected gh call: $args" >&2
+    exit 1
+    ;;
+esac
+EOF
+chmod +x "$TMP/todo-bin/gh"
+
+summary_contains() {
+  contains "$(cat "$GITHUB_STEP_SUMMARY")" "$1"
+}
+
+run_todo_case() {
+  local name="$1"
+  shift
+  export GH_LOG="$TMP/todo-$name.log"
+  : > "$GH_LOG"
+  export GITHUB_STEP_SUMMARY="$TMP/todo-$name-summary.md"
+  : > "$GITHUB_STEP_SUMMARY"
+  set +e
+  OUTPUT="$(PATH="$TMP/todo-bin:$PATH" \
+    GITHUB_REPOSITORY="owner/repo" \
+    MAX_TODO_ATTEMPTS="${MAX_ATTEMPTS_TEST:-3}" \
+    METRICS_FILE="$TMP/todo-$name-metrics.json" \
+    GH_COMMENTS_JSON="${GH_COMMENTS_JSON:-[[]]}" \
+    GH_LABELS="${GH_LABELS:-}" \
+    GH_STATUS_MODE="${GH_STATUS_MODE:-ok}" \
+    GH_DISPATCH_MODE="${GH_DISPATCH_MODE:-ok}" \
+    bash "$TODO_RETRY" "$@" 2>&1)"
+  RC=$?
+  set -e
+}
+
+# The publish job comments "OpenCode Go agent failed to publish", which must
+# not consume the resolve retry budget. Only the exact marker counts.
+GH_COMMENTS_JSON='[[{"body":"broken\n<!-- agent-todo-failed -->"},{"body":"OpenCode Go agent failed to publish: denied"},{"body":"again\n<!-- agent-todo-failed -->"}]]'
+run_todo_case "count" count --issue 65
+if [ "$RC" -eq 0 ] && [ "$OUTPUT" = "2" ]; then
+  pass "todo retry counts only the failure marker"
+else
+  fail "todo retry counts only the failure marker (rc=$RC): $OUTPUT"
+fi
+
+GH_COMMENTS_JSON='[[]]'
+GH_LABELS=''
+GH_STATUS_MODE=ok
+GH_DISPATCH_MODE=ok
+run_todo_case "retry" fail --issue 65 --reason "validation failed"
+if [ "$RC" -eq 0 ] \
+  && logged "labels[]=agent:failed" \
+  && logged "OpenCode Go agent failed: validation failed" \
+  && logged "<!-- agent-todo-failed -->" \
+  && logged "git/refs/agent-locks/issue-65" \
+  && logged "status=Todo" \
+  && logged "workflow run agent-todo.yml"; then
+  pass "todo retry below the cap re-queues and dispatches"
+else
+  fail "todo retry below the cap re-queues and dispatches (rc=$RC): $OUTPUT"
+fi
+if summary_contains "#65: attempt 1/3 - retry queued"; then
+  pass "todo retry below the cap writes the summary"
+else
+  fail "todo retry below the cap writes the summary"
+fi
+
+GH_COMMENTS_JSON='[[{"body":"<!-- agent-todo-failed -->"},{"body":"<!-- agent-todo-failed -->"},{"body":"<!-- agent-todo-failed -->"}]]'
+GH_LABELS=''
+GH_STATUS_MODE=ok
+GH_DISPATCH_MODE=ok
+run_todo_case "cap" fail --issue 65 --reason "validation failed"
+if [ "$RC" -eq 0 ] \
+  && logged "labels[]=agent:stuck" \
+  && logged "OpenCode Go agent needs-human: validation failed" \
+  && logged "status=stuck" \
+  && ! logged "workflow run"; then
+  pass "todo retry at the cap parks the issue without dispatching"
+else
+  fail "todo retry at the cap parks the issue without dispatching (rc=$RC): $OUTPUT"
+fi
+if summary_contains "#65: attempt 3/3 - needs human"; then
+  pass "todo retry at the cap writes the summary"
+else
+  fail "todo retry at the cap writes the summary"
+fi
+
+GH_COMMENTS_JSON='[[{"body":"<!-- agent-todo-failed -->"},{"body":"<!-- agent-todo-failed -->"},{"body":"<!-- agent-todo-failed -->"}]]'
+GH_LABELS=''
+GH_STATUS_MODE=fail
+GH_DISPATCH_MODE=ok
+run_todo_case "cap-status-fail" fail --issue 65 --reason "validation failed"
+if [ "$RC" -eq 1 ] \
+  && logged "status=stuck" \
+  && ! logged "status=In progress" \
+  && contains "$OUTPUT" "Create the 'stuck' status option"; then
+  pass "todo retry refuses to fall back when the stuck status is missing"
+else
+  fail "todo retry refuses to fall back when the stuck status is missing (rc=$RC): $OUTPUT"
+fi
+
+GH_COMMENTS_JSON='[[]]'
+GH_LABELS=''
+GH_STATUS_MODE=ok
+GH_DISPATCH_MODE=fail
+run_todo_case "dispatch-fail" fail --issue 65 --reason "validation failed"
+if [ "$RC" -eq 0 ] \
+  && logged "status=Todo" \
+  && contains "$OUTPUT" "schedule remains the fallback"; then
+  pass "todo retry keeps the issue queued when dispatch fails"
+else
+  fail "todo retry keeps the issue queued when dispatch fails (rc=$RC): $OUTPUT"
 fi
 
 if [ "$FAIL" -ne 0 ]; then
