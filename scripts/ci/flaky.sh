@@ -433,10 +433,9 @@ history_summary() {
     return 0
   fi
 
-  local total flaky deterministic rate unique_open
+  local total flaky rate unique_open
   total="$(jq 'length' "$file")"
   flaky="$(jq '[.[] | select(.status == "flaky")] | length' "$file")"
-  deterministic="$(jq '[.[] | select(.status == "deterministic")] | length' "$file")"
   unique_open="$(jq '[.[] | select(.status == "flaky") | .test] | unique | length' "$file")"
   if [ "$total" -gt 0 ]; then
     rate="$(awk -v f="$flaky" -v t="$total" 'BEGIN { printf "%.1f", (f * 100) / t }')"
@@ -670,7 +669,8 @@ quarantine_test() {
   fi
 
   branch="agent/quarantine-${issue}"
-  title="test(ci): quarantine flaky test ${name}"
+  # Keep the title inside the 100-char commitlint limit for long test paths.
+  title="test(ci): quarantine flaky test ${name:0:55}"
   # A second failed main run may find the first quarantine PR still open. Reuse
   # it instead of pushing a non-fast-forward branch and failing `gh pr create`.
   existing_pr="$(
@@ -679,6 +679,7 @@ quarantine_test() {
   )"
   if [[ "$existing_pr" =~ ^[0-9]+$ ]]; then
     echo "Quarantine PR for ${test} already open (#${existing_pr}); skipping." >&2
+    git -C "$REPO_ROOT" checkout -- -- "$file" 2>/dev/null || true
     return 0
   fi
   if ! git -C "$REPO_ROOT" diff --quiet -- "$file"; then
@@ -691,7 +692,7 @@ quarantine_test() {
     git -C "$REPO_ROOT" -c user.name="github-actions[bot]" \
       -c user.email="github-actions[bot]@users.noreply.github.com" \
       commit -m "${title} (#${issue})"
-    git -C "$REPO_ROOT" push -u origin "$branch"
+    git -C "$REPO_ROOT" push --force-with-lease -u origin "$branch"
     gh label create 'agent:quarantine' --force \
       --color 'FBCA04' --description 'Agent quarantine PR for human review' \
       >/dev/null 2>&1 || true
@@ -718,7 +719,7 @@ cmd_failed() {
   [ -n "$log" ] || die "--log is required"
   [ -f "$log" ] || die "log not found: $log"
   local tests clean
-  clean="$(sed -e 's/\x1b\[[0-9;]*[A-Za-z]//g' "$log")"
+  clean="$(sed -e 's/\x1b\[[0-9;]*[A-Za-z]//g' -e 's/\r//g' "$log")"
   tests="$(
     printf '%s\n' "$clean" | sed -nE \
       -e 's/^test[[:space:]]+(.+)[[:space:]]+\.\.\.[[:space:]]+FAILED.*/\1/p' \
