@@ -568,6 +568,7 @@ else
 fi
 
 # Guard the destructive quarantine paths with a separate clean repo.
+# (kept from upstream: fail-closed beats auto-recovery for shared branches)
 GUARD_REPO="$TMP/guard-repo"
 mkdir -p "$GUARD_REPO/scripts/ci" "$GUARD_REPO/tests"
 cp "$HELPER" "$GUARD_REPO/scripts/ci/flaky.sh"
@@ -660,6 +661,22 @@ if [ "$RC" -ne 0 ] &&
   pass "quarantine refuses to force-push over an existing remote branch"
 else
   fail "quarantine refuses to force-push over an existing remote branch (rc=$RC)"
+fi
+
+# Fresh runner: the local branch is gone (ephemeral runner after a failed
+# push), but origin still holds the quarantine edit. Recovery must fetch it.
+git -C "$QUARANTINE_REPO" checkout --quiet main
+git -C "$QUARANTINE_REPO" branch -D --quiet agent/quarantine-77
+set +e
+GH_LOG="$TMP/gh-recover-fresh.log" GITHUB_REPOSITORY="example/repo" PATH="$TMP:$PATH" \
+  bash "$QUARANTINE_REPO/scripts/ci/flaky.sh" quarantine \
+  --test tests::flaky_one --issue 77 --apply --base-ref main >/dev/null 2>&1
+RC=$?
+set -e
+if [ "$RC" -eq 0 ] && grep -Fq 'pr create' "$TMP/gh-recover-fresh.log"; then
+  pass "quarantine --apply recovers from the remote branch on a fresh checkout"
+else
+  fail "quarantine --apply recovers from the remote branch on a fresh checkout (rc=$RC)"
 fi
 
 if [ "$FAIL" -ne 0 ]; then

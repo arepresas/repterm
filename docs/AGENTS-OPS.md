@@ -440,6 +440,7 @@ jobs:
   triage:
     if: github.event.workflow_run.conclusion == 'failure'
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     permissions:
       contents: read
       actions: read
@@ -527,7 +528,8 @@ jobs:
       FLAKY_SEED: ${{ github.event.workflow_run.id }}
       HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
       WORKFLOW_EVENT: ${{ github.event.workflow_run.event }}
-      PR_NUMBER: ${{ github.event.workflow_run.pull_requests[0].number }}
+      HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+      HEAD_OWNER: ${{ github.event.workflow_run.head_repository.owner.login }}
     steps:
       # Trusted default-branch helper only; never check out PR code here.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -535,9 +537,27 @@ jobs:
           ref: ${{ github.event.repository.default_branch }}
           persist-credentials: false
       - run: gh auth setup-git
+      # workflow_run.pull_requests is empty for fork PRs, so resolve the PR
+      # from the run head (same lookup agent-perf-comment.yml uses).
+      - name: Resolve PR
+        id: pr
+        run: |
+          set -euo pipefail
+          PR_NUMBER="$(gh pr list --repo "$GITHUB_REPOSITORY" --state open \
+            --limit 100 --json number,headRefOid,isCrossRepository \
+            --jq --arg sha "$HEAD_SHA" \
+            '[.[] | select(.headRefOid == $sha)][0].number // empty')"
+          if [ -z "${PR_NUMBER:-}" ] && [ "${HEAD_OWNER:-}" = "${GITHUB_REPOSITORY%%/*}" ]; then
+            PR_NUMBER="$(gh pr list --repo "$GITHUB_REPOSITORY" --state open \
+              --limit 100 --json number,headRefName \
+              --jq --arg branch "$HEAD_BRANCH" \
+              '[.[] | select(.headRefName == $branch)][0].number // empty')"
+          fi
+          echo "pr_number=${PR_NUMBER:-}" >> "$GITHUB_OUTPUT"
       - run: |
           set -euo pipefail
           mkdir -p triage
+          PR_NUMBER="${{ steps.pr.outputs.pr_number }}"
           if ! gh run download "${{ github.run_id }}" -n flaky-triage -D triage; then
             echo "::warning::no flaky-triage artifact; nothing to report."
             exit 0

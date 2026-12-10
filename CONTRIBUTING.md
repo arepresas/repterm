@@ -125,6 +125,7 @@ Configure `AGENT_PAT` as a fine-grained personal access token scoped to `arepres
 - Contents: Read and write
 - Pull requests: Read and write
 - Issues: Read and write
+- Actions: Read (artifact download and run history for triage/report jobs)
 - No Workflows, admin, or organization-wide access
 
 Use a short expiry and rotate before it expires. When the secret is unset, the workflow warns and falls back to `GITHUB_TOKEN`; PRs created with that token do not trigger downstream workflows and need manual approval.

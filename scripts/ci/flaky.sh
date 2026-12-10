@@ -588,7 +588,8 @@ history_summary() {
     rate="0.0"
   fi
   if [ -z "$open" ] && [ -n "$REPO" ] && command -v gh >/dev/null 2>&1; then
-    open="$(cmd_badge --repo "$REPO" | sed -E 's/.*flaky: ([0-9]+) open.*/\1/')"
+    open="$(gh_api "search/issues?q=repo:${REPO}+is:issue+is:open+label:flaky" \
+      --jq '.total_count // empty' 2>/dev/null || true)"
   fi
   [[ "${open:-}" =~ ^[0-9]+$ ]] || open="$unique_open"
 
@@ -769,7 +770,7 @@ find_or_create_flaky_issue() {
 quarantine_test() {
   local test="$1" issue="$2" apply="$3" no_pr="$4" explicit_file="$5"
   local seed="$6" base_ref="$7" patch_output="$8" body_output="$9"
-  local file name line tmp branch title body existing_pr skip_edit issue_file
+  local file name line tmp branch title body existing_pr skip_edit issue_file adopted
   FLAKY_ISSUE_CREATED=0
   name="${test##*::}"
   file="$(source_file_for_test "$test" "$explicit_file")"
@@ -862,15 +863,26 @@ quarantine_test() {
     return 0
   fi
 
-  if [ "$skip_edit" -eq 1 ] \
-    && git -C "$REPO_ROOT" diff --quiet -- "$file" \
-    && git -C "$REPO_ROOT" rev-parse --verify --quiet "refs/heads/$branch" >/dev/null \
-    && git -C "$REPO_ROOT" show "${branch}:./${file#"$REPO_ROOT"/}" 2>/dev/null | grep -q '^[[:space:]]*#\[ignore'; then
-    # #[ignore] is already committed on the quarantine branch but no PR is
-    # open (a previous push failed or the PR was closed): push the branch and
-    # open the PR instead of reporting that nothing changed.
+  # #[ignore] is already committed locally, or the quarantine branch already
+  # holds it remotely (a previous push failed on an ephemeral runner whose
+  # local branch is gone): push the branch and open the PR instead of
+  # reporting that nothing changed.
+  recover=0
+  if git -C "$REPO_ROOT" diff --quiet -- "$file"; then
+    if [ "$skip_edit" -eq 1 ]; then
+      recover=1
+    elif git -C "$REPO_ROOT" fetch --quiet origin "$branch" 2>/dev/null \
+      && git -C "$REPO_ROOT" show "origin/${branch}:./${file#"$REPO_ROOT"/}" 2>/dev/null | grep -q '^[[:space:]]*#\[ignore'; then
+      recover=1
+    fi
+  fi
+  if [ "$recover" -eq 1 ] && [ "$apply" -ne 0 ] && [ "$no_pr" -eq 0 ] && [ -n "$REPO" ]; then
     echo "Quarantine branch ${branch} exists without an open PR; recovering it." >&2
-    git -C "$REPO_ROOT" checkout "$branch"
+    if git -C "$REPO_ROOT" rev-parse --verify --quiet "refs/heads/$branch" >/dev/null; then
+      git -C "$REPO_ROOT" checkout "$branch"
+    else
+      git -C "$REPO_ROOT" checkout -B "$branch" "origin/${branch}"
+    fi
     git -C "$REPO_ROOT" push --force-with-lease -u origin "$branch"
     gh label create 'agent:quarantine' --force \
       --color 'FBCA04' --description 'Agent quarantine PR for human review' \
@@ -880,19 +892,33 @@ quarantine_test() {
       --label 'agent:quarantine'
     return 0
   fi
+  adopted=0
   if ! git -C "$REPO_ROOT" diff --quiet -- "$file"; then
     if git -C "$REPO_ROOT" ls-remote --exit-code --heads origin "$branch" >/dev/null 2>&1; then
-      die "quarantine branch ${branch} already exists; refusing to force-push"
-    fi
-    if [ -n "$base_ref" ]; then
+      # A previous run already pushed this exact edit (fresh runner after a
+      # failed push): adopt the remote branch instead of force-pushing over
+      # possibly human-touched work. Content must match byte for byte.
+      git -C "$REPO_ROOT" fetch --quiet origin "$branch" 2>/dev/null || true
+      if diff <(git -C "$REPO_ROOT" show "origin/${branch}:./${file#"$REPO_ROOT"/}" 2>/dev/null) "$file" >/dev/null 2>&1; then
+        # Discard the identical uncommitted edit so the branch switch below
+        # cannot fail on local changes; nothing is lost, the bytes match.
+        git -C "$REPO_ROOT" checkout -- "$file"
+        git -C "$REPO_ROOT" checkout -B "$branch" "origin/${branch}"
+        adopted=1
+      else
+        die "quarantine branch ${branch} already exists with different content; refusing to force-push"
+      fi
+    elif [ -n "$base_ref" ]; then
       git -C "$REPO_ROOT" checkout -B "$branch" "origin/${base_ref}"
     else
       git -C "$REPO_ROOT" checkout -B "$branch"
     fi
-    git -C "$REPO_ROOT" add -- "$file"
-    git -C "$REPO_ROOT" -c user.name="github-actions[bot]" \
-      -c user.email="github-actions[bot]@users.noreply.github.com" \
-      commit -m "${title} (#${issue})"
+    if [ "$adopted" -eq 0 ]; then
+      git -C "$REPO_ROOT" add -- "$file"
+      git -C "$REPO_ROOT" -c user.name="github-actions[bot]" \
+        -c user.email="github-actions[bot]@users.noreply.github.com" \
+        commit -m "${title} (#${issue})"
+    fi
     git -C "$REPO_ROOT" push --force-with-lease -u origin "$branch"
     gh label create 'agent:quarantine' --force \
       --color 'FBCA04' --description 'Agent quarantine PR for human review' \
