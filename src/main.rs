@@ -21,9 +21,14 @@ mod tools;
 
 fn main() -> eframe::Result {
     // Keep the perf workflow's headless smoke test (`repterm --help`) from
-    // starting a window on CI runners that have no display.
+    // starting a window on CI runners that have no display. The release smoke
+    // uses `repterm --version` to prove the binary matches Cargo.toml.
     if wants_help(std::env::args().skip(1)) {
         print_usage();
+        return Ok(());
+    }
+    if wants_version(std::env::args().skip(1)) {
+        print_version();
         return Ok(());
     }
 
@@ -83,9 +88,39 @@ where
     false
 }
 
+/// `--version` and `-V` print the package version. As with `--help`, a value
+/// after `--workspace` is a workspace name, not a flag.
+fn wants_version<I, S>(args: I) -> bool
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    let mut args = args.into_iter();
+    while let Some(arg) = args.next() {
+        let arg = arg.as_ref();
+        if arg == "--" {
+            break;
+        }
+        if arg == "--workspace" || arg.starts_with("--workspace=") {
+            if arg == "--workspace" {
+                let _ = args.next();
+            }
+            continue;
+        }
+        if arg == "--version" || arg == "-V" {
+            return true;
+        }
+    }
+    false
+}
+
+fn print_version() {
+    println!("repterm {}", env!("CARGO_PKG_VERSION"));
+}
+
 fn print_usage() {
     println!(
-        "repterm {}\n\nUsage: repterm [-h|--help] [--workspace NAME]\n\n\
+        "repterm {}\n\nUsage: repterm [-h|--help] [-V|--version] [--workspace NAME]\n\n\
          A fast terminal emulator built with Rust, egui, and egui_term.\n\
          Set SHELL to choose the shell used by new tabs.",
         env!("CARGO_PKG_VERSION")
@@ -103,7 +138,7 @@ fn prefer_gl_unless_overridden(options: &mut eframe::NativeOptions) {
 
 #[cfg(test)]
 mod tests {
-    use super::wants_help;
+    use super::{wants_help, wants_version};
 
     #[test]
     fn help_flags_print_usage_but_workspace_values_do_not() {
@@ -113,5 +148,15 @@ mod tests {
         assert!(!wants_help(["--workspace", "--help"]));
         assert!(!wants_help(["--workspace=name"]));
         assert!(!wants_help(["--workspace=--help"]));
+    }
+
+    #[test]
+    fn version_flags_print_the_version_but_workspace_values_do_not() {
+        assert!(wants_version(["--version"]));
+        assert!(wants_version(["-V"]));
+        assert!(wants_version(["--workspace=name", "--version"]));
+        assert!(!wants_version(["--workspace", "--version"]));
+        assert!(!wants_version(["--workspace=name"]));
+        assert!(!wants_version(["--workspace=--version"]));
     }
 }

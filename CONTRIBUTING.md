@@ -192,6 +192,8 @@ Releases come from `main`. Do not create tags by hand.
 
 `release-please` opens a Release PR when releasable commits (`feat`, `fix`, or breaking) land on `main`. That PR bumps `Cargo.toml`, updates `CHANGELOG.md` and `Cargo.lock`, and is titled `chore(release): release X.Y.Z`. Merge it yourself. Nothing is tagged or published until that merge.
 
+Run the release readiness checks and follow the five-step runbook in [docs/RELEASING.md](docs/RELEASING.md) before merging the Release PR.
+
 While the version is below `1.0.0`, `feat` bumps minor, `fix` bumps patch, and a breaking change bumps minor. Only stable `vX.Y.Z` releases are published.
 
 Merging the Release PR makes the same workflow build Linux, macOS and Windows binaries and upload them, with `README`, `LICENSE` and `SHA256SUMS`, to the GitHub Release. It does not publish to crates.io.
