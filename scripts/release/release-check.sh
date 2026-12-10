@@ -376,7 +376,7 @@ run_check() {
     elif [ -n "$manifest_version" ]; then
       add_ok ".release-please-manifest.json version matches ${CHECK_VERSION}"
     else
-      add_warning "could not read the version from ${manifest}"
+      add_error "could not read a root version from ${manifest}"
     fi
   else
     add_error ".release-please-manifest.json not found: ${manifest}"

@@ -142,6 +142,16 @@ else
   fail "version mismatch is blocked (rc=$RC): $OUTPUT"
 fi
 
+printf '{".": ""}\n' > "$REPO_DIR/.release-please-manifest.json"
+run_check bad-manifest --title "chore(release): release 0.8.0" \
+  --base-ref v0.7.0 --commit-base-ref v0.7.0
+if [ "$RC" -eq 1 ] && contains "$OUTPUT" 'could not read a root version'; then
+  pass "unreadable manifest is blocked"
+else
+  fail "unreadable manifest is blocked (rc=$RC): $OUTPUT"
+fi
+git -C "$REPO_DIR" checkout -- .release-please-manifest.json
+
 run_check bad-bump --title "chore(release): release 0.8.0" \
   --base-ref v0.7.0 --previous-version 0.6.0 --commit-base-ref v0.7.0
 if [ "$RC" -eq 1 ] && contains "$OUTPUT" 'expected feat bump 0.7.0'; then
