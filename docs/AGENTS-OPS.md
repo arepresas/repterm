@@ -437,13 +437,13 @@ jobs:
       contents: read
       actions: read
     env:
-      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       GITHUB_REPOSITORY: ${{ github.repository }}
       FLAKY_SEED: ${{ github.event.workflow_run.id }}
     steps:
       # Rerun exactly what the failed run tested: the PR head for a pull
       # request, the pushed commit for main. This job is read-only and never
-      # receives AGENT_PAT, so PR code cannot use issues: write.
+      # receives AGENT_PAT, so PR code cannot use issues: write. GH_TOKEN is
+      # scoped to the download step only; the helper and cargo run without it.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           ref: ${{ github.event.workflow_run.head_sha }}
@@ -452,7 +452,10 @@ jobs:
         with:
           toolchain: 1.99.1
       - run: env -u GH_TOKEN cargo install cargo-nextest --locked
-      - run: |
+      - name: Download the failed run log
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
           set -euo pipefail
           mkdir -p artifacts
           if ! gh run download "${{ github.event.workflow_run.id }}" \
@@ -460,12 +463,14 @@ jobs:
             echo "::warning::ci did not upload a test-log artifact; flaky triage skipped."
             exit 0
           fi
-          scripts/ci/flaky.sh failed \
+      - run: |
+          set -euo pipefail
+          env -u GH_TOKEN scripts/ci/flaky.sh failed \
             --log artifacts/test.log --output failed.txt
           [ -s failed.txt ] || exit 0
-          scripts/ci/flaky.sh rerun --failed-tests failed.txt \
+          env -u GH_TOKEN scripts/ci/flaky.sh rerun --failed-tests failed.txt \
             --junit-dir junit --seed "$FLAKY_SEED"
-          scripts/ci/flaky.sh classify --failed-tests failed.txt \
+          env -u GH_TOKEN scripts/ci/flaky.sh classify --failed-tests failed.txt \
             --junit-dir junit --output classification.tsv
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         if: always()
@@ -479,7 +484,7 @@ jobs:
           if-no-files-found: ignore
   report:
     needs: triage
-    if: always() && needs.triage.result != 'cancelled'
+    if: always() && (needs.triage.result == 'success' || needs.triage.result == 'failure')
     runs-on: ubuntu-latest
     permissions:
       contents: write

@@ -1,4 +1,7 @@
 //! Runs the flaky-test helper shell tests as part of `cargo test`.
+//!
+//! Linux-only (not plain `unix`) because the helper relies on GNU tools:
+//! `chmod --reference`, GNU `sed -E`, and `sort -u` semantics.
 
 #[cfg(target_os = "linux")]
 #[test]

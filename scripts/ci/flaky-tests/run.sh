@@ -99,6 +99,24 @@ else
   fail "failed parses a nextest-only log by test name"
 fi
 
+printf 'TRY 2 FAIL [   0.03s] repterm::tests tests::retried\n' > "$TMP/try.log"
+bash "$HELPER" failed --log "$TMP/try.log" --output "$TMP/try.txt"
+if grep -qx 'tests::retried' "$TMP/try.txt" &&
+  ! grep -qx 'repterm::tests' "$TMP/try.txt"; then
+  pass "failed parses retried nextest lines by test name"
+else
+  fail "failed parses retried nextest lines by test name"
+fi
+
+mkdir -p "$TMP/empty-junit"
+bash "$HELPER" classify --failed-tests "$TMP/failed.txt" --junit-dir "$TMP/empty-junit" \
+  --output "$TMP/empty-class.tsv" >/dev/null 2>&1 || true
+if [ ! -s "$TMP/empty-class.tsv" ]; then
+  pass "classify writes nothing for an empty run set"
+else
+  fail "classify writes nothing for an empty run set"
+fi
+
 printf '\x1b[1mtest colored::case ... FAILED\x1b[0m\n' > "$TMP/ansi.log"
 bash "$HELPER" failed --log "$TMP/ansi.log" --output "$TMP/ansi.txt"
 if grep -qx 'colored::case' "$TMP/ansi.txt"; then

@@ -26,7 +26,8 @@
 #
 # Classification:
 #   deterministic  the test fails in every rerun (for example 3/3)
-#   flaky          the test fails in some reruns, or recovers (for example 1/3)
+#   flaky          the test fails in some reruns (for example 1/3)
+#   not-reproduced the test passes every rerun; reported, never quarantined
 #
 # The helper exits nonzero from `run` only when a deterministic failure is
 # present. A flaky-only result exits 0 so a workflow can skip agent-fix-review
@@ -425,6 +426,9 @@ history_record() {
 }
 
 history_summary() {
+  # `open` defaults to unique flaky names in this file, not open `flaky`
+  # issues: pass --open from the workflow (which queries the API) when the
+  # badge must reflect the tracker instead of local history.
   local file="$1" open="$2"
   if [ ! -s "$file" ]; then
     echo "### Flaky test history"
@@ -723,7 +727,7 @@ cmd_failed() {
   tests="$(
     printf '%s\n' "$clean" | sed -nE \
       -e 's/^test[[:space:]]+(.+)[[:space:]]+\.\.\.[[:space:]]+FAILED.*/\1/p' \
-      -e 's/^[[:space:]]*FAIL[[:space:]]+\[[^]]*\][[:space:]]+[^[:space:]]+[[:space:]]+(.+)$/\1/p' \
+      -e 's/^[[:space:]]*(TRY[[:space:]]+[0-9]+[[:space:]]+)?FAIL[[:space:]]+\[[^]]*\][[:space:]]+[^[:space:]]+[[:space:]]+(.+)$/\2/p' \
       | sort -u
   )"
   if [ -z "$tests" ]; then
@@ -792,11 +796,17 @@ cmd_classify() {
   rows="$(classify_rows "$failed_tests" "$junit_dir")"
   case "$format" in
     tsv)
-      if [ -n "$output" ]; then printf '%s\n' "$rows" > "$output"; else printf '%s\n' "$rows"; fi
+      if [ -z "$rows" ]; then
+        [ -z "$output" ] || : > "$output"
+      elif [ -n "$output" ]; then
+        printf '%s\n' "$rows" > "$output"
+      else
+        printf '%s\n' "$rows"
+      fi
       ;;
     json)
-      local out
-      out="$(printf '%s\n' "$rows" | rows_to_json)"
+      local out=""
+      [ -z "$rows" ] || out="$(printf '%s\n' "$rows" | rows_to_json)"
       if [ -n "$output" ]; then printf '%s\n' "$out" > "$output"; else printf '%s\n' "$out"; fi
       ;;
     *) die "--format must be tsv or json" ;;
