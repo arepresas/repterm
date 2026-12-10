@@ -20,7 +20,7 @@ with the current PR title:
 
 ```bash
 gh pr checkout <PR>
-git fetch --tags --force
+git fetch origin --tags --force
 title="$(gh pr view <PR> --json title --jq .title)"
 scripts/release/release-check.sh check --title "$title" --base-ref origin/main
 ```
@@ -71,12 +71,12 @@ scripts/release/release-check.sh smoke \
   --version <X.Y.Z> \
   --binary target/release/repterm \
   --deb dist/repterm_<X.Y.Z>_amd64.deb \
-  --sums dist/SHA256SUMS \
+  --sums dist/repterm_<X.Y.Z>_amd64.deb.sha256 \
   --container
 ```
 
 `smoke` checks that `repterm --version` matches `Cargo.toml`, the `.deb` control
-version and `/usr/bin/repterm` payload, `SHA256SUMS`, and an SBOM. With
+version and `/usr/bin/repterm` payload, the `.deb` checksum file, and an SBOM. With
 `--container` it installs the `.deb` in `ubuntu:24.04` and runs
 `repterm --help`. Add `--allow-missing-sbom` only until the SBOM work in #64
 lands; after that the check is a hard failure.
@@ -113,7 +113,10 @@ comment with the failure and the fix. It never merges. Common fixes:
   the version in the Release PR.
 
 After the update, re-run `check` (or let the workflow re-run on the new push).
-The label is removed only when every check passes.
+release-please opens its PR with `GITHUB_TOKEN` (see `release.yml`), so its
+`pull_request` runs may wait for maintainer approval; approve the run, or use a
+PAT, before relying on the automatic re-run. The label is removed only when
+every check passes.
 
 ## Workflow wiring
 
@@ -154,24 +157,28 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
       - name: Fetch tags for the previous release
-        run: git fetch --tags --force
+        run: git fetch origin --tags --force
       - name: Check release readiness and publish the draft
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           PR_TITLE: ${{ github.event.pull_request.title }}
           PR_BASE_REF: ${{ github.event.pull_request.base.ref }}
         run: |
-          scripts/release/release-check.sh publish \
+          git show "origin/$PR_BASE_REF:scripts/release/release-check.sh" > /tmp/release-check.sh
+          chmod +x /tmp/release-check.sh
+          /tmp/release-check.sh publish --repo-root "$PWD" \
             --pr "${{ github.event.pull_request.number }}" \
             --title "$PR_TITLE" \
             --base-ref "origin/$PR_BASE_REF"
 ```
 
-The job is read-only for repository contents and only writes the PR comment and
-`release:blocked` label. It runs only for same-repository Release PRs whose
-title matches, so fork PRs are excluded; the helper also validates the title
-itself. If release-please changes the title, the job skips, so run the step 1
-check manually before merging.
+The helper is copied from the base branch rather than executed from the PR
+checkout, so a Release PR cannot replace the gate. The job is read-only for
+repository contents and only writes the PR comment and `release:blocked` label.
+It runs only for same-repository Release PRs whose title matches, so fork PRs
+are excluded; the helper also validates the title itself. If release-please
+changes the title, the job skips, so run the step 1 check manually before
+merging.
 
 The `.deb` smoke belongs in the release workflow because the package does not
 exist until after the Release PR is merged. Add it to the Linux package job in
@@ -194,7 +201,6 @@ exist until after the Release PR is merged. Add it to the Linux package job in
 ```
 
 If the SBOM is produced by a separate job, pass `--sbom PATH` instead of relying
-on discovery. Keep the full `SHA256SUMS` verification in the `upload` job or the
-local step 3 command, because the aggregate file is built after all platform
-packages are downloaded. Keep `cargo audit` in the existing audit workflow and
-as a local gate in step 3.
+on discovery. Keep the full `SHA256SUMS` verification in the `upload` job,
+because the aggregate file is built after all platform packages are downloaded.
+Keep `cargo audit` in the existing audit workflow and as a local gate in step 3.

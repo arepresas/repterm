@@ -3,6 +3,7 @@
 # Exercise scripts/release/release-check.sh without network or Docker.
 command -v jq >/dev/null 2>&1 || { echo "jq not installed; skipping release helper tests"; exit 0; }
 command -v git >/dev/null 2>&1 || { echo "git not installed; skipping release helper tests"; exit 0; }
+command -v sha256sum >/dev/null 2>&1 || { echo "sha256sum not installed; skipping release helper tests"; exit 0; }
 set -euo pipefail
 
 ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../../.." && pwd)"
@@ -149,7 +150,9 @@ else
   fail "semver bump mismatch is blocked (rc=$RC): $OUTPUT"
 fi
 
-printf '\nTODO: fill this in\n' >> "$REPO_DIR/CHANGELOG.md"
+awk '/^### Features$/ && !done { print; print "TODO: fill this in"; done = 1; next } { print }' \
+  "$REPO_DIR/CHANGELOG.md" > "$TMP/CHANGELOG.todo"
+mv "$TMP/CHANGELOG.todo" "$REPO_DIR/CHANGELOG.md"
 run_check todo --title "chore(release): release 0.8.0" \
   --base-ref v0.7.0 --commit-base-ref v0.7.0
 if [ "$RC" -eq 1 ] && contains "$OUTPUT" 'TODO'; then
@@ -159,10 +162,10 @@ else
 fi
 git -C "$REPO_DIR" checkout -- CHANGELOG.md
 
-git -C "$REPO_DIR" commit -q --allow-empty -m "feat(nope): invalid scope"
+git -C "$REPO_DIR" commit -q --allow-empty -m "feat(always): invalid scope"
 run_check bad-scope --title "chore(release): release 0.8.0" \
   --base-ref v0.7.0 --commit-base-ref v0.7.0
-if [ "$RC" -eq 1 ] && contains "$OUTPUT" "scope 'nope' not allowed"; then
+if [ "$RC" -eq 1 ] && contains "$OUTPUT" "scope 'always' not allowed"; then
   pass "invalid commitlint scope is blocked"
 else
   fail "invalid commitlint scope is blocked (rc=$RC): $OUTPUT"

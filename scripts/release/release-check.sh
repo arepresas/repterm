@@ -166,7 +166,7 @@ changelog_bump_for_version() {
     ' "$file"
   )"
   if printf '%s\n' "$section" \
-    | grep -iE '^###[[:space:]]+(. )?BREAKING[[:space:]]+CHANGES' >/dev/null; then
+    | grep -iE '^###[[:space:]]+.*BREAKING[[:space:]]+CHANGES' >/dev/null; then
     printf 'breaking\n'
   elif printf '%s\n' "$section" | grep -E '^###[[:space:]]+Features' >/dev/null; then
     printf 'feat\n'
@@ -181,7 +181,10 @@ allowed_scopes() {
   local config="$1"
   local scopes
   scopes="$(
-    awk '/scope-enum/ { inside = 1 } inside { print } inside && /\]/ { exit }' "$config" \
+    awk '/scope-enum/ { inside = 1; next }
+         inside && /^[[:space:]]*\[/ { collect = 1; next }
+         collect && /^[[:space:]]*\]/ { exit }
+         collect { print }' "$config" \
       | tr '\n' ' ' \
       | grep -oE "'[a-z0-9-]+'" \
       | tr -d "'" \
@@ -387,8 +390,19 @@ run_check() {
     add_ok "CHANGELOG.md has a ${CHECK_VERSION} section"
   fi
 
-  local markers
-  markers="$(grep -nE 'TODO|fixup!|squash!' "$changelog" || true)"
+  # Only scan the section for this release; an old released entry may legitimately
+  # mention TODO or fixup! without blocking every future release.
+  local markers=""
+  if [ -n "$CHECK_VERSION" ]; then
+    markers="$(
+      awk -v version="$CHECK_VERSION" '
+        BEGIN { gsub(/\./, "\\.", version) }
+        $0 ~ "^##[[:space:]]+\\[?" version "\\]?([[:space:](]|$)" { inside = 1; next }
+        inside && /^##[[:space:]]/ { exit }
+        inside && /TODO|fixup!|squash!/ { printf "%d:%s\n", NR, $0 }
+      ' "$changelog"
+    )"
+  fi
   if [ -n "$markers" ]; then
     add_error "CHANGELOG.md contains TODO/fixup!/squash! markers:"
     while IFS= read -r line; do
@@ -715,7 +729,11 @@ cmd_smoke() {
     [ -f "$binary" ] || add_error "binary not found: ${binary}"
     if [ -f "$binary" ]; then
       local out
-      out="$("$binary" --version 2>&1 || true)"
+      if out="$("$binary" --version 2>&1)"; then
+        add_ok "repterm --version exits zero"
+      else
+        add_error "repterm --version failed: ${out}"
+      fi
       if [ "$out" = "repterm ${version}" ]; then
         add_ok "repterm --version reports ${version}"
       else
