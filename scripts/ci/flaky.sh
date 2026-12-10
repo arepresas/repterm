@@ -2,8 +2,8 @@
 # Classify failed tests as flaky or deterministic, then triage them.
 #
 # The failed-test list holds plain test names (cargo `test foo ... FAILED` or
-# nextest `FAIL ... binary test` lines). A `binary::test` entry reruns nothing:
-# nextest matches on the test name, so drop the binary id first.
+# nextest `FAIL ... binary test` lines). `failed` emits the test name without
+# the binary id because nextest filtersets match on the test name.
 #
 # The maintainer-owned agent-flaky workflow calls this helper after the `test`
 # job fails. It reruns the failed nextest cases, parses the JUnit output,
@@ -84,7 +84,8 @@ Commands:
               exit 1 only when a deterministic failure remains.
 
 Common options:
-  --failed-tests FILE   One test name per line (nextest `binary::test` is fine).
+  --failed-tests FILE   One test name per line; `failed` emits the nextest test
+                        name without the binary id (for example `tests::my_test`).
   --junit-dir DIR       Directory for round-N.xml files
                         (default: $FLAKY_JUNIT_DIR or target/nextest/flaky).
   --junit FILE          Explicit JUnit file (classify accepts more than one;
@@ -167,6 +168,7 @@ redact_stream() {
     -e 's/(([Pp][Aa][Ss][Ss][Ww][Oo][Rr][Dd]|[Pp][Aa][Ss][Ss][Ww][Dd]|[Ss][Ee][Cc][Rr][Ee][Tt]|[Tt][Oo][Kk][Ee][Nn]|[Aa][Pp][Ii][_-]?[Kk][Ee][Yy]|[Aa][Cc][Cc][Ee][Ss][Ss][_-]?[Kk][Ee][Yy])[[:space:]]*[:=][[:space:]]*)[^[:space:]]+/\1[REDACTED]/g' \
     -e 's/([A-Z0-9_]*(KEY|TOKEN|SECRET|PASSWORD|PASSWD)[A-Z0-9_]*=)[^[:space:]]+/\1[REDACTED]/g' \
     -e 's#(https?://)[^/@[:space:]]+@#\1[REDACTED]@#g' \
+    -e 's/("(password|passwd|secret|token|api[_-]?key)"[[:space:]]*:[[:space:]]*")[^"]*/\1[REDACTED]/g' \
     -e 's/(--(token|password|api-key)[ =]+)[^[:space:]]+/\1[REDACTED]/g'
 }
 
@@ -174,16 +176,13 @@ redact_stream() {
 junit_failed() {
   local file="$1"
   awk '
-    function attr(s, key,    idx, rest) {
-      idx = index(s, " " key "=\"")
-      if (idx > 0) {
-        rest = substr(s, idx + length(key) + 3)
-      } else if (substr(s, 1, length(key) + 2) == key "=\"") {
-        rest = substr(s, length(key) + 3)
-      } else {
-        return ""
+    function attr(line, key,    tag, m) {
+      tag = substr(line, index(line, "<testcase"))
+      if (match(tag, " " key "=\"[^\"]*\"")) {
+        m = substr(tag, RSTART, RLENGTH)
+        return substr(m, length(key) + 4, length(m) - length(key) - 4)
       }
-      return substr(rest, 1, index(rest, "\"") - 1)
+      return ""
     }
     function unescape(s) {
       gsub(/&quot;/, "\"", s)
@@ -217,6 +216,41 @@ junit_failed() {
   ' "$file"
 }
 
+# Print the names of skipped testcases in one JUnit XML file. A skipped rerun
+# is not evidence of a pass, so classify_rows refuses to classify instead of
+# calling it not-reproduced.
+junit_skipped() {
+  local file="$1"
+  awk '
+    function attr(tag,    m) {
+      if (match(tag, / name="[^"]*"/)) return substr(tag, RSTART + 7, RLENGTH - 8)
+      return ""
+    }
+    /<testcase[[:space:]]/ {
+      if (in_case && skipped) print name
+      in_case = 1
+      skipped = 0
+      tag = substr($0, index($0, "<testcase"))
+      name = attr(tag)
+      if ($0 ~ /<(skipped)([[:space:]>/])/) skipped = 1
+      if ($0 ~ /\/>[[:space:]]*$/) {
+        if (skipped) print name
+        in_case = 0
+      }
+      next
+    }
+    in_case && /<(skipped)([[:space:]>/])/ { skipped = 1 }
+    in_case && /<\/testcase>/ {
+      if (skipped) print name
+      in_case = 0
+      next
+    }
+    END {
+      if (in_case && skipped) print name
+    }
+  ' "$file"
+}
+
 # Print the names of testcases that failed an attempt but passed on retry
 # (nextest <flakyFailure>/<flakyError>). A test that only ever produces these
 # markers still flaked, so classify_rows forces status=flaky for it instead of
@@ -224,16 +258,13 @@ junit_failed() {
 junit_flaky() {
   local file="$1"
   awk '
-    function attr(s,    idx, rest) {
-      idx = index(s, " name=\"")
-      if (idx > 0) {
-        rest = substr(s, idx + 7)
-      } else if (substr(s, 1, 6) == "name=\"") {
-        rest = substr(s, 7)
-      } else {
-        return ""
+    function attr(line,    tag, m) {
+      tag = substr(line, index(line, "<testcase"))
+      if (match(tag, / name="[^"]*"/)) {
+        m = substr(tag, RSTART, RLENGTH)
+        return substr(m, 8, length(m) - 8)
       }
-      return substr(rest, 1, index(rest, "\"") - 1)
+      return ""
     }
     /<testcase[[:space:]]/ {
       if (in_case && flaky) print name
@@ -336,6 +367,7 @@ classify_rows() {
     junit_failed "$file" | sort -u > "$tmp/fail-$i"
     junit_flaky "$file" | sort -u > "$tmp/flake-$i"
     junit_cases "$file" | sort -u > "$tmp/cases-$i"
+    junit_skipped "$file" | sort -u > "$tmp/skip-$i"
   done
 
   if [ -n "$tests_file" ] && [ -f "$tests_file" ]; then
@@ -369,6 +401,11 @@ classify_rows() {
       # pass: a deterministic failure could vanish and leave run exiting 0.
       die "test ${test} is missing from a rerun round; refusing to classify"
     fi
+    for ((i = 1; i <= runs; i++)); do
+      if test_matches_failure "$test" "$tmp/skip-$i"; then
+        die "test ${test} was skipped in a rerun round; refusing to classify"
+      fi
+    done
     if [ "$retried" -gt 0 ]; then
       # At least one round failed an attempt and passed on retry: the test
       # flaked even if every round ended green, so never call it deterministic.
@@ -961,8 +998,8 @@ cmd_history() {
       done
       [ -n "$test" ] || die "--test is required"
       case "$status" in
-        flaky | deterministic) ;;
-        *) die "--status must be flaky or deterministic" ;;
+        flaky | deterministic | not-reproduced) ;;
+        *) die "--status must be flaky, deterministic, or not-reproduced" ;;
       esac
       require_int "--failures" "$failures"
       require_int "--runs" "$runs"

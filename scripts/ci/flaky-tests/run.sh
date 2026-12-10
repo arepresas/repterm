@@ -166,6 +166,38 @@ else
   fail "classify keeps an every-round retried pass flaky"
 fi
 
+mkdir -p "$TMP/skipped-junit"
+for round in 1 2 3; do
+  cat > "$TMP/skipped-junit/round-$round.xml" <<'EOF'
+<testsuites><testsuite name="repterm"><testcase name="tests::skipped_one" classname="repterm"><skipped/></testcase></testsuite></testsuites>
+EOF
+done
+printf '%s\n' 'tests::skipped_one' > "$TMP/skipped-failed.txt"
+set +e
+bash "$HELPER" classify --failed-tests "$TMP/skipped-failed.txt" --junit-dir "$TMP/skipped-junit" \
+  --output "$TMP/skipped-class.tsv" >/dev/null 2>&1
+RC=$?
+set -e
+if [ "$RC" -ne 0 ]; then
+  pass "classify refuses a skipped rerun instead of clearing it"
+else
+  fail "classify refuses a skipped rerun instead of clearing it (rc=$RC)"
+fi
+
+printf '%s\n' 'repterm::tests::flaky_one' > "$TMP/binary-failed.txt"
+set +e
+CARGO_LOG="$TMP/binary-cargo.log" FLAKY_CARGO="$TMP/cargo" \
+  bash "$HELPER" rerun --failed-tests "$TMP/binary-failed.txt" \
+  --junit-dir "$TMP/binary-junit" --rounds 1 --retries 0 \
+  --partition count:1/1 --seed 42 >/dev/null 2>&1
+RC=$?
+set -e
+if [ "$RC" -ne 0 ]; then
+  pass "rerun with a binary-prefixed name fails closed instead of passing silently"
+else
+  fail "rerun with a binary-prefixed name fails closed instead of passing silently (rc=$RC)"
+fi
+
 mkdir -p "$TMP/empty-junit"
 bash "$HELPER" classify --failed-tests "$TMP/failed.txt" --junit-dir "$TMP/empty-junit" \
   --output "$TMP/empty-class.tsv" >/dev/null 2>&1 || true
@@ -231,7 +263,7 @@ else
 fi
 
 TOKEN="ghp_$(printf 'a%.0s' {1..32})"
-printf 'running test\nAuthorization: Bearer %s\n' "$TOKEN" > "$TMP/log.txt"
+printf 'running test\nAuthorization: Bearer %s\n{"password": "hunter2"}\n' "$TOKEN" > "$TMP/log.txt"
 bash "$HELPER" comment --pr 80 --classification "$TMP/classification.tsv" \
   --log "$TMP/log.txt" --seed 1234 --junit-dir "$TMP/junit" \
   --dry-run --output "$TMP/comment.md" >/dev/null
@@ -240,7 +272,8 @@ if contains "$COMMENT" "Deterministic failures (1)" &&
   contains "$COMMENT" "Flaky failures (2)" &&
   contains "$COMMENT" "Failing seed: \`1234\`" &&
   contains "$COMMENT" "RUST_BACKTRACE=1" &&
-  contains "$COMMENT" "Authorization: Bearer [REDACTED]"; then
+  contains "$COMMENT" "Authorization: Bearer [REDACTED]" &&
+  ! contains "$COMMENT" "hunter2"; then
   pass "comment separates flaky and deterministic failures and redacts logs"
 else
   fail "comment separates flaky and deterministic failures and redacts logs"
