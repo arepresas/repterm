@@ -19,6 +19,7 @@ Fetch tags so the helper can resolve the previous release, then run the check
 with the current PR title:
 
 ```bash
+gh pr checkout <PR>
 git fetch --tags --force
 title="$(gh pr view <PR> --json title --jq .title)"
 scripts/release/release-check.sh check --title "$title" --base-ref origin/main
@@ -61,8 +62,9 @@ cargo test
 cargo audit
 ```
 
-For the built release artifacts, smoke the `.deb` in the same container the
-issue targets:
+If you built the `.deb` locally, smoke it in the same container the issue
+targets; otherwise run this after step 5, when `release.yml` has produced
+the artifacts:
 
 ```bash
 scripts/release/release-check.sh smoke \
@@ -138,7 +140,9 @@ concurrency:
 
 jobs:
   check:
-    if: startsWith(github.event.pull_request.title, 'chore(release):')
+    if: >-
+      startsWith(github.event.pull_request.title, 'chore(release):') &&
+      github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -154,16 +158,20 @@ jobs:
       - name: Check release readiness and publish the draft
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          PR_BASE_REF: ${{ github.event.pull_request.base.ref }}
         run: |
           scripts/release/release-check.sh publish \
             --pr "${{ github.event.pull_request.number }}" \
-            --title "${{ github.event.pull_request.title }}" \
-            --base-ref "origin/${{ github.event.pull_request.base.ref }}"
+            --title "$PR_TITLE" \
+            --base-ref "origin/$PR_BASE_REF"
 ```
 
 The job is read-only for repository contents and only writes the PR comment and
-`release:blocked` label. Fork PRs never match the release title and do not have
-write access; the real Release PR comes from the same repository.
+`release:blocked` label. It runs only for same-repository Release PRs whose
+title matches, so fork PRs are excluded; the helper also validates the title
+itself. If release-please changes the title, the job skips, so run the step 1
+check manually before merging.
 
 The `.deb` smoke belongs in the release workflow because the package does not
 exist until after the Release PR is merged. Add it to the Linux package job in

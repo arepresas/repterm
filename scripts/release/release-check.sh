@@ -166,11 +166,11 @@ changelog_bump_for_version() {
     ' "$file"
   )"
   if printf '%s\n' "$section" \
-    | grep -qiE '^###[[:space:]]+(. )?BREAKING[[:space:]]+CHANGES'; then
+    | grep -iE '^###[[:space:]]+(. )?BREAKING[[:space:]]+CHANGES' >/dev/null; then
     printf 'breaking\n'
-  elif printf '%s\n' "$section" | grep -qE '^###[[:space:]]+Features'; then
+  elif printf '%s\n' "$section" | grep -E '^###[[:space:]]+Features' >/dev/null; then
     printf 'feat\n'
-  elif printf '%s\n' "$section" | grep -qE '^###[[:space:]]+Bug Fixes'; then
+  elif printf '%s\n' "$section" | grep -E '^###[[:space:]]+Bug Fixes' >/dev/null; then
     printf 'fix\n'
   else
     return 1
@@ -196,8 +196,11 @@ allowed_scopes() {
 }
 
 has_scope() {
-  local scope="$1" config="$2"
-  allowed_scopes "$config" | grep -Fxq -- "$scope"
+  local scope="$1" config="$2" scopes
+  scopes="$(allowed_scopes "$config")"
+  # Read all input; `grep -q` can close the pipe early, and `pipefail` would
+  # then report a spurious miss when the producer receives SIGPIPE.
+  printf '%s\n' "$scopes" | grep -Fx -- "$scope" >/dev/null
 }
 
 prev_version_from_ref() {
@@ -277,7 +280,7 @@ collect_commits() {
       type="${BASH_REMATCH[1]}"
       scope="${BASH_REMATCH[3]}"
       bang="${BASH_REMATCH[4]}"
-      if ! printf '%s\n' " $ALLOWED_TYPES " | grep -Fq " ${type} "; then
+      if ! printf '%s\n' " $ALLOWED_TYPES " | grep -F -- " ${type} " >/dev/null; then
         add_error "commit ${sha:0:8} uses an unknown type '${type}': ${subject}"
       fi
       if [ -n "$scope" ] && ! has_scope "$scope" "$config"; then
@@ -286,7 +289,7 @@ collect_commits() {
 
       breaking=0
       [ -n "$bang" ] && breaking=1
-      if printf '%s\n' "$body" | grep -qiE '^BREAKING[ -]CHANGE:'; then
+      if printf '%s\n' "$body" | grep -iE '^BREAKING[ -]CHANGE:' >/dev/null; then
         breaking=1
       fi
       if [ "$breaking" -eq 1 ]; then
@@ -372,6 +375,8 @@ run_check() {
     else
       add_warning "could not read the version from ${manifest}"
     fi
+  else
+    add_error ".release-please-manifest.json not found: ${manifest}"
   fi
 
   if [ -z "$CHECK_VERSION" ]; then
@@ -535,7 +540,7 @@ run_notes() {
 
     breaking=0
     [[ "$subject" =~ ^[a-z]+(\([a-z0-9-]+\))?!: ]] && breaking=1
-    if printf '%s\n' "$body" | grep -qiE '^BREAKING[ -]CHANGE:'; then
+    if printf '%s\n' "$body" | grep -iE '^BREAKING[ -]CHANGE:' >/dev/null; then
       breaking=1
     fi
 
@@ -711,12 +716,12 @@ cmd_smoke() {
     if [ -f "$binary" ]; then
       local out
       out="$("$binary" --version 2>&1 || true)"
-      if printf '%s\n' "$out" | grep -Fq "$version"; then
+      if [ "$out" = "repterm ${version}" ]; then
         add_ok "repterm --version reports ${version}"
       else
         add_error "repterm --version does not report ${version}: ${out}"
       fi
-      if printf '%s\n' "$out" | grep -Eq '^repterm[[:space:]]+[0-9]+\.[0-9]+\.[0-9]+'; then
+      if printf '%s\n' "$out" | grep -Eqx 'repterm[[:space:]]+[0-9]+\.[0-9]+\.[0-9]+'; then
         add_ok "repterm --version output is well formed"
       else
         add_error "repterm --version output is not 'repterm X.Y.Z': ${out}"
@@ -739,7 +744,7 @@ cmd_smoke() {
           add_error ".deb control Version '${deb_version}' does not match ${version}"
         fi
         if dpkg-deb --contents "$deb" 2>/dev/null \
-          | grep -qE '(^|[[:space:]])\.?/?usr/bin/repterm$'; then
+          | grep -E '(^|[[:space:]])\.?/?usr/bin/repterm$' >/dev/null; then
           add_ok ".deb contains /usr/bin/repterm"
         else
           add_error ".deb does not contain /usr/bin/repterm"
@@ -933,17 +938,41 @@ cmd_publish() {
   body_file="$(mktemp "${TMPDIR:-/tmp}/release-check.XXXXXX")"
   TMP_FILES+=("$body_file")
   printf '%s\n' "$body" > "$body_file"
-  gh pr comment "$pr" "${gh_repo[@]}" --body-file "$body_file" >/dev/null
-  echo "Posted release readiness comment on PR #${pr}." >&2
+
+  local repo_slug="$repo"
+  if [ -z "$repo_slug" ]; then
+    repo_slug="${GITHUB_REPOSITORY:-}"
+  fi
+  if [ -z "$repo_slug" ]; then
+    repo_slug="$(gh repo view --json nameWithOwner --jq .nameWithOwner 2>/dev/null || true)"
+  fi
+  local existing_comment=""
+  if [ -n "$repo_slug" ]; then
+    existing_comment="$(
+      gh api "repos/${repo_slug}/issues/${pr}/comments" --paginate \
+        --jq '.[] | select(.body | startswith("<!-- agent-release-check -->")) | .id' \
+        2>/dev/null | tail -n 1 || true
+    )"
+  fi
+  if [ -n "$existing_comment" ]; then
+    gh api --method PATCH "repos/${repo_slug}/issues/comments/${existing_comment}" \
+      -F "body=@${body_file}" >/dev/null
+    echo "Updated release readiness comment on PR #${pr}." >&2
+  else
+    gh pr comment "$pr" "${gh_repo[@]}" --body-file "$body_file" >/dev/null
+    echo "Posted release readiness comment on PR #${pr}." >&2
+  fi
 
   gh label create "$LABEL_BLOCKED" --force --color 'B60205' \
     --description 'Release readiness checks failed' "${gh_repo[@]}" >/dev/null 2>&1 || true
   if [ "$CHECK_OK" -eq 1 ]; then
     gh pr edit "$pr" "${gh_repo[@]}" --remove-label "$LABEL_BLOCKED" >/dev/null 2>&1 || true
     echo "Release checks passed; ${LABEL_BLOCKED} is not applied." >&2
+    return 0
   else
     gh pr edit "$pr" "${gh_repo[@]}" --add-label "$LABEL_BLOCKED" >/dev/null
     echo "Release checks failed; applied ${LABEL_BLOCKED}." >&2
+    return 1
   fi
 }
 

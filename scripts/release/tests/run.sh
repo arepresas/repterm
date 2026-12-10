@@ -258,7 +258,9 @@ if [ "$RC" -eq 0 ] && contains "$SMOKE" '**Result:** `ready`' \
 else
   fail "artifact smoke passes (rc=$RC): $SMOKE"
 fi
-if [ -n "$DEB" ] && contains "$SMOKE" '.deb control Version is 0.8.0'; then
+if [ -z "$DEB" ]; then
+  echo "dpkg-deb not installed; skipping .deb metadata assertion"
+elif contains "$SMOKE" '.deb control Version is 0.8.0'; then
   pass ".deb control metadata is checked"
 else
   fail ".deb control metadata is checked (rc=$RC): $SMOKE"
