@@ -29,13 +29,15 @@
 #   scripts/ci/flaky.sh badge [--open N | --repo OWNER/REPO]
 #
 # Classification:
-#   deterministic  the test fails in every rerun (for example 3/3)
-#   flaky          the test fails in some reruns (for example 1/3)
-#   not-reproduced the test passes every rerun; reported, never quarantined
+#   deterministic  the test fails every rerun (for example 3/3)
+#   flaky          the test fails some reruns, or fails an attempt and passes
+#                  on retry (nextest <flakyFailure>); flaky tests quarantine
+#   not-reproduced the test passes every rerun with no failed attempt;
+#                  reported, never quarantined
 #
-# The helper exits nonzero from `run` only when a deterministic failure is
-# present. A flaky-only result exits 0 so a workflow can skip agent-fix-review
-# instead of trying to fix code that is not broken.
+# `run` exits 1 only when a deterministic failure is present. A flaky-only
+# result exits 0 so a workflow can skip agent-fix-review instead of trying to
+# fix code that is not broken. Operational errors exit 2.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
@@ -101,6 +103,7 @@ Common options:
   --base-ref REF        Quarantine PR base and main check (default main).
   --on-main             Quarantine flaky tests; the workflow sets this only for
                         a failed run on main, never for a pull request.
+  --no-quarantine       Skip quarantine even with --on-main (triage-only runs).
   --file FILE           Source file for quarantine (otherwise search src/tests).
   --dry-run             Print actions and do not mutate files, comments, issues,
                         git, or history.
@@ -332,11 +335,10 @@ read_test_list() {
 }
 
 test_matches_failure() {
-  local test="$1" failed_file="$2" suffix="${1##*::}"
+  # Exact full-name match only. A leaf-name fallback would let tests::foo pass
+  # because an unrelated crate-root foo ran, hiding a deterministic failure.
+  local test="$1" failed_file="$2"
   grep -Fxq -- "$test" "$failed_file" && return 0
-  if [ "$suffix" != "$test" ]; then
-    grep -Fxq -- "$suffix" "$failed_file" && return 0
-  fi
   return 1
 }
 

@@ -387,8 +387,9 @@ scripts/ci/flaky.sh failed --log test.log --output failed.txt
 scripts/ci/flaky.sh rerun --failed-tests failed.txt --junit-dir junit \
   --rounds 3 --retries 3 --partition count:1/1 --seed "$GITHUB_RUN_ID"
 
-# deterministic == failed every round; flaky == failed some rounds; a test that
-# passes every rerun is not-reproduced and is never quarantined.
+# deterministic == failed every round; flaky == failed some rounds or failed
+# an attempt and passed on retry; a test that passes every rerun with no
+# failed attempt is not-reproduced and is never quarantined.
 scripts/ci/flaky.sh classify --failed-tests failed.txt --junit-dir junit \
   --output classification.tsv
 
@@ -539,19 +540,27 @@ jobs:
       - run: gh auth setup-git
       # workflow_run.pull_requests is empty for fork PRs, so resolve the PR
       # from the run head (same lookup agent-perf-comment.yml uses).
+      # `gh pr list --jq` takes only a jq expression, so pipe to jq for --arg.
+      # workflow_run.pull_requests is empty for fork PRs, so resolve from the
+      # run head SHA (same lookup agent-perf-comment.yml uses).
       - name: Resolve PR
         id: pr
         run: |
           set -euo pipefail
           PR_NUMBER="$(gh pr list --repo "$GITHUB_REPOSITORY" --state open \
-            --limit 100 --json number,headRefOid,isCrossRepository \
-            --jq --arg sha "$HEAD_SHA" \
-            '[.[] | select(.headRefOid == $sha)][0].number // empty')"
+            --limit 100 --json number,headRefOid \
+            | jq --arg sha "$HEAD_SHA" -r \
+              '[.[] | select(.headRefOid == $sha)][0].number // empty')"
           if [ -z "${PR_NUMBER:-}" ] && [ "${HEAD_OWNER:-}" = "${GITHUB_REPOSITORY%%/*}" ]; then
             PR_NUMBER="$(gh pr list --repo "$GITHUB_REPOSITORY" --state open \
               --limit 100 --json number,headRefName \
-              --jq --arg branch "$HEAD_BRANCH" \
-              '[.[] | select(.headRefName == $branch)][0].number // empty')"
+              | jq --arg branch "$HEAD_BRANCH" -r \
+                '[.[] | select(.headRefName == $branch)][0].number // empty')"
+          fi
+          if [ -n "${PR_NUMBER:-}" ]; then
+            resolved="$(gh pr view "$PR_NUMBER" --repo "$GITHUB_REPOSITORY" \
+              --json headRefOid --jq .headRefOid)"
+            [ "$resolved" = "$HEAD_SHA" ] || PR_NUMBER=""
           fi
           echo "pr_number=${PR_NUMBER:-}" >> "$GITHUB_OUTPUT"
       - run: |

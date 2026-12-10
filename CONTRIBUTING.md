@@ -49,8 +49,10 @@ that is not broken. Use the flaky protocol instead:
 1. Rerun the failed tests three times with nextest and keep the JUnit output:
    `scripts/ci/flaky.sh rerun --failed-tests failed.txt --junit-dir junit`.
 2. Classify the reruns. A test that fails every round is **deterministic** and
-   is a real failure. A test that fails only some rounds is **flaky**. A test
-   that passes every rerun is **not-reproduced** and is not quarantined.
+   is a real failure. A test that fails only some rounds is **flaky**, as is
+   a test that fails an attempt and passes on retry. A test that passes
+   every rerun with no failed attempt is **not-reproduced** and is not
+   quarantined.
    `cargo nextest run --retries 3` alone is not a diagnosis: it hides
    the difference.
 3. On a pull request, `scripts/ci/flaky.sh comment` posts the classification,
