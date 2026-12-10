@@ -127,6 +127,23 @@ else
   fail "classify treats a retried pass as flaky, not deterministic"
 fi
 
+mkdir -p "$TMP/always-retry-junit"
+for round in 1 2 3; do
+  cat > "$TMP/always-retry-junit/round-$round.xml" <<'EOF'
+<testsuites><testsuite name="repterm">
+<testcase name="tests::always_retries" classname="repterm"><flakyFailure message="boom"/></testcase>
+</testsuite></testsuites>
+EOF
+done
+printf '%s\n' 'tests::always_retries' > "$TMP/always-retry-failed.txt"
+bash "$HELPER" classify --failed-tests "$TMP/always-retry-failed.txt" --junit-dir "$TMP/always-retry-junit" \
+  --output "$TMP/always-retry-class.tsv"
+if grep -Fq $'flaky\t3\t3\ttests::always_retries' "$TMP/always-retry-class.tsv"; then
+  pass "classify keeps an every-round retried pass flaky"
+else
+  fail "classify keeps an every-round retried pass flaky"
+fi
+
 mkdir -p "$TMP/empty-junit"
 bash "$HELPER" classify --failed-tests "$TMP/failed.txt" --junit-dir "$TMP/empty-junit" \
   --output "$TMP/empty-class.tsv" >/dev/null 2>&1 || true

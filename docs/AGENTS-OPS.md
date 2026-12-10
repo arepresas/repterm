@@ -471,6 +471,10 @@ jobs:
       - if: steps.log.outputs.has_log == 'true'
         run: |
           set -euo pipefail
+          # The checkout above is PR-controlled code. Restore the helper from
+          # the trusted base SHA before it runs or classifies anything.
+          git fetch --depth=1 origin "${{ github.event.repository.default_branch }}"
+          git checkout "origin/${{ github.event.repository.default_branch }}" -- scripts/ci/
           env -u GH_TOKEN scripts/ci/flaky.sh failed \
             --log artifacts/test.log --output failed.txt
           [ -s failed.txt ] || exit 0
@@ -544,6 +548,10 @@ jobs:
           if [ "$WORKFLOW_EVENT" = "push" ] && [ "$HEAD_BRANCH" = "main" ]; then
             while IFS=$'\t' read -r status _failures _runs test; do
               [ "$status" = "flaky" ] || continue
+              # Each quarantine branch starts at the base ref; without the
+              # detach, a second test in the same file inherits the first
+              # branch and git refuses the checkout on the dirty file.
+              git checkout --detach "origin/${{ github.event.repository.default_branch }}"
               scripts/ci/flaky.sh quarantine --test "$test" --apply \
                 --seed "$FLAKY_SEED"
             done < triage/classification.tsv

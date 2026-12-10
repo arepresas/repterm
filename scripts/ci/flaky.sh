@@ -213,6 +213,48 @@ junit_failed() {
   ' "$file"
 }
 
+# Print the names of testcases that failed an attempt but passed on retry
+# (nextest <flakyFailure>/<flakyError>). A test that only ever produces these
+# markers still flaked, so classify_rows forces status=flaky for it instead of
+# letting a 3/3 count look deterministic.
+junit_flaky() {
+  local file="$1"
+  awk '
+    function attr(s,    idx, rest) {
+      idx = index(s, " name=\"")
+      if (idx > 0) {
+        rest = substr(s, idx + 7)
+      } else if (substr(s, 1, 6) == "name=\"") {
+        rest = substr(s, 7)
+      } else {
+        return ""
+      }
+      return substr(rest, 1, index(rest, "\"") - 1)
+    }
+    /<testcase[[:space:]]/ {
+      if (in_case && flaky) print name
+      in_case = 1
+      flaky = 0
+      name = attr($0)
+      if ($0 ~ /<(flakyFailure|flakyError)([[:space:]>/])/) flaky = 1
+      if ($0 ~ /\/>[[:space:]]*$/) {
+        if (flaky) print name
+        in_case = 0
+      }
+      next
+    }
+    in_case && /<(flakyFailure|flakyError)([[:space:]>/])/ { flaky = 1 }
+    in_case && /<\/testcase>/ {
+      if (flaky) print name
+      in_case = 0
+      next
+    }
+    END {
+      if (in_case && flaky) print name
+    }
+  ' "$file"
+}
+
 junit_files_for() {
   local dir="$1" only="${2:-}"
   local pattern='*.xml'
@@ -263,6 +305,7 @@ classify_rows() {
   for file in "${files[@]}"; do
     i=$((i + 1))
     junit_failed "$file" | sort -u > "$tmp/fail-$i"
+    junit_flaky "$file" | sort -u > "$tmp/flake-$i"
   done
 
   if [ -n "$tests_file" ] && [ -f "$tests_file" ]; then
@@ -278,12 +321,20 @@ classify_rows() {
   while IFS= read -r test; do
     [ -n "$test" ] || continue
     failures=0
+    retried=0
     for ((i = 1; i <= runs; i++)); do
       if test_matches_failure "$test" "$tmp/fail-$i"; then
         failures=$((failures + 1))
       fi
+      if test_matches_failure "$test" "$tmp/flake-$i"; then
+        retried=$((retried + 1))
+      fi
     done
-    if [ "$failures" -ge "$runs" ]; then
+    if [ "$retried" -gt 0 ]; then
+      # At least one round failed an attempt and passed on retry: the test
+      # flaked even if every round ended green, so never call it deterministic.
+      status="flaky"
+    elif [ "$failures" -ge "$runs" ]; then
       status="deterministic"
     elif [ "$failures" -eq 0 ]; then
       status="not-reproduced"
@@ -623,8 +674,10 @@ quarantine_test() {
   [ -n "$line" ] || die "could not locate fn ${name} in ${file}"
 
   if [ "$line" -gt 1 ] && sed -n "$((line - 1))p" "$file" | grep -q '^[[:space:]]*#\[ignore'; then
-    echo "Quarantine already present for ${test} in ${file}." >&2
-    return 0
+    echo "Quarantine already present for ${test} in ${file}; checking the PR." >&2
+    skip_edit=1
+  else
+    skip_edit=0
   fi
 
   if [ "$apply" -eq 0 ]; then
@@ -645,13 +698,17 @@ quarantine_test() {
   fi
 
   tmp="$(tmp_root)/quarantined.rs"
-  awk -v line="$line" -v issue="$issue" '
-    NR == line {
-      print "// TODO(#" issue "): remove #[ignore] after fixing this flaky test."
-      print "#[ignore = \"flaky: #" issue "\"]"
-    }
-    { print }
-  ' "$file" > "$tmp"
+  if [ "$skip_edit" -eq 0 ]; then
+    awk -v line="$line" -v issue="$issue" '
+      NR == line {
+        print "// TODO(#" issue "): remove #[ignore] after fixing this flaky test."
+        print "#[ignore = \"flaky: #" issue "\"]"
+      }
+      { print }
+    ' "$file" > "$tmp"
+  else
+    cp -- "$file" "$tmp"
+  fi
 
   if [ -n "$patch_output" ]; then
     diff -u "$file" "$tmp" > "$patch_output" || true
@@ -663,8 +720,10 @@ quarantine_test() {
     return 0
   fi
 
-  chmod --reference="$file" "$tmp"
-  mv "$tmp" "$file"
+  if [ "$skip_edit" -eq 0 ]; then
+    chmod --reference="$file" "$tmp"
+    mv "$tmp" "$file"
+  fi
 
   if [ "$no_pr" -eq 1 ] || [ -z "$REPO" ]; then
     echo "Applied quarantine to ${file}:${line} (no PR)." >&2
