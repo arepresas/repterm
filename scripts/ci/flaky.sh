@@ -556,7 +556,14 @@ comment_body() {
   echo "| --- | --- | --- |"
   while IFS=$'\t' read -r status failures runs test; do
     [ -n "${test:-}" ] || continue
-    echo "| \`${test}\` | ${status} | ${failures}/${runs} |"
+    case "$status" in
+      flaky | deterministic | not-reproduced) ;;
+      *) status="unknown" ;;
+    esac
+    # The classification comes from a PR-influenced artifact; escape the test
+    # name so a crafted row cannot inject Markdown/HTML into the comment.
+    safe_test="$(printf '%s' "$test" | tr '\n\r\t' '   ' | jq -Rsr '@html' | sed 's/|/\&#124;/g')"
+    echo "| <code>${safe_test}</code> | ${status} | ${failures}/${runs} |"
   done < "$classification"
   echo
   echo "Failing seed: \`${seed:-unknown}\`"
@@ -742,7 +749,7 @@ quarantine_test() {
   )"
   if [[ "$existing_pr" =~ ^[0-9]+$ ]]; then
     echo "Quarantine PR for ${test} already open (#${existing_pr}); skipping." >&2
-    git -C "$REPO_ROOT" checkout -- -- "$file" 2>/dev/null || true
+    git -C "$REPO_ROOT" checkout -- "$file" 2>/dev/null || true
     return 0
   fi
   if ! git -C "$REPO_ROOT" diff --quiet -- "$file"; then
@@ -1078,6 +1085,7 @@ cmd_run() {
   [ -f "$failed_tests" ] || die "failed-test list not found: $failed_tests"
   require_int "--rounds" "$rounds"
   require_int "--retries" "$retries"
+  ((rounds > 0)) || die "--rounds must be greater than zero"
 
   local tmp rows classification flaky deterministic branch
   local -a comment_args
