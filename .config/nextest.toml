@@ -10,10 +10,6 @@ fail-fast = false
 retries = 0
 slow-timeout = { period = "60s", terminate-after = 2 }
 
-# Flaky-test triage reruns every failed case for three rounds. The helper also
-# passes --retries 3 and --partition on the command line so the workflow does
+# Flaky-test triage reruns every failed case for three rounds. The helper
+# passes --retries and --partition on the command line so the workflow does
 # not depend on a local nextest profile being selected.
-[profile.flaky]
-fail-fast = false
-retries = 3
-slow-timeout = { period = "60s", terminate-after = 2 }

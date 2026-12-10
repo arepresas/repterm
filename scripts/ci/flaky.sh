@@ -169,10 +169,16 @@ redact_stream() {
 junit_failed() {
   local file="$1"
   awk '
-    function attr(s, key,    pattern) {
-      pattern = key "=\"[^\"]*\""
-      if (!match(s, pattern)) return ""
-      return substr(s, RSTART + length(key) + 2, RLENGTH - length(key) - 3)
+    function attr(s, key,    idx, rest) {
+      idx = index(s, " " key "=\"")
+      if (idx > 0) {
+        rest = substr(s, idx + length(key) + 3)
+      } else if (substr(s, 1, length(key) + 2) == key "=\"") {
+        rest = substr(s, length(key) + 3)
+      } else {
+        return ""
+      }
+      return substr(rest, 1, index(rest, "\"") - 1)
     }
     function unescape(s) {
       gsub(/&quot;/, "\"", s)
@@ -187,14 +193,14 @@ junit_failed() {
       in_case = 1
       failed = 0
       name = attr($0, "name")
-      if ($0 ~ /<(failure|error)([[:space:]>])/) failed = 1
+      if ($0 ~ /<(failure|error)([[:space:]>/])/) failed = 1
       if ($0 ~ /\/>[[:space:]]*$/) {
         if (failed) print unescape(name)
         in_case = 0
       }
       next
     }
-    in_case && /<(failure|error)([[:space:]>])/ { failed = 1 }
+    in_case && /<(failure|error)([[:space:]>/])/ { failed = 1 }
     in_case && /<\/testcase>/ {
       if (failed) print unescape(name)
       in_case = 0
@@ -207,8 +213,10 @@ junit_failed() {
 }
 
 junit_files_for() {
-  local dir="$1"
-  find "$dir" -maxdepth 1 -type f -name '*.xml' -print 2>/dev/null \
+  local dir="$1" only="${2:-}"
+  local pattern='*.xml'
+  [ "$only" = "--rounds-only" ] && pattern='round-*.xml'
+  find "$dir" -maxdepth 1 -type f -name "$pattern" -print 2>/dev/null \
     | sort
 }
 
@@ -237,7 +245,7 @@ classify_rows() {
 
   files_file="$tmp/junit-files"
   if [ -n "$junit_dir" ]; then
-    junit_files_for "$junit_dir" > "$files_file"
+    junit_files_for "$junit_dir" --rounds-only > "$files_file"
   else
     : > "$files_file"
   fi
@@ -276,6 +284,8 @@ classify_rows() {
     done
     if [ "$failures" -ge "$runs" ]; then
       status="deterministic"
+    elif [ "$failures" -eq 0 ]; then
+      status="not-reproduced"
     else
       status="flaky"
     fi
@@ -290,15 +300,6 @@ rows_to_json() {
     [inputs | split("\t")
       | {status: .[0], failures: (.[1] | tonumber), runs: (.[2] | tonumber), test: .[3]}]
   '
-}
-
-write_or_print() {
-  local output="$1" file="$2"
-  if [ -n "$output" ]; then
-    cp "$file" "$output"
-  else
-    cat "$file"
-  fi
 }
 
 rerun_tests() {
@@ -349,8 +350,10 @@ rerun_tests() {
       continue
     fi
     echo "Rerunning failed tests with seed ${seed} (round ${round}/${rounds})..." >&2
+    # Test binaries inherit the job environment; keep the PAT out of reach of
+    # compromised dependencies while cargo and the tests execute.
     set +e
-    "${cmd[@]}" 2>&1 | tee "$tmp/round-$round.log"
+    env -u GH_TOKEN "${cmd[@]}" 2>&1 | tee "$tmp/round-$round.log"
     rc="${PIPESTATUS[0]}"
     set -e
     # A failed round is expected: every failure is evidence for the classifier.
@@ -483,11 +486,7 @@ comment_body() {
   echo "| --- | --- | --- |"
   while IFS=$'\t' read -r status failures runs test; do
     [ -n "${test:-}" ] || continue
-    if [ "$status" = "deterministic" ]; then
-      echo "| \`${test}\` | deterministic | ${failures}/${runs} |"
-    else
-      echo "| \`${test}\` | flaky | ${failures}/${runs} |"
-    fi
+    echo "| \`${test}\` | ${status} | ${failures}/${runs} |"
   done < "$classification"
   echo
   echo "Failing seed: \`${seed:-unknown}\`"
@@ -657,7 +656,11 @@ quarantine_test() {
   branch="agent/quarantine-${issue}"
   title="test(ci): quarantine flaky test ${name}"
   if ! git -C "$REPO_ROOT" diff --quiet -- "$file"; then
-    git -C "$REPO_ROOT" checkout -B "$branch"
+    if [ -n "$base_ref" ]; then
+      git -C "$REPO_ROOT" checkout -B "$branch" "origin/${base_ref}"
+    else
+      git -C "$REPO_ROOT" checkout -B "$branch"
+    fi
     git -C "$REPO_ROOT" add -- "$file"
     git -C "$REPO_ROOT" -c user.name="github-actions[bot]" \
       -c user.email="github-actions[bot]@users.noreply.github.com" \
@@ -688,13 +691,20 @@ cmd_failed() {
   done
   [ -n "$log" ] || die "--log is required"
   [ -f "$log" ] || die "log not found: $log"
-  local tests
+  local tests clean
+  clean="$(sed -e 's/\x1b\[[0-9;]*[A-Za-z]//g' "$log")"
   tests="$(
-    sed -nE \
+    printf '%s\n' "$clean" | sed -nE \
       -e 's/^test[[:space:]]+(.+)[[:space:]]+\.\.\.[[:space:]]+FAILED.*/\1/p' \
-      -e 's/^[[:space:]]*FAIL[[:space:]]+\[[^]]*\][[:space:]]+([^[:space:]]+).*/\1/p' \
-      "$log" | sort -u
+      -e 's/^[[:space:]]*FAIL[[:space:]]+\[[^]]*\][[:space:]]+[^[:space:]]+[[:space:]]+(.+)$/\1/p' \
+      | sort -u
   )"
+  if [ -z "$tests" ]; then
+    if [ -n "$output" ]; then
+      : > "$output"
+    fi
+    return 0
+  fi
   if [ -n "$output" ]; then
     printf '%s\n' "$tests" > "$output"
   else
@@ -992,6 +1002,7 @@ cmd_run() {
 
   flaky="$(awk -F '\t' '$1 == "flaky" { count++ } END { print count + 0 }' "$classification")"
   deterministic="$(awk -F '\t' '$1 == "deterministic" { count++ } END { print count + 0 }' "$classification")"
+  notreproduced="$(awk -F '\t' '$1 == "not-reproduced" { count++ } END { print count + 0 }' "$classification")"
 
   branch="${GITHUB_REF_NAME:-$(git -C "$REPO_ROOT" branch --show-current 2>/dev/null || true)}"
   if [ "$dry_run" -eq 0 ]; then
@@ -1001,9 +1012,11 @@ cmd_run() {
 
   if [ -n "$pr" ]; then
     comment_args=(
-      --pr "$pr" --classification "$classification" --log "$log"
-      --seed "$seed" --junit-dir "$junit_dir" --output "$output"
+      --pr "$pr" --classification "$classification" --junit-dir "$junit_dir"
     )
+    if [ -n "$log" ]; then comment_args+=(--log "$log"); fi
+    if [ -n "$seed" ]; then comment_args+=(--seed "$seed"); fi
+    if [ -n "$output" ]; then comment_args+=(--output "$output"); fi
     if [ "$dry_run" -eq 1 ]; then
       comment_args+=(--dry-run)
     fi
@@ -1017,6 +1030,11 @@ cmd_run() {
       while IFS=$'\t' read -r _status _failures _runs test; do
         [ -n "${test:-}" ] || continue
         [ "$_status" = "flaky" ] || continue
+        # Base each quarantine PR on the base ref, not the previous
+        # quarantine commit, so stacked branches never share commits.
+        if [ -n "$base_ref" ]; then
+          git -C "$REPO_ROOT" checkout --detach "origin/${base_ref}" >/dev/null
+        fi
         quarantine_test "$test" "" $((dry_run == 0 ? 1 : 0)) 0 "" "$seed" \
           "$base_ref" "" ""
       done < "$classification"
@@ -1036,7 +1054,7 @@ cmd_run() {
     echo "flaky: ${deterministic} deterministic failure(s); agent-fix-review may proceed." >&2
     return 1
   fi
-  echo "flaky: ${flaky} flaky test(s); no deterministic failure, skip agent-fix-review." >&2
+  echo "flaky: ${flaky} flaky, ${notreproduced} not-reproduced test(s); no deterministic failure, skip agent-fix-review." >&2
   return 0
 }
 

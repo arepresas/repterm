@@ -84,6 +84,36 @@ if grep -Fq "tests::flaky_one" "$TMP/extracted.txt" &&
 else
   fail "failed extracts cargo test and nextest failure lines"
 fi
+if grep -qx 'repterm::tests' "$TMP/extracted.txt"; then
+  fail "failed emitted the nextest binary id instead of the test name"
+else
+  pass "failed ignored the nextest binary id"
+fi
+
+printf 'running 1 test\nFAIL [   0.05s] repterm::tests tests::only_nextest\n' > "$TMP/nextest-only.log"
+bash "$HELPER" failed --log "$TMP/nextest-only.log" --output "$TMP/nextest-only.txt"
+if grep -qx 'tests::only_nextest' "$TMP/nextest-only.txt" &&
+  ! grep -qx 'repterm::tests' "$TMP/nextest-only.txt"; then
+  pass "failed parses a nextest-only log by test name"
+else
+  fail "failed parses a nextest-only log by test name"
+fi
+
+printf '\x1b[1mtest colored::case ... FAILED\x1b[0m\n' > "$TMP/ansi.log"
+bash "$HELPER" failed --log "$TMP/ansi.log" --output "$TMP/ansi.txt"
+if grep -qx 'colored::case' "$TMP/ansi.txt"; then
+  pass "failed strips ANSI escapes before parsing"
+else
+  fail "failed strips ANSI escapes before parsing"
+fi
+
+: > "$TMP/empty.log"
+bash "$HELPER" failed --log "$TMP/empty.log" --output "$TMP/empty.txt"
+if [ -s "$TMP/empty.txt" ]; then
+  fail "failed writes nothing for a log without failures"
+else
+  pass "failed writes nothing for a log without failures"
+fi
 
 bash "$HELPER" classify --failed-tests "$TMP/failed.txt" --junit-dir "$TMP/junit" \
   --output "$TMP/classification.tsv"
@@ -124,7 +154,8 @@ else
   fail "history import records the seed and PR"
 fi
 
-printf 'running test\nAuthorization: Bearer ghp_abcdefghijklmnopqrstuvwxyz123456\n' > "$TMP/log.txt"
+TOKEN="ghp_$(printf 'a%.0s' {1..32})"
+printf 'running test\nAuthorization: Bearer %s\n' "$TOKEN" > "$TMP/log.txt"
 bash "$HELPER" comment --pr 80 --classification "$TMP/classification.tsv" \
   --log "$TMP/log.txt" --seed 1234 --junit-dir "$TMP/junit" \
   --dry-run --output "$TMP/comment.md" >/dev/null
@@ -243,8 +274,8 @@ CARGO_LOG="$TMP/run-cargo.log" FLAKY_CARGO="$TMP/cargo" \
 RC=$?
 if [ "$RC" -eq 0 ] &&
   grep -Fq "Flaky test history" "$TMP/step-summary.md" &&
-  grep -Fq "flaky: 1 open" "$TMP/step-summary.md" &&
-  jq -e 'length == 1 and .[0].status == "flaky" and .[0].test == "tests::flaky_one"' \
+  grep -Fq "flaky: 0 open" "$TMP/step-summary.md" &&
+  jq -e 'length == 1 and .[0].status == "not-reproduced" and .[0].test == "tests::flaky_one"' \
     "$TMP/run-summary-history.json" >/dev/null 2>&1; then
   pass "run records history and appends the trend to the job summary"
 else
