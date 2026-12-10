@@ -574,9 +574,11 @@ comment_body() {
   if [ -n "$log" ] && [ -s "$log" ]; then
     echo "<details><summary>Log slice (last 100 lines)</summary>"
     echo
-    echo '```text'
-    tail -n 100 "$log" | redact_stream
-    echo '```'
+    echo '<pre>'
+    # HTML-escape the slice: a raw fence lets ``` or HTML in the log break
+    # out of the block and inject content into a PAT-posted comment.
+    tail -n 100 "$log" | redact_stream | jq -Rsr '@html | split("\n") | .[:-1] | join("\n")'
+    echo '</pre>'
     echo
     echo "</details>"
   fi
@@ -608,7 +610,6 @@ source_file_for_test() {
 
 quarantine_body() {
   local test="$1" issue="$2" seed="$3"
-  local name="${test##*::}"
   cat <<EOF
 ### Flaky test
 

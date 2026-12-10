@@ -472,9 +472,11 @@ jobs:
         run: |
           set -euo pipefail
           # The checkout above is PR-controlled code. Restore the helper from
-          # the trusted base SHA before it runs or classifies anything.
-          git fetch --depth=1 origin "${{ github.event.repository.default_branch }}"
-          git checkout "origin/${{ github.event.repository.default_branch }}" -- scripts/ci/
+          # the base repository before it runs or classifies anything: origin
+          # points at the fork here, so fetch the base explicitly.
+          git fetch --depth=1 "https://github.com/${{ github.repository }}.git" \
+            "${{ github.event.repository.default_branch }}"
+          git checkout FETCH_HEAD -- scripts/ci/
           env -u GH_TOKEN scripts/ci/flaky.sh failed \
             --log artifacts/test.log --output failed.txt
           [ -s failed.txt ] || exit 0
@@ -525,7 +527,8 @@ jobs:
           [ -s triage/classification.tsv ] || exit 0
           # Restore the previous history artifact so the trend and badge reflect
           # more than this one failed run on an ephemeral runner.
-          prev="$(gh run list --workflow=agent-flaky.yml --status success --limit 1 --json databaseId --jq '.[0].databaseId' 2>/dev/null || true)"
+          prev="$(gh run list --workflow=agent-flaky.yml --status success \
+            --branch main --limit 1 --json databaseId --jq '.[0].databaseId' 2>/dev/null || true)"
           if [ -n "$prev" ]; then
             gh run download "$prev" -n flaky-history -D history || true
             cp -f history/flaky-history.json flaky-history.json 2>/dev/null || true

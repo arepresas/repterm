@@ -359,8 +359,8 @@ else
 fi
 
 : > "$TMP/step-summary.md"
-CARGO_LOG="$TMP/run-cargo.log" FLAKY_CARGO="$TMP/cargo" \
-  GITHUB_STEP_SUMMARY="$TMP/step-summary.md" \
+  CARGO_LOG="$TMP/run-cargo.log" FLAKY_CARGO="$TMP/cargo" \
+  GITHUB_REPOSITORY="" GITHUB_STEP_SUMMARY="$TMP/step-summary.md" \
   bash "$HELPER" run --failed-tests "$TMP/flaky-only.txt" \
   --junit-dir "$TMP/run-junit" --history "$TMP/run-summary-history.json" \
   --seed 42 --no-quarantine >/dev/null 2>&1
