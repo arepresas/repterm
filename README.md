@@ -21,6 +21,7 @@ A fast, simple terminal emulator built with Rust, egui, and egui_term.
 - Optional agent execute mode with per-command approval cards and a conservative command policy
 - OSC 52 clipboard support
 - Local shell history ghost suggestions and `Ctrl+R` fuzzy history search
+- `Ctrl+K` (empty prompt) or `Ctrl+Shift+P` command palette for actions, tabs, branches, AI prompts and settings
 - Desktop notifications and red/green tab badges for long-running background commands
 - Command blocks with grouped output, copy, re-run, failure explanations, and bookmarks
 - Configurable shell via the `SHELL` environment variable (Oh My Zsh recommended — see [Shell setup](#shell-setup-oh-my-zsh))
@@ -39,7 +40,7 @@ A fast, simple terminal emulator built with Rust, egui, and egui_term.
 | Close pane | `Ctrl+D`, `X` |
 | Focus previous / next pane | `Ctrl+D`, `←`/`↑` / `→`/`↓` |
 | Toggle broadcast input | `Ctrl+D`, `B` |
-| Workspace palette | `Ctrl+Shift+P` |
+| Command palette | `Ctrl+K` at an empty prompt, or `Ctrl+Shift+P` |
 | Cancel pane prefix | `Esc` |
 | Find in active pane scrollback | `Ctrl+F` |
 | Find with regex | `Ctrl+Shift+F` |
@@ -61,6 +62,12 @@ A fast, simple terminal emulator built with Rust, egui, and egui_term.
 | Cut in chat | `Ctrl+Shift+X` |
 
 `Ctrl+C`, `Ctrl+V` and `Ctrl+X` are sent to the running program, so shortcuts inside TUIs such as nano keep working.
+
+### Command palette
+
+Press `Ctrl+Shift+P`, or `Ctrl+K` at an empty shell prompt, to open the command palette. Type to filter actions by fuzzy subsequence, use `↑`/`↓` to move, `Enter` to run and `Esc` to close. Entries are grouped into Commands, Workspaces, Tabs, Git, AI and Settings, and each row shows the matching shortcut or UI location. The palette matches tab titles and directories, current and local/remote git branches, and the listed actions. Recent picks are ranked first within each section and stored as `palette_history` in `settings.json`. Every entry calls the same handler as its shortcut, button or menu action, and closing the palette returns focus to the active terminal.
+
+### Split panes
 
 Split panes are equal-sized and share the tab's directory and git bar; switching focus updates both to the focused pane. A new pane starts in the active pane's directory. Up to four panes are supported per tab. Broadcast mode sends keyboard input to every pane in the tab and is shown in the tab bar and footer; press `Esc` or `Ctrl+D`, `B` to leave it. Closing a pane whose process is still running asks for confirmation. `Ctrl+D` is the pane prefix, so run `exit` in the shell instead of using it as end-of-file.
 

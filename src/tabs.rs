@@ -400,6 +400,15 @@ impl Tabs {
         self.entries.get(&id).map(Tab::title)
     }
 
+    /// Directory of the tab's active pane, used by the command palette to
+    /// match tabs by cwd as well as by title.
+    pub fn tab_cwd(&self, id: u64) -> Option<&Path> {
+        let tab = self.entries.get(&id)?;
+        tab.panes
+            .get(tab.active_pane.min(tab.panes.len().saturating_sub(1)))
+            .and_then(|pane| pane.cwd.as_deref())
+    }
+
     /// Tab badge aggregates its panes: a failed pane wins over a successful
     /// one, so background failures stay visible in the tab bar.
     pub fn badge(&self, id: u64) -> Option<TaskBadge> {
@@ -822,6 +831,13 @@ impl Tabs {
             pane.input_since_finish = true;
             pane.last_input = Some(SystemTime::now());
         }
+    }
+
+    /// Whether the pane installed OSC 133 prompt hooks, so
+    /// [`Self::pane_at_prompt`] can prove the shell is idle.
+    pub fn prompt_hooks_active(&self, pane_id: u64) -> bool {
+        self.pane(pane_id)
+            .is_some_and(|pane| pane.notification_hooks)
     }
 
     /// Best-effort idle check from the OSC 133 command markers consumed by

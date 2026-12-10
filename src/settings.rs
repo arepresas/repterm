@@ -52,6 +52,9 @@ pub struct Settings {
     pub remember_session: bool,
     /// Local ghost suggestions and the Ctrl+R history palette.
     pub history_suggestions: bool,
+    /// Recent command-palette picks, newest first. Stable entry ids keep the
+    /// file readable and let removed actions fail closed on load.
+    pub palette_history: Vec<String>,
     /// Opt-in agent execute mode. Off by default so the assistant keeps only
     /// proposing commands until the user explicitly enables the approval gate.
     pub agent_exec: bool,
@@ -86,6 +89,7 @@ impl std::fmt::Debug for Settings {
             .field("editor_command", &self.editor_command)
             .field("remember_session", &self.remember_session)
             .field("history_suggestions", &self.history_suggestions)
+            .field("palette_history", &self.palette_history)
             .field("agent_exec", &self.agent_exec)
             .field("exec_allowlist", &self.exec_allowlist)
             .finish()
@@ -116,6 +120,7 @@ impl Default for Settings {
             editor_command: String::new(),
             remember_session: false,
             history_suggestions: true,
+            palette_history: Vec::new(),
             agent_exec: false,
             exec_allowlist: crate::exec::DEFAULT_EXEC_ALLOWLIST
                 .iter()
@@ -210,6 +215,7 @@ mod tests {
         assert!(s.editor_command.is_empty());
         assert!(!s.remember_session);
         assert!(s.history_suggestions);
+        assert!(s.palette_history.is_empty());
         assert!(!s.agent_exec);
         assert_eq!(
             s.exec_allowlist,
@@ -259,6 +265,7 @@ mod tests {
             editor_command: "code --goto {file}:{line}:{col}".into(),
             remember_session: false,
             history_suggestions: false,
+            palette_history: vec!["command.new-tab".into(), "git.branch.main".into()],
             agent_exec: true,
             exec_allowlist: vec!["make test".into(), "git status --short".into()],
         };
@@ -285,6 +292,10 @@ mod tests {
         );
         assert!(!load_from(&path).remember_session);
         assert!(!load_from(&path).history_suggestions);
+        assert_eq!(
+            load_from(&path).palette_history,
+            vec!["command.new-tab".to_owned(), "git.branch.main".to_owned()]
+        );
         assert!(load_from(&path).agent_exec);
         assert_eq!(
             load_from(&path).exec_allowlist,

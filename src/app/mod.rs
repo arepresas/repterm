@@ -302,6 +302,17 @@ impl App {
         true
     }
 
+    fn palette_available(&self) -> bool {
+        palette_available(
+            self.crash_snapshot.is_some(),
+            self.chat.rx.is_some(),
+            self.chat.turn.is_some(),
+            self.inline_agent_open,
+            self.agent_conversation,
+            self.settings_open,
+        )
+    }
+
     fn snapshot_workspace(&self) -> Workspace {
         let home = std::env::var("HOME").ok();
         let ids = self.tabs.ids();
@@ -1100,6 +1111,30 @@ impl eframe::App for App {
         self.show_crash_banner(ui);
         self.show_lock_notice(ui);
 
+        // Capture the shell prompt state only when a palette shortcut is
+        // actually pressed. `pane_at_prompt` clones the terminal grid, so it
+        // must not run every frame. This happens before the invalidation below
+        // marks the pane busy for the same key press, so opening the palette
+        // does not itself make the shell look dirty.
+        let ctrl_k_pressed = ctx.input(|i| {
+            i.modifiers.command
+                && !i.modifiers.shift
+                && !i.modifiers.alt
+                && i.key_pressed(egui::Key::K)
+        });
+        let ctrl_shift_p_pressed =
+            ctx.input(|i| i.modifiers.command && i.modifiers.shift && i.key_pressed(egui::Key::P));
+        let pre_key_prompt = if ctrl_k_pressed || ctrl_shift_p_pressed {
+            self.tabs.active_pane_id().map(|id| {
+                let at_prompt = self.tabs.pane_at_prompt(id);
+                (id, at_prompt)
+            })
+        } else {
+            None
+        };
+        let ctrl_k_at_prompt =
+            ctrl_k_pressed && pre_key_prompt.is_some_and(|(_, at_prompt)| at_prompt);
+
         // Invalidate the idle-prompt snapshot before the tool loop runs: a key
         // pressed in the same frame must mark the active pane busy before
         // start_exec can inject the wrapper. Over-marking (e.g. keys typed
@@ -1152,25 +1187,51 @@ impl eframe::App for App {
         self.update_search(ctx);
         let search_open = self.search.open;
 
-        if !self.settings_open
-            && !permission_pending
-            && !pending_close
-            && ctx.input_mut(|i| {
+        if !self.settings_open && !permission_pending && !pending_close {
+            // Keep Ctrl+Shift+P as the always-on palette shortcut. Only claim
+            // Ctrl+K at an empty shell prompt (or while the palette is open)
+            // so readline/TUI Ctrl+K keep editing instead of opening the UI.
+            // The shifted binding is checked first because consume_key ignores
+            // extra Shift/Alt modifiers.
+            let palette_open = self.palette.open;
+            let ctrl_k_allowed = ctrl_k_shortcut_allowed(
+                palette_open,
+                self.palette_available(),
+                ctrl_k_at_prompt,
+                self.tabs.chat_open(),
+                search_open,
+                self.picker.is_some(),
+                self.history.palette.open,
+            );
+            let typed = if ctx.input_mut(|i| {
                 i.consume_key(
                     egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
                     egui::Key::P,
                 )
-            })
-        {
-            ctx.input_mut(|input| {
-                input.events.retain(|event| {
-                    !matches!(event, egui::Event::Text(text) if text.eq_ignore_ascii_case("p"))
-                });
-            });
-            if self.palette.open {
-                self.palette.open = false;
+            }) {
+                Some("p")
+            } else if ctrl_k_allowed
+                && ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::K))
+            {
+                Some("k")
             } else {
-                self.open_palette(ctx);
+                None
+            };
+            if let Some(typed) = typed {
+                ctx.input_mut(|input| {
+                    input.events.retain(|event| {
+                        !matches!(
+                            event,
+                            egui::Event::Text(text)
+                                if text.eq_ignore_ascii_case(typed)
+                        )
+                    });
+                });
+                if self.palette.open {
+                    self.palette.open = false;
+                } else {
+                    self.open_palette(ctx, pre_key_prompt);
+                }
             }
         }
 
@@ -1375,13 +1436,10 @@ impl eframe::App for App {
         if let Some(repo) = self.repo.clone().filter(|repo| repo.git.is_some()) {
             let (branch, changes) = show_repo_bar(ui, &repo, &self.theme);
             if branch {
-                self.open_picker(ctx);
+                self.open_picker(ctx, None);
             }
             if changes {
-                if let Some(id) = self.tabs.active() {
-                    let state = self.changes.entry(id).or_default();
-                    state.open = !state.open;
-                }
+                self.toggle_changes();
             }
         }
         if self.settings.show_footer && ui.available_width() >= FOOTER_MIN_WIDTH {
@@ -1649,6 +1707,44 @@ fn user_input_event(ctx: &egui::Context) -> bool {
     })
 }
 
+/// States that take over the keyboard and also make `open_palette` a no-op.
+fn palette_available(
+    crash_snapshot: bool,
+    chat_reply_pending: bool,
+    chat_turn_pending: bool,
+    inline_agent_open: bool,
+    agent_conversation: bool,
+    settings_open: bool,
+) -> bool {
+    !crash_snapshot
+        && !chat_reply_pending
+        && !chat_turn_pending
+        && !inline_agent_open
+        && !agent_conversation
+        && !settings_open
+}
+
+/// `Ctrl+K` opens the palette only when the terminal owns the keyboard and the
+/// shell shows an empty prompt. The open palette always accepts the shortcut
+/// so the same key can close it.
+fn ctrl_k_shortcut_allowed(
+    palette_open: bool,
+    palette_available: bool,
+    at_prompt: bool,
+    chat_open: bool,
+    search_open: bool,
+    picker_open: bool,
+    history_open: bool,
+) -> bool {
+    palette_open
+        || (palette_available
+            && at_prompt
+            && !chat_open
+            && !search_open
+            && !picker_open
+            && !history_open)
+}
+
 fn is_link_modifier(modifiers: egui::Modifiers) -> bool {
     modifiers.command_only()
 }
@@ -1758,8 +1854,9 @@ fn pane_rect(area: egui::Rect, split: SplitAxis, index: usize, count: usize) -> 
 #[cfg(test)]
 mod tests {
     use super::{
-        agent_pane_is_active, clip_title, is_link_modifier, pane_cwd_from_title,
-        pointer_grid_point, safe_title, tab_label, GridPoint,
+        agent_pane_is_active, clip_title, ctrl_k_shortcut_allowed, is_link_modifier,
+        palette_available, pane_cwd_from_title, pointer_grid_point, safe_title, tab_label,
+        GridPoint,
     };
 
     #[test]
@@ -1810,6 +1907,45 @@ mod tests {
             egui::Modifiers::COMMAND | egui::Modifiers::ALT
         ));
         assert!(!is_link_modifier(egui::Modifiers::CTRL));
+    }
+
+    #[test]
+    fn ctrl_k_requires_an_empty_prompt_and_terminal_focus() {
+        assert!(ctrl_k_shortcut_allowed(
+            false, true, true, false, false, false, false
+        ));
+        assert!(ctrl_k_shortcut_allowed(
+            true, false, false, false, false, false, false
+        ));
+        assert!(!ctrl_k_shortcut_allowed(
+            false, true, false, false, false, false, false
+        ));
+        assert!(!ctrl_k_shortcut_allowed(
+            false, false, true, false, false, false, false
+        ));
+        assert!(!ctrl_k_shortcut_allowed(
+            false, true, true, true, false, false, false
+        ));
+        assert!(!ctrl_k_shortcut_allowed(
+            false, true, true, false, true, false, false
+        ));
+        assert!(!ctrl_k_shortcut_allowed(
+            false, true, true, false, false, true, false
+        ));
+        assert!(!ctrl_k_shortcut_allowed(
+            false, true, true, false, false, false, true
+        ));
+    }
+
+    #[test]
+    fn palette_is_unavailable_in_keyboard_owning_states() {
+        assert!(palette_available(false, false, false, false, false, false));
+        assert!(!palette_available(true, false, false, false, false, false));
+        assert!(!palette_available(false, true, false, false, false, false));
+        assert!(!palette_available(false, false, true, false, false, false));
+        assert!(!palette_available(false, false, false, true, false, false));
+        assert!(!palette_available(false, false, false, false, true, false));
+        assert!(!palette_available(false, false, false, false, false, true));
     }
 
     #[test]
