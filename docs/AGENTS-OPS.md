@@ -440,12 +440,15 @@ jobs:
       GITHUB_REPOSITORY: ${{ github.repository }}
       FLAKY_SEED: ${{ github.event.workflow_run.id }}
       HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
+      WORKFLOW_EVENT: ${{ github.event.workflow_run.event }}
     steps:
       # Trusted default-branch helper only; never run the failed PR checkout.
-      # The branch name is only read via env, never interpolated into a script.
+      # A fork PR can name its branch main, so trust the push event and the
+      # head repository, not the branch name. The branch name is only read via
+      # env, never interpolated into a script.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: ${{ github.event.workflow_run.head_branch == 'main' && github.event.workflow_run.head_sha || '' }}
+          ref: ${{ github.event.workflow_run.event == 'push' && github.event.workflow_run.head_repository.full_name == github.repository && github.event.workflow_run.head_sha || github.event.repository.default_branch }}
           persist-credentials: false
       - run: gh auth setup-git
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
@@ -454,6 +457,13 @@ jobs:
       - run: env -u GH_TOKEN cargo install cargo-nextest --locked
       - run: |
           set -euo pipefail
+          # Restore the previous history artifact so the trend and badge reflect
+          # more than this one failed run on an ephemeral runner.
+          prev="$(gh run list --workflow=agent-flaky.yml --status success --limit 1 --json databaseId --jq '.[0].databaseId' 2>/dev/null || true)"
+          if [ -n "$prev" ]; then
+            gh run download "$prev" -n flaky-history -D history || true
+            cp -f history/flaky-history.json flaky-history.json 2>/dev/null || true
+          fi
           mkdir -p artifacts
           if ! gh run download "${{ github.event.workflow_run.id }}" \
             -n test-log -D artifacts; then
@@ -468,12 +478,12 @@ jobs:
           if [ -n "$pr" ]; then
             args+=(--pr "$pr")
           fi
-          if [ "$HEAD_BRANCH" = "main" ]; then
+          if [ "$HEAD_BRANCH" = "main" ] && [ "$WORKFLOW_EVENT" = "push" ]; then
             args+=(--on-main)
           else
             args+=(--no-quarantine)
           fi
-          env -u GH_TOKEN scripts/ci/flaky.sh run "${args[@]}"
+          scripts/ci/flaky.sh run "${args[@]}"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         if: always()
         with:

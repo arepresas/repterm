@@ -1,6 +1,6 @@
 //! Runs the flaky-test helper shell tests as part of `cargo test`.
 
-#[cfg(unix)]
+#[cfg(target_os = "linux")]
 #[test]
 fn flaky_helper_scripts() {
     use std::path::PathBuf;

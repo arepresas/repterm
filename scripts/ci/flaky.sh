@@ -359,6 +359,15 @@ rerun_tests() {
     # A failed round is expected: every failure is evidence for the classifier.
     echo "Rerun round ${round}/${rounds} exited ${rc}; JUnit: $junit_dir/round-$round.xml" >&2
   done
+
+  # A crashed rerun leaves fewer files than requested. Classifying those would
+  # turn a partial result into a false deterministic verdict, so refuse.
+  if [ "$dry_run" -eq 0 ]; then
+    for ((round = 1; round <= rounds; round++)); do
+      [ -f "$junit_dir/round-$round.xml" ] \
+        || die "missing JUnit for round $round (${junit_dir}/round-$round.xml); refusing to classify"
+    done
+  fi
 }
 
 ensure_history() {
@@ -430,7 +439,10 @@ history_summary() {
   else
     rate="0.0"
   fi
-  [ -n "$open" ] || open="$unique_open"
+  if [ -z "$open" ] && [ -n "$REPO" ] && command -v gh >/dev/null 2>&1; then
+    open="$(cmd_badge --repo "$REPO" | sed -E 's/.*flaky: ([0-9]+) open.*/\1/')"
+  fi
+  [[ "${open:-}" =~ ^[0-9]+$ ]] || open="$unique_open"
 
   echo "### Flaky test history"
   echo
@@ -1032,7 +1044,7 @@ cmd_run() {
         [ "$_status" = "flaky" ] || continue
         # Base each quarantine PR on the base ref, not the previous
         # quarantine commit, so stacked branches never share commits.
-        if [ -n "$base_ref" ]; then
+        if [ -n "$base_ref" ] && [ "$dry_run" -eq 0 ]; then
           git -C "$REPO_ROOT" checkout --detach "origin/${base_ref}" >/dev/null
         fi
         quarantine_test "$test" "" $((dry_run == 0 ? 1 : 0)) 0 "" "$seed" \

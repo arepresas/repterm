@@ -235,6 +235,39 @@ else
   fail "rerun invokes cargo three times and keeps JUnit per round"
 fi
 
+cat > "$TMP/cargo-partial" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+junit=""
+prev=""
+for arg in "$@"; do
+  if [ "$prev" = "--junit-path" ]; then
+    junit="$arg"
+  fi
+  prev="$arg"
+done
+case "$junit" in
+  *round-1.xml)
+    printf '%s\n' '<testsuites><testsuite name="repterm"></testsuite></testsuites>' > "$junit"
+    ;;
+esac
+EOF
+chmod +x "$TMP/cargo-partial"
+set +e
+FLAKY_CARGO="$TMP/cargo-partial" \
+  bash "$HELPER" rerun --failed-tests "$TMP/failed.txt" \
+  --junit-dir "$TMP/partial-junit" --rounds 3 --retries 3 \
+  --partition count:1/1 --seed 42 >/dev/null 2>&1
+RC=$?
+set -e
+if [ "$RC" -ne 0 ] &&
+  [ -f "$TMP/partial-junit/round-1.xml" ] &&
+  [ ! -f "$TMP/partial-junit/round-3.xml" ]; then
+  pass "rerun refuses to classify when a requested round is missing"
+else
+  fail "rerun refuses to classify when a requested round is missing (rc=$RC)"
+fi
+
 set +e
 bash "$HELPER" run --failed-tests "$TMP/failed.txt" --junit-dir "$TMP/junit" \
   --history "$TMP/run-history.json" --dry-run --no-quarantine >/dev/null 2>&1
@@ -280,6 +313,101 @@ if [ "$RC" -eq 0 ] &&
   pass "run records history and appends the trend to the job summary"
 else
   fail "run records history and appends the trend to the job summary (rc=$RC)"
+fi
+
+# Stub `gh` so the write paths of `run --pr` and `run --on-main` are exercised
+# without network access.
+cat > "$TMP/gh" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+all="$*"
+printf '%s\n' "$all" >> "${GH_LOG:?GH_LOG must be set}"
+if [[ "$all" == *"/comments"* ]]; then
+  printf '{}\n'
+elif [[ "$all" == *"issues"* && "$all" == *"-X POST"* ]]; then
+  printf '77\n'
+elif [[ "$all" == *"search/issues"* ]]; then
+  printf '0\n'
+elif [[ "$all" == *"pr create"* ]]; then
+  printf 'https://example.invalid/pr/1\n'
+else
+  printf '[]\n'
+fi
+EOF
+chmod +x "$TMP/gh"
+
+GH_LOG="$TMP/gh-pr.log" GITHUB_REPOSITORY="example/repo" \
+  CARGO_LOG="$TMP/pr-cargo.log" FLAKY_CARGO="$TMP/cargo" PATH="$TMP:$PATH" \
+  bash "$HELPER" run --failed-tests "$TMP/flaky-only.txt" \
+  --junit-dir "$TMP/pr-junit" --history "$TMP/pr-history.json" \
+  --seed 42 --pr 83 >/dev/null 2>&1
+RC=$?
+if [ "$RC" -eq 0 ] &&
+  grep -Fq '/issues/83/comments' "$TMP/gh-pr.log"; then
+  pass "run --pr posts the triage comment through gh"
+else
+  fail "run --pr posts the triage comment through gh (rc=$RC)"
+fi
+
+cat > "$TMP/cargo-flaky" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+junit=""
+prev=""
+for arg in "$@"; do
+  if [ "$prev" = "--junit-path" ]; then
+    junit="$arg"
+  fi
+  prev="$arg"
+done
+[ -n "$junit" ] || { echo "missing --junit-path" >&2; exit 1; }
+cat > "$junit" <<'XML'
+<testsuites><testsuite name="repterm">
+XML
+if [[ "$junit" == *round-1.xml ]]; then
+  printf '%s\n' '<testcase name="tests::flaky_one" classname="repterm"><failure message="boom">x</failure></testcase>' >> "$junit"
+else
+  printf '%s\n' '<testcase name="tests::flaky_one" classname="repterm"/>' >> "$junit"
+fi
+printf '%s\n' '</testsuite></testsuites>' >> "$junit"
+EOF
+chmod +x "$TMP/cargo-flaky"
+
+# Use a throwaway repo so quarantine never touches the real checkout.
+QUARANTINE_REPO="$TMP/quarantine-repo"
+mkdir -p "$QUARANTINE_REPO/scripts/ci" "$QUARANTINE_REPO/tests"
+cp "$HELPER" "$QUARANTINE_REPO/scripts/ci/flaky.sh"
+cat > "$QUARANTINE_REPO/tests/sample.rs" <<'EOF'
+#[test]
+fn flaky_one() {
+    assert!(true);
+}
+EOF
+git -C "$QUARANTINE_REPO" init --quiet
+git -C "$QUARANTINE_REPO" -c user.name=test -c user.email=test@example.invalid add -A
+git -C "$QUARANTINE_REPO" -c user.name=test -c user.email=test@example.invalid \
+  commit -qm init
+git init --bare --quiet "$TMP/quarantine-origin.git"
+git -C "$QUARANTINE_REPO" remote add origin "$TMP/quarantine-origin.git"
+git -C "$QUARANTINE_REPO" push -q -u origin HEAD:main
+git -C "$QUARANTINE_REPO" fetch -q origin
+
+set +e
+GH_LOG="$TMP/gh-main.log" GITHUB_REPOSITORY="example/repo" GITHUB_REF_NAME=main \
+  FLAKY_CARGO="$TMP/cargo-flaky" PATH="$TMP:$PATH" \
+  bash "$QUARANTINE_REPO/scripts/ci/flaky.sh" run \
+  --failed-tests "$TMP/flaky-only.txt" --junit-dir "$TMP/main-junit" \
+  --history "$TMP/main-history.json" --seed 42 --on-main >/dev/null 2>&1
+RC=$?
+set -e
+if [ "$RC" -eq 0 ] &&
+  grep -Fq '#[ignore = "flaky: #77"]' "$QUARANTINE_REPO/tests/sample.rs" &&
+  grep -Fq 'pr create' "$TMP/gh-main.log" &&
+  git -C "$TMP/quarantine-origin.git" rev-parse --verify --quiet \
+    agent/quarantine-77 >/dev/null; then
+  pass "run --on-main opens the flaky issue and quarantine PR"
+else
+  fail "run --on-main opens the flaky issue and quarantine PR (rc=$RC)"
 fi
 
 if [ "$FAIL" -ne 0 ]; then
