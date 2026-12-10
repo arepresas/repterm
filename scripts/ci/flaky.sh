@@ -687,6 +687,7 @@ source_file_for_test() {
   local test="$1" explicit="$2"
   local name="${test##*::}"
   local escaped
+  # shellcheck disable=SC2016 # the sed character class is literal, not an expansion
   escaped="$(printf '%s' "$name" | sed -E 's/[][(){}.^$*+?|\\]/\\&/g')"
   if [ -n "$explicit" ]; then
     [ -f "$explicit" ] || die "source file not found: $explicit"
@@ -767,9 +768,11 @@ find_or_create_flaky_issue() {
 quarantine_test() {
   local test="$1" issue="$2" apply="$3" no_pr="$4" explicit_file="$5"
   local seed="$6" base_ref="$7" patch_output="$8" body_output="$9"
-  local file name line tmp branch title body existing_pr
+  local file name line tmp branch title body existing_pr skip_edit issue_file
+  FLAKY_ISSUE_CREATED=0
   name="${test##*::}"
   file="$(source_file_for_test "$test" "$explicit_file")"
+  # shellcheck disable=SC2016 # the sed character class is literal, not an expansion
   line="$(grep -m1 -nE "(^|[[:space:]])fn[[:space:]]+$(printf '%s' "$name" | sed -E 's/[][(){}.^$*+?|\\]/\\&/g')([[:space:]]*[(<])" "$file" | cut -d: -f1)"
   [ -n "$line" ] || die "could not locate fn ${name} in ${file}"
 
@@ -784,7 +787,11 @@ quarantine_test() {
     issue="${issue:-new}"
   elif [ -z "$issue" ]; then
     body="$(quarantine_body "$test" "new" "$seed")"
-    issue="$(find_or_create_flaky_issue "$test" "$body")"
+    # Run in this shell, not a command substitution subshell, so FLAKY_ISSUE_CREATED
+    # survives for the issue-body PATCH below.
+    issue_file="$(tmp_root)/flaky-issue"
+    find_or_create_flaky_issue "$test" "$body" > "$issue_file"
+    issue="$(cat "$issue_file")"
     [[ "$issue" =~ ^[0-9]+$ ]] || die "could not create or find a flaky-test issue"
   fi
 
@@ -963,7 +970,7 @@ cmd_classify() {
       fi
       ;;
     json)
-      local out=""
+      local out="[]"
       [ -z "$rows" ] || out="$(printf '%s\n' "$rows" | rows_to_json)"
       if [ -n "$output" ]; then printf '%s\n' "$out" > "$output"; else printf '%s\n' "$out"; fi
       ;;
@@ -1179,7 +1186,7 @@ cmd_run() {
   require_int "--retries" "$retries"
   ((rounds > 0)) || die "--rounds must be greater than zero"
 
-  local tmp rows classification flaky deterministic branch
+  local tmp rows classification flaky deterministic notreproduced branch
   local -a comment_args
   tmp="$(tmp_root)"
   classification="$tmp/classification.tsv"

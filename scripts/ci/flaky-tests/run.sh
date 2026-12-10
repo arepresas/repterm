@@ -184,20 +184,6 @@ else
   fail "classify refuses a skipped rerun instead of clearing it (rc=$RC)"
 fi
 
-printf '%s\n' 'repterm::tests::flaky_one' > "$TMP/binary-failed.txt"
-set +e
-CARGO_LOG="$TMP/binary-cargo.log" FLAKY_CARGO="$TMP/cargo" \
-  bash "$HELPER" rerun --failed-tests "$TMP/binary-failed.txt" \
-  --junit-dir "$TMP/binary-junit" --rounds 1 --retries 0 \
-  --partition count:1/1 --seed 42 >/dev/null 2>&1
-RC=$?
-set -e
-if [ "$RC" -ne 0 ]; then
-  pass "rerun with a binary-prefixed name fails closed instead of passing silently"
-else
-  fail "rerun with a binary-prefixed name fails closed instead of passing silently (rc=$RC)"
-fi
-
 mkdir -p "$TMP/empty-junit"
 bash "$HELPER" classify --failed-tests "$TMP/failed.txt" --junit-dir "$TMP/empty-junit" \
   --output "$TMP/empty-class.tsv" >/dev/null 2>&1 || true
@@ -361,6 +347,23 @@ if [ "$(wc -l < "$TMP/cargo.log")" -eq 3 ] &&
   pass "rerun invokes cargo three times, keeps JUnit per round, and clears stale rounds"
 else
   fail "rerun invokes cargo three times, keeps JUnit per round, and clears stale rounds"
+fi
+
+printf '%s\n' 'repterm::tests::flaky_one' > "$TMP/binary-failed.txt"
+set +e
+CARGO_LOG="$TMP/binary-cargo.log" FLAKY_CARGO="$TMP/cargo" \
+  bash "$HELPER" run --failed-tests "$TMP/binary-failed.txt" \
+  --junit-dir "$TMP/binary-junit" --history "$TMP/binary-history.json" \
+  --rounds 1 --retries 0 --partition count:1/1 --seed 42 \
+  --no-quarantine >/dev/null 2>&1
+RC=$?
+set -e
+if [ "$RC" -ne 0 ] &&
+  [ -f "$TMP/binary-junit/round-1.xml" ] &&
+  [ ! -s "$TMP/binary-history.json" ]; then
+  pass "run with a binary-prefixed name fails closed instead of passing silently"
+else
+  fail "run with a binary-prefixed name fails closed instead of passing silently (rc=$RC)"
 fi
 
 cat > "$TMP/cargo-partial" <<'EOF'
@@ -532,10 +535,12 @@ RC=$?
 set -e
 if [ "$RC" -eq 0 ] &&
   grep -Fq '#[ignore = "flaky: #77"]' "$QUARANTINE_REPO/tests/sample.rs" &&
+  grep -Eq -- '-X PATCH repos/example/repo/issues/77' "$TMP/gh-main.log" &&
+  grep -Fq 'Quarantine issue: #77' "$TMP/gh-main.log" &&
   grep -Fq 'pr create' "$TMP/gh-main.log" &&
   git -C "$TMP/quarantine-origin.git" rev-parse --verify --quiet \
     agent/quarantine-77 >/dev/null; then
-  pass "run --on-main opens the flaky issue and quarantine PR"
+  pass "run --on-main opens the flaky issue, updates its body, and opens the quarantine PR"
 else
   fail "run --on-main opens the flaky issue and quarantine PR (rc=$RC)"
 fi
