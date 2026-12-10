@@ -851,6 +851,24 @@ quarantine_test() {
     git -C "$REPO_ROOT" checkout -- "$file" 2>/dev/null || true
     return 0
   fi
+  if [ "$skip_edit" -eq 1 ] \
+    && git -C "$REPO_ROOT" diff --quiet -- "$file" \
+    && git -C "$REPO_ROOT" rev-parse --verify --quiet "refs/heads/$branch" >/dev/null \
+    && git -C "$REPO_ROOT" show "${branch}:./${file#"$REPO_ROOT"/}" 2>/dev/null | grep -q '^[[:space:]]*#\[ignore'; then
+    # #[ignore] is already committed on the quarantine branch but no PR is
+    # open (a previous push failed or the PR was closed): push the branch and
+    # open the PR instead of reporting that nothing changed.
+    echo "Quarantine branch ${branch} exists without an open PR; recovering it." >&2
+    git -C "$REPO_ROOT" checkout "$branch"
+    git -C "$REPO_ROOT" push --force-with-lease -u origin "$branch"
+    gh label create 'agent:quarantine' --force \
+      --color 'FBCA04' --description 'Agent quarantine PR for human review' \
+      >/dev/null 2>&1 || true
+    gh pr create --repo "$REPO" --base "$base_ref" --head "$branch" \
+      --title "${title} (#${issue})" --body "$body" \
+      --label 'agent:quarantine'
+    return 0
+  fi
   if ! git -C "$REPO_ROOT" diff --quiet -- "$file"; then
     if [ -n "$base_ref" ]; then
       git -C "$REPO_ROOT" checkout -B "$branch" "origin/${base_ref}"

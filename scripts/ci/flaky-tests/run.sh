@@ -545,6 +545,21 @@ else
   fail "run --on-main opens the flaky issue and quarantine PR (rc=$RC)"
 fi
 
+# The quarantine branch now exists locally with #[ignore] but no open PR
+# (the stub never reports one). Re-running --apply must push the branch and
+# open the PR instead of reporting that nothing changed.
+set +e
+GH_LOG="$TMP/gh-recover.log" GITHUB_REPOSITORY="example/repo" PATH="$TMP:$PATH" \
+  bash "$QUARANTINE_REPO/scripts/ci/flaky.sh" quarantine \
+  --test tests::flaky_one --issue 77 --apply --base-ref main >/dev/null 2>&1
+RC=$?
+set -e
+if [ "$RC" -eq 0 ] && grep -Fq 'pr create' "$TMP/gh-recover.log"; then
+  pass "quarantine --apply recovers a missing PR from the existing branch"
+else
+  fail "quarantine --apply recovers a missing PR from the existing branch (rc=$RC)"
+fi
+
 if [ "$FAIL" -ne 0 ]; then
   exit 1
 fi

@@ -387,8 +387,10 @@ scripts/ci/flaky.sh failed --log test.log --output failed.txt
 scripts/ci/flaky.sh rerun --failed-tests failed.txt --junit-dir junit \
   --rounds 3 --retries 3 --partition count:1/1 --seed "$GITHUB_RUN_ID"
 
-# deterministic == failed every round; flaky == failed some rounds or recovered.
-scripts/ci/flaky.sh classify --failed-tests failed.txt --junit-dir junit
+# deterministic == failed every round; flaky == failed some rounds; a test that
+# passes every rerun is not-reproduced and is never quarantined.
+scripts/ci/flaky.sh classify --failed-tests failed.txt --junit-dir junit \
+  --output classification.tsv
 
 # On a PR: classification, seed, redacted log slice, RUST_BACKTRACE=1 repro.
 scripts/ci/flaky.sh comment --pr 83 --classification classification.tsv \
@@ -397,7 +399,10 @@ scripts/ci/flaky.sh comment --pr 83 --classification classification.tsv \
 # On main: reuse or open `flaky-test: <name>` with the flaky label and prepare a
 # quarantine PR that adds #[ignore] + TODO(#N) and applies agent:quarantine.
 # Add --apply to make the edit and open the PR for a human to merge.
-scripts/ci/flaky.sh quarantine --test tests::pty_resize --apply
+# Needs GITHUB_REPOSITORY set (export it or pass the repo through the
+# environment); without it the helper only edits the file and skips the PR.
+GITHUB_REPOSITORY=owner/repo \
+  scripts/ci/flaky.sh quarantine --test tests::pty_resize --apply
 
 # History artifact, trend, and `flaky: N open` badge for the job summary.
 scripts/ci/flaky.sh history summary --file flaky-history.json \
