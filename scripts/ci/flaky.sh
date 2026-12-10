@@ -305,7 +305,7 @@ rows_to_json() {
 rerun_tests() {
   local tests_file="$1" junit_dir="$2" rounds="$3" retries="$4" partition="$5"
   local seed="$6" dry_run="$7"
-  local tmp test expression="" first=1 term escaped cargo_bin round rc
+  local tmp test expression="" first=1 term cargo_bin round rc
   local -a cmd
   tmp="$(tmp_root)"
 
@@ -316,9 +316,8 @@ rerun_tests() {
 
   while IFS= read -r test; do
     [ -n "$test" ] || continue
-    escaped="${test//\\/\\\\}"
-    escaped="${escaped//\"/\\\"}"
-    term="test(=\"${escaped}\")"
+    # nextest filterset strings are unquoted; Rust test names need no quotes.
+    term="test(=${test})"
     if [ "$first" -eq 1 ]; then
       expression="$term"
       first=0
@@ -333,6 +332,11 @@ rerun_tests() {
     die "cargo executable not found: $cargo_bin"
   fi
   mkdir -p "$junit_dir"
+  if [ "$dry_run" -eq 0 ]; then
+    # Only classify the rounds this run writes; drop stale files from an
+    # earlier invocation so they cannot skew the verdict.
+    find "$junit_dir" -maxdepth 1 -type f -name 'round-*.xml' -delete 2>/dev/null || true
+  fi
 
   for ((round = 1; round <= rounds; round++)); do
     cmd=(
@@ -610,7 +614,7 @@ find_or_create_flaky_issue() {
 quarantine_test() {
   local test="$1" issue="$2" apply="$3" no_pr="$4" explicit_file="$5"
   local seed="$6" base_ref="$7" patch_output="$8" body_output="$9"
-  local file name line tmp branch title body
+  local file name line tmp branch title body existing_pr
   name="${test##*::}"
   file="$(source_file_for_test "$test" "$explicit_file")"
   line="$(grep -nE "(^|[[:space:]])fn[[:space:]]+$(printf '%s' "$name" | sed -E 's/[][(){}.^$*+?|\\]/\\&/g')([[:space:]]*[(<])" "$file" | head -n 1 | cut -d: -f1)"
@@ -667,6 +671,16 @@ quarantine_test() {
 
   branch="agent/quarantine-${issue}"
   title="test(ci): quarantine flaky test ${name}"
+  # A second failed main run may find the first quarantine PR still open. Reuse
+  # it instead of pushing a non-fast-forward branch and failing `gh pr create`.
+  existing_pr="$(
+    gh pr list --repo "$REPO" --head "$branch" --state open \
+      --json number --jq '.[0].number // empty' 2>/dev/null || true
+  )"
+  if [[ "$existing_pr" =~ ^[0-9]+$ ]]; then
+    echo "Quarantine PR for ${test} already open (#${existing_pr}); skipping." >&2
+    return 0
+  fi
   if ! git -C "$REPO_ROOT" diff --quiet -- "$file"; then
     if [ -n "$base_ref" ]; then
       git -C "$REPO_ROOT" checkout -B "$branch" "origin/${base_ref}"

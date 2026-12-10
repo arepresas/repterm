@@ -404,18 +404,21 @@ scripts/ci/flaky.sh history summary --file flaky-history.json \
   --summary --open 2
 ```
 
-`run` chains the pieces for the workflow. It exits 1 only when at least one
-test is deterministic, so a flaky-only failure can be reported without
+`run` chains the pieces for local or single-job use. It exits 1 only when at
+least one test is deterministic, so a flaky-only failure can be reported without
 triggering `agent-fix-review`. `flaky-history.json` is an artifact (git-ignored
 like `agent-metrics.json`); keep it as the source of truth and chart the trend
 from it. Target less than 5% flaky classifications.
 
 The workflow YAML is maintainer-owned because agents cannot edit
-`.github/workflows/*`. `agent-flaky.yml` should run after a failed `ci` run on `main` or a pull
-request. It must check out the trusted default branch with
-`persist-credentials: false`, download the failed run's log artifact, and never
-execute PR code with `issues: write` in scope. The `ci` test job needs to upload
-its `test.log` (or a failed-test list) as an artifact; if it does not, the job
+`.github/workflows/*`. `agent-flaky.yml` should run after a failed `ci` run. It
+must check out the code the failed run actually tested (the PR head for a pull
+request, the pushed commit for `main`) in a `contents: read` job with
+`persist-credentials: false`, download the failed run's log artifact, and rerun
+there. A separate trusted job on the default branch consumes the uploaded JUnit
+and classification for comments, history, and quarantine; it never reruns the
+default branch for a PR failure. The `ci` test job needs to upload its
+`test.log` (or a failed-test list) as an artifact; if it does not, the job
 should warn and stop rather than re-run untrusted code. Keep the helper
 restore/clean rules from the scope note above. A minimal shape is:
 
@@ -431,6 +434,54 @@ jobs:
     if: github.event.workflow_run.conclusion == 'failure'
     runs-on: ubuntu-latest
     permissions:
+      contents: read
+      actions: read
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      GITHUB_REPOSITORY: ${{ github.repository }}
+      FLAKY_SEED: ${{ github.event.workflow_run.id }}
+    steps:
+      # Rerun exactly what the failed run tested: the PR head for a pull
+      # request, the pushed commit for main. This job is read-only and never
+      # receives AGENT_PAT, so PR code cannot use issues: write.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.event.workflow_run.head_sha }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: 1.99.1
+      - run: env -u GH_TOKEN cargo install cargo-nextest --locked
+      - run: |
+          set -euo pipefail
+          mkdir -p artifacts
+          if ! gh run download "${{ github.event.workflow_run.id }}" \
+            -n test-log -D artifacts; then
+            echo "::warning::ci did not upload a test-log artifact; flaky triage skipped."
+            exit 0
+          fi
+          scripts/ci/flaky.sh failed \
+            --log artifacts/test.log --output failed.txt
+          [ -s failed.txt ] || exit 0
+          scripts/ci/flaky.sh rerun --failed-tests failed.txt \
+            --junit-dir junit --seed "$FLAKY_SEED"
+          scripts/ci/flaky.sh classify --failed-tests failed.txt \
+            --junit-dir junit --output classification.tsv
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: always()
+        with:
+          name: flaky-triage
+          path: |
+            failed.txt
+            classification.tsv
+            junit/
+            artifacts/test.log
+          if-no-files-found: ignore
+  report:
+    needs: triage
+    if: always() && needs.triage.result != 'cancelled'
+    runs-on: ubuntu-latest
+    permissions:
       contents: write
       actions: read
       issues: write
@@ -441,22 +492,22 @@ jobs:
       FLAKY_SEED: ${{ github.event.workflow_run.id }}
       HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
       WORKFLOW_EVENT: ${{ github.event.workflow_run.event }}
+      PR_NUMBER: ${{ github.event.workflow_run.pull_requests[0].number }}
     steps:
-      # Trusted default-branch helper only; never run the failed PR checkout.
-      # A fork PR can name its branch main, so trust the push event and the
-      # head repository, not the branch name. The branch name is only read via
-      # env, never interpolated into a script.
+      # Trusted default-branch helper only; never check out PR code here.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          ref: ${{ github.event.workflow_run.event == 'push' && github.event.workflow_run.head_repository.full_name == github.repository && github.event.workflow_run.head_sha || github.event.repository.default_branch }}
+          ref: ${{ github.event.repository.default_branch }}
           persist-credentials: false
       - run: gh auth setup-git
-      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
-        with:
-          toolchain: 1.99.1
-      - run: env -u GH_TOKEN cargo install cargo-nextest --locked
       - run: |
           set -euo pipefail
+          mkdir -p triage
+          if ! gh run download "${{ github.run_id }}" -n flaky-triage -D triage; then
+            echo "::warning::no flaky-triage artifact; nothing to report."
+            exit 0
+          fi
+          [ -s triage/classification.tsv ] || exit 0
           # Restore the previous history artifact so the trend and badge reflect
           # more than this one failed run on an ephemeral runner.
           prev="$(gh run list --workflow=agent-flaky.yml --status success --limit 1 --json databaseId --jq '.[0].databaseId' 2>/dev/null || true)"
@@ -464,33 +515,33 @@ jobs:
             gh run download "$prev" -n flaky-history -D history || true
             cp -f history/flaky-history.json flaky-history.json 2>/dev/null || true
           fi
-          mkdir -p artifacts
-          if ! gh run download "${{ github.event.workflow_run.id }}" \
-            -n test-log -D artifacts; then
-            echo "::warning::ci did not upload a test-log artifact; flaky triage skipped."
-            exit 0
+          if [ -n "$PR_NUMBER" ]; then
+            scripts/ci/flaky.sh comment --pr "$PR_NUMBER" \
+              --classification triage/classification.tsv \
+              --junit-dir triage/junit --log triage/artifacts/test.log \
+              --seed "$FLAKY_SEED"
           fi
-          scripts/ci/flaky.sh failed \
-            --log artifacts/test.log --output failed.txt
-          [ -s failed.txt ] || exit 0
-          args=(--failed-tests failed.txt --junit-dir junit --log artifacts/test.log)
-          pr="${{ github.event.workflow_run.pull_requests[0].number }}"
-          if [ -n "$pr" ]; then
-            args+=(--pr "$pr")
+          args=(--file flaky-history.json \
+            --classification triage/classification.tsv --seed "$FLAKY_SEED")
+          if [ -n "$PR_NUMBER" ]; then
+            args+=(--pr "$PR_NUMBER")
           fi
-          if [ "$HEAD_BRANCH" = "main" ] && [ "$WORKFLOW_EVENT" = "push" ]; then
-            args+=(--on-main)
-          else
-            args+=(--no-quarantine)
+          scripts/ci/flaky.sh history import "${args[@]}"
+          scripts/ci/flaky.sh history summary --file flaky-history.json --summary
+          # Quarantine only a failed push on main. A fork PR can name its branch
+          # main, so the push event is the trust boundary, not the branch name.
+          if [ "$WORKFLOW_EVENT" = "push" ] && [ "$HEAD_BRANCH" = "main" ]; then
+            while IFS=$'\t' read -r status _failures _runs test; do
+              [ "$status" = "flaky" ] || continue
+              scripts/ci/flaky.sh quarantine --test "$test" --apply \
+                --seed "$FLAKY_SEED"
+            done < triage/classification.tsv
           fi
-          scripts/ci/flaky.sh run "${args[@]}"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         if: always()
         with:
           name: flaky-history
-          path: |
-            flaky-history.json
-            junit/
+          path: flaky-history.json
           if-no-files-found: ignore
 ```
 

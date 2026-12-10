@@ -222,6 +222,9 @@ done
 printf '%s\n' '<testsuites><testsuite name="repterm"></testsuite></testsuites>' > "$junit"
 EOF
 chmod +x "$TMP/cargo"
+mkdir -p "$TMP/fake-junit"
+printf '%s\n' '<testsuites><testsuite name="stale"></testsuite></testsuites>' \
+  > "$TMP/fake-junit/round-4.xml"
 CARGO_LOG="$TMP/cargo.log" FLAKY_CARGO="$TMP/cargo" \
   bash "$HELPER" rerun --failed-tests "$TMP/failed.txt" \
   --junit-dir "$TMP/fake-junit" --rounds 3 --retries 3 \
@@ -229,10 +232,13 @@ CARGO_LOG="$TMP/cargo.log" FLAKY_CARGO="$TMP/cargo" \
 if [ "$(wc -l < "$TMP/cargo.log")" -eq 3 ] &&
   [ -f "$TMP/fake-junit/round-1.xml" ] &&
   [ -f "$TMP/fake-junit/round-2.xml" ] &&
-  [ -f "$TMP/fake-junit/round-3.xml" ]; then
-  pass "rerun invokes cargo three times and keeps JUnit per round"
+  [ -f "$TMP/fake-junit/round-3.xml" ] &&
+  [ ! -f "$TMP/fake-junit/round-4.xml" ] &&
+  grep -Fq -- 'test(=tests::flaky_one)' "$TMP/cargo.log" &&
+  ! grep -Fq -- 'test(="' "$TMP/cargo.log"; then
+  pass "rerun invokes cargo three times, keeps JUnit per round, and clears stale rounds"
 else
-  fail "rerun invokes cargo three times and keeps JUnit per round"
+  fail "rerun invokes cargo three times, keeps JUnit per round, and clears stale rounds"
 fi
 
 cat > "$TMP/cargo-partial" <<'EOF'
