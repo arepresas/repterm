@@ -108,6 +108,25 @@ else
   fail "failed parses retried nextest lines by test name"
 fi
 
+mkdir -p "$TMP/retry-junit"
+cat > "$TMP/retry-junit/round-1.xml" <<'EOF'
+<testsuites><testsuite name="repterm">
+<testcase name="tests::flaky_retry" classname="repterm"><flakyFailure message="boom"/></testcase>
+</testsuite></testsuites>
+EOF
+for round in 2 3; do
+  printf '%s\n' '<testsuites><testsuite name="repterm"></testsuite></testsuites>' \
+    > "$TMP/retry-junit/round-$round.xml"
+done
+printf '%s\n' 'tests::flaky_retry' > "$TMP/retry-failed.txt"
+bash "$HELPER" classify --failed-tests "$TMP/retry-failed.txt" --junit-dir "$TMP/retry-junit" \
+  --output "$TMP/retry-class.tsv"
+if grep -Fq $'flaky\t1\t3\ttests::flaky_retry' "$TMP/retry-class.tsv"; then
+  pass "classify treats a retried pass as flaky, not deterministic"
+else
+  fail "classify treats a retried pass as flaky, not deterministic"
+fi
+
 mkdir -p "$TMP/empty-junit"
 bash "$HELPER" classify --failed-tests "$TMP/failed.txt" --junit-dir "$TMP/empty-junit" \
   --output "$TMP/empty-class.tsv" >/dev/null 2>&1 || true

@@ -64,9 +64,10 @@ that is not broken. Use the flaky protocol instead:
    `flaky-history.json` and keep the flaky rate below 5%; the workflow summary
    renders the trend and the `flaky: N open` badge.
 
-The helper is `scripts/ci/flaky.sh`; the maintainer-owned `agent-flaky.yml`
-workflow is the only missing activation piece because agents cannot edit
-`.github/workflows/*`. The exact wiring and workflow snippet live in
+The helper is `scripts/ci/flaky.sh`; activation still needs the
+maintainer-owned `agent-flaky.yml` workflow (agents cannot edit
+`.github/workflows/*`), the `scripts/ci/` protected/restore wiring, and the
+`ci` job's `test.log` upload. The exact wiring and workflow snippet live in
 [docs/AGENTS-OPS.md](docs/AGENTS-OPS.md).
 
 ## Coverage

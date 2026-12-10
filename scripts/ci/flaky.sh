@@ -194,14 +194,14 @@ junit_failed() {
       in_case = 1
       failed = 0
       name = attr($0, "name")
-      if ($0 ~ /<(failure|error)([[:space:]>/])/) failed = 1
+      if ($0 ~ /<(failure|error|flakyFailure|flakyError)([[:space:]>/])/) failed = 1
       if ($0 ~ /\/>[[:space:]]*$/) {
         if (failed) print unescape(name)
         in_case = 0
       }
       next
     }
-    in_case && /<(failure|error)([[:space:]>/])/ { failed = 1 }
+    in_case && /<(failure|error|flakyFailure|flakyError)([[:space:]>/])/ { failed = 1 }
     in_case && /<\/testcase>/ {
       if (failed) print unescape(name)
       in_case = 0
@@ -571,20 +571,20 @@ Reproduce with the exact test repeated to expose the race:
 
 \`\`\`bash
 for i in \$(seq 1 20); do
-  RUST_BACKTRACE=1 cargo nextest run --retries 3 --partition count:1/1 -E 'test(=${name})'
+  RUST_BACKTRACE=1 cargo nextest run --retries 3 --partition count:1/1 -E 'test(=${test})'
 done
 \`\`\`
 
 A single run with a backtrace:
 
 \`\`\`bash
-RUST_BACKTRACE=1 cargo test '${name}' -- --exact --nocapture
+RUST_BACKTRACE=1 cargo test '${test}' -- --exact --nocapture
 \`\`\`
 
 Optional Miri check (when the crate supports it):
 
 \`\`\`bash
-cargo +nightly miri test '${name}'
+cargo +nightly miri test '${test}'
 \`\`\`
 
 The quarantine PR adds \`#[ignore]\` plus a \`TODO(#${issue})\` link so the test keeps its history. A human merges the PR; remove the ignore after the fix.
@@ -597,8 +597,7 @@ find_or_create_flaky_issue() {
   FLAKY_ISSUE_CREATED=0
   existing="$(
     gh_api --paginate "repos/${REPO}/issues?state=open&labels=flaky&per_page=100" \
-      | jq -r --arg title "flaky-test: ${test}" '.[] | select(.title == $title) | .number' \
-      | head -n 1
+      | jq -r --arg title "flaky-test: ${test}" 'first(.[] | select(.title == $title) | .number) // empty'
   )"
   if [ -n "$existing" ]; then
     printf '%s\n' "$existing"
@@ -620,7 +619,7 @@ quarantine_test() {
   local file name line tmp branch title body existing_pr
   name="${test##*::}"
   file="$(source_file_for_test "$test" "$explicit_file")"
-  line="$(grep -nE "(^|[[:space:]])fn[[:space:]]+$(printf '%s' "$name" | sed -E 's/[][(){}.^$*+?|\\]/\\&/g')([[:space:]]*[(<])" "$file" | head -n 1 | cut -d: -f1)"
+  line="$(grep -m1 -nE "(^|[[:space:]])fn[[:space:]]+$(printf '%s' "$name" | sed -E 's/[][(){}.^$*+?|\\]/\\&/g')([[:space:]]*[(<])" "$file" | cut -d: -f1)"
   [ -n "$line" ] || die "could not locate fn ${name} in ${file}"
 
   if [ "$line" -gt 1 ] && sed -n "$((line - 1))p" "$file" | grep -q '^[[:space:]]*#\[ignore'; then

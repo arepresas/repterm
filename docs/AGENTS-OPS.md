@@ -446,13 +446,16 @@ jobs:
       # scoped to the download step only; the helper and cargo run without it.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
+          repository: ${{ github.event.workflow_run.head_repository.full_name }}
           ref: ${{ github.event.workflow_run.head_sha }}
           persist-credentials: false
+          allow-unsafe-pr-checkout: true
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           toolchain: 1.99.1
       - run: env -u GH_TOKEN cargo install cargo-nextest --locked
       - name: Download the failed run log
+        id: log
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
@@ -461,9 +464,12 @@ jobs:
           if ! gh run download "${{ github.event.workflow_run.id }}" \
             -n test-log -D artifacts; then
             echo "::warning::ci did not upload a test-log artifact; flaky triage skipped."
+            echo "has_log=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-      - run: |
+          echo "has_log=true" >> "$GITHUB_OUTPUT"
+      - if: steps.log.outputs.has_log == 'true'
+        run: |
           set -euo pipefail
           env -u GH_TOKEN scripts/ci/flaky.sh failed \
             --log artifacts/test.log --output failed.txt
