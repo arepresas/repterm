@@ -115,7 +115,7 @@ cat > "$TMP/retry-junit/round-1.xml" <<'EOF'
 </testsuite></testsuites>
 EOF
 for round in 2 3; do
-  printf '%s\n' '<testsuites><testsuite name="repterm"></testsuite></testsuites>' \
+  printf '%s\n' '<testsuites><testsuite name="repterm"><testcase name="tests::flaky_retry" classname="repterm"/></testsuite></testsuites>' \
     > "$TMP/retry-junit/round-$round.xml"
 done
 printf '%s\n' 'tests::flaky_retry' > "$TMP/retry-failed.txt"
@@ -125,6 +125,28 @@ if grep -Fq $'flaky\t1\t3\ttests::flaky_retry' "$TMP/retry-class.tsv"; then
   pass "classify treats a retried pass as flaky, not deterministic"
 else
   fail "classify treats a retried pass as flaky, not deterministic"
+fi
+
+mkdir -p "$TMP/missing-junit"
+cat > "$TMP/missing-junit/round-1.xml" <<'EOF'
+<testsuites><testsuite name="repterm">
+<testcase name="tests::missing_case" classname="repterm"><failure message="boom">x</failure></testcase>
+</testsuite></testsuites>
+EOF
+for round in 2 3; do
+  printf '%s\n' '<testsuites><testsuite name="repterm"></testsuite></testsuites>' \
+    > "$TMP/missing-junit/round-$round.xml"
+done
+printf '%s\n' 'tests::missing_case' > "$TMP/missing-failed.txt"
+set +e
+bash "$HELPER" classify --failed-tests "$TMP/missing-failed.txt" \
+  --junit-dir "$TMP/missing-junit" --output "$TMP/missing-class.tsv" >/dev/null 2>&1
+RC=$?
+set -e
+if [ "$RC" -ne 0 ] && [ ! -s "$TMP/missing-class.tsv" ]; then
+  pass "classify refuses to call a testcase missing from a round not-reproduced"
+else
+  fail "classify refuses to call a testcase missing from a round not-reproduced (rc=$RC)"
 fi
 
 mkdir -p "$TMP/always-retry-junit"
@@ -224,6 +246,16 @@ else
   fail "comment separates flaky and deterministic failures and redacts logs"
 fi
 
+printf 'running test\npanic: final line without a newline' > "$TMP/no-newline.log"
+bash "$HELPER" comment --pr 80 --classification "$TMP/classification.tsv" \
+  --log "$TMP/no-newline.log" --seed 1234 --dry-run \
+  --output "$TMP/comment-no-newline.md" >/dev/null
+if contains "$(cat "$TMP/comment-no-newline.md")" "panic: final line without a newline"; then
+  pass "comment keeps the last log line when the log lacks a trailing newline"
+else
+  fail "comment drops the last log line when the log lacks a trailing newline"
+fi
+
 cat > "$TMP/sample.rs" <<'EOF'
 #[test]
 fn flaky_one() {
@@ -276,7 +308,7 @@ done
 [ -n "$config" ] || { echo "missing --config-file" >&2; exit 1; }
 junit="$(sed -n 's/^path = "\(.*\)"$/\1/p' "$config" | head -n 1)"
 [ -n "$junit" ] || { echo "missing junit path in config" >&2; exit 1; }
-printf '%s\n' '<testsuites><testsuite name="repterm"></testsuite></testsuites>' > "$junit"
+printf '%s\n' '<testsuites><testsuite name="repterm"><testcase name="tests::flaky_one" classname="repterm"/></testsuite></testsuites>' > "$junit"
 EOF
 chmod +x "$TMP/cargo"
 mkdir -p "$TMP/fake-junit"
@@ -344,11 +376,11 @@ else
 fi
 
 mkdir -p "$TMP/flaky-junit"
-printf '%s\n' '<testsuites><testsuite name="repterm"></testsuite></testsuites>' \
+printf '%s\n' '<testsuites><testsuite name="repterm"><testcase name="tests::flaky_one" classname="repterm"/></testsuite></testsuites>' \
   > "$TMP/flaky-junit/round-1.xml"
-printf '%s\n' '<testsuites><testsuite name="repterm"></testsuite></testsuites>' \
+printf '%s\n' '<testsuites><testsuite name="repterm"><testcase name="tests::flaky_one" classname="repterm"/></testsuite></testsuites>' \
   > "$TMP/flaky-junit/round-2.xml"
-printf '%s\n' '<testsuites><testsuite name="repterm"></testsuite></testsuites>' \
+printf '%s\n' '<testsuites><testsuite name="repterm"><testcase name="tests::flaky_one" classname="repterm"/></testsuite></testsuites>' \
   > "$TMP/flaky-junit/round-3.xml"
 printf '%s\n' 'tests::flaky_one' > "$TMP/flaky-only.txt"
 set +e

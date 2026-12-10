@@ -259,6 +259,31 @@ junit_flaky() {
   ' "$file"
 }
 
+# Print the name of every testcase in one JUnit XML file. classify_rows uses
+# this to prove the test actually ran in every round instead of assuming a
+# missing testcase is a pass.
+junit_cases() {
+  local file="$1"
+  awk '
+    function attr(s,    idx, rest) {
+      idx = index(s, " name=\"")
+      if (idx > 0) {
+        rest = substr(s, idx + 7)
+      } else if (substr(s, 1, 6) == "name=\"") {
+        rest = substr(s, 7)
+      } else {
+        return ""
+      }
+      return substr(rest, 1, index(rest, "\"") - 1)
+    }
+    /<testcase[[:space:]]/ {
+      tag = substr($0, index($0, "<testcase"))
+      name = attr(tag)
+      if (name != "") print name
+    }
+  ' "$file"
+}
+
 junit_files_for() {
   local dir="$1" only="${2:-}"
   local pattern='*.xml'
@@ -286,7 +311,7 @@ test_matches_failure() {
 # Build the classification rows from a failed-test list and rerun JUnit files.
 classify_rows() {
   local tests_file="$1" junit_dir="$2"
-  local tmp files_file i runs=0 test failures status
+  local tmp files_file i runs=0 test failures present retried status
   local -a files=()
   tmp="$(tmp_root)"
 
@@ -310,6 +335,7 @@ classify_rows() {
     i=$((i + 1))
     junit_failed "$file" | sort -u > "$tmp/fail-$i"
     junit_flaky "$file" | sort -u > "$tmp/flake-$i"
+    junit_cases "$file" | sort -u > "$tmp/cases-$i"
   done
 
   if [ -n "$tests_file" ] && [ -f "$tests_file" ]; then
@@ -326,7 +352,11 @@ classify_rows() {
     [ -n "$test" ] || continue
     failures=0
     retried=0
+    present=0
     for ((i = 1; i <= runs; i++)); do
+      if test_matches_failure "$test" "$tmp/cases-$i"; then
+        present=$((present + 1))
+      fi
       if test_matches_failure "$test" "$tmp/fail-$i"; then
         failures=$((failures + 1))
       fi
@@ -334,6 +364,11 @@ classify_rows() {
         retried=$((retried + 1))
       fi
     done
+    if [ "$present" -lt "$runs" ]; then
+      # A filter mismatch, skipped test, or partial JUnit must not look like a
+      # pass: a deterministic failure could vanish and leave run exiting 0.
+      die "test ${test} is missing from a rerun round; refusing to classify"
+    fi
     if [ "$retried" -gt 0 ]; then
       # At least one round failed an attempt and passed on retry: the test
       # flaked even if every round ended green, so never call it deterministic.
@@ -531,7 +566,7 @@ history_summary() {
   fi
   echo "| Date | Test | Result | Failures | Issue |"
   echo "| --- | --- | --- | --- | --- |"
-  jq -r '.[-20:][] | "| \(.recorded_at[0:10]) | <code>\(.test | @html | gsub("\\|"; "&#124;"))</code> | \(.status) | \(.failures)/\(.runs) | \(if .issue then "#\(.issue)" else "-" end) |"' "$file"
+  jq -r '.[-20:][] | "| \(.recorded_at[0:10]) | <code>\(.test | @html | gsub("\\|"; "&#124;"))</code> | \(.status | @html | gsub("\\|"; "&#124;")) | \(.failures)/\(.runs) | \(if .issue then "#\(.issue)" else "-" end) |"' "$file"
   echo
   echo "| Date | Flaky | Classified |"
   echo "| --- | --- | --- |"
@@ -548,6 +583,10 @@ history_import() {
   local commit="$6" branch="$7" status failures runs test
   while IFS=$'\t' read -r status failures runs test; do
     [ -n "${test:-}" ] || continue
+    case "$status" in
+      flaky | deterministic | not-reproduced) ;;
+      *) die "invalid classification status: $status" ;;
+    esac
     history_record "$file" "$test" "$status" "$failures" "$runs" \
       "$seed" "$pr" "$issue" "$commit" "$branch"
   done < "$classification"
@@ -600,7 +639,7 @@ comment_body() {
     echo '<pre>'
     # HTML-escape the slice: a raw fence lets ``` or HTML in the log break
     # out of the block and inject content into a PAT-posted comment.
-    tail -n 100 "$log" | redact_stream | jq -Rsr '@html | split("\n") | .[:-1] | join("\n")'
+    tail -n 100 "$log" | redact_stream | jq -Rsr '@html'
     echo '</pre>'
     echo
     echo "</details>"

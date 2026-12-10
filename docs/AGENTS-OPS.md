@@ -415,8 +415,9 @@ The workflow YAML is maintainer-owned because agents cannot edit
 must check out the code the failed run actually tested (the PR head for a pull
 request, the pushed commit for `main`) in a `contents: read` job with
 `persist-credentials: false`, download the failed run's log artifact, and rerun
-there. A separate trusted job on the default branch consumes the uploaded JUnit
-and classification for comments, history, and quarantine; it never reruns the
+there. A separate trusted job on the default branch consumes the uploaded JUnit,
+re-classifies it with the default-branch helper, and uses that result for
+comments, history, and quarantine; it never reruns the
 default branch for a PR failure. The `ci` test job needs to upload its
 `test.log` (or a failed-test list) as an artifact; if it does not, the job
 should warn and stop rather than re-run untrusted code. Keep the helper
@@ -482,15 +483,15 @@ jobs:
           [ -s failed.txt ] || exit 0
           env -u GH_TOKEN scripts/ci/flaky.sh rerun --failed-tests failed.txt \
             --junit-dir junit --seed "$FLAKY_SEED"
-          env -u GH_TOKEN scripts/ci/flaky.sh classify --failed-tests failed.txt \
-            --junit-dir junit --output classification.tsv
+          # Do not classify here: PR test code may rewrite scripts/ci/. The
+          # trusted report job re-classifies the downloaded JUnit with the
+          # default-branch helper.
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         if: always()
         with:
           name: flaky-triage
           path: |
             failed.txt
-            classification.tsv
             junit/
             artifacts/test.log
           if-no-files-found: ignore
@@ -524,6 +525,13 @@ jobs:
             echo "::warning::no flaky-triage artifact; nothing to report."
             exit 0
           fi
+          [ -s triage/failed.txt ] || exit 0
+          # Re-classify with the trusted default-branch helper: the PR-writable
+          # triage job never produces the classification.tsv used below.
+          scripts/ci/flaky.sh classify \
+            --failed-tests triage/failed.txt \
+            --junit-dir triage/junit \
+            --output triage/classification.tsv
           [ -s triage/classification.tsv ] || exit 0
           # Restore the previous history artifact so the trend and badge reflect
           # more than this one failed run on an ephemeral runner.
