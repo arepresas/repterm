@@ -1,6 +1,10 @@
 #!/usr/bin/env bash
 # Classify failed tests as flaky or deterministic, then triage them.
 #
+# The failed-test list holds plain test names (cargo `test foo ... FAILED` or
+# nextest `FAIL ... binary test` lines). A `binary::test` entry reruns nothing:
+# nextest matches on the test name, so drop the binary id first.
+#
 # The maintainer-owned agent-flaky workflow calls this helper after the `test`
 # job fails. It reruns the failed nextest cases, parses the JUnit output,
 # comments on the PR, opens a `flaky-test:` issue on `main`, and records
@@ -357,7 +361,7 @@ rows_to_json() {
 rerun_tests() {
   local tests_file="$1" junit_dir="$2" rounds="$3" retries="$4" partition="$5"
   local seed="$6" dry_run="$7"
-  local tmp test expression="" first=1 term cargo_bin round rc
+  local tmp test expression="" first=1 term cargo_bin round rc config junit_abs
   local -a cmd
   tmp="$(tmp_root)"
 
@@ -391,12 +395,18 @@ rerun_tests() {
   fi
 
   for ((round = 1; round <= rounds; round++)); do
+    # nextest takes the JUnit path from config, not the CLI: write a
+    # per-round config pointing at this round's file.
+    config="$tmp/nextest-round-$round.toml"
+    junit_abs="$(cd "$junit_dir" && pwd)/round-$round.xml"
+    printf '[profile.flaky]\n[profile.flaky.junit]\npath = "%s"\n' "$junit_abs" > "$config"
     cmd=(
       "$cargo_bin" nextest run
+      --config-file "$config"
+      --profile flaky
       --retries "$retries"
       --partition "$partition"
       --no-fail-fast
-      --junit-path "$junit_dir/round-$round.xml"
       -E "$expression"
     )
     if [ "$dry_run" -eq 1 ]; then
@@ -407,9 +417,10 @@ rerun_tests() {
     fi
     echo "Rerunning failed tests with seed ${seed} (round ${round}/${rounds})..." >&2
     # Test binaries inherit the job environment; keep the PAT out of reach of
-    # compromised dependencies while cargo and the tests execute.
+    # compromised dependencies while cargo and the tests execute. FLAKY_SEED
+    # is exported so harnesses that honor a seed env can reproduce the run.
     set +e
-    env -u GH_TOKEN "${cmd[@]}" 2>&1 | tee "$tmp/round-$round.log"
+    env -u GH_TOKEN FLAKY_SEED="$seed" "${cmd[@]}" 2>&1 | tee "$tmp/round-$round.log"
     rc="${PIPESTATUS[0]}"
     set -e
     # A failed round is expected: every failure is evidence for the classifier.
@@ -476,6 +487,12 @@ history_record() {
   mv "$tmp" "$file"
 }
 
+md_code() {
+  # Escape untrusted text for a Markdown table cell: strip control chars,
+  # HTML-escape, and neutralize pipes so a crafted row cannot inject markup.
+  printf '%s' "$1" | tr '\n\r\t' '   ' | jq -Rsr '@html' | sed 's/|/\&#124;/g'
+}
+
 history_summary() {
   # `open` defaults to unique flaky names in this file, not open `flaky`
   # issues: pass --open from the workflow (which queries the API) when the
@@ -514,7 +531,7 @@ history_summary() {
   fi
   echo "| Date | Test | Result | Failures | Issue |"
   echo "| --- | --- | --- | --- | --- |"
-  jq -r '.[-20:][] | "| \(.recorded_at[0:10]) | `\(.test)` | \(.status) | \(.failures)/\(.runs) | \(if .issue then "#\(.issue)" else "-" end) |"' "$file"
+  jq -r '.[-20:][] | "| \(.recorded_at[0:10]) | <code>\(.test | @html | gsub("\\|"; "&#124;"))</code> | \(.status) | \(.failures)/\(.runs) | \(if .issue then "#\(.issue)" else "-" end) |"' "$file"
   echo
   echo "| Date | Flaky | Classified |"
   echo "| --- | --- | --- |"
@@ -562,8 +579,7 @@ comment_body() {
     esac
     # The classification comes from a PR-influenced artifact; escape the test
     # name so a crafted row cannot inject Markdown/HTML into the comment.
-    safe_test="$(printf '%s' "$test" | tr '\n\r\t' '   ' | jq -Rsr '@html' | sed 's/|/\&#124;/g')"
-    echo "| <code>${safe_test}</code> | ${status} | ${failures}/${runs} |"
+    echo "| <code>$(md_code "$test")</code> | ${status} | ${failures}/${runs} |"
   done < "$classification"
   echo
   echo "Failing seed: \`${seed:-unknown}\`"

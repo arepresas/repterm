@@ -254,7 +254,8 @@ bash "$HELPER" rerun --failed-tests "$TMP/failed.txt" --junit-dir "$TMP/dry-juni
   > "$TMP/rerun-dry.out"
 if [ "$(grep -c 'cargo nextest run' "$TMP/rerun-dry.out")" -eq 3 ] &&
   grep -Fq -- '--retries 3 --partition count:1/1' "$TMP/rerun-dry.out" &&
-  grep -Fq -- '--junit-path' "$TMP/rerun-dry.out"; then
+  grep -Fq -- '--config-file' "$TMP/rerun-dry.out" &&
+  grep -Fq -- '--profile flaky' "$TMP/rerun-dry.out"; then
   pass "rerun dry-run plans three nextest rounds with retries and partition"
 else
   fail "rerun dry-run plans three nextest rounds with retries and partition"
@@ -264,15 +265,17 @@ cat > "$TMP/cargo" <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
 printf '%s\n' "$*" >> "${CARGO_LOG:?CARGO_LOG must be set}"
-junit=""
+config=""
 prev=""
 for arg in "$@"; do
-  if [ "$prev" = "--junit-path" ]; then
-    junit="$arg"
+  if [ "$prev" = "--config-file" ]; then
+    config="$arg"
   fi
   prev="$arg"
 done
-[ -n "$junit" ] || { echo "missing --junit-path" >&2; exit 1; }
+[ -n "$config" ] || { echo "missing --config-file" >&2; exit 1; }
+junit="$(sed -n 's/^path = "\(.*\)"$/\1/p' "$config" | head -n 1)"
+[ -n "$junit" ] || { echo "missing junit path in config" >&2; exit 1; }
 printf '%s\n' '<testsuites><testsuite name="repterm"></testsuite></testsuites>' > "$junit"
 EOF
 chmod +x "$TMP/cargo"
@@ -298,14 +301,15 @@ fi
 cat > "$TMP/cargo-partial" <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
-junit=""
+config=""
 prev=""
 for arg in "$@"; do
-  if [ "$prev" = "--junit-path" ]; then
-    junit="$arg"
+  if [ "$prev" = "--config-file" ]; then
+    config="$arg"
   fi
   prev="$arg"
 done
+junit="$(sed -n 's/^path = "\(.*\)"$/\1/p' "$config" | head -n 1)"
 case "$junit" in
   *round-1.xml)
     printf '%s\n' '<testsuites><testsuite name="repterm"></testsuite></testsuites>' > "$junit"
@@ -412,15 +416,16 @@ fi
 cat > "$TMP/cargo-flaky" <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
-junit=""
+config=""
 prev=""
 for arg in "$@"; do
-  if [ "$prev" = "--junit-path" ]; then
-    junit="$arg"
+  if [ "$prev" = "--config-file" ]; then
+    config="$arg"
   fi
   prev="$arg"
 done
-[ -n "$junit" ] || { echo "missing --junit-path" >&2; exit 1; }
+junit="$(sed -n 's/^path = "\(.*\)"$/\1/p' "$config" | head -n 1)"
+[ -n "$junit" ] || { echo "missing junit path in config" >&2; exit 1; }
 cat > "$junit" <<'XML'
 <testsuites><testsuite name="repterm">
 XML
