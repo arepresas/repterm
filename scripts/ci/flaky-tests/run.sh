@@ -5,6 +5,7 @@
 # JUnit paths stay deterministic. The classification, history, comment, and
 # quarantine cases use synthetic JUnit files and a temporary source file.
 command -v jq >/dev/null 2>&1 || { echo "jq not installed; skipping flaky helper tests"; exit 0; }
+command -v git >/dev/null 2>&1 || { echo "git not installed; skipping flaky helper tests"; exit 0; }
 set -euo pipefail
 
 ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../../.." && pwd)"
@@ -454,7 +455,13 @@ cat > "$TMP/gh" <<'EOF'
 set -euo pipefail
 all="$*"
 printf '%s\n' "$all" >> "${GH_LOG:?GH_LOG must be set}"
-if [[ "$all" == *"/comments"* ]]; then
+if [[ "$all" == *"pr list"* ]]; then
+  case "${GH_MODE:-}" in
+    open-pr) printf '99\n'; exit 0 ;;
+    fail-pr-list) exit 1 ;;
+    *) printf '[]\n'; exit 0 ;;
+  esac
+elif [[ "$all" == *"/comments"* ]]; then
   printf '{}\n'
 elif [[ "$all" == *"issues"* && "$all" == *"-X POST"* ]]; then
   printf '77\n'
@@ -558,6 +565,101 @@ if [ "$RC" -eq 0 ] && grep -Fq 'pr create' "$TMP/gh-recover.log"; then
   pass "quarantine --apply recovers a missing PR from the existing branch"
 else
   fail "quarantine --apply recovers a missing PR from the existing branch (rc=$RC)"
+fi
+
+# Guard the destructive quarantine paths with a separate clean repo.
+GUARD_REPO="$TMP/guard-repo"
+mkdir -p "$GUARD_REPO/scripts/ci" "$GUARD_REPO/tests"
+cp "$HELPER" "$GUARD_REPO/scripts/ci/flaky.sh"
+cat > "$GUARD_REPO/tests/sample.rs" <<'EOF'
+#[test]
+fn flaky_one() {
+    assert!(true);
+}
+EOF
+git -C "$GUARD_REPO" init --quiet
+git -C "$GUARD_REPO" -c user.name=test -c user.email=test@example.invalid add -A
+git -C "$GUARD_REPO" -c user.name=test -c user.email=test@example.invalid commit -qm init
+git init --bare --quiet "$TMP/guard-origin.git"
+git -C "$GUARD_REPO" remote add origin "$TMP/guard-origin.git"
+git -C "$GUARD_REPO" push -q -u origin HEAD:main
+git -C "$GUARD_REPO" fetch -q origin
+git -C "$GUARD_REPO" checkout -q -B main origin/main
+
+reset_guard_repo() {
+  git -C "$GUARD_REPO" checkout -q -f main
+  git -C "$GUARD_REPO" reset -q --hard origin/main
+  git -C "$GUARD_REPO" clean -qfd
+}
+
+set +e
+GH_LOG="$TMP/gh-no-issue.log" GITHUB_REPOSITORY="" PATH="$TMP:$PATH" \
+  bash "$GUARD_REPO/scripts/ci/flaky.sh" quarantine \
+  --test tests::flaky_one --apply --base-ref main >/dev/null 2>&1
+RC=$?
+set -e
+if [ "$RC" -ne 0 ] && ! grep -Fq '#[ignore' "$GUARD_REPO/tests/sample.rs"; then
+  pass "quarantine --apply without --issue/GITHUB_REPOSITORY fails instead of editing locally"
+else
+  fail "quarantine --apply without --issue/GITHUB_REPOSITORY fails instead of editing locally (rc=$RC)"
+fi
+
+reset_guard_repo
+printf '# user work\n' >> "$GUARD_REPO/tests/sample.rs"
+set +e
+GH_LOG="$TMP/gh-open-pr.log" GH_MODE=open-pr GITHUB_REPOSITORY="example/repo" \
+  PATH="$TMP:$PATH" \
+  bash "$GUARD_REPO/scripts/ci/flaky.sh" quarantine \
+  --test tests::flaky_one --issue 77 --apply --base-ref main >/dev/null 2>&1
+RC=$?
+set -e
+if [ "$RC" -eq 0 ] &&
+  grep -Fq '# user work' "$GUARD_REPO/tests/sample.rs" &&
+  ! grep -Fq '#[ignore' "$GUARD_REPO/tests/sample.rs"; then
+  pass "quarantine keeps a dirty file intact when the PR is already open"
+else
+  fail "quarantine keeps a dirty file intact when the PR is already open (rc=$RC)"
+fi
+
+reset_guard_repo
+set +e
+GH_LOG="$TMP/gh-fail-pr.log" GH_MODE=fail-pr-list GITHUB_REPOSITORY="example/repo" \
+  PATH="$TMP:$PATH" \
+  bash "$GUARD_REPO/scripts/ci/flaky.sh" quarantine \
+  --test tests::flaky_one --issue 77 --apply --base-ref main >/dev/null 2>&1
+RC=$?
+set -e
+if [ "$RC" -ne 0 ] &&
+  ! grep -Fq '#[ignore' "$GUARD_REPO/tests/sample.rs" &&
+  ! git -C "$TMP/guard-origin.git" rev-parse --verify --quiet \
+    agent/quarantine-77 >/dev/null; then
+  pass "quarantine refuses to rewrite a branch when gh pr list fails"
+else
+  fail "quarantine refuses to rewrite a branch when gh pr list fails (rc=$RC)"
+fi
+
+reset_guard_repo
+git -C "$GUARD_REPO" checkout -q -B agent/quarantine-77
+printf '// human work\n' >> "$GUARD_REPO/tests/sample.rs"
+git -C "$GUARD_REPO" -c user.name=test -c user.email=test@example.invalid \
+  commit -qam human
+HUMAN_SHA="$(git -C "$GUARD_REPO" rev-parse HEAD)"
+git -C "$GUARD_REPO" push -q origin agent/quarantine-77
+git -C "$GUARD_REPO" checkout -q -f main
+git -C "$GUARD_REPO" branch -D agent/quarantine-77 >/dev/null
+git -C "$GUARD_REPO" fetch -q origin
+set +e
+GH_LOG="$TMP/gh-existing-branch.log" GITHUB_REPOSITORY="example/repo" \
+  PATH="$TMP:$PATH" \
+  bash "$GUARD_REPO/scripts/ci/flaky.sh" quarantine \
+  --test tests::flaky_one --issue 77 --apply --base-ref main >/dev/null 2>&1
+RC=$?
+set -e
+if [ "$RC" -ne 0 ] &&
+  [ "$(git -C "$TMP/guard-origin.git" rev-parse agent/quarantine-77)" = "$HUMAN_SHA" ]; then
+  pass "quarantine refuses to force-push over an existing remote branch"
+else
+  fail "quarantine refuses to force-push over an existing remote branch (rc=$RC)"
 fi
 
 if [ "$FAIL" -ne 0 ]; then

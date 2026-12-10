@@ -107,6 +107,7 @@ Common options:
   --apply               Apply the quarantine edit. Without it quarantine is a
                         dry run. Add --no-pr to leave the edit uncommitted.
   --no-pr               Apply the source edit but do not branch/commit/push/PR.
+                        Without GITHUB_REPOSITORY, pass --issue N as well.
   --format tsv|json     classify output format (default tsv).
   --output FILE         Write command output to FILE instead of stdout.
   --summary             Append the history summary to $GITHUB_STEP_SUMMARY.
@@ -785,7 +786,7 @@ quarantine_test() {
 
   if [ "$apply" -eq 0 ]; then
     issue="${issue:-new}"
-  elif [ -z "$issue" ]; then
+  elif [ -z "$issue" ] && [ -n "$REPO" ]; then
     body="$(quarantine_body "$test" "new" "$seed")"
     # Run in this shell, not a command substitution subshell, so FLAKY_ISSUE_CREATED
     # survives for the issue-body PATCH below.
@@ -793,6 +794,8 @@ quarantine_test() {
     find_or_create_flaky_issue "$test" "$body" > "$issue_file"
     issue="$(cat "$issue_file")"
     [[ "$issue" =~ ^[0-9]+$ ]] || die "could not create or find a flaky-test issue"
+  elif [ -z "$issue" ]; then
+    die "--apply without GITHUB_REPOSITORY requires --issue N"
   fi
 
   body="$(quarantine_body "$test" "$issue" "$seed")"
@@ -802,6 +805,28 @@ quarantine_test() {
   fi
   if [ -n "$body_output" ]; then
     printf '%s\n' "$body" > "$body_output"
+  fi
+
+  branch="agent/quarantine-${issue}"
+  # Keep the title inside the 100-char commitlint limit for long test paths.
+  title="test(ci): quarantine flaky test ${name:0:55}"
+
+  # Check for an open PR before touching the worktree. If one exists there is
+  # nothing to do, and editing first could discard uncommitted work.
+  if [ "$apply" -eq 1 ] && [ "$no_pr" -eq 0 ] && [ -n "$REPO" ]; then
+    if ! existing_pr="$(
+      gh pr list --repo "$REPO" --head "$branch" --state open \
+        --json number --jq '.[0].number // empty'
+    )"; then
+      die "could not query the quarantine PR for ${test}; refusing to rewrite the branch"
+    fi
+    if [[ "$existing_pr" =~ ^[0-9]+$ ]]; then
+      echo "Quarantine PR for ${test} already open (#${existing_pr}); skipping." >&2
+      return 0
+    fi
+    if ! git -C "$REPO_ROOT" diff --quiet -- "$file"; then
+      die "refusing to quarantine ${file}: it has uncommitted changes"
+    fi
   fi
 
   tmp="$(tmp_root)/quarantined.rs"
@@ -837,20 +862,6 @@ quarantine_test() {
     return 0
   fi
 
-  branch="agent/quarantine-${issue}"
-  # Keep the title inside the 100-char commitlint limit for long test paths.
-  title="test(ci): quarantine flaky test ${name:0:55}"
-  # A second failed main run may find the first quarantine PR still open. Reuse
-  # it instead of pushing a non-fast-forward branch and failing `gh pr create`.
-  existing_pr="$(
-    gh pr list --repo "$REPO" --head "$branch" --state open \
-      --json number --jq '.[0].number // empty' 2>/dev/null || true
-  )"
-  if [[ "$existing_pr" =~ ^[0-9]+$ ]]; then
-    echo "Quarantine PR for ${test} already open (#${existing_pr}); skipping." >&2
-    git -C "$REPO_ROOT" checkout -- "$file" 2>/dev/null || true
-    return 0
-  fi
   if [ "$skip_edit" -eq 1 ] \
     && git -C "$REPO_ROOT" diff --quiet -- "$file" \
     && git -C "$REPO_ROOT" rev-parse --verify --quiet "refs/heads/$branch" >/dev/null \
@@ -870,6 +881,9 @@ quarantine_test() {
     return 0
   fi
   if ! git -C "$REPO_ROOT" diff --quiet -- "$file"; then
+    if git -C "$REPO_ROOT" ls-remote --exit-code --heads origin "$branch" >/dev/null 2>&1; then
+      die "quarantine branch ${branch} already exists; refusing to force-push"
+    fi
     if [ -n "$base_ref" ]; then
       git -C "$REPO_ROOT" checkout -B "$branch" "origin/${base_ref}"
     else
@@ -964,6 +978,9 @@ cmd_classify() {
       *) die "unknown classify argument: $1" ;;
     esac
   done
+  if [ -n "$failed_tests" ] && [ ! -f "$failed_tests" ]; then
+    die "failed-test list not found: $failed_tests"
+  fi
   if [ "${#junit_files[@]}" -gt 0 ]; then
     local tmp i=0 file
     tmp="$(tmp_root)"

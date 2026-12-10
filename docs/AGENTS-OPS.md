@@ -400,7 +400,8 @@ scripts/ci/flaky.sh comment --pr 83 --classification classification.tsv \
 # quarantine PR that adds #[ignore] + TODO(#N) and applies agent:quarantine.
 # Add --apply to make the edit and open the PR for a human to merge.
 # Needs GITHUB_REPOSITORY set (export it or pass the repo through the
-# environment); without it the helper only edits the file and skips the PR.
+# environment); without it, pass --issue N to edit the file locally and skip
+# the PR.
 GITHUB_REPOSITORY=owner/repo \
   scripts/ci/flaky.sh quarantine --test tests::pty_resize --apply
 
@@ -459,6 +460,17 @@ jobs:
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           toolchain: 1.99.1
+      # Match the ci test job so a rerun of scripts/repro tests behaves like the
+      # failed run instead of falling back to the unsandboxed path.
+      - name: Install bubblewrap
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install --yes bubblewrap
+          # Ubuntu 24.04 restricts unprivileged user namespaces.
+          if sysctl -n kernel.apparmor_restrict_unprivileged_userns >/dev/null 2>&1; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          fi
       - run: env -u GH_TOKEN cargo install cargo-nextest --locked
       - name: Download the failed run log
         id: log
