@@ -5,6 +5,8 @@
 .tmp
 .idea
 /agent-metrics.json*
+/flaky-history.json*
+/junit/
 /.agent-prompt.*
 /perf/
 /perf.json
