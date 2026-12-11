@@ -122,7 +122,11 @@ version_majors() {
 }
 
 lock_sha256() {
-  sha256sum -- Cargo.lock | awk '{print $1}'
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum -- Cargo.lock | awk '{print $1}'
+  else
+    shasum -a 256 -- Cargo.lock | awk '{print $1}'
+  fi
 }
 
 commit_title() {
@@ -314,7 +318,9 @@ prepare() {
   # Dependency build scripts and tests run here. They must never see a
   # GitHub token, or a compromised crate could exfiltrate it.
   local no_token=(env -u GH_TOKEN -u GITHUB_TOKEN -u AGENT_PAT -u OPENCODE_API_KEY \
-    -u TINYFISH_API_KEY)
+    -u TINYFISH_API_KEY -u GITHUB_ENV -u GITHUB_OUTPUT -u GITHUB_PATH \
+    -u GITHUB_STEP_SUMMARY -u CARGO_REGISTRY_TOKEN \
+    -u CARGO_REGISTRIES_CRATES_IO_TOKEN)
 
   capture "$audit_before" "${no_token[@]}" cargo audit || true
   capture "$update_log" "${no_token[@]}" cargo update -p "$crate" || update_rc=$?
@@ -399,7 +405,10 @@ prepare() {
     git checkout HEAD -- Cargo.lock
   fi
   local lock_tampered=0
-  if [ "$(lock_sha256)" != "$lock_sha_after_update" ]; then
+  # The credential guardrail has already restored the base lock, so its hash
+  # intentionally differs; do not report that restore as a gate rewrite.
+  if [ "$credential_failed" -eq 0 ] \
+    && [ "$(lock_sha256)" != "$lock_sha_after_update" ]; then
     lock_tampered=1
     guardrail_failed=1
   fi
@@ -551,6 +560,16 @@ report_field() {
   sed -n "s/^${name}: //p" "$report" | head -n1
 }
 
+clear_issue_sticky_labels() {
+  local issue="$1"
+  # A previous failed or needs-human run labels the issue, and the scheduled
+  # resolver skips those labels. Clear them when a rerun succeeds.
+  gh issue edit "$issue" --repo "$REPO" --remove-label needs-human \
+    >/dev/null 2>&1 || true
+  gh issue edit "$issue" --repo "$REPO" --remove-label agent:failed \
+    >/dev/null 2>&1 || true
+}
+
 publish() {
   local report=""
   local issue=""
@@ -649,6 +668,9 @@ publish() {
       gh label create "$label" --repo "$REPO" --force >/dev/null 2>&1 || true
       gh issue edit "$issue" --repo "$REPO" --add-label "$label"
     fi
+    if [ "$status" = "ok" ]; then
+      clear_issue_sticky_labels "$issue"
+    fi
     echo "secfix: no Cargo.lock change; commented the plan on #${issue}"
     return 0
   fi
@@ -727,6 +749,9 @@ publish() {
     gh label create "$label" --repo "$REPO" --force >/dev/null 2>&1 || true
     gh issue edit "$issue" --repo "$REPO" --add-label "$label"
     gh pr edit "$existing" --repo "$REPO" --add-label "$label"
+  fi
+  if [ "$status" = "ok" ]; then
+    clear_issue_sticky_labels "$issue"
   fi
 
   echo "secfix: published ${branch} with status ${status}"
