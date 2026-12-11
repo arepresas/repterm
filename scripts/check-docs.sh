@@ -4,8 +4,9 @@
 # Checks:
 #   - every `Settings` field is documented in README.md, has a default, and is
 #     present in settings.example.json, with matching README defaults;
-#   - every Ctrl shortcut handled by the app has a README Controls row (and no
-#     Controls row documents a shortcut the code no longer handles);
+#   - every Ctrl shortcut handled by `consume_key` or an explicitly listed
+#     manual binding has a README Controls row (and no Controls row documents a
+#     shortcut the code no longer handles);
 #   - agent approval decisions and exec risk levels are documented in
 #     docs/SECURITY-AGENT.md;
 #   - the footer minimum width in README.md matches FOOTER_MIN_WIDTH.

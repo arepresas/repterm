@@ -523,10 +523,9 @@ scripts/ci/check-run.sh finish --name agent-review --check-run-id 12345 \
 
 ## Docs sync
 
-`scripts/check-docs.sh` is the landed local part of #81 (refs only). `cargo
-test` runs it through `tests/docs_scripts.rs`, so drift fails the existing
-`ci / test` job without editing a workflow. Run it directly before opening a
-PR:
+`scripts/check-docs.sh` implements the #81 docs drift check. `cargo test` runs
+it through `tests/docs_scripts.rs`, so drift fails the existing `ci / test` job
+without editing a workflow. Run it directly before opening a PR:
 
 ```bash
 scripts/check-docs.sh
@@ -537,8 +536,9 @@ The check compares code with docs in both directions:
 - every `Settings` field must have a `Settings::default` entry, a
   `settings.example.json` key, and a README `## Settings file` row, and every
   README default must match `settings.example.json`;
-- every `Ctrl` shortcut consumed in `src/` must have a README Controls row, and
-  every Controls row must still match a shortcut in the code;
+- every `Ctrl` shortcut handled by `consume_key` or an explicitly listed manual
+  binding must have a README Controls row, and every Controls row must still
+  match a shortcut in the code;
 - every `PermissionDecision` variant and `ExecRisk` level must appear in
   `docs/SECURITY-AGENT.md`;
 - the README footer width must match `FOOTER_MIN_WIDTH`.
@@ -546,8 +546,9 @@ The check compares code with docs in both directions:
 `CHANGELOG.md` is intentionally not checked: release-please owns it and rewrites
 it from Conventional Commits.
 
-`agent-docsync` is proposed but not yet landed in `.github/workflows/`; keep
-#81 open (`Refs #81`) until a maintainer wires it. The workflow must run the
+`agent-docsync` is optional follow-up automation for PR comments, labels, and
+docs-only fixes; it is not required for the #81 check and is not yet landed in
+`.github/workflows/`. When a maintainer wires it, the workflow must run the
 read-only check first, then post or update a `Docs drift` comment with the
 checker output and apply `docs:drift` (created by `scripts/agent/labels.sh
 sync`). Keep PR-controlled code away from write tokens: the check job has
@@ -601,6 +602,7 @@ jobs:
       - name: Comment drift
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
         run: |
           body="$(printf '## Docs drift\n\n```text\n%s\n```\n' \
             "$(cat docs-drift.log)")"
