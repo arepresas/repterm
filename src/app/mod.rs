@@ -11,6 +11,7 @@ mod palette;
 mod search;
 mod settings;
 mod tools_turn;
+mod workflow_ui;
 
 pub use chat::ChatState;
 #[allow(unused_imports)]
@@ -27,6 +28,7 @@ use crate::settings::{CursorStyle, Settings};
 use crate::tabs::{SplitAxis, Tabs};
 use crate::theme::{self, Theme};
 use crate::tools::PermissionKey;
+use crate::workflows::Workflow;
 use alacritty_terminal::grid::Dimensions;
 use egui_term::{CursorStyle as TerminalCursorStyle, FontSettings, TerminalFont, TerminalView};
 use std::collections::{HashMap, HashSet};
@@ -108,6 +110,8 @@ pub struct App {
     exit_saved: bool,
     palette: PaletteState,
     history: HistoryState,
+    workflows: Vec<Workflow>,
+    workflow_preview: Option<workflow_ui::WorkflowPreview>,
 }
 impl App {
     pub fn new(
@@ -244,6 +248,8 @@ impl App {
             exit_saved: false,
             palette: PaletteState::default(),
             history: HistoryState::new(settings.history_suggestions),
+            workflows: crate::workflows::load_all(),
+            workflow_preview: None,
         };
         app.apply_appearance(&cc.egui_ctx);
         Ok(app)
@@ -1163,12 +1169,14 @@ impl eframe::App for App {
         let pending_exec = self.chat.pending_exec.is_some();
         let permission_pending = permission_pending(self.chat.turn.as_ref()) || pending_exec;
         let pending_close = self.pending_close_pane.is_some();
+        let workflow_preview_open = self.workflow_preview.is_some();
 
         let search_can_open = !self.tabs.chat_open()
             && !self.settings_open
             && self.picker.is_none()
             && !self.palette.open
             && !self.history.palette.open
+            && !workflow_preview_open
             && !permission_pending
             && !pending_close
             && self.tabs.active().is_some();
@@ -1178,6 +1186,7 @@ impl eframe::App for App {
                 || self.picker.is_some()
                 || self.palette.open
                 || self.history.palette.open
+                || workflow_preview_open
                 || permission_pending
                 || pending_close)
         {
@@ -1187,7 +1196,7 @@ impl eframe::App for App {
         self.update_search(ctx);
         let search_open = self.search.open;
 
-        if !self.settings_open && !permission_pending && !pending_close {
+        if !self.settings_open && !permission_pending && !pending_close && !workflow_preview_open {
             // Keep Ctrl+Shift+P as the always-on palette shortcut. Only claim
             // Ctrl+K at an empty shell prompt (or while the palette is open)
             // so readline/TUI Ctrl+K keep editing instead of opening the UI.
@@ -1243,6 +1252,7 @@ impl eframe::App for App {
             && !search_open
             && !self.palette.open
             && !self.history.palette.open
+            && !workflow_preview_open
             && self.tabs.active().is_some();
         let ghost = self.handle_history_keys(ctx, terminal_focused);
         let needs_clipboard = ctx.input(|input| {
@@ -1295,6 +1305,7 @@ impl eframe::App for App {
             && !self.tabs.chat_open()
             && !self.settings_open
             && !self.palette.open
+            && !workflow_preview_open
             && !permission_pending
             && !pending_close
             && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
@@ -1328,6 +1339,7 @@ impl eframe::App for App {
         } else if !self.settings_open
             && !self.palette.open
             && !self.history.palette.open
+            && !workflow_preview_open
             && !pending_close
         {
             if ctx.input_mut(|i| {
@@ -1456,6 +1468,7 @@ impl eframe::App for App {
         self.show_picker(ctx);
         self.show_palette(ctx);
         self.show_history_palette(ctx);
+        self.show_workflow_preview(ctx);
         self.show_close_pane_confirm(ctx);
 
         if self.settings_open {
@@ -1495,6 +1508,7 @@ impl eframe::App for App {
             let picker_open = self.picker.is_some();
             let palette_open = self.palette.open;
             let history_palette_open = self.history.palette.open;
+            let workflow_preview_open = self.workflow_preview.is_some();
             let links_enabled = self.settings.links_enabled;
             let editor_command = self.settings.editor_command.clone();
             let home = std::env::var("HOME").ok();
@@ -1549,6 +1563,7 @@ impl eframe::App for App {
                                     && !picker_open
                                     && !palette_open
                                     && !history_palette_open
+                                    && !workflow_preview_open
                                     && !permission_pending
                                     && !pending_close
                                     && !search_open,
@@ -1577,6 +1592,8 @@ impl eframe::App for App {
                             || settings_open
                             || picker_open
                             || palette_open
+                            || history_palette_open
+                            || workflow_preview_open
                             || permission_pending
                             || pending_close
                             || search_open;
@@ -1592,6 +1609,7 @@ impl eframe::App for App {
                             && !search_open
                             && !palette_open
                             && !history_palette_open
+                            && !workflow_preview_open
                             && !settings_open
                             && !picker_open
                             && !permission_pending
@@ -1624,6 +1642,7 @@ impl eframe::App for App {
                             && !chat_open
                             && !settings_open
                             && !picker_open
+                            && !workflow_preview_open
                             && !permission_pending
                             && !pending_close;
                         if links_active {

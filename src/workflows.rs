@@ -1,0 +1,1310 @@
+//! Reusable YAML/JSON command workflows.
+//!
+//! Workflows live in `$XDG_CONFIG_HOME/repterm/workflows` (or
+//! `~/.config/repterm/workflows`). The on-disk format is intentionally small:
+//! a name, an optional description, optional parameters and a list of steps.
+//! YAML is parsed by a tiny indentation parser so repterm does not need another
+//! dependency; JSON files are parsed with `serde_json`.
+//!
+//! Safety: workflows never run when they are opened. Every command needs an
+//! explicit Run action, and "Run all" is only offered when every step opts out
+//! of confirmation with `confirm: false`.
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+use std::collections::{BTreeMap, BTreeSet};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
+const MAX_NAME_CHARS: usize = 64;
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WorkflowParam {
+    pub name: String,
+    pub description: String,
+    pub default: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WorkflowStep {
+    pub cmd: String,
+    pub cwd: String,
+    /// A step must opt out explicitly before it can take part in "Run all".
+    pub confirm: bool,
+}
+
+impl Default for WorkflowStep {
+    fn default() -> Self {
+        Self {
+            cmd: String::new(),
+            cwd: ".".to_owned(),
+            confirm: true,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Workflow {
+    pub name: String,
+    pub description: String,
+    pub params: Vec<WorkflowParam>,
+    pub steps: Vec<WorkflowStep>,
+}
+
+impl Workflow {
+    pub fn validate(&self) -> Result<(), String> {
+        validate_name(&self.name)?;
+        if self.description.contains(['\n', '\r']) {
+            return Err("workflow description must be a single line".to_owned());
+        }
+        if self.steps.is_empty() {
+            return Err("workflow must have at least one step".to_owned());
+        }
+        let mut params = BTreeSet::new();
+        for param in &self.params {
+            validate_param_name(&param.name)?;
+            if !params.insert(param.name.clone()) {
+                return Err(format!("duplicate parameter: {}", param.name));
+            }
+        }
+        for (index, step) in self.steps.iter().enumerate() {
+            if step.cmd.trim().is_empty() {
+                return Err(format!("step {} has an empty cmd", index + 1));
+            }
+            if step.cmd.contains(['\n', '\r']) {
+                return Err(format!(
+                    "step {} cmd must be a single line; use multiple steps instead",
+                    index + 1
+                ));
+            }
+            if step.cwd.contains(['\n', '\r']) {
+                return Err(format!("step {} cwd must be a single line", index + 1));
+            }
+        }
+        Ok(())
+    }
+
+    /// Every `{{name}}` placeholder used by a step, in first-seen order.
+    pub fn placeholders(&self) -> Vec<String> {
+        let mut names = Vec::new();
+        for step in &self.steps {
+            for text in [&step.cmd, &step.cwd] {
+                for name in placeholders_in(text) {
+                    if !names.contains(&name) {
+                        names.push(name);
+                    }
+                }
+            }
+        }
+        names
+    }
+
+    /// Parameter names that need a value. Values come from the workflow
+    /// defaults first, then any user or assistant-provided overrides.
+    pub fn initial_values(
+        &self,
+        provided: Option<&BTreeMap<String, String>>,
+    ) -> BTreeMap<String, String> {
+        let mut values = BTreeMap::new();
+        for param in &self.params {
+            values.insert(param.name.clone(), param.default.clone());
+        }
+        for name in self.placeholders() {
+            values.entry(name).or_default();
+        }
+        if let Some(provided) = provided {
+            for (name, value) in provided {
+                if values.contains_key(name) {
+                    values.insert(name.clone(), value.clone());
+                }
+            }
+        }
+        values
+    }
+
+    pub fn missing_params(&self, values: &BTreeMap<String, String>) -> Vec<String> {
+        self.placeholders()
+            .into_iter()
+            .filter(|name| {
+                values
+                    .get(name)
+                    .map(|value| value.trim().is_empty())
+                    .unwrap_or(true)
+            })
+            .collect()
+    }
+
+    pub fn all_steps_unconfirmed(&self) -> bool {
+        !self.steps.is_empty() && self.steps.iter().all(|step| !step.confirm)
+    }
+
+    pub fn to_yaml(&self) -> String {
+        let mut out = String::new();
+        yaml_workflow(&mut out, self, 0, false);
+        out
+    }
+
+    /// Prompt for `!workflow <name>`: ask the assistant to fill parameters from
+    /// the repository context (git status, branch and changes) instead of
+    /// guessing interactively.
+    pub fn fill_prompt(&self) -> String {
+        let params = self
+            .params
+            .iter()
+            .map(|param| {
+                if param.description.is_empty() {
+                    format!("- {}", param.name)
+                } else {
+                    format!("- {}: {}", param.name, param.description)
+                }
+            })
+            .collect::<Vec<_>>();
+        let placeholders = self.placeholders();
+        format!(
+            "Fill the parameters for the repterm workflow \"{name}\" from the current repository state \
+             (branch, git status and changed files). Use the workflow description and steps for context. \
+             Return only a JSON object mapping each parameter name to a string value, with no code fences \
+             and no extra text.\n\nWorkflow parameters:\n{params}\n\nPlaceholders used by steps: {placeholders}\n\nWorkflow YAML:\n{yaml}",
+            name = self.name,
+            params = if params.is_empty() {
+                "- (none)".to_owned()
+            } else {
+                params.join("\n")
+            },
+            placeholders = if placeholders.is_empty() {
+                "(none)".to_owned()
+            } else {
+                placeholders.join(", ")
+            },
+            yaml = self.to_yaml(),
+        )
+    }
+}
+
+fn validate_name(name: &str) -> Result<(), String> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Err("workflow name is required".to_owned());
+    }
+    if name.chars().count() > MAX_NAME_CHARS {
+        return Err(format!(
+            "workflow name must be at most {MAX_NAME_CHARS} characters"
+        ));
+    }
+    if name == "." || name == ".." {
+        return Err("workflow name must not be . or ..".to_owned());
+    }
+    if !name
+        .chars()
+        .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.'))
+    {
+        return Err("workflow name may only contain letters, digits, '-', '_' and '.'".to_owned());
+    }
+    if crate::persistence::contains_secret(name) {
+        return Err("workflow name looks like a credential".to_owned());
+    }
+    Ok(())
+}
+
+fn validate_param_name(name: &str) -> Result<(), String> {
+    if name.is_empty() {
+        return Err("parameter name is required".to_owned());
+    }
+    if name.chars().count() > MAX_NAME_CHARS {
+        return Err(format!(
+            "parameter name must be at most {MAX_NAME_CHARS} characters"
+        ));
+    }
+    if !name
+        .chars()
+        .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.'))
+    {
+        return Err(format!(
+            "parameter {name:?} may only contain letters, digits, '-', '_' and '.'"
+        ));
+    }
+    Ok(())
+}
+
+/// `$XDG_CONFIG_HOME/repterm/workflows`, falling back to
+/// `~/.config/repterm/workflows`.
+pub fn workflows_dir() -> PathBuf {
+    crate::settings::config_dir().join("workflows")
+}
+
+/// Loads every valid workflow from the user's workflow directory. Invalid files
+/// are logged and skipped so one typo cannot hide the rest of the library.
+pub fn load_all() -> Vec<Workflow> {
+    load_all_in(&workflows_dir()).unwrap_or_else(|err| {
+        log::warn!("failed to load workflows: {err}");
+        Vec::new()
+    })
+}
+
+pub fn load_all_in(dir: &Path) -> Result<Vec<Workflow>, String> {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(err) => return Err(format!("{}: {err}", dir.display())),
+    };
+    let mut paths = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if is_workflow_file(&path) {
+            paths.push(path);
+        }
+    }
+    paths.sort();
+
+    let mut workflows = Vec::new();
+    for path in paths {
+        let content = match std::fs::read_to_string(&path) {
+            Ok(content) => content,
+            Err(err) => {
+                log::warn!("failed to read workflow {}: {err}", path.display());
+                continue;
+            }
+        };
+        let fallback = path
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .unwrap_or("workflow");
+        match parse_workflows(&content, fallback) {
+            Ok(mut parsed) => workflows.append(&mut parsed),
+            Err(err) => log::warn!("failed to parse workflow {}: {err}", path.display()),
+        }
+    }
+    Ok(workflows)
+}
+
+fn is_workflow_file(path: &Path) -> bool {
+    path.extension()
+        .and_then(|extension| extension.to_str())
+        .map(|extension| {
+            matches!(
+                extension.to_ascii_lowercase().as_str(),
+                "yaml" | "yml" | "json"
+            )
+        })
+        .unwrap_or(false)
+}
+
+/// Imports one workflow or a pack into the user's workflow directory.
+pub fn import_file(path: &Path) -> Result<Vec<String>, String> {
+    import_file_in(&workflows_dir(), path)
+}
+
+pub fn import_file_in(dir: &Path, path: &Path) -> Result<Vec<String>, String> {
+    let content = std::fs::read_to_string(path)
+        .map_err(|err| format!("failed to read {}: {err}", path.display()))?;
+    let fallback = path
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .unwrap_or("workflow");
+    let workflows = parse_workflows(&content, fallback)?;
+    if workflows.is_empty() {
+        return Err("the import file contains no workflows".to_owned());
+    }
+    let mut names = Vec::new();
+    for workflow in workflows {
+        write_workflow(dir, &workflow)?;
+        names.push(workflow.name);
+    }
+    Ok(names)
+}
+
+/// Exports all workflows, or one named workflow, as YAML (or JSON when the
+/// destination ends in `.json`).
+pub fn export_file(path: &Path, name: Option<&str>) -> Result<usize, String> {
+    export_file_in(&workflows_dir(), path, name)
+}
+
+pub fn export_file_in(dir: &Path, path: &Path, name: Option<&str>) -> Result<usize, String> {
+    let workflows = load_all_in(dir)?;
+    let selected: Vec<Workflow> = match name {
+        Some(name) => {
+            let workflow = workflows
+                .into_iter()
+                .find(|workflow| workflow.name == name)
+                .ok_or_else(|| format!("workflow not found: {name}"))?;
+            vec![workflow]
+        }
+        None => workflows,
+    };
+    if selected.is_empty() {
+        return Err("no workflows to export".to_owned());
+    }
+    let json = path
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("json"));
+    let text = if json {
+        if name.is_some() && selected.len() == 1 {
+            serde_json::to_string_pretty(&selected[0])
+        } else {
+            serde_json::to_string_pretty(&serde_json::json!({ "workflows": selected }))
+        }
+        .map_err(|err| format!("failed to encode workflows: {err}"))?
+    } else {
+        workflows_to_yaml(&selected, name.is_none() || selected.len() > 1)
+    };
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|err| format!("failed to create {}: {err}", parent.display()))?;
+    }
+    std::fs::write(path, text)
+        .map_err(|err| format!("failed to write {}: {err}", path.display()))?;
+    Ok(selected.len())
+}
+
+fn write_workflow(dir: &Path, workflow: &Workflow) -> Result<(), String> {
+    workflow.validate()?;
+    std::fs::create_dir_all(dir)
+        .map_err(|err| format!("failed to create {}: {err}", dir.display()))?;
+    let path = dir.join(format!("{}.yaml", workflow.name));
+    let tmp = path.with_extension(format!("yaml.tmp.{}", std::process::id()));
+    let mut file = std::fs::File::create(&tmp)
+        .map_err(|err| format!("failed to write {}: {err}", tmp.display()))?;
+    file.write_all(workflow.to_yaml().as_bytes())
+        .map_err(|err| format!("failed to write {}: {err}", tmp.display()))?;
+    file.sync_all()
+        .map_err(|err| format!("failed to write {}: {err}", tmp.display()))?;
+    std::fs::rename(&tmp, &path)
+        .map_err(|err| format!("failed to rename {}: {err}", path.display()))?;
+    Ok(())
+}
+
+/// Parses a single workflow or a pack (`workflows: [...]` / a top-level list).
+pub fn parse_workflows(content: &str, fallback_name: &str) -> Result<Vec<Workflow>, String> {
+    let value = parse_document(content)?;
+    let values = match value {
+        Value::Null => Vec::new(),
+        Value::Array(values) => values,
+        Value::Object(mut map) => match map.remove("workflows") {
+            Some(Value::Array(values)) => values,
+            Some(Value::Object(value)) => vec![Value::Object(value)],
+            Some(_) => return Err("workflows must be a list".to_owned()),
+            None => vec![Value::Object(map)],
+        },
+        _ => return Err("workflow file must contain an object or a list".to_owned()),
+    };
+    let mut workflows = Vec::new();
+    for value in values {
+        workflows.push(Workflow::from_value(value, fallback_name)?);
+    }
+    Ok(workflows)
+}
+
+impl Workflow {
+    fn from_value(value: Value, fallback_name: &str) -> Result<Self, String> {
+        let Value::Object(map) = value else {
+            return Err("each workflow must be an object".to_owned());
+        };
+        let name = match map.get("name").and_then(value_string) {
+            Some(name) if !name.trim().is_empty() => name.trim().to_owned(),
+            _ => fallback_name.trim().to_owned(),
+        };
+        let description = map
+            .get("description")
+            .and_then(value_string)
+            .unwrap_or_default();
+        let params = parse_params(map.get("params"))?;
+        let steps = parse_steps(map.get("steps"))?;
+        let workflow = Workflow {
+            name,
+            description,
+            params,
+            steps,
+        };
+        workflow.validate()?;
+        Ok(workflow)
+    }
+}
+
+fn parse_params(value: Option<&Value>) -> Result<Vec<WorkflowParam>, String> {
+    let Some(value) = value else {
+        return Ok(Vec::new());
+    };
+    match value {
+        Value::Null => Ok(Vec::new()),
+        Value::Array(items) => {
+            let mut params = Vec::new();
+            for item in items {
+                match item {
+                    Value::String(name) => params.push(WorkflowParam {
+                        name: name.trim().to_owned(),
+                        ..WorkflowParam::default()
+                    }),
+                    Value::Object(map) => {
+                        let name = map
+                            .get("name")
+                            .and_then(value_string)
+                            .map(|name| name.trim().to_owned())
+                            .filter(|name| !name.is_empty())
+                            .ok_or_else(|| "workflow parameter is missing name".to_owned())?;
+                        params.push(WorkflowParam {
+                            description: map
+                                .get("description")
+                                .and_then(value_string)
+                                .unwrap_or_default(),
+                            default: map
+                                .get("default")
+                                .and_then(value_string)
+                                .unwrap_or_default(),
+                            name,
+                        });
+                    }
+                    _ => return Err("parameters must be strings or objects with a name".to_owned()),
+                }
+            }
+            Ok(params)
+        }
+        Value::Object(map) => {
+            let mut params = Vec::new();
+            for (name, value) in map {
+                let param = match value {
+                    Value::Object(fields) => WorkflowParam {
+                        name: name.trim().to_owned(),
+                        description: fields
+                            .get("description")
+                            .and_then(value_string)
+                            .unwrap_or_default(),
+                        default: fields
+                            .get("default")
+                            .and_then(value_string)
+                            .unwrap_or_default(),
+                    },
+                    _ => WorkflowParam {
+                        name: name.trim().to_owned(),
+                        default: value_string(value).unwrap_or_default(),
+                        ..WorkflowParam::default()
+                    },
+                };
+                params.push(param);
+            }
+            Ok(params)
+        }
+        _ => Err("parameters must be a list or an object".to_owned()),
+    }
+}
+
+fn parse_steps(value: Option<&Value>) -> Result<Vec<WorkflowStep>, String> {
+    let Some(value) = value else {
+        return Ok(Vec::new());
+    };
+    let Value::Array(items) = value else {
+        return Err("steps must be a list".to_owned());
+    };
+    let mut steps = Vec::new();
+    for item in items {
+        match item {
+            Value::String(cmd) => steps.push(WorkflowStep {
+                cmd: cmd.clone(),
+                ..WorkflowStep::default()
+            }),
+            Value::Object(map) => {
+                let cmd = map
+                    .get("cmd")
+                    .and_then(value_string)
+                    .ok_or_else(|| "step is missing cmd".to_owned())?;
+                let cwd = map
+                    .get("cwd")
+                    .and_then(value_string)
+                    .map(|cwd| cwd.trim().to_owned())
+                    .filter(|cwd| !cwd.is_empty())
+                    .unwrap_or_else(|| ".".to_owned());
+                let confirm = map.get("confirm").and_then(value_bool).unwrap_or(true);
+                steps.push(WorkflowStep { cmd, cwd, confirm });
+            }
+            _ => return Err("steps must be strings or objects with cmd".to_owned()),
+        }
+    }
+    Ok(steps)
+}
+
+fn value_string(value: &Value) -> Option<String> {
+    match value {
+        Value::String(value) => Some(value.clone()),
+        Value::Number(value) => Some(value.to_string()),
+        Value::Bool(value) => Some(value.to_string()),
+        _ => None,
+    }
+}
+
+fn value_bool(value: &Value) -> Option<bool> {
+    match value {
+        Value::Bool(value) => Some(*value),
+        Value::String(value) => match value.trim().to_ascii_lowercase().as_str() {
+            "true" | "yes" | "on" => Some(true),
+            "false" | "no" | "off" => Some(false),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// Render `{{name}}` placeholders. Unknown placeholders are left intact so the
+/// preview can show what is still missing instead of silently deleting text.
+pub fn render(text: &str, values: &BTreeMap<String, String>) -> String {
+    let mut out = String::new();
+    let mut rest = text;
+    while let Some(start) = rest.find("{{") {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + 2..];
+        let Some(end) = after.find("}}") else {
+            out.push_str(&rest[start..]);
+            return out;
+        };
+        let name = after[..end].trim();
+        match values.get(name) {
+            Some(value) => out.push_str(value),
+            None => out.push_str(&rest[start..start + 2 + end + 2]),
+        }
+        rest = &after[end + 2..];
+    }
+    out.push_str(rest);
+    out
+}
+
+fn placeholders_in(text: &str) -> Vec<String> {
+    let mut names = Vec::new();
+    let mut rest = text;
+    while let Some(start) = rest.find("{{") {
+        let after = &rest[start + 2..];
+        let Some(end) = after.find("}}") else {
+            break;
+        };
+        let name = after[..end].trim();
+        if !name.is_empty() && !names.iter().any(|known| known == name) {
+            names.push(name.to_owned());
+        }
+        rest = &after[end + 2..];
+    }
+    names
+}
+
+/// Parses a JSON object returned by the assistant as parameter values.
+pub fn parse_param_values(
+    text: &str,
+    workflow: &Workflow,
+) -> Result<BTreeMap<String, String>, String> {
+    let text = strip_code_fence(text);
+    let start = text
+        .find('{')
+        .ok_or_else(|| "assistant did not return a JSON object".to_owned())?;
+    let end = text
+        .rfind('}')
+        .ok_or_else(|| "assistant did not return a JSON object".to_owned())?;
+    if end < start {
+        return Err("assistant did not return a JSON object".to_owned());
+    }
+    let value: Value = serde_json::from_str(&text[start..=end])
+        .map_err(|err| format!("invalid parameter JSON: {err}"))?;
+    let Value::Object(map) = value else {
+        return Err("assistant did not return a JSON object".to_owned());
+    };
+    let mut values = BTreeMap::new();
+    for (name, value) in map {
+        if let Some(value) = value_string(&value) {
+            values.insert(name, value);
+        }
+    }
+    for name in workflow.placeholders() {
+        if !values.contains_key(&name) {
+            return Err(format!("assistant did not fill parameter {name}"));
+        }
+    }
+    Ok(values)
+}
+
+fn strip_code_fence(text: &str) -> &str {
+    let text = text.trim();
+    let Some(rest) = text.strip_prefix("```") else {
+        return text;
+    };
+    let rest = rest.split_once('\n').map(|(_, rest)| rest).unwrap_or(rest);
+    rest.strip_suffix("```").unwrap_or(rest).trim()
+}
+
+fn workflows_to_yaml(workflows: &[Workflow], pack: bool) -> String {
+    let mut out = String::new();
+    if pack {
+        out.push_str("workflows:\n");
+        for workflow in workflows {
+            yaml_workflow(&mut out, workflow, 2, true);
+        }
+    } else if let Some(workflow) = workflows.first() {
+        yaml_workflow(&mut out, workflow, 0, false);
+    }
+    out
+}
+
+fn yaml_workflow(out: &mut String, workflow: &Workflow, indent: usize, item: bool) {
+    let item_pad = " ".repeat(indent);
+    let pad = if item {
+        " ".repeat(indent + 2)
+    } else {
+        item_pad.clone()
+    };
+    let first = if item { "- " } else { "" };
+    out.push_str(&format!(
+        "{item_pad}{first}name: {}\n",
+        yaml_string(&workflow.name)
+    ));
+    out.push_str(&format!(
+        "{pad}description: {}\n",
+        yaml_string(&workflow.description)
+    ));
+    if workflow.params.is_empty() {
+        out.push_str(&format!("{pad}params: []\n"));
+    } else {
+        out.push_str(&format!("{pad}params:\n"));
+        for param in &workflow.params {
+            out.push_str(&format!("{pad}  - name: {}\n", yaml_string(&param.name)));
+            if !param.description.is_empty() {
+                out.push_str(&format!(
+                    "{pad}    description: {}\n",
+                    yaml_string(&param.description)
+                ));
+            }
+            if !param.default.is_empty() {
+                out.push_str(&format!(
+                    "{pad}    default: {}\n",
+                    yaml_string(&param.default)
+                ));
+            }
+        }
+    }
+    out.push_str(&format!("{pad}steps:\n"));
+    for step in &workflow.steps {
+        out.push_str(&format!("{pad}  - cmd: {}\n", yaml_string(&step.cmd)));
+        out.push_str(&format!("{pad}    cwd: {}\n", yaml_string(&step.cwd)));
+        out.push_str(&format!("{pad}    confirm: {}\n", step.confirm));
+    }
+}
+
+fn yaml_string(value: &str) -> String {
+    serde_json::to_string(value).unwrap_or_else(|_| "\"\"".to_owned())
+}
+
+fn parse_document(content: &str) -> Result<Value, String> {
+    let trimmed = content.trim_start_matches('\u{feff}').trim_start();
+    if trimmed.starts_with('{') || trimmed.starts_with('[') {
+        return serde_json::from_str(trimmed).map_err(|err| format!("invalid JSON: {err}"));
+    }
+    parse_yaml(content)
+}
+
+#[derive(Clone, Debug)]
+struct YamlLine {
+    indent: usize,
+    text: String,
+}
+
+fn parse_yaml(content: &str) -> Result<Value, String> {
+    let mut lines: Vec<YamlLine> = Vec::new();
+    for raw in content.lines() {
+        let raw = raw.trim_end();
+        let trimmed = raw.trim_start();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if trimmed == "---" || trimmed == "..." {
+            continue;
+        }
+        let indent = raw.len() - trimmed.len();
+        if raw[..indent].contains('\t') {
+            return Err("tabs are not allowed for YAML indentation".to_owned());
+        }
+        let text = strip_comment(trimmed).trim_end().to_owned();
+        if text.is_empty() {
+            continue;
+        }
+        lines.push(YamlLine { indent, text });
+    }
+    if lines.is_empty() {
+        return Ok(Value::Null);
+    }
+    let indent = lines[0].indent;
+    let (value, index) = parse_block(&lines, 0, indent)?;
+    if index != lines.len() {
+        return Err(format!(
+            "unexpected indentation near {:?}",
+            lines[index].text
+        ));
+    }
+    Ok(value)
+}
+
+fn parse_block(lines: &[YamlLine], start: usize, indent: usize) -> Result<(Value, usize), String> {
+    if start >= lines.len() || lines[start].indent < indent {
+        return Ok((Value::Null, start));
+    }
+    if lines[start].indent > indent {
+        return Err(format!(
+            "unexpected indentation near {:?}",
+            lines[start].text
+        ));
+    }
+    if is_sequence_line(&lines[start].text) {
+        parse_sequence(lines, start, indent)
+    } else {
+        parse_mapping(lines, start, indent)
+    }
+}
+
+fn parse_mapping(
+    lines: &[YamlLine],
+    mut index: usize,
+    indent: usize,
+) -> Result<(Value, usize), String> {
+    let mut map = Map::new();
+    while index < lines.len() && lines[index].indent == indent {
+        let line = &lines[index];
+        if is_sequence_line(&line.text) {
+            break;
+        }
+        let (key, rest) = split_key(&line.text)?;
+        index += 1;
+        if rest.is_empty() {
+            if index < lines.len() && lines[index].indent > indent {
+                let child_indent = lines[index].indent;
+                let (value, next) = parse_block(lines, index, child_indent)?;
+                index = next;
+                map.insert(key, value);
+            } else {
+                map.insert(key, Value::Null);
+            }
+        } else {
+            if index < lines.len() && lines[index].indent > indent {
+                return Err(format!(
+                    "unexpected indentation after {key:?}: {:?}",
+                    lines[index].text
+                ));
+            }
+            map.insert(key, parse_scalar(rest));
+        }
+    }
+    Ok((Value::Object(map), index))
+}
+
+fn parse_sequence(
+    lines: &[YamlLine],
+    mut index: usize,
+    indent: usize,
+) -> Result<(Value, usize), String> {
+    let mut values = Vec::new();
+    while index < lines.len()
+        && lines[index].indent == indent
+        && is_sequence_line(&lines[index].text)
+    {
+        let rest = lines[index].text[1..].trim_start().to_owned();
+        if rest.is_empty() {
+            index += 1;
+            if index < lines.len() && lines[index].indent > indent {
+                let child_indent = lines[index].indent;
+                let (value, next) = parse_block(lines, index, child_indent)?;
+                index = next;
+                values.push(value);
+            } else {
+                values.push(Value::Null);
+            }
+        } else if split_key(&rest).is_ok() {
+            // A compact mapping item (`- cmd: ...`) plus any continuation lines
+            // at a deeper indent belongs to the same object. Parse a temporary
+            // block whose first line is the text after the dash.
+            let item_indent = indent + 2;
+            let mut item_lines = vec![YamlLine {
+                indent: item_indent,
+                text: rest,
+            }];
+            index += 1;
+            while index < lines.len() && lines[index].indent > indent {
+                item_lines.push(lines[index].clone());
+                index += 1;
+            }
+            let (value, consumed) = parse_block(&item_lines, 0, item_indent)?;
+            if consumed != item_lines.len() {
+                return Err(format!(
+                    "unexpected indentation near {:?}",
+                    item_lines[consumed].text
+                ));
+            }
+            values.push(value);
+        } else {
+            values.push(parse_scalar(&rest));
+            index += 1;
+        }
+    }
+    Ok((Value::Array(values), index))
+}
+
+fn is_sequence_line(text: &str) -> bool {
+    text == "-" || text.starts_with("- ")
+}
+
+fn split_key(text: &str) -> Result<(String, &str), String> {
+    let mut quote = None;
+    let mut escaped = false;
+    for (index, ch) in text.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match quote {
+            Some('"') => match ch {
+                '\\' => escaped = true,
+                '"' => quote = None,
+                _ => {}
+            },
+            Some('\'') => {
+                if ch == '\'' {
+                    quote = None;
+                }
+            }
+            _ => match ch {
+                '"' | '\'' => quote = Some(ch),
+                ':' => {
+                    let after = &text[index + 1..];
+                    if after.is_empty() || after.chars().next().is_some_and(char::is_whitespace) {
+                        let key = text[..index].trim();
+                        let key = unquote(key);
+                        if key.is_empty() {
+                            return Err("empty YAML key".to_owned());
+                        }
+                        return Ok((key, after.trim_start()));
+                    }
+                }
+                '#' if index == 0 => break,
+                _ => {}
+            },
+        }
+    }
+    Err(format!("expected key: value near {text:?}"))
+}
+
+fn parse_scalar(text: &str) -> Value {
+    let text = text.trim();
+    if text.is_empty() {
+        return Value::Null;
+    }
+    if text.starts_with('"') && text.ends_with('"') {
+        if let Ok(value) = serde_json::from_str::<String>(text) {
+            return Value::String(value);
+        }
+    }
+    if text.len() >= 2 && text.starts_with('\'') && text.ends_with('\'') {
+        return Value::String(text[1..text.len() - 1].replace("''", "'"));
+    }
+    if text.starts_with('[') && text.ends_with(']') {
+        let inner = &text[1..text.len() - 1];
+        if inner.trim().is_empty() {
+            return Value::Array(Vec::new());
+        }
+        return Value::Array(
+            split_flow(inner)
+                .into_iter()
+                .map(|item| parse_scalar(&item))
+                .collect(),
+        );
+    }
+    if text.starts_with('{') && text.ends_with('}') {
+        let inner = &text[1..text.len() - 1];
+        let mut map = Map::new();
+        if !inner.trim().is_empty() {
+            for item in split_flow(inner) {
+                if let Ok((key, value)) = split_key(&item) {
+                    map.insert(key, parse_scalar(value));
+                }
+            }
+        }
+        return Value::Object(map);
+    }
+    match text.to_ascii_lowercase().as_str() {
+        "true" | "yes" | "on" => return Value::Bool(true),
+        "false" | "no" | "off" => return Value::Bool(false),
+        "null" | "~" => return Value::Null,
+        _ => {}
+    }
+    if let Ok(value) = text.parse::<i64>() {
+        return Value::Number(value.into());
+    }
+    if let Ok(value) = text.parse::<f64>() {
+        if let Some(number) = serde_json::Number::from_f64(value) {
+            return Value::Number(number);
+        }
+    }
+    Value::String(unquote(text))
+}
+
+fn split_flow(text: &str) -> Vec<String> {
+    let mut items = Vec::new();
+    let mut start = 0;
+    let mut quote = None;
+    let mut escaped = false;
+    let mut depth = 0usize;
+    for (index, ch) in text.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match quote {
+            Some('"') => match ch {
+                '\\' => escaped = true,
+                '"' => quote = None,
+                _ => {}
+            },
+            Some('\'') => {
+                if ch == '\'' {
+                    quote = None;
+                }
+            }
+            _ => match ch {
+                '"' | '\'' => quote = Some(ch),
+                '[' | '{' => depth += 1,
+                ']' | '}' => depth = depth.saturating_sub(1),
+                ',' if depth == 0 => {
+                    items.push(text[start..index].trim().to_owned());
+                    start = index + 1;
+                }
+                _ => {}
+            },
+        }
+    }
+    let tail = text[start..].trim();
+    if !tail.is_empty() {
+        items.push(tail.to_owned());
+    }
+    items
+}
+
+fn unquote(text: &str) -> String {
+    let text = text.trim();
+    if text.len() >= 2 && text.starts_with('\'') && text.ends_with('\'') {
+        text[1..text.len() - 1].replace("''", "'")
+    } else if text.len() >= 2 && text.starts_with('"') && text.ends_with('"') {
+        serde_json::from_str(text).unwrap_or_else(|_| text[1..text.len() - 1].to_owned())
+    } else {
+        text.to_owned()
+    }
+}
+
+fn strip_comment(text: &str) -> &str {
+    let mut quote = None;
+    let mut escaped = false;
+    for (index, ch) in text.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match quote {
+            Some('"') => match ch {
+                '\\' => escaped = true,
+                '"' => quote = None,
+                _ => {}
+            },
+            Some('\'') => {
+                if ch == '\'' {
+                    quote = None;
+                }
+            }
+            _ => match ch {
+                '"' | '\'' => quote = Some(ch),
+                '#' if index == 0 || text[..index].ends_with(char::is_whitespace) => {
+                    return &text[..index];
+                }
+                _ => {}
+            },
+        }
+    }
+    text
+}
+
+pub fn run_cli<I, S>(args: I) -> Option<i32>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    let args: Vec<String> = args
+        .into_iter()
+        .map(|arg| arg.as_ref().to_owned())
+        .collect();
+    if args.first().map(String::as_str) != Some("workflow") {
+        return None;
+    }
+    let Some(command) = args.get(1).map(String::as_str) else {
+        print_usage();
+        return Some(2);
+    };
+    match command {
+        "help" | "--help" | "-h" => {
+            print_usage();
+            Some(0)
+        }
+        "import" => {
+            let Some(path) = args.get(2) else {
+                eprintln!("repterm workflow import requires a file");
+                return Some(2);
+            };
+            match import_file(Path::new(path)) {
+                Ok(names) => {
+                    println!(
+                        "Imported {} workflow(s) into {}: {}",
+                        names.len(),
+                        workflows_dir().display(),
+                        names.join(", ")
+                    );
+                    Some(0)
+                }
+                Err(err) => {
+                    eprintln!("Import failed: {err}");
+                    Some(1)
+                }
+            }
+        }
+        "export" => {
+            let mut path = None;
+            let mut name = None;
+            let mut index = 2;
+            while index < args.len() {
+                let arg = &args[index];
+                if arg == "--name" {
+                    index += 1;
+                    let Some(value) = args.get(index) else {
+                        eprintln!("--name requires a workflow name");
+                        return Some(2);
+                    };
+                    name = Some(value.clone());
+                } else if let Some(value) = arg.strip_prefix("--name=") {
+                    name = Some(value.to_owned());
+                } else if arg == "--help" || arg == "-h" {
+                    print_usage();
+                    return Some(0);
+                } else if path.is_none() {
+                    path = Some(PathBuf::from(arg));
+                } else if name.is_none() {
+                    name = Some(arg.clone());
+                } else {
+                    eprintln!("unexpected argument: {arg}");
+                    return Some(2);
+                }
+                index += 1;
+            }
+            let Some(path) = path else {
+                eprintln!("repterm workflow export requires a file");
+                return Some(2);
+            };
+            match export_file(&path, name.as_deref()) {
+                Ok(count) => {
+                    println!("Exported {count} workflow(s) to {}", path.display());
+                    Some(0)
+                }
+                Err(err) => {
+                    eprintln!("Export failed: {err}");
+                    Some(1)
+                }
+            }
+        }
+        other => {
+            eprintln!("unknown workflow command: {other}");
+            print_usage();
+            Some(2)
+        }
+    }
+}
+
+fn print_usage() {
+    println!(
+        "Usage: repterm workflow <import|export> <file> [name]\n\n\
+         import <file>          Import a workflow or pack into the workflow directory\n\
+         export <file> [name]   Export all workflows, or one by name, to a file\n\
+         export <file> --name NAME\n\n\
+         Workflows are read from $XDG_CONFIG_HOME/repterm/workflows (or\n\
+         ~/.config/repterm/workflows). YAML is used unless the export file ends in .json."
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn workflow() -> Workflow {
+        Workflow {
+            name: "fix-ci".to_owned(),
+            description: "Format, lint and test".to_owned(),
+            params: vec![WorkflowParam {
+                name: "branch".to_owned(),
+                description: "Branch to use".to_owned(),
+                default: "main".to_owned(),
+            }],
+            steps: vec![
+                WorkflowStep {
+                    cmd: "cargo fmt".to_owned(),
+                    cwd: ".".to_owned(),
+                    confirm: false,
+                },
+                WorkflowStep {
+                    cmd: "git push origin {{branch}}".to_owned(),
+                    cwd: ".".to_owned(),
+                    confirm: true,
+                },
+            ],
+        }
+    }
+
+    #[test]
+    fn yaml_roundtrip_preserves_every_field() {
+        let workflow = workflow();
+        let yaml = workflow.to_yaml();
+        let parsed = parse_workflows(&yaml, "fallback").unwrap();
+        assert_eq!(parsed, vec![workflow]);
+    }
+
+    #[test]
+    fn pack_roundtrip_preserves_every_field() {
+        let first = workflow();
+        let mut second = workflow();
+        second.name = "new-pr".to_owned();
+        second.description = "Push and open a PR".to_owned();
+        second.params.clear();
+        second.steps[0].cmd = "gh pr create --fill".to_owned();
+        let workflows = vec![first, second];
+        let text = workflows_to_yaml(&workflows, true);
+        let parsed = parse_workflows(&text, "fallback").unwrap();
+        assert_eq!(parsed, workflows);
+    }
+
+    #[test]
+    fn yaml_accepts_string_params_and_defaults_confirm_true() {
+        let yaml = "\
+name: new-pr
+description: Push and open a PR
+params:
+  - branch
+steps:
+  - cmd: git push origin {{branch}}
+  - cmd: gh pr create --fill
+    cwd: .
+";
+        let workflow = parse_workflows(yaml, "fallback").unwrap().remove(0);
+        assert_eq!(workflow.params[0].name, "branch");
+        assert!(workflow.steps[0].confirm);
+        assert!(workflow.steps[1].confirm);
+        assert_eq!(workflow.placeholders(), vec!["branch"]);
+    }
+
+    #[test]
+    fn comments_and_quoted_hashes_survive_parsing() {
+        let yaml = "\
+# top comment
+name: \"fix-ci\" # trailing
+description: 'quoted # hash'
+steps:
+  - cmd: \"echo '#123'\"
+";
+        let workflow = parse_workflows(yaml, "fallback").unwrap().remove(0);
+        assert_eq!(workflow.name, "fix-ci");
+        assert_eq!(workflow.description, "quoted # hash");
+        assert_eq!(workflow.steps[0].cmd, "echo '#123'");
+    }
+
+    #[test]
+    fn render_replaces_known_placeholders_and_keeps_unknown_ones() {
+        let mut values = BTreeMap::new();
+        values.insert("branch".to_owned(), "feature/x".to_owned());
+        assert_eq!(render("git push {{branch}}", &values), "git push feature/x");
+        assert_eq!(render("echo {{issue}}", &values), "echo {{issue}}");
+        assert_eq!(render("{{ branch }}", &values), "feature/x");
+    }
+
+    #[test]
+    fn answer_json_can_be_wrapped_in_a_code_fence() {
+        let workflow = workflow();
+        let values =
+            parse_param_values("```json\n{\"branch\": \"feature/login\"}\n```", &workflow).unwrap();
+        assert_eq!(values["branch"], "feature/login");
+    }
+
+    #[test]
+    fn import_export_roundtrip_uses_the_workflow_directory() {
+        let dir = std::env::temp_dir().join(format!(
+            "repterm-workflow-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let source = dir.join("source.yaml");
+        std::fs::write(&source, workflow().to_yaml()).unwrap();
+
+        let store = dir.join("store");
+        let imported = import_file_in(&store, &source).unwrap();
+        assert_eq!(imported, vec!["fix-ci".to_owned()]);
+
+        let exported = dir.join("export.yaml");
+        assert_eq!(export_file_in(&store, &exported, None).unwrap(), 1);
+        let text = std::fs::read_to_string(&exported).unwrap();
+        let parsed = parse_workflows(&text, "fallback").unwrap();
+        assert_eq!(parsed, vec![workflow()]);
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn exported_json_pack_imports_without_loss() {
+        let dir = std::env::temp_dir().join(format!(
+            "repterm-workflow-json-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = dir.join("store");
+        write_workflow(&store, &workflow()).unwrap();
+        let exported = dir.join("pack.json");
+        export_file_in(&store, &exported, None).unwrap();
+        let text = std::fs::read_to_string(&exported).unwrap();
+        let parsed = parse_workflows(&text, "fallback").unwrap();
+        assert_eq!(parsed, vec![workflow()]);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn example_pack_ships_and_parses() {
+        let text = include_str!("../workflows/rust.json");
+        let workflows = parse_workflows(text, "rust").unwrap();
+        let names: Vec<&str> = workflows
+            .iter()
+            .map(|workflow| workflow.name.as_str())
+            .collect();
+        assert!(names.contains(&"fix-ci"));
+        assert!(names.contains(&"new-pr"));
+    }
+
+    #[test]
+    fn invalid_names_and_multiline_commands_are_rejected() {
+        let mut workflow = workflow();
+        workflow.name = "../escape".to_owned();
+        assert!(workflow.validate().is_err());
+        workflow.name = "fix-ci".to_owned();
+        workflow.steps[0].cmd = "cargo fmt\ncargo test".to_owned();
+        assert!(workflow.validate().is_err());
+    }
+
+    #[test]
+    fn run_all_requires_every_step_to_opt_out() {
+        let mut workflow = workflow();
+        assert!(!workflow.all_steps_unconfirmed());
+        for step in &mut workflow.steps {
+            step.confirm = false;
+        }
+        assert!(workflow.all_steps_unconfirmed());
+    }
+}

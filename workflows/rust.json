@@ -1,0 +1,76 @@
+{
+  "workflows": [
+    {
+      "name": "fix-ci",
+      "description": "Format, lint and test the Rust workspace before pushing.",
+      "params": [],
+      "steps": [
+        {
+          "cmd": "cargo fmt --all",
+          "cwd": ".",
+          "confirm": false
+        },
+        {
+          "cmd": "cargo clippy --all-targets -- -D warnings",
+          "cwd": ".",
+          "confirm": false
+        },
+        {
+          "cmd": "cargo test",
+          "cwd": ".",
+          "confirm": false
+        }
+      ]
+    },
+    {
+      "name": "new-pr",
+      "description": "Push the current branch and open a pull request with the GitHub CLI.",
+      "params": [
+        {
+          "name": "branch",
+          "description": "Branch to push to origin",
+          "default": ""
+        }
+      ],
+      "steps": [
+        {
+          "cmd": "git push -u origin {{branch}}",
+          "cwd": ".",
+          "confirm": true
+        },
+        {
+          "cmd": "gh pr create --fill",
+          "cwd": ".",
+          "confirm": true
+        }
+      ]
+    },
+    {
+      "name": "release",
+      "description": "Run the local release readiness checks.",
+      "params": [],
+      "steps": [
+        {
+          "cmd": "cargo fmt --all -- --check",
+          "cwd": ".",
+          "confirm": false
+        },
+        {
+          "cmd": "cargo clippy --all-targets -- -D warnings",
+          "cwd": ".",
+          "confirm": false
+        },
+        {
+          "cmd": "cargo test",
+          "cwd": ".",
+          "confirm": false
+        },
+        {
+          "cmd": "cargo build",
+          "cwd": ".",
+          "confirm": false
+        }
+      ]
+    }
+  ]
+}
