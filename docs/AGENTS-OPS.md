@@ -648,7 +648,8 @@ jobs:
         run: |
           set -euo pipefail
           export PATH="/usr/local/bin:/usr/bin:/bin"
-          export GIT_CONFIG_GLOBAL=/dev/null
+          export GIT_CONFIG_GLOBAL="$RUNNER_TEMP/gitconfig"
+          : >"$GIT_CONFIG_GLOBAL"
           git config --local user.name "github-actions[bot]"
           git config --local user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git config --local core.hooksPath /dev/null

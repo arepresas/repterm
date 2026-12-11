@@ -286,6 +286,8 @@ prepare() {
   local tree_log="$WORK_TMP/tree.log"
 
   cp -- Cargo.lock "$old_lock"
+  local base_sha
+  base_sha="$(git rev-parse HEAD)"
   local old_versions
   old_versions="$(lock_versions "$old_lock" "$crate")"
 
@@ -298,7 +300,8 @@ prepare() {
 
   # Dependency build scripts and tests run here. They must never see a
   # GitHub token, or a compromised crate could exfiltrate it.
-  local no_token=(env -u GH_TOKEN -u GITHUB_TOKEN -u AGENT_PAT -u OPENCODE_API_KEY)
+  local no_token=(env -u GH_TOKEN -u GITHUB_TOKEN -u AGENT_PAT -u OPENCODE_API_KEY \
+    -u TINYFISH_API_KEY)
 
   capture "$audit_before" "${no_token[@]}" cargo audit || true
   capture "$update_log" "${no_token[@]}" cargo update -p "$crate" || update_rc=$?
@@ -396,7 +399,7 @@ prepare() {
   local pr_title
   pr_title="$(commit_title "$crate" "$advisory")"
   local ref="Refs #${issue}"
-  if [ "$target_fixed" -eq 1 ]; then
+  if [ "$target_fixed" -eq 1 ] && [ "$status" = "ok" ]; then
     ref="Fixes #${issue}"
   fi
 
@@ -408,6 +411,7 @@ prepare() {
     echo "Crate: ${crate}"
     echo "Advisory: ${advisory}"
     echo "Lock SHA256: ${lock_sha_after_update}"
+    echo "Base SHA: ${base_sha}"
     echo "PR title: ${pr_title}"
     echo
     echo "${ref}"
@@ -563,6 +567,14 @@ publish() {
     if [ "$(lock_sha256)" != "$lock_sha" ]; then
       die "Cargo.lock changed after prepare; refusing to publish"
     fi
+    # The lock was prepared against a specific base. Publishing it on top of
+    # a newer base would silently revert other updates, including security
+    # fixes. HEAD here is the fresh checkout the docs workflow prepares.
+    local base
+    base="$(report_field "$report" 'Base SHA')"
+    [ -n "$base" ] || die "report is missing the prepare base SHA"
+    [ "$(git rev-parse HEAD)" = "$base" ] \
+      || die "base moved after prepare; re-run prepare"
   fi
 
   local label=""
@@ -597,7 +609,8 @@ publish() {
         "$BASE_BRANCH" "$BASE_BRANCH"
       printf '+ git checkout -B %s origin/%s\n' "$branch" "$BASE_BRANCH"
     else
-      die "create ${branch} from ${BASE_BRANCH} before prepare"
+      git fetch origin "+refs/heads/${BASE_BRANCH}:refs/remotes/origin/${BASE_BRANCH}"
+      git checkout -B "$branch" "origin/${BASE_BRANCH}"
     fi
   fi
 
