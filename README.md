@@ -22,6 +22,7 @@ A fast, simple terminal emulator built with Rust, egui, and egui_term.
 - OSC 52 clipboard support
 - Local shell history ghost suggestions and `Ctrl+R` fuzzy history search
 - `Ctrl+K` (empty prompt) or `Ctrl+Shift+P` command palette for actions, tabs, branches, AI prompts and settings
+- Reusable YAML/JSON workflows with preview, parameters, per-step Run and import/export
 - Desktop notifications and red/green tab badges for long-running background commands
 - Command blocks with grouped output, copy, re-run, failure explanations, and bookmarks
 - Configurable shell via the `SHELL` environment variable (Oh My Zsh recommended — see [Shell setup](#shell-setup-oh-my-zsh))
@@ -65,7 +66,29 @@ A fast, simple terminal emulator built with Rust, egui, and egui_term.
 
 ### Command palette
 
-Press `Ctrl+Shift+P`, or `Ctrl+K` at an empty shell prompt, to open the command palette. Type to filter actions by fuzzy subsequence, use `↑`/`↓` to move, `Enter` to run and `Esc` to close. Entries are grouped into Commands, Workspaces, Tabs, Git, AI and Settings, and each row shows the matching shortcut or UI location. The palette matches tab titles and directories, current and local/remote git branches, and the listed actions. Recent picks are ranked first within each section and stored as `palette_history` in `settings.json`. Every entry calls the same handler as its shortcut, button or menu action, and closing the palette returns focus to the active terminal.
+Press `Ctrl+Shift+P`, or `Ctrl+K` at an empty shell prompt, to open the command palette. Type to filter actions by fuzzy subsequence, use `↑`/`↓` to move, `Enter` to run and `Esc` to close. Entries are grouped into Commands, Workflows, Workspaces, Tabs, Git, AI and Settings, and each row shows the matching shortcut or UI location. The palette matches tab titles and directories, current and local/remote git branches, and the listed actions. Recent picks are ranked first within each section and stored as `palette_history` in `settings.json`. Every entry calls the same handler as its shortcut, button or menu action, and closing the palette returns focus to the active terminal.
+
+### Workflows
+
+Store reusable command sequences under `$XDG_CONFIG_HOME/repterm/workflows/`
+(or `~/.config/repterm/workflows/`) as `.yaml`, `.yml` or `.json` files. Each
+workflow has a `name`, a `description`, optional `params`, and ordered `steps`
+with `cmd`, `cwd` and `confirm`. Type `>fix-ci` in the palette to preview the
+steps. `Insert` writes one command into the shell buffer, `Insert all` (or
+`Enter`) writes the chain without running it, `Run` executes one step, and
+`Run all` is only available when every step sets `confirm: false`. Opening a
+workflow never executes anything.
+
+Parameters use `{{branch}}` or `{{issue}}` in `cmd` or `cwd`. The preview asks
+for each value once and reuses it for every step. Typing `!workflow fix-ci` in
+the terminal or chat asks the assistant to fill the parameters from the branch,
+git status and changed files.
+
+Share workflows with `repterm workflow export <file> [name]` and
+`repterm workflow import <file>`. Export writes YAML by default and JSON when
+the file ends in `.json`; import accepts a single workflow or a pack. A Rust
+example pack ships at [`workflows/rust.json`](workflows/rust.json). See
+[docs/WORKFLOWS.md](docs/WORKFLOWS.md) for the authoring guide.
 
 ### Split panes
 

@@ -3,6 +3,7 @@ use super::keymap::close_tab;
 use super::{clip_title, App};
 use crate::gitinfo::{branches, open_url, BranchInfo};
 use crate::tabs::SplitAxis;
+use crate::workflows::Workflow;
 
 const PALETTE_HISTORY_LIMIT: usize = 20;
 const COMMIT_MESSAGE_PROMPT: &str = "Generate a Conventional Commit message for the current changes. Return only the commit message, without code fences.";
@@ -10,6 +11,7 @@ const COMMIT_MESSAGE_PROMPT: &str = "Generate a Conventional Commit message for 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PaletteSection {
     Commands,
+    Workflows,
     Workspaces,
     Tabs,
     Git,
@@ -18,8 +20,9 @@ enum PaletteSection {
 }
 
 impl PaletteSection {
-    const ALL: [Self; 6] = [
+    const ALL: [Self; 7] = [
         Self::Commands,
+        Self::Workflows,
         Self::Workspaces,
         Self::Tabs,
         Self::Git,
@@ -30,6 +33,7 @@ impl PaletteSection {
     fn label(self) -> &'static str {
         match self {
             Self::Commands => "Commands",
+            Self::Workflows => "Workflows",
             Self::Workspaces => "Workspaces",
             Self::Tabs => "Tabs",
             Self::Git => "Git",
@@ -57,6 +61,7 @@ enum PaletteAction {
     ExplainLastError,
     GenerateCommitMessage,
     OpenSettings,
+    OpenWorkflow(Workflow),
 }
 
 #[derive(Clone, Debug)]
@@ -84,9 +89,10 @@ pub(super) struct PaletteState {
 
 impl App {
     pub(super) fn open_palette(&mut self, ctx: &egui::Context, prompt: Option<(u64, bool)>) {
-        if !self.palette_available() {
+        if !self.palette_available() || self.workflow_preview.is_some() {
             return;
         }
+        self.workflows = crate::workflows::load_all();
         if self.search.open {
             self.search.close();
         }
@@ -190,6 +196,31 @@ impl App {
             "insert key api key model credentials settings",
             PaletteAction::OpenSettings,
         );
+
+        for workflow in &self.workflows {
+            let commands = workflow
+                .steps
+                .iter()
+                .map(|step| step.cmd.as_str())
+                .collect::<Vec<_>>()
+                .join(" ");
+            let search = format!(
+                ">{} workflow {} {} {}",
+                workflow.name, workflow.description, commands, workflow.name
+            );
+            add(
+                &format!("workflow.{}", workflow.name),
+                PaletteSection::Workflows,
+                format!("Workflow: {}", workflow.name),
+                if workflow.description.is_empty() {
+                    "preview"
+                } else {
+                    &workflow.description
+                },
+                &search,
+                PaletteAction::OpenWorkflow(workflow.clone()),
+            );
+        }
 
         let mut workspaces: Vec<String> = self.session.workspaces.keys().cloned().collect();
         if !workspaces.contains(&self.workspace) {
@@ -400,6 +431,9 @@ impl App {
                 }
             }
             PaletteAction::OpenSettings => self.open_settings(ctx),
+            PaletteAction::OpenWorkflow(workflow) => {
+                self.open_workflow_preview(workflow, None, ctx)
+            }
         }
         ctx.request_repaint();
     }

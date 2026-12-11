@@ -29,6 +29,8 @@ pub struct ChatState {
     pub pending_exec: Option<PendingExec>,
     pub pending_advance: bool,
     pub pending_advance_since: Option<std::time::Instant>,
+    /// Set while the assistant is filling workflow parameters from repo state.
+    pub pending_workflow: Option<crate::workflows::Workflow>,
 }
 
 impl ChatState {
@@ -46,6 +48,7 @@ impl ChatState {
             pending_exec: None,
             pending_advance: false,
             pending_advance_since: None,
+            pending_workflow: None,
         }
     }
 }
@@ -233,6 +236,11 @@ impl App {
             self.chat.rx = Some(rx);
             ctx.request_repaint();
         }
+        if finished {
+            self.finish_workflow_fill(ctx);
+        } else if disconnected {
+            self.chat.pending_workflow = None;
+        }
     }
 
     pub(super) fn advance_tools(&mut self, ctx: &egui::Context) {
@@ -415,6 +423,7 @@ impl App {
     pub(super) fn cancel_chat(&mut self, ctx: &egui::Context) {
         self.chat.pending_advance = false;
         self.chat.pending_advance_since = None;
+        self.chat.pending_workflow = None;
         self.audit_pending_approval();
         if let Some(pending) = self.chat.pending_exec.take() {
             let policy = ExecPolicy::from_config(&self.settings.exec_allowlist);
@@ -497,6 +506,26 @@ impl App {
         if question.is_empty() {
             return;
         }
+        if let Some(name) = question.strip_prefix("workflow ").map(str::trim) {
+            if self.chat.rx.is_some()
+                || self.chat.running_exec.is_some()
+                || self.chat.pending_exec.is_some()
+            {
+                self.chat.error = Some("An agent response is already in progress".to_owned());
+                return;
+            }
+            self.inline_agent_open = true;
+            self.agent_pane = self.tabs.active_pane_id();
+            self.agent_output_committed = false;
+            self.agent_typed = typed.trim().to_owned();
+            let entry = history_entry_text(typed.trim());
+            if self.agent_history.last() != Some(&entry) {
+                self.agent_history.push(entry);
+            }
+            self.start_workflow_fill(name, ctx);
+            return;
+        }
+        self.chat.pending_workflow = None;
         if self.chat.rx.is_some()
             || self.chat.running_exec.is_some()
             || self.chat.pending_exec.is_some()
@@ -564,6 +593,11 @@ impl App {
             self.close_chat(ctx);
             return;
         }
+        if let Some(name) = text.strip_prefix("!workflow ").map(str::trim) {
+            self.start_workflow_fill(name, ctx);
+            return;
+        }
+        self.chat.pending_workflow = None;
         if text.starts_with('!') {
             if text.contains(['\n', '\r']) {
                 self.chat.error = Some("! commands must fit on one line".to_owned());

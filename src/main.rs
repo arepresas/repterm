@@ -18,8 +18,13 @@ mod shell;
 mod tabs;
 mod theme;
 mod tools;
+mod workflows;
 
 fn main() -> eframe::Result {
+    // Workflow import/export is headless and must run before any GUI setup.
+    if let Some(code) = workflows::run_cli(std::env::args().skip(1)) {
+        std::process::exit(code);
+    }
     // Keep the perf workflow's headless smoke test (`repterm --help`) from
     // starting a window on CI runners that have no display. The release smoke
     // uses `repterm --version` to prove the binary matches Cargo.toml.
@@ -120,7 +125,8 @@ fn print_version() {
 
 fn print_usage() {
     println!(
-        "repterm {}\n\nUsage: repterm [-h|--help] [-V|--version] [--workspace NAME]\n\n\
+        "repterm {}\n\nUsage: repterm [-h|--help] [-V|--version] [--workspace NAME]\n\
+         \x20      repterm workflow <import|export> <file> [name]\n\n\
          A fast terminal emulator built with Rust, egui, and egui_term.\n\
          Set SHELL to choose the shell used by new tabs.",
         env!("CARGO_PKG_VERSION")

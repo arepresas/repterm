@@ -846,10 +846,25 @@ impl Tabs {
     /// The recorded prompt line must still match too, so a user's half-typed
     /// command is never overwritten by an automatically allowed command.
     pub fn pane_at_prompt(&mut self, pane_id: u64) -> bool {
+        self.pane_at_prompt_inner(pane_id, true)
+    }
+
+    /// Like [`Self::pane_at_prompt`], but ignores the "input since finish"
+    /// flag. Only use this while an egui modal owns the keyboard: its
+    /// keystrokes never reach the PTY but still set that flag. The prompt line
+    /// and task checks still catch a busy shell or a partly typed command.
+    pub fn pane_at_prompt_from_modal(&mut self, pane_id: u64) -> bool {
+        self.pane_at_prompt_inner(pane_id, false)
+    }
+
+    fn pane_at_prompt_inner(&mut self, pane_id: u64, require_no_input: bool) -> bool {
         let Some(pane) = self.pane_mut(pane_id) else {
             return false;
         };
-        if !pane.notification_hooks || pane.task.is_some() || pane.input_since_finish {
+        if !pane.notification_hooks
+            || pane.task.is_some()
+            || (require_no_input && pane.input_since_finish)
+        {
             return false;
         }
         let Some(expected) = pane.prompt_line.clone() else {
