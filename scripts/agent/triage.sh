@@ -420,9 +420,9 @@ analyze_issue() {
         KIND="bug"
       elif [ "$has_feature" -eq 1 ]; then
         KIND="feature"
-      elif printf '%s' "$normalized" | grep -Eq '(^|[^a-z])(bug|crash|panic|regression)([^a-z]|$)'; then
+      elif grep -Eq '(^|[^a-z])(bug|crash|panic|regression)([^a-z]|$)' <<< "$normalized"; then
         KIND="bug"
-      elif printf '%s' "$normalized" | grep -Eq '(^|[^a-z])(feature|enhancement|request)([^a-z]|$)'; then
+      elif grep -Eq '(^|[^a-z])(feature|enhancement|request)([^a-z]|$)' <<< "$normalized"; then
         KIND="feature"
       fi
       ;;
@@ -480,10 +480,10 @@ analyze_issue() {
     AREA_LABEL="$(infer_area "$(lower "$title $body_text")")"
   else
     AREA_LABEL="$(infer_area "$(lower "$area_field")")"
-    # Trust title/body keywords over a conflicting dropdown only when they
-    # point at a specific area. A generic body must not erase the reporter's
-    # choice, but a clearly wrong Area should not be propagated.
-    area_keywords="$(infer_area "$(lower "$title $(body_without_section "$body_file" "Area")")")"
+    # Trust title keywords over a conflicting dropdown only when they point
+    # at a specific area. Body text is ignored here so URLs, `cargo run`
+    # snippets, or optional Shell sections do not override a correct Area.
+    area_keywords="$(infer_area "$(lower "$title")")"
     if [ "$area_keywords" != "area:other" ] && [ "$area_keywords" != "$AREA_LABEL" ]; then
       AREA_LABEL="$area_keywords"
     fi
@@ -498,8 +498,10 @@ analyze_issue() {
     ADVISORY="$advisory"
     crate_line="$(grep -iE '^[[:space:]]*-?[[:space:]]*(package|crate)[[:space:]]*:' "$body_file" 2>/dev/null | head -n 1 || true)"
     CRATE="$(printf '%s' "$crate_line" | sed -E 's/^[^:]*:[[:space:]]*//; s/[[:space:](].*$//' | tr -d '`' || true)"
+    [[ "$CRATE" =~ ^[A-Za-z0-9_.-]+$ ]] || CRATE=""
     if [ -z "$CRATE" ]; then
       CRATE="$(printf '%s' "$body_text" | grep -Eio 'cargo update -p [A-Za-z0-9_.-]+' | head -n 1 | sed -E 's/.* -p //' || true)"
+      [[ "$CRATE" =~ ^[A-Za-z0-9_.-]+$ ]] || CRATE=""
     fi
     AFFECTED="$(grep -iE '^[[:space:]]*(affected[[:space:]]+)?versions?[[:space:]]*:|^[[:space:]]*version[[:space:]]*:' "$body_file" 2>/dev/null | head -n 1 | sed -E 's/^[^:]*:[[:space:]]*//; s/[[:space:]]+$//' | tr -d '`' || true)"
     PATCHED="$(grep -iE '^[[:space:]]*(patched|fixed)[[:space:]]+(versions?|in)[[:space:]]*:' "$body_file" 2>/dev/null | head -n 1 | sed -E 's/^[^:]*:[[:space:]]*//; s/[[:space:]]+$//' | tr -d '`' || true)"
@@ -545,7 +547,7 @@ analyze_issue() {
   if [ "$SECURITY" -eq 1 ]; then
     PRIORITY="P0"
   elif [ "$KIND" = "bug" ]; then
-    if printf '%s' "$normalized" | grep -Eq '(crash|panic|data loss|security|leak|freeze|hang|deadlock)'; then
+    if grep -Eq '(crash|panic|data loss|security|leak|freeze|hang|deadlock)' <<< "$normalized"; then
       PRIORITY="P1"
     else
       PRIORITY="P2"
@@ -792,20 +794,24 @@ publish_result() {
     if [ "$LOCK_HELD" -ne 1 ]; then
       base_sha="$(git -C "$REPO_ROOT" rev-parse HEAD 2>/dev/null || true)"
       if [ -z "$base_sha" ] || ! lock_issue "$issue" "$base_sha"; then
-        echo "::warning::Could not claim the agent lock for #${issue}; leaving its status unchanged" >&2
+        echo "::warning::Could not claim the agent lock for #${issue}; rolling back needs-info label" >&2
+        remove_label "$issue" needs-info || true
       else
         acquired_here=1
       fi
     fi
     if [ "$LOCK_HELD" -eq 1 ]; then
-      current="$(gh_api "repos/${REPO}/issues/${issue}" \
-        --jq '.status.name // ""' 2>/dev/null)" \
-        || die "could not read the status of #${issue}; refusing to publish"
+      if ! current="$(gh_api "repos/${REPO}/issues/${issue}" \
+        --jq '.status.name // ""' 2>/dev/null)"; then
+        remove_label "$issue" needs-info || true
+        die "could not read the status of #${issue}; refusing to publish"
+      fi
       case "$current" in
         ""|Todo|needs-info)
           if [ "$current" != "needs-info" ]; then
             if ! gh_api -X PATCH "repos/${REPO}/issues/${issue}" \
                 -f status=needs-info --jq '.status.name' >/dev/null; then
+              remove_label "$issue" needs-info || true
               die "could not update #${issue} status to needs-info; refusing to post a comment"
             fi
           fi
@@ -937,6 +943,10 @@ fetch_issue() {
   ensure_workdir
   gh_api "repos/${REPO}/issues/${issue}" > "${WORK_DIR}/issue.json" \
     || die "could not fetch issue #${issue}"
+  if [ "$(jq -r '.state // ""' "${WORK_DIR}/issue.json")" != "open" ]; then
+    echo "Issue #${issue} is not open; skipping triage."
+    exit 0
+  fi
   TITLE="$(jq -r '.title // ""' "${WORK_DIR}/issue.json")"
   BODY_FILE="${WORK_DIR}/issue.md"
   jq -r '.body // ""' "${WORK_DIR}/issue.json" > "$BODY_FILE"

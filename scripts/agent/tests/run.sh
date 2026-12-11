@@ -62,6 +62,10 @@ case "$args" in
     printf '%s\n' "Todo"
     ;;
   *"issues/"*"/labels"*)
+    if [ "${GH_LABELS_MODE:-ok}" = "fail" ]; then
+      echo "gh: HTTP 500: could not list labels" >&2
+      exit 1
+    fi
     if [ -n "${GH_LABELS:-}" ]; then
       printf '%s\n' "$GH_LABELS"
     fi
@@ -105,6 +109,7 @@ run_case() {
   local patch_mode="$3"
   local issue_state="${4:-open}"
   local labels="${5:-}"
+  local labels_mode="${6:-ok}"
 
   export GH_LOG="$TMP/$name.log"
   : > "$GH_LOG"
@@ -118,6 +123,7 @@ run_case() {
     GH_PATCH_MODE="$patch_mode" \
     GH_ISSUE_STATE="$issue_state" \
     GH_LABELS="$labels" \
+    GH_LABELS_MODE="$labels_mode" \
     bash "$JANITOR" 2>&1)"
   RC=$?
   set -e
@@ -161,6 +167,14 @@ if [ "$RC" -eq 0 ] && logged "-X DELETE" && ! logged "-X PATCH" \
   pass "needs-info issue lock is released without a Todo reset"
 else
   fail "needs-info issue lock is released without a Todo reset (rc=$RC): $OUTPUT"
+fi
+
+run_case "labels-error" "same" "ok" "open" "" "fail"
+if [ "$RC" -eq 1 ] && logged "-X DELETE" && ! logged "-X PATCH" \
+  && logged "Could not read labels"; then
+  pass "label read failure leaves status unchanged"
+else
+  fail "label read failure leaves status unchanged (rc=$RC): $OUTPUT"
 fi
 
 run_case "reset-failed" "same" "fail"

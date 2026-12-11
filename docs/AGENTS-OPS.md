@@ -134,6 +134,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
+          ref: ${{ github.event.repository.default_branch }}
           persist-credentials: false
       # Install the pinned OpenCode CLI the same way agent-todo does.
       - name: Setup OpenCode CLI
@@ -200,10 +201,10 @@ What the helper does:
   lets the lock holder finish; the maintainer-owned `agent-todo` poll still
   needs a `needs-info` filter before the gate is fully race-free.
   `agent-todo` only polls issues whose status is `Todo`, so missing reproduction
-  steps or success criteria block the transition until a maintainer (or the
-  repro gate) moves the issue. When an edit fills the fields, triage replaces
-  the stale `needs-info` label but leaves the status for a human or the repro
-  workflow to advance. This is why the unprefixed `needs-info` label and
+  steps or success criteria block the transition until a maintainer moves the
+  issue. When an edit fills the fields, triage replaces the stale `needs-info`
+  label but leaves the status for a maintainer to advance; `agent-repro` polls
+  only `Todo` and does not run on `issues.edited`. This is why the unprefixed `needs-info` label and
   status are separate from the repro-owned `agent:needs-info` label.
 - **Metrics.** Each run appends triage latency, candidate count, and the
   selected duplicate score to `$GITHUB_STEP_SUMMARY`. Duplicate precision is

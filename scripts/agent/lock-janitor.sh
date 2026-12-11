@@ -147,7 +147,11 @@ while IFS=$'\t' read -r REF SHA; do
   RESET_NOTE="The issue status has been reset to Todo so the next run can claim it."
   if [ "$ISSUE_STATE" != "open" ]; then
     RESET_NOTE="Issue is ${ISSUE_STATE}; status left unchanged."
-  elif gh_api "repos/${REPO}/issues/${ISSUE}/labels" --jq '.[].name' 2>/dev/null | grep -Fxq needs-info; then
+  elif ! LABELS="$(gh_api --paginate "repos/${REPO}/issues/${ISSUE}/labels" --jq '.[].name')"; then
+    echo "::warning::Could not read labels on #${ISSUE}; leaving status unchanged" >&2
+    ERRORS=$((ERRORS + 1))
+    RESET_NOTE="Could not read labels; status left unchanged."
+  elif printf '%s\n' "$LABELS" | grep -Fxq needs-info; then
     # A stale triage lock must not undo the needs-info gate. agent-todo has no
     # needs-info filter, so returning the issue to Todo would let it be claimed.
     RESET_NOTE="Triage lock released; needs-info status left unchanged."

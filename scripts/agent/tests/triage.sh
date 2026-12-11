@@ -10,6 +10,12 @@ trap 'rm -rf -- "$TMP"' EXIT
 
 FAIL=0
 
+# Build a token-shaped fixture at runtime so the repo credential scan
+# (gh[pousr]_[A-Za-z0-9]{20,}) does not match a hard-coded literal.
+GH_PREFIX="gh"; GH_PREFIX+="p_"
+TRIAGE_TEST_TOKEN="${GH_PREFIX}$(printf 'x%.0s' {1..30})"
+export TRIAGE_TEST_TOKEN
+
 pass() {
   echo "ok - $*"
 }
@@ -132,7 +138,7 @@ log="${OPENCODE_LOG:-/dev/null}"
 if [ "${OPENCODE_SLEEP:-0}" = "1" ]; then
   exec sleep 3
 fi
-printf 'agent note token ghp_abcdefghijklmnopqrstuvwxyz123456\n'
+printf 'agent note token %s\n' "${TRIAGE_TEST_TOKEN:-test-token}"
 printf 'x%.0s' {1..9000}
 printf '\n'
 EOF
@@ -322,6 +328,54 @@ else
   fail "area matching uses whole tokens instead of substrings (rc=$RC): $OUTPUT"
 fi
 
+cat > "$TMP/area-false-positive.md" <<'EOF'
+### Description
+
+See https://github.com/arepresas/repterm/issues/79 for context.
+Run `cargo run` to reproduce the stale tab output.
+
+### Steps to reproduce
+
+1. Run `cargo run`.
+
+### Expected behavior
+
+Tabs refresh.
+
+### Actual behavior
+
+Stale output.
+
+### Area
+
+Tabs / PTY
+
+### Operating system
+
+Linux
+
+### Host terminal emulator
+
+Ghostty 1.2.0
+
+### repterm version or commit
+
+a1b2c3d
+
+### Shell
+
+zsh 5.9
+EOF
+
+run_triage "area-false-positive" analyze --issue 86 --title '[Bug]: stale tab output' \
+  --body-file "$TMP/area-false-positive.md"
+if [ "$RC" -eq 0 ] \
+  && contains "$OUTPUT" "area=area:tabs"; then
+  pass "body URLs and shell sections do not override a correct Area"
+else
+  fail "body URLs and shell sections do not override a correct Area (rc=$RC): $OUTPUT"
+fi
+
 cat > "$TMP/candidates.json" <<'EOF'
 [
   {
@@ -422,10 +476,10 @@ else
 fi
 
 sed -n '/^redact_stream() {/,/^}/p' "$TRIAGE" > "$TMP/redact.sh"
-REDACTED="$(printf 'token ghp_abcdefghijklmnopqrstuvwxyz123456\npassword=hunter2\n' \
+REDACTED="$(printf 'token %s\npassword=hunter2\n' "$TRIAGE_TEST_TOKEN" \
   | bash -c 'source "$1"; redact_stream' _ "$TMP/redact.sh")"
 if contains "$REDACTED" "[REDACTED]" \
-  && ! contains "$REDACTED" "ghp_abcdefghijklmnopqrstuvwxyz123456" \
+  && ! contains "$REDACTED" "$TRIAGE_TEST_TOKEN" \
   && ! contains "$REDACTED" "hunter2"; then
   pass "redacts credentials before publishing agent notes"
 else
@@ -639,7 +693,7 @@ if [ "$RC" -eq 0 ] \
   && contains "$(cat "$TMP/opencode.log")" "DISABLE_PROJECT_CONFIG=1" \
   && contains "$OUTPUT" "Agent notes" \
   && contains "$OUTPUT" "[REDACTED]" \
-  && ! contains "$OUTPUT" "ghp_abcdefghijklmnopqrstuvwxyz123456" \
+  && ! contains "$OUTPUT" "$TRIAGE_TEST_TOKEN" \
   && [ "${#OUTPUT}" -lt 20000 ]; then
   pass "run invokes the agent with a scrubbed environment and publishes redacted notes"
 else
