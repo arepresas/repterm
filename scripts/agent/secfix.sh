@@ -1,0 +1,636 @@
+#!/usr/bin/env bash
+# Turn a RUSTSEC advisory into a tested Cargo.lock change or a human plan.
+#
+# Usage:
+#   scripts/agent/secfix.sh prepare --issue 48 --crate zvariant \
+#     --advisory RUSTSEC-2026-0370 --output /tmp/secfix-report.md \
+#     --status-file /tmp/secfix-status.env
+#   scripts/agent/secfix.sh publish --report /tmp/secfix-report.md --issue 48
+#   scripts/agent/secfix.sh run --issue 48 --crate zvariant \
+#     --advisory RUSTSEC-2026-0370 --dry-run
+#   scripts/agent/secfix.sh close-fixed --issue 48 \
+#     --advisory RUSTSEC-2026-0370 --audit-log audit.log
+#
+# Only Cargo.lock may change. Source, workflow, environment, and helper files
+# fail closed, and the cargo gates run without a GitHub token in the
+# environment. `publish` commits and pushes only Cargo.lock.
+set -euo pipefail
+
+REPO="${GITHUB_REPOSITORY:-}"
+API_VERSION="2026-03-10"
+BASE_BRANCH="${SECFIX_BASE_BRANCH:-main}"
+DRY_RUN=0
+WORK_TMP="$(mktemp -d)"
+
+cleanup() {
+  rm -rf -- "$WORK_TMP"
+}
+trap cleanup EXIT
+
+usage() {
+  cat <<'EOF'
+Usage: scripts/agent/secfix.sh prepare --issue N [--crate NAME]
+                                      [--advisory RUSTSEC-YYYY-NNNN]
+                                      --output PATH --status-file PATH
+                                      [--repo OWNER/REPO]
+       scripts/agent/secfix.sh publish --report PATH --issue N [--dry-run]
+                                      [--repo OWNER/REPO]
+       scripts/agent/secfix.sh run --issue N [--crate NAME]
+                                  [--advisory RUSTSEC-YYYY-NNNN] [--dry-run]
+                                  [--repo OWNER/REPO]
+       scripts/agent/secfix.sh close-fixed --issue N --advisory RUSTSEC-YYYY-NNNN
+                                          --audit-log PATH [--dry-run]
+                                          [--repo OWNER/REPO]
+
+prepare   Update one crate, run the cargo gates, and write the report plus a
+          KEY=VALUE status file. Exits 1 when Status is failed.
+publish   Commit and push only Cargo.lock, then open or update a draft/ready
+          PR. With no lock change it comments the plan on the issue instead.
+run       prepare followed by publish; a failed gate still publishes first.
+close-fixed
+          Close the issue only when the audit log is non-empty and does not
+          contain the advisory.
+
+Environment:
+  GITHUB_REPOSITORY   Owner/repo when --repo is not supplied.
+  SECFIX_BASE_BRANCH  PR base branch (default: main).
+  GH_TOKEN            Token used by `gh` in publish and close-fixed.
+
+The only writable path is Cargo.lock. The helper never edits source files,
+workflow files, .env files, or the ignore list.
+EOF
+}
+
+die() {
+  echo "secfix: $*" >&2
+  exit 2
+}
+
+need_value() {
+  [ -n "${2:-}" ] || die "$1 needs a value"
+}
+
+require_repo() {
+  [ -n "$REPO" ] || die "set GITHUB_REPOSITORY or pass --repo OWNER/REPO"
+}
+
+valid_crate() {
+  [[ "$1" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]]
+}
+
+valid_advisory() {
+  [[ "$1" =~ ^RUSTSEC-[0-9]{4}-[0-9]{4}$ ]]
+}
+
+valid_issue() {
+  [[ "$1" =~ ^[0-9]+$ ]]
+}
+
+capture() {
+  local outfile="$1"
+  shift
+  set +e
+  "$@" >"$outfile" 2>&1
+  local rc=$?
+  set -e
+  return "$rc"
+}
+
+lock_version() {
+  local lock="$1"
+  local crate="$2"
+  awk -v want="$crate" '
+    /^\[\[package\]\]/ { name = "" }
+    /^name = "/ {
+      name = $0
+      sub(/^name = "/, "", name)
+      sub(/"$/, "", name)
+    }
+    /^version = "/ {
+      version = $0
+      sub(/^version = "/, "", version)
+      sub(/"$/, "", version)
+      if (name == want) {
+        print version
+        exit
+      }
+    }
+  ' "$lock"
+}
+
+major_of() {
+  printf '%s' "$1" | cut -d. -f1
+}
+
+unexpected_changes() {
+  local line path
+  while IFS= read -r line; do
+    [ -n "$line" ] || continue
+    path="${line:3}"
+    path="${path#\"}"
+    path="${path%\"}"
+    case "$path" in
+      Cargo.lock) ;;
+      *) printf '%s\n' "$line" ;;
+    esac
+  done < <(git status --porcelain --untracked-files=all)
+}
+
+credential_diff() {
+  git diff --no-color -- Cargo.lock \
+    | grep -Eiq '(_token|token[[:space:]]*[:=]|_secret|secret[[:space:]]*[:=]|_key|key[[:space:]]*[:=]|_password|password[[:space:]]*[:=]|_passwd|passwd[[:space:]]*[:=]|api[_-]?key|access[_-]?token|auth[_-]?token|private[ _-]?key|ghp_|github_pat_|sk-|bearer[[:space:]])'
+}
+
+resolve_issue() {
+  local issue="$1"
+  local json title body
+  json="$(gh api -H "X-GitHub-Api-Version: ${API_VERSION}" \
+    "repos/${REPO}/issues/${issue}")" || die "could not read issue #${issue}"
+  title="$(printf '%s' "$json" | jq -r '.title // ""')"
+  body="$(printf '%s' "$json" | jq -r '.body // ""')"
+
+  if [ -z "$advisory" ]; then
+    advisory="$(printf '%s\n%s\n' "$title" "$body" \
+      | grep -oE 'RUSTSEC-[0-9]{4}-[0-9]{4}' | head -n1 || true)"
+  fi
+
+  if [ -z "$crate" ]; then
+    # Prefer the audit table row: a package name followed by a version.
+    crate="$(printf '%s\n' "$body" | awk -F'|' '
+      /^\|/ {
+        name = $2
+        version = $3
+        gsub(/^[ \t]+|[ \t]+$/, "", name)
+        gsub(/^[ \t]+|[ \t]+$/, "", version)
+        if (name ~ /^[A-Za-z0-9][A-Za-z0-9._-]*$/ && version ~ /^[0-9]/) {
+          print name
+          exit
+        }
+      }
+    ')"
+  fi
+
+  if [ -z "$crate" ]; then
+    crate="$(printf '%s\n' "$title" \
+      | sed -nE 's/^RUSTSEC-[0-9]{4}-[0-9]{4}: ([A-Za-z0-9._-]+) is unmaintained.*/\1/p' \
+      | head -n1)"
+  fi
+
+  [ -n "$advisory" ] || die "could not resolve an advisory for #${issue}"
+  [ -n "$crate" ] || die "could not resolve a crate for #${issue}"
+}
+
+gate_result() {
+  if [ "$1" -eq 0 ]; then
+    printf 'pass'
+  else
+    printf 'fail'
+  fi
+}
+
+write_status_file() {
+  local path="$1"
+  local status="$2"
+  local crate="$3"
+  local advisory="$4"
+  local issue="$5"
+  local pr_title="$6"
+  mkdir -p -- "$(dirname -- "$path")"
+  {
+    printf 'STATUS=%s\n' "$status"
+    printf 'CRATE=%s\n' "$crate"
+    printf 'ADVISORY=%s\n' "$advisory"
+    printf 'ISSUE=%s\n' "$issue"
+    printf 'PR_TITLE=%q\n' "$pr_title"
+  } >"$path"
+}
+
+prepare() {
+  local issue=""
+  local crate=""
+  local advisory=""
+  local output=""
+  local status_file=""
+
+  while (($#)); do
+    case "$1" in
+      --issue) need_value "$1" "${2:-}"; issue="$2"; shift 2 ;;
+      --crate) need_value "$1" "${2:-}"; crate="$2"; shift 2 ;;
+      --advisory) need_value "$1" "${2:-}"; advisory="$2"; shift 2 ;;
+      --output) need_value "$1" "${2:-}"; output="$2"; shift 2 ;;
+      --status-file) need_value "$1" "${2:-}"; status_file="$2"; shift 2 ;;
+      --repo) need_value "$1" "${2:-}"; REPO="$2"; shift 2 ;;
+      -h|--help) usage; exit 0 ;;
+      *) die "unknown prepare argument: $1" ;;
+    esac
+  done
+
+  [ -n "$issue" ] || die "--issue is required"
+  valid_issue "$issue" || die "--issue must be numeric"
+  [ -n "$output" ] || die "--output is required"
+  [ -n "$status_file" ] || die "--status-file is required"
+  [ -f Cargo.lock ] || die "Cargo.lock not found in $(pwd)"
+
+  if [ -z "$crate" ] || [ -z "$advisory" ]; then
+    require_repo
+    resolve_issue "$issue"
+  fi
+  valid_crate "$crate" || die "--crate must be a Cargo package name"
+  valid_advisory "$advisory" || die "--advisory must look like RUSTSEC-YYYY-NNNN"
+
+  local old_lock="$WORK_TMP/Cargo.lock.before"
+  local audit_before="$WORK_TMP/audit-before.log"
+  local update_log="$WORK_TMP/update.log"
+  local audit_after="$WORK_TMP/audit-after.log"
+  local deny_log="$WORK_TMP/deny.log"
+  local fmt_log="$WORK_TMP/fmt.log"
+  local clippy_log="$WORK_TMP/clippy.log"
+  local test_log="$WORK_TMP/test.log"
+  local build_log="$WORK_TMP/build.log"
+  local tree_log="$WORK_TMP/tree.log"
+
+  cp -- Cargo.lock "$old_lock"
+  local old_version
+  old_version="$(lock_version "$old_lock" "$crate")"
+
+  local update_rc=0
+  local audit_after_rc=0
+  local deny_rc=0
+  local fmt_rc=0
+  local clippy_rc=0
+  local test_rc=0
+  local build_rc=0
+
+  capture "$audit_before" cargo audit || true
+  capture "$update_log" cargo update -p "$crate" || update_rc=$?
+
+  local new_version
+  new_version="$(lock_version Cargo.lock "$crate")"
+
+  capture "$audit_after" cargo audit || audit_after_rc=$?
+  capture "$deny_log" cargo deny check advisories || deny_rc=$?
+  capture "$fmt_log" cargo fmt --all -- --check || fmt_rc=$?
+  capture "$clippy_log" cargo clippy --all-targets -- -D warnings || clippy_rc=$?
+  capture "$test_log" cargo test || test_rc=$?
+  capture "$build_log" cargo build || build_rc=$?
+  capture "$tree_log" cargo tree -i "$crate" || true
+
+  local advisory_remains=0
+  if grep -Fq -- "$advisory" "$audit_after"; then
+    advisory_remains=1
+  fi
+
+  local audit_clean=0
+  if [ "$audit_after_rc" -eq 0 ] && [ "$advisory_remains" -eq 0 ]; then
+    audit_clean=1
+  fi
+
+  local gate_failed=0
+  [ "$fmt_rc" -eq 0 ] || gate_failed=1
+  [ "$clippy_rc" -eq 0 ] || gate_failed=1
+  [ "$test_rc" -eq 0 ] || gate_failed=1
+  [ "$build_rc" -eq 0 ] || gate_failed=1
+  # cargo-deny reports the same advisory we are migrating. Treat that as the
+  # needs-human path instead of an infrastructure failure.
+  if [ "$deny_rc" -ne 0 ] && [ "$advisory_remains" -eq 0 ]; then
+    gate_failed=1
+  fi
+
+  local guardrail_failed=0
+  local unexpected
+  unexpected="$(unexpected_changes)"
+  if [ -n "$unexpected" ]; then
+    guardrail_failed=1
+  fi
+  if credential_diff; then
+    guardrail_failed=1
+  fi
+
+  local major_change=0
+  if [ -n "$old_version" ] && [ -n "$new_version" ] \
+    && [ "$(major_of "$old_version")" != "$(major_of "$new_version")" ]; then
+    major_change=1
+  fi
+
+  local status="ok"
+  if [ "$guardrail_failed" -eq 1 ] || [ "$gate_failed" -eq 1 ]; then
+    status="failed"
+  elif [ "$advisory_remains" -eq 1 ] || [ "$update_rc" -ne 0 ] || [ "$major_change" -eq 1 ]; then
+    status="needs-human"
+  fi
+
+  local pr_title="fix(deps): bump ${crate} past ${advisory}"
+  local ref="Refs #${issue}"
+  if [ "$audit_clean" -eq 1 ]; then
+    ref="Fixes #${issue}"
+  fi
+
+  mkdir -p -- "$(dirname -- "$output")"
+  {
+    echo "# Secfix report for #${issue}"
+    echo
+    echo "Status: ${status}"
+    echo "Crate: ${crate}"
+    echo "Advisory: ${advisory}"
+    echo "PR title: ${pr_title}"
+    echo
+    echo "${ref}"
+    echo
+    echo "## Gates"
+    echo
+    echo "| Gate | Result |"
+    echo "| --- | --- |"
+    # shellcheck disable=SC2016 # Markdown backticks are literal, not shell code.
+    printf '| `cargo update -p %s` | %s |\n' "$crate" "$(gate_result "$update_rc")"
+    # shellcheck disable=SC2016 # Markdown backticks are literal, not shell code.
+    printf '| `cargo audit` after update | %s |\n' "$(gate_result "$audit_after_rc")"
+    # shellcheck disable=SC2016 # Markdown backticks are literal, not shell code.
+    printf '| `cargo deny check advisories` | %s |\n' "$(gate_result "$deny_rc")"
+    # shellcheck disable=SC2016 # Markdown backticks are literal, not shell code.
+    printf '| `cargo fmt --all -- --check` | %s |\n' "$(gate_result "$fmt_rc")"
+    # shellcheck disable=SC2016 # Markdown backticks are literal, not shell code.
+    printf '| `cargo clippy --all-targets -- -D warnings` | %s |\n' "$(gate_result "$clippy_rc")"
+    # shellcheck disable=SC2016 # Markdown backticks are literal, not shell code.
+    printf '| `cargo test` | %s |\n' "$(gate_result "$test_rc")"
+    # shellcheck disable=SC2016 # Markdown backticks are literal, not shell code.
+    printf '| `cargo build` | %s |\n' "$(gate_result "$build_rc")"
+    echo
+    echo "## Audit before"
+    echo
+    echo '```text'
+    cat "$audit_before" 2>/dev/null || true
+    echo '```'
+    echo
+    echo "## Audit after"
+    echo
+    echo '```text'
+    cat "$audit_after" 2>/dev/null || true
+    echo '```'
+    echo
+    echo "## Cargo.lock diff"
+    echo
+    echo '```diff'
+    git diff --no-color -- Cargo.lock
+    echo '```'
+    echo
+    echo "## Reverse dependencies"
+    echo
+    echo '```text'
+    cat "$tree_log" 2>/dev/null || true
+    echo '```'
+    if [ "$status" = "needs-human" ]; then
+      echo
+      echo "## Migration plan"
+      echo
+      echo "The advisory is still reported, the update failed, or the crate needs a"
+      echo "major version change. The reverse dependency path above identifies the"
+      echo "parent crate to upgrade or replace. This helper does not rewrite source"
+      echo "or remove the advisory from \`.cargo/audit.toml\`; a human owns the migration."
+    fi
+  } >"$output"
+
+  write_status_file "$status_file" "$status" "$crate" "$advisory" "$issue" "$pr_title"
+
+  echo "secfix: ${status} (${crate} ${advisory})"
+  echo "secfix: report ${output}"
+  if [ "$status" = "failed" ]; then
+    return 1
+  fi
+  return 0
+}
+
+report_field() {
+  local report="$1"
+  local name="$2"
+  sed -n "s/^${name}: //p" "$report" | head -n1
+}
+
+publish() {
+  local report=""
+  local issue=""
+
+  while (($#)); do
+    case "$1" in
+      --report) need_value "$1" "${2:-}"; report="$2"; shift 2 ;;
+      --issue) need_value "$1" "${2:-}"; issue="$2"; shift 2 ;;
+      --repo) need_value "$1" "${2:-}"; REPO="$2"; shift 2 ;;
+      --dry-run) DRY_RUN=1; shift ;;
+      -h|--help) usage; exit 0 ;;
+      *) die "unknown publish argument: $1" ;;
+    esac
+  done
+
+  [ -n "$report" ] || die "--report is required"
+  [ -f "$report" ] || die "report not found: $report"
+  [ -n "$issue" ] || die "--issue is required"
+  valid_issue "$issue" || die "--issue must be numeric"
+  if [ "$DRY_RUN" -eq 0 ]; then
+    require_repo
+  fi
+  [ -n "$REPO" ] || REPO="OWNER/REPO"
+
+  local status crate advisory pr_title branch
+  status="$(report_field "$report" Status)"
+  crate="$(report_field "$report" Crate)"
+  advisory="$(report_field "$report" Advisory)"
+  pr_title="$(report_field "$report" 'PR title')"
+  [ -n "$status" ] && [ -n "$crate" ] && [ -n "$advisory" ] && [ -n "$pr_title" ] \
+    || die "report is missing secfix metadata"
+  valid_crate "$crate" || die "report has an invalid crate: $crate"
+  valid_advisory "$advisory" || die "report has an invalid advisory: $advisory"
+  branch="agent/secfix-${crate}"
+
+  local unexpected
+  unexpected="$(unexpected_changes)"
+  [ -z "$unexpected" ] || die "refusing to publish with unexpected paths: ${unexpected}"
+
+  local lock_changed=0
+  if ! git diff --quiet -- Cargo.lock || ! git diff --cached --quiet -- Cargo.lock; then
+    lock_changed=1
+  fi
+
+  local label=""
+  case "$status" in
+    needs-human) label="needs-human" ;;
+    failed) label="agent:failed" ;;
+  esac
+
+  if [ "$lock_changed" -eq 0 ]; then
+    local comment_args=(issue comment "$issue" --body-file "$report" --repo "$REPO")
+    if [ "$DRY_RUN" -eq 1 ]; then
+      printf '+ gh %s\n' "${comment_args[*]}"
+      if [ -n "$label" ]; then
+        printf '+ gh issue edit %s --repo %s --add-label %s\n' "$issue" "$REPO" "$label"
+      fi
+      return 0
+    fi
+    gh "${comment_args[@]}"
+    if [ -n "$label" ]; then
+      gh issue edit "$issue" --repo "$REPO" --add-label "$label"
+    fi
+    echo "secfix: no Cargo.lock change; commented the plan on #${issue}"
+    return 0
+  fi
+
+  local current
+  current="$(git rev-parse --abbrev-ref HEAD)"
+  if [ "$current" != "$branch" ]; then
+    if [ "$DRY_RUN" -eq 1 ]; then
+      printf '+ git checkout -B %s\n' "$branch"
+    else
+      git checkout -B "$branch"
+    fi
+  fi
+
+  if [ "$DRY_RUN" -eq 1 ]; then
+    printf '+ git add -- Cargo.lock\n'
+    printf '+ git commit -m %q\n' "$pr_title"
+    printf '+ git push --force-with-lease origin %s\n' "$branch"
+    if [ "$status" = "ok" ]; then
+      printf '+ gh pr create --repo %s --base %s --head %s --title %q --body-file %s\n' \
+        "$REPO" "$BASE_BRANCH" "$branch" "$pr_title" "$report"
+    else
+      printf '+ gh pr create --repo %s --base %s --head %s --title %q --body-file %s --draft\n' \
+        "$REPO" "$BASE_BRANCH" "$branch" "$pr_title" "$report"
+    fi
+    if [ -n "$label" ]; then
+      printf '+ gh pr edit <number> --repo %s --add-label %s\n' "$REPO" "$label"
+    fi
+    return 0
+  fi
+
+  git add -- Cargo.lock
+  git commit -m "$pr_title"
+  git push --force-with-lease origin "$branch"
+
+  local existing
+  existing="$(gh pr list --repo "$REPO" --head "$branch" --json number --jq '.[0].number // empty')"
+  local create_args=(pr create --repo "$REPO" --base "$BASE_BRANCH" --head "$branch"
+    --title "$pr_title" --body-file "$report")
+  if [ "$status" != "ok" ]; then
+    create_args+=(--draft)
+  fi
+
+  if [ -n "$existing" ]; then
+    gh pr edit "$existing" --repo "$REPO" --title "$pr_title" --body-file "$report"
+  else
+    gh "${create_args[@]}"
+  fi
+
+  if [ -n "$label" ]; then
+    local number="$existing"
+    if [ -z "$number" ]; then
+      number="$(gh pr view "$branch" --repo "$REPO" --json number --jq '.number')"
+    fi
+    gh pr edit "$number" --repo "$REPO" --add-label "$label"
+  fi
+
+  echo "secfix: published ${branch} with status ${status}"
+  return 0
+}
+
+close_fixed() {
+  local issue=""
+  local advisory=""
+  local audit_log=""
+
+  while (($#)); do
+    case "$1" in
+      --issue) need_value "$1" "${2:-}"; issue="$2"; shift 2 ;;
+      --advisory) need_value "$1" "${2:-}"; advisory="$2"; shift 2 ;;
+      --audit-log) need_value "$1" "${2:-}"; audit_log="$2"; shift 2 ;;
+      --repo) need_value "$1" "${2:-}"; REPO="$2"; shift 2 ;;
+      --dry-run) DRY_RUN=1; shift ;;
+      -h|--help) usage; exit 0 ;;
+      *) die "unknown close-fixed argument: $1" ;;
+    esac
+  done
+
+  [ -n "$issue" ] || die "--issue is required"
+  valid_issue "$issue" || die "--issue must be numeric"
+  [ -n "$advisory" ] || die "--advisory is required"
+  valid_advisory "$advisory" || die "--advisory must look like RUSTSEC-YYYY-NNNN"
+  [ -n "$audit_log" ] || die "--audit-log is required"
+  [ -f "$audit_log" ] || die "audit log not found: $audit_log"
+  [ -s "$audit_log" ] || die "audit log is empty: $audit_log"
+  require_repo
+
+  if grep -Fq -- "$advisory" "$audit_log"; then
+    echo "secfix: ${advisory} is still reported; leaving #${issue} open"
+    return 0
+  fi
+
+  local comment="cargo audit is clean for ${advisory}; closing as fixed."
+  if [ "$DRY_RUN" -eq 1 ]; then
+    printf '+ gh issue close %s --repo %s --reason completed --comment %q\n' \
+      "$issue" "$REPO" "$comment"
+    return 0
+  fi
+  gh issue close "$issue" --repo "$REPO" --reason completed --comment "$comment"
+  echo "secfix: closed #${issue} for ${advisory}"
+  return 0
+}
+
+run_all() {
+  local issue=""
+  local crate=""
+  local advisory=""
+
+  while (($#)); do
+    case "$1" in
+      --issue) need_value "$1" "${2:-}"; issue="$2"; shift 2 ;;
+      --crate) need_value "$1" "${2:-}"; crate="$2"; shift 2 ;;
+      --advisory) need_value "$1" "${2:-}"; advisory="$2"; shift 2 ;;
+      --repo) need_value "$1" "${2:-}"; REPO="$2"; shift 2 ;;
+      --dry-run) DRY_RUN=1; shift ;;
+      -h|--help) usage; exit 0 ;;
+      *) die "unknown run argument: $1" ;;
+    esac
+  done
+
+  [ -n "$issue" ] || die "--issue is required"
+  valid_issue "$issue" || die "--issue must be numeric"
+
+  local output="$WORK_TMP/secfix-report.md"
+  local status_file="$WORK_TMP/secfix-status.env"
+  local args=(--issue "$issue" --output "$output" --status-file "$status_file")
+  [ -n "$crate" ] && args+=(--crate "$crate")
+  [ -n "$advisory" ] && args+=(--advisory "$advisory")
+  [ -n "$REPO" ] && args+=(--repo "$REPO")
+
+  local prepare_rc=0
+  prepare "${args[@]}" || prepare_rc=$?
+
+  local publish_rc=0
+  if [ -f "$output" ]; then
+    local pub_args=(--report "$output" --issue "$issue")
+    [ -n "$REPO" ] && pub_args+=(--repo "$REPO")
+    [ "$DRY_RUN" -eq 1 ] && pub_args+=(--dry-run)
+    publish "${pub_args[@]}" || publish_rc=$?
+  else
+    echo "secfix: no report was produced; skipping publish" >&2
+    publish_rc=1
+  fi
+
+  if [ "$prepare_rc" -ne 0 ]; then
+    return "$prepare_rc"
+  fi
+  return "$publish_rc"
+}
+
+if (($# < 1)); then
+  usage
+  exit 2
+fi
+
+COMMAND="$1"
+shift
+
+case "$COMMAND" in
+  prepare) prepare "$@" ;;
+  publish) publish "$@" ;;
+  run) run_all "$@" ;;
+  close-fixed) close_fixed "$@" ;;
+  -h|--help) usage ;;
+  *) die "unknown command: $COMMAND" ;;
+esac
