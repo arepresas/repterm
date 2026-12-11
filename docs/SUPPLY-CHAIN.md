@@ -7,17 +7,21 @@ layout. It also lists the workflow wiring that still has to be applied.
 The configuration and helper scripts live in the repository now. The workflow
 YAML is maintainer-owned because agents cannot edit `.github/workflows/*`, so a
 maintainer must apply the snippets below and mark the new jobs required on
-`main`. Until that happens, run the same checks locally. Keep issue #64 open
-with `Refs #64` until every checklist item below is verified in the workflow;
-this change only adds the configuration and helper scripts.
+`main`. Until that happens, run the same checks locally. The auto-generated PR
+body links this change with `Resolves #64`/`Fixes #64`; edit it to `Refs #64` and
+keep issue #64 open until every checklist item below is verified in the workflow,
+because this change only adds the configuration and helper scripts.
 
 ## Local gates
 
-Install the optional tools once:
+Install the optional tools once, replacing each `<...-version>` placeholder with
+the pinned release:
 
 ```bash
-cargo install cargo-deny typos-cli zizmor --locked
-npm install --global markdownlint-cli2
+cargo install cargo-deny --version '<cargo-deny-version>' --locked
+cargo install typos-cli --version '<typos-version>' --locked
+cargo install zizmor --version '<zizmor-version>' --locked
+npm install --global 'markdownlint-cli2@<markdownlint-version>'
 scripts/ci/audit-report.sh --help
 scripts/release/sbom.sh --help
 scripts/release/sign.sh --help
@@ -80,7 +84,7 @@ shown only for readability.
         with:
           toolchain: 1.99.1
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-      - run: cargo install cargo-deny --locked
+      - run: cargo install cargo-deny --version '<cargo-deny-version>' --locked
       - run: cargo deny check
 ```
 
@@ -118,7 +122,7 @@ merging the workflow.
       contents: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - run: cargo install zizmor --locked
+      - run: cargo install zizmor --version '<zizmor-version>' --locked
       - run: zizmor --persona=auditor .github/workflows
 
   typos:
@@ -126,7 +130,7 @@ merging the workflow.
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - run: cargo install typos-cli --locked
+      - run: cargo install typos-cli --version '<typos-version>' --locked
       - run: typos
 
   markdownlint:
@@ -134,7 +138,7 @@ merging the workflow.
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - run: npm install --global markdownlint-cli2
+      - run: npm install --global 'markdownlint-cli2@<markdownlint-version>'
       - run: markdownlint-cli2 "**/*.md"
 ```
 
@@ -255,7 +259,7 @@ issue body:
         id: audit
         run: |
           set +e
-          cargo install cargo-audit --locked
+          cargo install cargo-audit --version '<cargo-audit-version>' --locked
           cargo audit --json > audit.json
           echo "failed=$?" >> "$GITHUB_OUTPUT"
       - name: Render report

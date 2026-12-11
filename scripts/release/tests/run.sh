@@ -287,7 +287,7 @@ SMOKE_DISCOVERY="$(bash "$HELPER" smoke --repo-root "$REPO_DIR" --version 0.8.0 
   --sums "$TMP/sums/SHA256SUMS" 2>&1)"
 RC=$?
 set -e
-if [ "$RC" -eq 0 ] && contains "$SMOKE_DISCOVERY" 'SBOM present'; then
+if [ "$RC" -eq 0 ] && contains "$SMOKE_DISCOVERY" 'artifact.sbom.json'; then
   pass "artifact smoke discovers a *.sbom.json release artifact"
 else
   fail "artifact smoke discovers a *.sbom.json release artifact (rc=$RC): $SMOKE_DISCOVERY"
