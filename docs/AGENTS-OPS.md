@@ -371,8 +371,8 @@ the advisory list; this helper only fixes one advisory at a time.
 
 ```bash
 # Prepare a safe update and write the PR/comment body plus a status file.
-scripts/agent/secfix.sh prepare --issue 48 --crate zvariant \
-  --advisory RUSTSEC-2026-0370 \
+scripts/agent/secfix.sh prepare --issue 48 --crate demo \
+  --advisory RUSTSEC-YYYY-NNNN \
   --output /tmp/secfix-report.md --status-file /tmp/secfix-status.env
 
 # An audit issue must carry the RUSTSEC id and a `| Package | Version |` row.
@@ -384,8 +384,8 @@ scripts/agent/secfix.sh publish --report /tmp/secfix-report.md \
   --issue 48 --dry-run
 
 # One-shot workflow entry point: prepare, then publish.
-scripts/agent/secfix.sh run --issue 48 --crate zvariant \
-  --advisory RUSTSEC-2026-0370 --dry-run
+scripts/agent/secfix.sh run --issue 48 --crate demo \
+  --advisory RUSTSEC-YYYY-NNNN --dry-run
 
 # After a later audit is clean, close the RUSTSEC issue from the audit workflow.
 scripts/agent/secfix.sh close-fixed --issue 48 \
@@ -410,10 +410,13 @@ refuses any lock whose hash differs from the report. When `--crate` or
 audit-style `| Package | ... |` row; the issue title
 `RUSTSEC-...: <crate> is unmaintained` is the fallback. If the body has
 multiple advisory rows, the row that names the selected advisory wins; an
-ambiguous issue requires `--crate`. The automatic path requires the audit
-issue to contain both the RUSTSEC id and a package/version row: update the
-audit workflow to emit those fields, or pass `--crate` and `--advisory`
-explicitly on a manual run. The only allowed change is `Cargo.lock`;
+ambiguous issue requires `--crate`. The automatic path is not active yet: `.github/workflows/audit.yml` is
+unchanged by this PR and still opens a generic `Dependency audit failed`
+issue with no RUSTSEC id or package/version row, so scheduled and
+`workflow_run` triggers cannot resolve a crate unaided. Update that workflow
+to emit both fields (and to call `close-fixed` with the audit exit status),
+or pass `--crate` and `--advisory` explicitly on a manual run, which works
+today. Keep #82 open until that maintainer wiring lands. The only allowed change is `Cargo.lock`;
 `.github/`, `.env*`, `scripts/agent/`, `scripts/perf/`, `scripts/repro/`,
 `AGENTS.md`, `commitlint.config.js`, source files, and credential-like strings
 fail closed.
@@ -421,8 +424,10 @@ A failed gate or guardrail writes `Status: failed`, lists the offending path
 or lock change in the report, and exits 1 so the caller opens a draft PR and
 applies `agent:failed` to both the issue and the PR.
 
-A patch or minor update that clears the advisory and passes every gate is
-published with a PR title such as
+A patch or minor update that clears the target advisory, passes the local
+gates, and has no audit tool error is published. `cargo audit` can still
+fail for unrelated advisories in an `ok` report; only the target advisory
+gates the `Fixes #N` ref with a PR title such as
 `fix(deps): bump zvariant past RUSTSEC-2026-0370`. A major version transition,
 an update that leaves the advisory in the audit, or an unmaintained crate with
 no patched release produces `Status: needs-human`: the report explains the
@@ -502,6 +507,7 @@ jobs:
       crate: ${{ steps.meta.outputs.crate }}
       advisory: ${{ steps.meta.outputs.advisory }}
       issue: ${{ steps.meta.outputs.issue }}
+      credential_failed: ${{ steps.meta.outputs.credential_failed }}
     env:
       CRATE: ${{ inputs.crate }}
       ADVISORY: ${{ inputs.advisory }}
@@ -572,14 +578,6 @@ jobs:
             echo "ADVISORY=$advisory"
             echo "ISSUE=$issue"
           } >>"$GITHUB_ENV"
-      - name: Export metadata
-        id: meta
-        run: |
-          {
-            echo "crate=${CRATE}"
-            echo "advisory=${ADVISORY}"
-            echo "issue=${ISSUE}"
-          } >>"$GITHUB_OUTPUT"
       - name: Prepare branch
         if: env.CRATE != ''
         run: git checkout -B "agent/secfix-${CRATE}" origin/main
@@ -592,15 +590,37 @@ jobs:
             --issue "$ISSUE" \
             --output "$RUNNER_TEMP/secfix/secfix-report.md" \
             --status-file "$RUNNER_TEMP/secfix/secfix-status.env"
-      - name: Upload prepared lock
+      # The status file carries CREDENTIAL_FAILED=1 when prepare restored
+      # the base lock after a credential-like diff. Skip both uploads then:
+      # the restored lock and redacted report are safe, but there is nothing
+      # to publish and no evidence worth keeping as an artifact.
+      - name: Read prepare status
         if: env.CRATE != ''
+        continue-on-error: true
+        run: |
+          if [ -f "$RUNNER_TEMP/secfix/secfix-status.env" ]; then
+            grep -E '^(STATUS|CREDENTIAL_FAILED)=' \
+              "$RUNNER_TEMP/secfix/secfix-status.env" >>"$GITHUB_ENV" || true
+          fi
+      - name: Export metadata
+        id: meta
+        if: env.CRATE != ''
+        run: |
+          {
+            echo "crate=${CRATE}"
+            echo "advisory=${ADVISORY}"
+            echo "issue=${ISSUE}"
+            echo "credential_failed=${CREDENTIAL_FAILED:-}"
+          } >>"$GITHUB_OUTPUT"
+      - name: Upload prepared lock
+        if: env.CRATE != '' && env.CREDENTIAL_FAILED != '1'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: secfix-lock
           path: Cargo.lock
           if-no-files-found: error
       - name: Upload report and status
-        if: env.CRATE != ''
+        if: env.CRATE != '' && env.CREDENTIAL_FAILED != '1'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: secfix-evidence
@@ -609,7 +629,12 @@ jobs:
 
   publish:
     needs: prepare
-    if: needs.prepare.outputs.crate != ''
+    # No artifact was uploaded when prepare hit the credential guardrail
+    # (CREDENTIAL_FAILED=1) or found nothing to fix; skip instead of failing
+    # on a missing download.
+    if: >-
+      needs.prepare.outputs.crate != '' &&
+      needs.prepare.outputs.credential_failed != '1'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
@@ -1350,7 +1375,7 @@ output format.
   `scripts/repro/repro.sh run --issue N --artifacts-url URL` directly to test
   prompt or redaction changes.
 - `agent-secfix`: use **Actions → agent-secfix → Run workflow** with `crate`,
-  `advisory`, and optional `issue` once the maintainer workflow above is
+  `advisory`, and required `issue` once the maintainer workflow above is
   wired. Re-run `scripts/agent/secfix.sh run --issue N --crate CRATE
   --advisory RUSTSEC-YYYY-NNNN --dry-run` locally to inspect the PR body; this
   still runs `cargo update` and leaves `Cargo.lock` modified in the caller's
