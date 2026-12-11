@@ -45,6 +45,7 @@ A fast, simple terminal emulator built with Rust, egui, and egui_term.
 | Cancel pane prefix | `Esc` |
 | Find in active pane scrollback | `Ctrl+F` |
 | Find with regex | `Ctrl+Shift+F` |
+| Recall the last search | `Ctrl+F3` |
 | Next / previous search match | `Enter` / `Shift+Enter`, `F3` / `Shift+F3` |
 | Close search and return to terminal | `Esc` |
 | Fuzzy history search | `Ctrl+R` |
@@ -150,6 +151,41 @@ Prompt and command markers come from lightweight bash, zsh and fish prompt hooks
 ## Themes and appearance
 
 Open **Settings → Appearance** to choose a theme, system monospace font, font size, line height, ligatures, terminal opacity, and block/beam/underline cursor style. Changes are previewed live and saved to `settings.json`. Custom themes live in `$XDG_CONFIG_HOME/repterm/themes/*.json`; see [docs/THEMES.md](docs/THEMES.md) for the format and authoring guide.
+
+## Settings file
+
+Settings are stored as JSON at `$XDG_CONFIG_HOME/repterm/settings.json` (or
+`~/.config/repterm/settings.json`). Missing keys fall back to the defaults
+below, so a partial file is valid. [`settings.example.json`](settings.example.json)
+shows the complete default file. `scripts/check-docs.sh` verifies that this
+table, the sample, and the `Settings` struct stay in sync.
+
+| Key | Default | Description |
+| --- | --- | --- |
+| `base_url` | `http://localhost:4000/v1` | OpenAI-compatible LiteLLM endpoint |
+| `api_key` | `""` | API key; the file is written with `0600` permissions on Unix and the key is never logged |
+| `model` | `""` | Model id discovered from `/models`; empty means manual entry |
+| `include_terminal_context` | `false` | Send the selection and latest terminal lines with chat requests |
+| `send_session_id` | `false` | Send the per-run `X-Repterm-Session-Id` header |
+| `selection_requires_shift` | `false` | Require `Shift` for drag selection in mouse-capturing apps |
+| `show_footer` | `true` | Show the session footer |
+| `notify_threshold_secs` | `30` | Background command notification threshold; `null` disables notifications and badges |
+| `focus_on_notification_click` | `true` | Focus the terminal when a notification is clicked |
+| `theme` | `"Dark"` | Theme name from the built-in or custom theme list |
+| `font_family` | `""` | Font family; empty uses the system monospace font |
+| `font_size` | `14.0` | Terminal font size |
+| `ligatures` | `false` | Enable font ligatures |
+| `line_height` | `1.0` | Line height multiplier |
+| `opacity` | `1.0` | Terminal opacity from `0.2` to `1.0` |
+| `cursor_style` | `"block"` | Cursor style: `block`, `beam`, or `underline` |
+| `cursor_blink` | `true` | Blink the cursor |
+| `links_enabled` | `false` | Enable `Ctrl`/`Cmd`+Click links |
+| `editor_command` | `""` | Editor command using `{file}`, `{line}`, and `{col}`; empty uses `$VISUAL`/`$EDITOR` |
+| `remember_session` | `false` | Autosave and restore tabs, panes, and directories |
+| `history_suggestions` | `true` | Local ghost suggestions and the `Ctrl+R` history palette |
+| `palette_history` | `[]` | Recent command-palette picks, newest first |
+| `agent_exec` | `false` | Enable the opt-in agent execute mode |
+| `exec_allowlist` | `["ls"]` | Commands that run without an approval prompt in agent execute mode |
 
 ## AI agent mode
 

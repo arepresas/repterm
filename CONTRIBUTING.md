@@ -32,14 +32,17 @@ cargo clippy --all-targets -- -D warnings
 cargo nextest run
 cargo test
 cargo build
+scripts/check-docs.sh
 ```
 
 The toolchain is pinned in `rust-toolchain.toml` (1.99.1 with rustfmt and clippy).
 `cargo test` also runs `scripts/agent/tests/run.sh`,
 `scripts/ci/tests/run.sh`, `scripts/ci/flaky-tests/run.sh` (Linux only),
-`scripts/perf/tests/run.sh`, `scripts/repro/tests/run.sh`, and
-`scripts/release/tests/run.sh`, which exercise the helper scripts and run
-`shellcheck` when it is installed.
+`scripts/docs/tests/run.sh`, `scripts/perf/tests/run.sh`,
+`scripts/repro/tests/run.sh`, and `scripts/release/tests/run.sh`, which exercise
+the helper scripts and run `shellcheck` when it is installed.
+`scripts/check-docs.sh` also runs inside that test suite, so a Settings key,
+Controls row, or agent security doc that drifts from code fails CI.
 
 ## Flaky tests
 

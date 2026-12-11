@@ -2,9 +2,9 @@
 
 This runbook covers the GitHub-native automation around `agent-triage`,
 `agent-repro`, `agent-perf`, `agent-todo`, `agent-review`, `agent-fix-review`,
-and the flaky-test hunter: issue intake, repro gating, performance budgets,
-status labels, timing metrics, commit titles, lock hygiene, flaky quarantine,
-retriggering, and secret rotation.
+`agent-docsync`, and the flaky-test hunter: issue intake, repro gating,
+performance budgets, status labels, timing metrics, commit titles, lock hygiene,
+docs drift, flaky quarantine, retriggering, and secret rotation.
 
 Helper scripts live in [`scripts/agent/`](../scripts/agent/),
 [`scripts/ci/`](../scripts/ci/), [`scripts/perf/`](../scripts/perf/), and
@@ -49,8 +49,9 @@ These labels mirror the issue status and make queue depth visible:
 | `agent:triaged` | `agent-triage` classified a new or edited issue | A later `labels.sh` status transition replaces `agent:*` labels, or a maintainer removes it |
 | `needs-info` | Triage found missing template fields | The reporter fills the checklist or a maintainer removes it |
 | `duplicate` | Triage linked a duplicate candidate | A maintainer confirms the link or removes the label |
-| `security` | Triage detected a RUSTSEC/GHSA report | The advisory is fixed or a maintainer removes the label |
+| `security` | Triage detected a RUSTSEC/GHSA report | The advisory is fixed or a maintainer removes it |
 | `area:*` | Triage inferred `area:tabs`, `area:git`, `area:llm`, `area:clipboard`, `area:shell`, `area:build`, or `area:other` | Triage replaces it on the next edit; a maintainer may correct it |
+| `docs:drift` | A PR changes code without the matching README, sample settings, or security docs | The missing docs land and the check passes |
 
 `agent:triaged`, `needs-info`, `duplicate`, `security`, and `area:*` are written
 by `agent-triage`. The unprefixed `needs-info` label is the intake gate;
@@ -518,6 +519,72 @@ scripts/ci/check-run.sh start --name agent-review --pr 111 --title "Review runni
 scripts/ci/check-run.sh finish --name agent-review --check-run-id 12345 \
   --conclusion success --title "Verdict: Approve"
 ```
+
+## Docs sync
+
+`scripts/check-docs.sh` is the docs drift gate behind #81. `cargo test` runs it
+through `tests/docs_scripts.rs`, so drift fails the existing `ci / test` job
+without editing a workflow. Run it directly before opening a PR:
+
+```bash
+scripts/check-docs.sh
+```
+
+The check compares code with docs in both directions:
+
+- every `Settings` field must have a `Settings::default` entry, a
+  `settings.example.json` key, and a README `## Settings file` row;
+- every `Ctrl` shortcut consumed in `src/` must have a README Controls row, and
+  every Controls row must still match a shortcut in the code;
+- every `PermissionDecision` variant and `ExecRisk` level must appear in
+  `docs/SECURITY-AGENT.md`;
+- the README footer width must match `FOOTER_MIN_WIDTH`.
+
+`CHANGELOG.md` is intentionally not checked: release-please owns it and rewrites
+it from Conventional Commits.
+
+`agent-docsync` is the proposed PR workflow: run the read-only check, then post
+or update a `Docs drift` comment with the checker output and a unified-diff
+suggestion, and apply `docs:drift` (created by `scripts/agent/labels.sh sync`).
+The optional `fix(docs)` push uses the same
+`AGENT_PAT` flow as `agent-fix-review`, touches docs only, and is capped at one
+commit per PR; a human still merges. The workflow YAML is maintainer-owned
+because agents cannot edit `.github/workflows/*`. A minimal wiring is:
+
+```yaml
+name: agent-docsync
+on:
+  pull_request:
+permissions:
+  contents: read
+  pull-requests: write
+  issues: write
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: Check docs
+        id: docs
+        run: |
+          set +e
+          scripts/check-docs.sh > docs-drift.log 2>&1
+          echo "failed=$?" >> "$GITHUB_OUTPUT"
+      - name: Comment drift
+        if: steps.docs.outputs.failed != '0'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          body="$(printf '## Docs drift\n\n```text\n%s\n```\n' \
+            "$(cat docs-drift.log)")"
+          gh pr comment "${{ github.event.pull_request.number }}" --body "$body"
+          gh pr edit "${{ github.event.pull_request.number }}" --add-label docs:drift
+```
+
+Put any docs-only autofix in a separate job that checks out the PR with
+`persist-credentials: false` and receives `AGENT_PAT` only in the publish step.
+Re-run the checker after the fix; do not push when another non-doc path changed
+or when the PR already has a `fix(docs)` commit.
 
 ## Flaky-test hunter
 
@@ -1042,6 +1109,9 @@ output format.
 - `agent-perf`: use **Actions → agent-perf → Run workflow**, or re-run the
   `scripts/perf/perf.sh measure` and `publish` commands locally with the latest
   `main` artifact as `--base`. Nightly `main` refreshes the trend.
+- `agent-docsync`: re-run the PR workflow, or run `scripts/check-docs.sh`
+  locally and add the missing README, sample settings, or security docs before
+  pushing. The check is also part of `cargo test`.
 - `agent-todo`: use **Actions → agent-todo → Run workflow**
   (`workflow_dispatch`). It also runs every 15 minutes, fires on newly opened
   or reopened issues, and polls `Todo` status each run. Once the maintainer
@@ -1138,6 +1208,7 @@ activity.
 | Issue keeps being skipped | Lock age and `agent:stuck` label | Wait for TTL or release the stale lock manually |
 | Agent PR has no labels | Bookkeeping step did not run | Run `scripts/agent/labels.sh apply N "In review"` |
 | No timing summary | Validation stopped before metrics | Fix the failing gate, then rerun; summary is best-effort |
+| Docs drift check fails | `scripts/check-docs.sh` output | Add the missing Controls row, Settings key/default/sample entry, or `SECURITY-AGENT.md` decision row |
 | Commitlint rejects the title | Scope not in `CONTRIBUTING.md` | Regenerate with `scripts/agent/commit-title.sh` |
 | Large PR review is partial | Diff cap or truncated file | Use per-file/hunk review and note it in the summary |
 | `/fix-review` does nothing | Author association or fork PR | Use `workflow_dispatch` on a same-repo PR, or ask a maintainer |

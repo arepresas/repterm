@@ -1,0 +1,28 @@
+{
+  "base_url": "http://localhost:4000/v1",
+  "api_key": "",
+  "model": "",
+  "include_terminal_context": false,
+  "send_session_id": false,
+  "selection_requires_shift": false,
+  "show_footer": true,
+  "notify_threshold_secs": 30,
+  "focus_on_notification_click": true,
+  "theme": "Dark",
+  "font_family": "",
+  "font_size": 14.0,
+  "ligatures": false,
+  "line_height": 1.0,
+  "opacity": 1.0,
+  "cursor_style": "block",
+  "cursor_blink": true,
+  "links_enabled": false,
+  "editor_command": "",
+  "remember_session": false,
+  "history_suggestions": true,
+  "palette_history": [],
+  "agent_exec": false,
+  "exec_allowlist": [
+    "ls"
+  ]
+}
