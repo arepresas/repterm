@@ -59,7 +59,7 @@ else
 fi
 
 set +e
-OUT="$(cat "$TMP/audit.json" | "$HELPER" render 2>&1)"
+OUT="$("$HELPER" render < "$TMP/audit.json" 2>&1)"
 RC=$?
 set -e
 if [ "$RC" -eq 0 ] && contains "$OUT" "RUSTSEC-2026-0001"; then

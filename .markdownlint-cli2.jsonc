@@ -17,6 +17,7 @@
   ],
   "ignores": [
     "CHANGELOG.md",
+    "docs/superpowers/**",
     "target/**",
     "vendor/**"
   ]
