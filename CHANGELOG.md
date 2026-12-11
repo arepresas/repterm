@@ -2,6 +2,26 @@
 
 All notable changes to this project are documented here.
 
+## [0.8.0](https://github.com/arepresas/repterm/compare/v0.7.0...v0.8.0) (2026-12-11)
+
+
+### Features
+
+* **ci:** agent auto triage area duplicates needs info gate ([#79](https://github.com/arepresas/repterm/issues/79)) ([#129](https://github.com/arepresas/repterm/issues/129)) ([7eae03a](https://github.com/arepresas/repterm/commit/7eae03a5583406631697ba43e2b90ae459361935))
+* **ci:** agent flaky test hunter with quarantine prs ([#80](https://github.com/arepresas/repterm/issues/80)) ([#128](https://github.com/arepresas/repterm/issues/128)) ([372d604](https://github.com/arepresas/repterm/commit/372d604e4f22449ed623900be4c754e02c5b7fbb))
+* **ci:** agent release readiness semver changelog deb smoke ([#85](https://github.com/arepresas/repterm/issues/85)) ([#131](https://github.com/arepresas/repterm/issues/131)) ([afa9311](https://github.com/arepresas/repterm/commit/afa9311442abeca79903ceaf04a9e278b6d1880a))
+* **ci:** auto retry agent todo failures with cap no infinite loop ([#112](https://github.com/arepresas/repterm/issues/112)) ([#122](https://github.com/arepresas/repterm/issues/122)) ([1eb5065](https://github.com/arepresas/repterm/commit/1eb5065b58450e7f4aaed4ec0e414c3ad6dc0820))
+* **ci:** show agent review agent fix review as check runs on the pr ([#111](https://github.com/arepresas/repterm/issues/111)) ([#123](https://github.com/arepresas/repterm/issues/123)) ([5a7cc2a](https://github.com/arepresas/repterm/commit/5a7cc2a41750ce3e115108d3149acba3d2b37796))
+* **llm:** workflows library reusable yaml commands and ai params ([#74](https://github.com/arepresas/repterm/issues/74)) ([#134](https://github.com/arepresas/repterm/issues/134)) ([812a661](https://github.com/arepresas/repterm/commit/812a66124c5f68a061f7c73dcb5e2680247acd4c))
+* **tabs:** command palette ctrl k fuzzy actions tabs git ai ([#68](https://github.com/arepresas/repterm/issues/68)) ([#130](https://github.com/arepresas/repterm/issues/130)) ([234697c](https://github.com/arepresas/repterm/commit/234697ce4d18680b438ecdd6d49592890e5731a5))
+
+
+### Bug Fixes
+
+* **app:** rustsec 2026 0649 deserializing rawvalue from map skips json validation ([#114](https://github.com/arepresas/repterm/issues/114)) ([#127](https://github.com/arepresas/repterm/issues/127)) ([9bb5fb2](https://github.com/arepresas/repterm/commit/9bb5fb228cae4555c215a0c4be0f1875e4acbb88))
+* **app:** rustsec 2026 0650 parsing value from untrusted input can overflow stack ([#115](https://github.com/arepresas/repterm/issues/115)) ([#126](https://github.com/arepresas/repterm/issues/126)) ([67750a8](https://github.com/arepresas/repterm/commit/67750a86ec0399f6a3335382829ecdba5ceb941e))
+* **ci:** make --area optional in commit-title helper ([#124](https://github.com/arepresas/repterm/issues/124)) ([7b4ad53](https://github.com/arepresas/repterm/commit/7b4ad53f22d2cf2637546b5187fa466f94c61f5f))
+
 ## [0.7.0](https://github.com/arepresas/repterm/compare/v0.6.0...v0.7.0) (2026-12-08)
 
 
