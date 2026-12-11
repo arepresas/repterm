@@ -39,8 +39,15 @@ cat > "$BIN/cargo" <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
 printf '%s\n' "$*" >> "${CARGO_LOG:?CARGO_LOG must be set}"
+check_no_tokens() {
+  local var
+  for var in GH_TOKEN GITHUB_TOKEN AGENT_PAT OPENCODE_API_KEY; do
+    [ -z "${!var:-}" ] || { echo "token $var leaked to cargo $1" >&2; exit 98; }
+  done
+}
 case "$1" in
   update)
+    check_no_tokens update
     [ "${CARGO_UPDATE_MODE:-ok}" = "fail" ] && { echo "no patched release" >&2; exit 101; }
     sed -i 's/version = "1.0.0"/version = "1.0.1"/' Cargo.lock
     if [ "${CARGO_TOUCH_SOURCE:-0}" = "1" ]; then
@@ -49,6 +56,7 @@ case "$1" in
     fi
     ;;
   audit)
+    check_no_tokens audit
     count=0
     [ -f "${CARGO_STATE:?CARGO_STATE must be set}" ] && count="$(cat "$CARGO_STATE")"
     count=$((count + 1))
@@ -60,6 +68,7 @@ case "$1" in
     echo "No vulnerabilities found"
     ;;
   deny)
+    check_no_tokens deny
     if [ "${CARGO_ADVISORY_REMAINS:-0}" = "1" ]; then
       echo "error: RUSTSEC-2026-0370: demo is unmaintained"
       exit 1
@@ -67,27 +76,23 @@ case "$1" in
     [ "${CARGO_DENY_RC:-0}" = "0" ] || exit "${CARGO_DENY_RC}"
     ;;
   fmt)
+    check_no_tokens fmt
     [ "${CARGO_FMT_RC:-0}" = "0" ] || exit "${CARGO_FMT_RC}"
     ;;
   clippy)
-    for var in GH_TOKEN GITHUB_TOKEN AGENT_PAT OPENCODE_API_KEY; do
-      [ -z "${!var:-}" ] || { echo "token $var leaked to cargo clippy" >&2; exit 98; }
-    done
+    check_no_tokens clippy
     [ "${CARGO_CLIPPY_RC:-0}" = "0" ] || exit "${CARGO_CLIPPY_RC}"
     ;;
   test)
-    for var in GH_TOKEN GITHUB_TOKEN AGENT_PAT OPENCODE_API_KEY; do
-      [ -z "${!var:-}" ] || { echo "token $var leaked to cargo test" >&2; exit 98; }
-    done
+    check_no_tokens test
     [ "${CARGO_TEST_RC:-0}" = "0" ] || exit "${CARGO_TEST_RC}"
     ;;
   build)
-    for var in GH_TOKEN GITHUB_TOKEN AGENT_PAT OPENCODE_API_KEY; do
-      [ -z "${!var:-}" ] || { echo "token $var leaked to cargo build" >&2; exit 98; }
-    done
+    check_no_tokens build
     [ "${CARGO_BUILD_RC:-0}" = "0" ] || exit "${CARGO_BUILD_RC}"
     ;;
   tree)
+    check_no_tokens tree
     echo "demo v1.0.1"
     echo "demo"
     ;;

@@ -261,22 +261,26 @@ prepare() {
   local test_rc=0
   local build_rc=0
 
-  capture "$audit_before" cargo audit || true
-  capture "$update_log" cargo update -p "$crate" || update_rc=$?
+  # Dependency build scripts and tests run here. They must never see a
+  # GitHub token, or a compromised crate could exfiltrate it.
+  local no_token=(env -u GH_TOKEN -u GITHUB_TOKEN -u AGENT_PAT -u OPENCODE_API_KEY)
+
+  capture "$audit_before" "${no_token[@]}" cargo audit || true
+  capture "$update_log" "${no_token[@]}" cargo update -p "$crate" || update_rc=$?
 
   local new_version
   new_version="$(lock_version Cargo.lock "$crate")"
 
-  capture "$audit_after" cargo audit || audit_after_rc=$?
-  capture "$deny_log" cargo deny check advisories || deny_rc=$?
-  capture "$fmt_log" cargo fmt --all -- --check || fmt_rc=$?
-  capture "$clippy_log" env -u GH_TOKEN -u GITHUB_TOKEN -u AGENT_PAT -u OPENCODE_API_KEY \
+  capture "$audit_after" "${no_token[@]}" cargo audit || audit_after_rc=$?
+  capture "$deny_log" "${no_token[@]}" cargo deny check advisories || deny_rc=$?
+  capture "$fmt_log" "${no_token[@]}" cargo fmt --all -- --check || fmt_rc=$?
+  capture "$clippy_log" "${no_token[@]}" \
     cargo clippy --all-targets -- -D warnings || clippy_rc=$?
-  capture "$test_log" env -u GH_TOKEN -u GITHUB_TOKEN -u AGENT_PAT -u OPENCODE_API_KEY \
+  capture "$test_log" "${no_token[@]}" \
     cargo test || test_rc=$?
-  capture "$build_log" env -u GH_TOKEN -u GITHUB_TOKEN -u AGENT_PAT -u OPENCODE_API_KEY \
+  capture "$build_log" "${no_token[@]}" \
     cargo build || build_rc=$?
-  capture "$tree_log" cargo tree -i "$crate" || true
+  capture "$tree_log" "${no_token[@]}" cargo tree -i "$crate" || true
 
   local advisory_remains=0
   if grep -Fq -- "$advisory" "$audit_after"; then

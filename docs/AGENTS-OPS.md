@@ -396,7 +396,9 @@ scripts/agent/secfix.sh close-fixed --issue 48 \
 `prepare` runs `cargo update -p <crate>`, captures `cargo audit` before and
 after, runs `cargo deny check advisories`, and runs `cargo fmt --all --
 --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test`, and
-`cargo build`. The report contains the before/after audit logs, the gate table,
+`cargo build`. Every one of these runs with `GH_TOKEN`, `GITHUB_TOKEN`,
+`AGENT_PAT`, and `OPENCODE_API_KEY` unset, so dependency build scripts cannot
+read a token from the environment. The report contains the before/after audit logs, the gate table,
 the `Cargo.lock` diff, and `cargo tree -i <crate>` reverse dependencies. When
 `--crate` or `--advisory` is omitted, `prepare` reads the issue title/body and
 the audit-style `| Package | ... |` row; the issue title
