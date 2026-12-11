@@ -136,7 +136,7 @@ cargo llvm-cov report --open
 
 ## Pull requests
 
-Use the repository PR template. `main` requires all seven checks (`ci / fmt`, `ci / clippy`, `ci / test`, `ci / build`, `ci / coverage`, `ci / actionlint`, `commitlint / lint`). The `ci / coverage` job was added by a maintainer because it required `.github/workflows` access and now runs on PRs. No approval is required. Direct pushes to `main` are blocked for non-admins; admins can bypass protection and force a merge with failing checks via `gh pr merge --admin`.
+Use the repository PR template. `main` requires the original seven checks (`ci / fmt`, `ci / clippy`, `ci / test`, `ci / build`, `ci / coverage`, `ci / actionlint`, `commitlint / lint`) plus the supply-chain jobs once they are required. The `ci / coverage` job was added by a maintainer because it required `.github/workflows` access and now runs on PRs. No approval is required. Direct pushes to `main` are blocked for non-admins; admins can bypass protection and force a merge with failing checks via `gh pr merge --admin`.
 
 Dependabot opens weekly grouped updates for Cargo and GitHub Actions. It does not
 auto-merge; [docs/SUPPLY-CHAIN.md](docs/SUPPLY-CHAIN.md) shows the patch-only
