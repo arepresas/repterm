@@ -550,6 +550,9 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.AGENT_PAT || secrets.GITHUB_TOKEN }}
         run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          gh auth setup-git
           scripts/agent/secfix.sh publish --report "$RUNNER_TEMP/secfix-report.md" \
             --issue "$ISSUE"
 ```

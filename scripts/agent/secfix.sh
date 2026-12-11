@@ -138,7 +138,7 @@ unexpected_changes() {
 
 credential_diff() {
   git diff --no-color -- Cargo.lock \
-    | grep -Eiq '(_token|token[[:space:]]*[:=]|_secret|secret[[:space:]]*[:=]|_key|key[[:space:]]*[:=]|_password|password[[:space:]]*[:=]|_passwd|passwd[[:space:]]*[:=]|api[_-]?key|access[_-]?token|auth[_-]?token|private[ _-]?key|ghp_|github_pat_|sk-|bearer[[:space:]])'
+    | grep -Eiq '(_token|token[[:space:]]*[:=]|_secret|secret[[:space:]]*[:=]|_key|key[[:space:]]*[:=]|_password|password[[:space:]]*[:=]|_passwd|passwd[[:space:]]*[:=]|api[_-]?key|access[_-]?token|auth[_-]?token|private[ _-]?key|ghp_|github[_]pat_|sk-|bearer[[:space:]])'
 }
 
 resolve_issue() {
@@ -454,6 +454,9 @@ publish() {
   local unexpected
   unexpected="$(unexpected_changes)"
   [ -z "$unexpected" ] || die "refusing to publish with unexpected paths: ${unexpected}"
+  if credential_diff; then
+    die "refusing to publish a credential-like Cargo.lock diff"
+  fi
 
   local lock_changed=0
   if ! git diff --quiet -- Cargo.lock || ! git diff --cached --quiet -- Cargo.lock; then
@@ -491,14 +494,15 @@ publish() {
         "$BASE_BRANCH" "$BASE_BRANCH"
       printf '+ git checkout -B %s origin/%s\n' "$branch" "$BASE_BRANCH"
     else
-      git fetch origin "+refs/heads/${BASE_BRANCH}:refs/remotes/origin/${BASE_BRANCH}"
-      git checkout -B "$branch" "origin/${BASE_BRANCH}"
+      die "create ${branch} from ${BASE_BRANCH} before prepare"
     fi
   fi
 
   if [ "$DRY_RUN" -eq 1 ]; then
     printf '+ git add -- Cargo.lock\n'
     printf '+ git commit -m %q\n' "$pr_title"
+    printf '+ git fetch origin +refs/heads/%s:refs/remotes/origin/%s || true\n' \
+      "$branch" "$branch"
     printf '+ git push --force-with-lease origin %s\n' "$branch"
     if [ "$status" = "ok" ]; then
       printf '+ gh pr create --repo %s --base %s --head %s --title %q --body-file %s\n' \
@@ -519,6 +523,9 @@ publish() {
 
   git add -- Cargo.lock
   git commit -m "$pr_title"
+  # Refresh the lease target: on a re-run the remote branch already exists
+  # and pushing without fetching it is rejected as stale.
+  git fetch origin "+refs/heads/${branch}:refs/remotes/origin/${branch}" || true
   git push --force-with-lease origin "$branch"
 
   local existing
