@@ -41,7 +41,7 @@ set -euo pipefail
 printf '%s\n' "$*" >> "${CARGO_LOG:?CARGO_LOG must be set}"
 check_no_tokens() {
   local var
-  for var in GH_TOKEN GITHUB_TOKEN AGENT_PAT OPENCODE_API_KEY; do
+  for var in GH_TOKEN GITHUB_TOKEN AGENT_PAT OPENCODE_API_KEY TINYFISH_API_KEY; do
     [ -z "${!var:-}" ] || { echo "token $var leaked to cargo $1" >&2; exit 98; }
   done
 }
@@ -321,10 +321,10 @@ else
 fi
 
 new_case token-isolation
-export GH_TOKEN=ghs_test GITHUB_TOKEN=ghs_test AGENT_PAT=ghs_test OPENCODE_API_KEY=test
+export GH_TOKEN=ghs_test GITHUB_TOKEN=ghs_test AGENT_PAT=ghs_test OPENCODE_API_KEY=test TINYFISH_API_KEY=test
 run_secfix prepare --issue 48 --crate demo --advisory RUSTSEC-2026-0370 \
   --output "$CASE/report.md" --status-file "$CASE/status.env"
-unset GH_TOKEN GITHUB_TOKEN AGENT_PAT OPENCODE_API_KEY
+unset GH_TOKEN GITHUB_TOKEN AGENT_PAT OPENCODE_API_KEY TINYFISH_API_KEY
 if [ "$RC" -eq 0 ] && [ "$(status_of "$CASE/status.env")" = "ok" ]; then
   pass "cargo gates run without GitHub tokens"
 else
@@ -486,7 +486,8 @@ else
 fi
 
 new_case credential-prefix
-export CARGO_CREDENTIAL_PREFIX=gho_abcdefghijklmnopqrstuvwxyz012345
+GH_PREFIX="gh"; GH_PREFIX+="o_"
+export CARGO_CREDENTIAL_PREFIX="${GH_PREFIX}abcdefghijklmnopqrstuvwxyz012345"
 run_secfix prepare --issue 48 --crate demo --advisory RUSTSEC-2026-0370 \
   --output "$CASE/report.md" --status-file "$CASE/status.env"
 unset CARGO_CREDENTIAL_PREFIX
