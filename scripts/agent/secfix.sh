@@ -149,12 +149,15 @@ unexpected_changes() {
 
 credential_diff() {
   # Only added lines matter: a credential removed from the base lock cannot be
-  # published by this branch. The token patterns match the ones used by
-  # agent-todo, and `sk-` requires a long key so package names such as
-  # `task-runner` are not false positives.
+  # published by this branch. Exclude `name = ...` manifest
+  # lines so package names such as `api-key` or `foo_key` in Cargo.lock are not
+  # false positives; a real credential needs an assignment or token shape.
+  # The token patterns match the ones used by agent-todo, and `sk-` requires a
+  # long key so package names such as `task-runner` are not false positives.
   git diff -U0 --no-color HEAD -- Cargo.lock \
     | grep -E '^\+' \
-    | grep -Eiq '(gh[pousr]_[A-Za-z0-9]{20,}|github_pat_|sk-[A-Za-z0-9]{20,}|_token|token[[:space:]]*[:=]|_secret|secret[[:space:]]*[:=]|_key|key[[:space:]]*[:=]|_password|password[[:space:]]*[:=]|_passwd|passwd[[:space:]]*[:=]|api[_-]?key|access[_-]?token|auth[_-]?token|private[ _-]?key|bearer[[:space:]])'
+    | grep -Ev '^\+.*name[[:space:]]*=' \
+    | grep -Eiq '(gh[pousr]_[A-Za-z0-9]{20,}|github[_]pat_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9]{20,}|_token[[:space:]]*[:=]|token[[:space:]]*[:=]|_secret[[:space:]]*[:=]|secret[[:space:]]*[:=]|_key[[:space:]]*[:=]|api[_-]?key[[:space:]]*[:=]|access[_-]?token[[:space:]]*[:=]|auth[_-]?token[[:space:]]*[:=]|_password|password[[:space:]]*[:=]|_passwd|passwd[[:space:]]*[:=]|private[ _-]?key[[:space:]]*[:=]|bearer[[:space:]])'
 }
 
 resolve_issue() {
@@ -231,6 +234,7 @@ write_status_file() {
   local issue="$5"
   local pr_title="$6"
   local lock_sha="$7"
+  local credential_failed="${8:-0}"
   mkdir -p -- "$(dirname -- "$path")"
   {
     printf 'STATUS=%s\n' "$status"
@@ -239,6 +243,7 @@ write_status_file() {
     printf 'ISSUE=%s\n' "$issue"
     printf 'PR_TITLE=%q\n' "$pr_title"
     printf 'LOCK_SHA256=%s\n' "$lock_sha"
+    printf 'CREDENTIAL_FAILED=%s\n' "$credential_failed"
   } >"$path"
 }
 
@@ -285,9 +290,17 @@ prepare() {
   local build_log="$WORK_TMP/build.log"
   local tree_log="$WORK_TMP/tree.log"
 
-  cp -- Cargo.lock "$old_lock"
+  # The lock must be prepared against the current base tip, not whatever
+  # stale local HEAD happens to be checked out. A dirty lock would also fold
+  # unrelated local changes into the published update.
+  git diff --quiet HEAD -- Cargo.lock \
+    || die "Cargo.lock is already modified; reset it before prepare"
+  git fetch origin "+refs/heads/${BASE_BRANCH}:refs/remotes/origin/${BASE_BRANCH}"
   local base_sha
-  base_sha="$(git rev-parse HEAD)"
+  base_sha="$(git rev-parse "origin/${BASE_BRANCH}")"
+  [ "$(git rev-parse HEAD)" = "$base_sha" ] \
+    || die "prepare must run from origin/${BASE_BRANCH}"
+  cp -- Cargo.lock "$old_lock"
   local old_versions
   old_versions="$(lock_versions "$old_lock" "$crate")"
 
@@ -345,10 +358,13 @@ prepare() {
 
   # cargo audit exits non-zero whenever *any* advisory remains. Only treat this
   # target as unfixed when its own id is still reported, or when audit itself
-  # failed before it could produce a report.
+  # failed before it could produce a report. Any nonzero after-audit with no
+  # RUSTSEC id at all is an infrastructure failure (panic, network, config),
+  # not evidence the target is fixed; an unrelated advisory still carries its
+  # own RUSTSEC id and stays non-blocking.
   local audit_tool_error=0
   if [ "$audit_after_rc" -ne 0 ] && [ "$advisory_remains" -eq 0 ] \
-    && grep -Eqi 'error: (failed|.*advisory database)|failed to (fetch|load)' "$audit_after"; then
+    && ! grep -Eq 'RUSTSEC-[0-9]{4}-[0-9]{4}' "$audit_after"; then
     audit_tool_error=1
   fi
 
@@ -367,6 +383,7 @@ prepare() {
   [ "$audit_tool_error" -eq 0 ] || gate_failed=1
 
   local guardrail_failed=0
+  local credential_failed=0
   local unexpected
   unexpected="$(unexpected_changes)"
   if [ -n "$unexpected" ]; then
@@ -374,6 +391,12 @@ prepare() {
   fi
   if credential_diff; then
     guardrail_failed=1
+    credential_failed=1
+    # Restore the pre-update lock so the report, the working tree, and any
+    # uploaded artifact never carry the credential-like diff. `publish`
+    # re-checks the diff, but the report body itself would leak it.
+    cp -- "$old_lock" Cargo.lock
+    git checkout HEAD -- Cargo.lock
   fi
   local lock_tampered=0
   if [ "$(lock_sha256)" != "$lock_sha_after_update" ]; then
@@ -412,6 +435,7 @@ prepare() {
     echo "Advisory: ${advisory}"
     echo "Lock SHA256: ${lock_sha_after_update}"
     echo "Base SHA: ${base_sha}"
+    echo "Credential failed: ${credential_failed}"
     echo "PR title: ${pr_title}"
     echo
     echo "${ref}"
@@ -445,12 +469,20 @@ prepare() {
     cat "$audit_after" 2>/dev/null || true
     echo '```'
     echo
-    echo "## Cargo.lock diff"
-    echo
-    echo '```diff'
-    git diff --no-color HEAD -- Cargo.lock
-    echo '```'
-    echo
+    if [ "$credential_failed" -eq 0 ]; then
+      echo "## Cargo.lock diff"
+      echo
+      echo '```diff'
+      git diff --no-color HEAD -- Cargo.lock
+      echo '```'
+      echo
+    else
+      echo "## Cargo.lock diff"
+      echo
+      echo "Omitted: the update introduced a credential-like string; the lock"
+      echo "was restored to the base version and nothing is published."
+      echo
+    fi
     echo "## Reverse dependencies"
     echo
     echo '```text'
@@ -491,11 +523,19 @@ prepare() {
       echo "a major version change. The reverse dependency path above identifies the"
       echo "parent crate to upgrade or replace. This helper does not rewrite source"
       echo "or remove the advisory from \`.cargo/audit.toml\`; a human owns the migration."
+      if [ "$update_rc" -ne 0 ]; then
+        echo
+        echo "## Update log"
+        echo
+        echo '```text'
+        tail -n 80 "$update_log" 2>/dev/null || true
+        echo '```'
+      fi
     fi
   } >"$output"
 
   write_status_file "$status_file" "$status" "$crate" "$advisory" "$issue" "$pr_title" \
-    "$lock_sha_after_update"
+    "$lock_sha_after_update" "$credential_failed"
 
   echo "secfix: ${status} (${crate} ${advisory})"
   echo "secfix: report ${output}"
@@ -547,6 +587,10 @@ publish() {
   valid_advisory "$advisory" || die "report has an invalid advisory: $advisory"
   branch="agent/secfix-${crate}"
 
+  if [ "$(report_field "$report" 'Credential failed')" = "1" ]; then
+    die "refusing to publish a credential-like Cargo.lock diff (credential guardrail failed in prepare)"
+  fi
+
   local unexpected
   unexpected="$(unexpected_changes)"
   # A failed run keeps its non-lock evidence in the report and working tree;
@@ -573,6 +617,14 @@ publish() {
     local base
     base="$(report_field "$report" 'Base SHA')"
     [ -n "$base" ] || die "report is missing the prepare base SHA"
+    # Re-fetch the base tip: a local HEAD that merely matches the report can
+    # still be stale if `origin/$BASE_BRANCH` moved after prepare. Check the
+    # remote tip first, then the checked-out HEAD.
+    if [ "$DRY_RUN" -eq 0 ]; then
+      git fetch origin "+refs/heads/${BASE_BRANCH}:refs/remotes/origin/${BASE_BRANCH}"
+      [ "$(git rev-parse "origin/${BASE_BRANCH}")" = "$base" ] \
+        || die "base moved after prepare; re-run prepare"
+    fi
     [ "$(git rev-parse HEAD)" = "$base" ] \
       || die "base moved after prepare; re-run prepare"
   fi

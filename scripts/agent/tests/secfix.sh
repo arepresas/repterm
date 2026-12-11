@@ -60,6 +60,12 @@ case "$1" in
     fi
     if [ "${CARGO_SAFE_NAME:-0}" = "1" ]; then
       printf '\n[[package]]\nname = "task-runner"\nversion = "0.1.0"\n' >> Cargo.lock
+      printf '\n[[package]]\nname = "api-key"\nversion = "0.2.0"\n' >> Cargo.lock
+      printf '\n[[package]]\nname = "foo_key"\nversion = "0.3.0"\n' >> Cargo.lock
+    fi
+    if [ "${CARGO_UPDATE_FAIL:-0}" = "1" ]; then
+      echo "error: failed to update registry demo" >&2
+      exit 3
     fi
     if [ "${CARGO_TOUCH_SOURCE:-0}" = "1" ]; then
       mkdir -p src
@@ -83,6 +89,10 @@ case "$1" in
     if [ "${CARGO_OTHER_ADVISORY:-0}" = "1" ] && [ "$count" -gt 1 ]; then
       echo "error: RUSTSEC-2026-9999: other is unmaintained"
       exit 1
+    fi
+    if [ "${CARGO_AUDIT_CRASH:-0}" = "1" ] && [ "$count" -gt 1 ]; then
+      echo "thread panicked: audit database unavailable" >&2
+      exit 101
     fi
     echo "No vulnerabilities found"
     ;;
@@ -230,10 +240,40 @@ export CARGO_SAFE_NAME=1
 run_secfix prepare --issue 48 --crate demo --advisory RUSTSEC-2026-0370 \
   --output "$CASE/report.md" --status-file "$CASE/status.env"
 unset CARGO_SAFE_NAME
-if [ "$RC" -eq 0 ] && [ "$(status_of "$CASE/status.env")" = "ok" ]; then
-  pass "a package name containing sk- is not treated as a secret"
+if [ "$RC" -eq 0 ] && [ "$(status_of "$CASE/status.env")" = "ok" ] \
+  && contains "$(cat "$CASE/report.md")" 'name = "api-key"' \
+  && contains "$(cat "$CASE/report.md")" 'name = "foo_key"'; then
+  pass "package names containing sk-, api-key, or foo_key are not treated as secrets"
 else
-  fail "a package name containing sk- is not treated as a secret (rc=$RC): $OUTPUT"
+  fail "package names containing sk-, api-key, or foo_key are not treated as secrets (rc=$RC): $OUTPUT"
+fi
+
+new_case audit-crash
+export CARGO_AUDIT_CRASH=1
+run_secfix prepare --issue 48 --crate demo --advisory RUSTSEC-2026-0370 \
+  --output "$CASE/report.md" --status-file "$CASE/status.env"
+unset CARGO_AUDIT_CRASH
+if [ "$RC" -eq 1 ] \
+  && [ "$(status_of "$CASE/status.env")" = "failed" ] \
+  && contains "$(cat "$CASE/report.md")" "Status: failed" \
+  && ! contains "$(cat "$CASE/report.md")" "Fixes #48"; then
+  pass "a crashed after-audit with no advisory fails closed instead of reporting ok"
+else
+  fail "a crashed after-audit with no advisory fails closed instead of reporting ok (rc=$RC): $OUTPUT"
+fi
+
+new_case update-fail
+export CARGO_UPDATE_FAIL=1
+run_secfix prepare --issue 48 --crate demo --advisory RUSTSEC-2026-0370 \
+  --output "$CASE/report.md" --status-file "$CASE/status.env"
+unset CARGO_UPDATE_FAIL
+if [ "$RC" -eq 0 ] \
+  && [ "$(status_of "$CASE/status.env")" = "needs-human" ] \
+  && contains "$(cat "$CASE/report.md")" "## Update log" \
+  && contains "$(cat "$CASE/report.md")" "failed to update registry demo"; then
+  pass "a failed cargo update lands in the needs-human report with its log"
+else
+  fail "a failed cargo update lands in the needs-human report with its log (rc=$RC): $OUTPUT"
 fi
 
 new_case needs-human
@@ -258,6 +298,7 @@ ignore = ["RUSTSEC-2026-0370"]
 TOML
 git -C "$PROJ" add .cargo/audit.toml
 git -C "$PROJ" commit -q -m "ignore advisory"
+git -C "$PROJ" push -q origin main
 export CARGO_AUDIT_IGNORED=1
 run_secfix prepare --issue 48 --crate demo --advisory RUSTSEC-2026-0370 \
   --output "$CASE/report.md" --status-file "$CASE/status.env"
@@ -280,6 +321,7 @@ ignore = ['RUSTSEC-2026-0370']
 TOML
 git -C "$PROJ" add .cargo/audit.toml
 git -C "$PROJ" commit -q -m "ignore advisory with single quotes"
+git -C "$PROJ" push -q origin main
 export CARGO_AUDIT_IGNORED=1
 run_secfix prepare --issue 48 --crate demo --advisory RUSTSEC-2026-0370 \
   --output "$CASE/report.md" --status-file "$CASE/status.env"
@@ -464,10 +506,14 @@ prepare_rc=$RC
 run_secfix publish --report "$CASE/report.md" --issue 48 --repo owner/repo --dry-run
 unset CARGO_CREDENTIAL_LEAK
 if [ "$prepare_rc" -ne 0 ] && [ "$RC" -ne 0 ] \
-  && ! contains "$OUTPUT" "gh pr create"; then
-  pass "a credential-like lock diff never reaches publish"
+  && ! contains "$OUTPUT" "gh pr create" \
+  && ! contains "$(cat "$CASE/report.md")" "test-leak-value" \
+  && contains "$(cat "$CASE/report.md")" "Omitted: the update introduced a credential-like string" \
+  && contains "$(cat "$CASE/status.env")" "CREDENTIAL_FAILED=1" \
+  && git -C "$PROJ" diff --quiet HEAD -- Cargo.lock; then
+  pass "a credential-like lock diff is restored, redacted from the report, and never reaches publish"
 else
-  fail "a credential-like lock diff never reaches publish (rc=$RC): $OUTPUT"
+  fail "a credential-like lock diff is restored, redacted from the report, and never reaches publish (rc=$RC): $OUTPUT"
 fi
 
 new_case credential-staged
@@ -495,6 +541,35 @@ if [ "$RC" -ne 0 ] && [ "$(status_of "$CASE/status.env")" = "failed" ]; then
   pass "an OAuth-style GitHub token prefix in the lock fails closed"
 else
   fail "an OAuth-style GitHub token prefix in the lock fails closed (rc=$RC): $OUTPUT"
+fi
+
+new_case dirty-lock
+printf '\n# local edit\n' >> "$PROJ/Cargo.lock"
+run_secfix prepare --issue 48 --crate demo --advisory RUSTSEC-2026-0370 \
+  --output "$CASE/report.md" --status-file "$CASE/status.env"
+if [ "$RC" -eq 2 ] && contains "$OUTPUT" "Cargo.lock is already modified"; then
+  pass "prepare refuses a dirty Cargo.lock"
+else
+  fail "prepare refuses a dirty Cargo.lock (rc=$RC): $OUTPUT"
+fi
+
+new_case stale-base
+git -C "$PROJ" checkout -q -b stale-topic
+git -C "$PROJ" checkout -q main
+run_secfix prepare --issue 48 --crate demo --advisory RUSTSEC-2026-0370 \
+  --output "$CASE/report.md" --status-file "$CASE/status.env"
+# Advance origin/main past the checked-out HEAD, then re-run from the stale tip.
+printf '\n[[package]]\nname = "upstream"\nversion = "0.1.0"\n' >> "$PROJ/Cargo.lock"
+git -C "$PROJ" add Cargo.lock
+git -C "$PROJ" commit -q -m "advance base"
+git -C "$PROJ" push -q origin main
+git -C "$PROJ" checkout -q stale-topic
+run_secfix prepare --issue 48 --crate demo --advisory RUSTSEC-2026-0370 \
+  --output "$CASE/report.md" --status-file "$CASE/status.env"
+if [ "$RC" -eq 2 ] && contains "$OUTPUT" "prepare must run from origin/main"; then
+  pass "prepare refuses a checkout behind origin/main"
+else
+  fail "prepare refuses a checkout behind origin/main (rc=$RC): $OUTPUT"
 fi
 
 new_case close-clean
