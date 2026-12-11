@@ -375,7 +375,8 @@ scripts/agent/secfix.sh prepare --issue 48 --crate zvariant \
   --advisory RUSTSEC-2026-0370 \
   --output /tmp/secfix-report.md --status-file /tmp/secfix-status.env
 
-# An audit issue carries both values; --crate/--advisory are optional.
+# An audit issue must carry the RUSTSEC id and a `| Package | Version |` row.
+# Otherwise pass --crate/--advisory explicitly.
 scripts/agent/secfix.sh prepare --issue 48 --output /tmp/secfix-report.md
 
 # Publish the prepared change, or comment the plan when no safe update exists.
@@ -388,7 +389,8 @@ scripts/agent/secfix.sh run --issue 48 --crate zvariant \
 
 # After a later audit is clean, close the RUSTSEC issue from the audit workflow.
 scripts/agent/secfix.sh close-fixed --issue 48 \
-  --advisory RUSTSEC-2026-0370 --audit-log audit.log --repo arepresas/repterm
+  --advisory RUSTSEC-2026-0370 --audit-log audit.log --audit-rc 0 \
+  --repo arepresas/repterm
 ```
 
 `prepare` runs `cargo update -p <crate>`, captures `cargo audit` before and
@@ -398,7 +400,10 @@ after, runs `cargo deny check advisories`, and runs `cargo fmt --all --
 the `Cargo.lock` diff, and `cargo tree -i <crate>` reverse dependencies. When
 `--crate` or `--advisory` is omitted, `prepare` reads the issue title/body and
 the audit-style `| Package | ... |` row; the issue title
-`RUSTSEC-...: <crate> is unmaintained` is the fallback. The only allowed
+`RUSTSEC-...: <crate> is unmaintained` is the fallback. The automatic path
+requires the audit issue to contain both the RUSTSEC id and a package/version
+row: update the audit workflow to emit those fields, or pass `--crate` and
+`--advisory` explicitly on a manual run. The only allowed
 change is `Cargo.lock`; `.github/`, `.env*`, `scripts/agent/`,
 `scripts/perf/`, `scripts/repro/`, `AGENTS.md`, `commitlint.config.js`, source
 files, and credential-like strings fail closed.
@@ -419,16 +424,17 @@ uses `Refs #N`.
 `publish` never commits or pushes anything except `Cargo.lock`, and it refuses
 a branch that contains any other tracked or untracked path. When there is no
 lock change to publish, it posts the plan as an issue comment instead of
-creating an empty PR. `close-fixed` only closes the issue when `cargo audit`
-exits zero and the advisory string is absent; a still-reported advisory keeps
-the issue open.
+creating an empty PR. `close-fixed` only closes the issue when its `--audit-rc`
+is zero and the advisory string is absent; a failed audit or a still-reported
+advisory keeps the issue open.
 
-The `audit` workflow opens/updates the security issue. Add a step after its
-`cargo audit` success path, or to a separate trusted job, that runs
-`close-fixed` for each open RUSTSEC issue. Do not close from a PR comment alone:
-the audit log is the evidence. The helper needs `contents: write`,
-`pull-requests: write`, and `issues: write`; pass `AGENT_PAT` only to the
-publish/close steps so downstream CI runs. A minimal maintainer wiring is:
+The `audit` workflow opens/updates the security issue. Add a step to the audit
+workflow that captures the `cargo audit` exit status and runs `close-fixed` for
+each open RUSTSEC issue, passing that status as `--audit-rc`. Do not close from
+a PR comment alone: the audit log is the evidence. The helper needs
+`contents: write`, `pull-requests: write`, and `issues: write`; pass `AGENT_PAT`
+only to the publish/close steps so downstream CI runs. A minimal maintainer
+wiring is:
 
 ```yaml
 name: agent-secfix
@@ -459,7 +465,7 @@ jobs:
   secfix:
     if: >-
       github.event_name != 'workflow_run' ||
-      github.event.workflow_run.conclusion == 'failure'
+      github.event.workflow_run.conclusion == 'success'
     runs-on: ubuntu-latest
     timeout-minutes: 60
     permissions:
@@ -479,7 +485,7 @@ jobs:
         with:
           toolchain: 1.99.1
       - run: cargo install cargo-audit cargo-deny --locked
-      # A schedule or audit failure has no dispatch inputs. Resolve the oldest
+      # A schedule or workflow_run has no dispatch inputs. Resolve the oldest
       # open RUSTSEC issue in a token-scoped step and export the same values the
       # dispatch inputs provide. The cargo gates below do not see this token.
       - name: Resolve advisory

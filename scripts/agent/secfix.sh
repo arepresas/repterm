@@ -9,7 +9,7 @@
 #   scripts/agent/secfix.sh run --issue 48 --crate zvariant \
 #     --advisory RUSTSEC-2026-0370 --dry-run
 #   scripts/agent/secfix.sh close-fixed --issue 48 \
-#     --advisory RUSTSEC-2026-0370 --audit-log audit.log
+#     --advisory RUSTSEC-2026-0370 --audit-log audit.log --audit-rc 0
 #
 # Only Cargo.lock may change. Source, workflow, environment, and helper files
 # fail closed, and the cargo gates run without a GitHub token in the
@@ -39,7 +39,7 @@ Usage: scripts/agent/secfix.sh prepare --issue N [--crate NAME]
                                   [--advisory RUSTSEC-YYYY-NNNN] [--dry-run]
                                   [--repo OWNER/REPO]
        scripts/agent/secfix.sh close-fixed --issue N --advisory RUSTSEC-YYYY-NNNN
-                                          --audit-log PATH [--dry-run]
+                                          --audit-log PATH --audit-rc N [--dry-run]
                                           [--repo OWNER/REPO]
 
 prepare   Update one crate, run the cargo gates, and write the report plus a
@@ -48,8 +48,8 @@ publish   Commit and push only Cargo.lock, then open or update a draft/ready
           PR. With no lock change it comments the plan on the issue instead.
 run       prepare followed by publish; a failed gate still publishes first.
 close-fixed
-          Close the issue only when the audit log is non-empty and does not
-          contain the advisory.
+          Close the issue only when `--audit-rc` is zero and the audit log does
+          not contain the advisory.
 
 Environment:
   GITHUB_REPOSITORY   Owner/repo when --repo is not supplied.
@@ -270,9 +270,12 @@ prepare() {
   capture "$audit_after" cargo audit || audit_after_rc=$?
   capture "$deny_log" cargo deny check advisories || deny_rc=$?
   capture "$fmt_log" cargo fmt --all -- --check || fmt_rc=$?
-  capture "$clippy_log" cargo clippy --all-targets -- -D warnings || clippy_rc=$?
-  capture "$test_log" cargo test || test_rc=$?
-  capture "$build_log" cargo build || build_rc=$?
+  capture "$clippy_log" env -u GH_TOKEN -u GITHUB_TOKEN -u AGENT_PAT -u OPENCODE_API_KEY \
+    cargo clippy --all-targets -- -D warnings || clippy_rc=$?
+  capture "$test_log" env -u GH_TOKEN -u GITHUB_TOKEN -u AGENT_PAT -u OPENCODE_API_KEY \
+    cargo test || test_rc=$?
+  capture "$build_log" env -u GH_TOKEN -u GITHUB_TOKEN -u AGENT_PAT -u OPENCODE_API_KEY \
+    cargo build || build_rc=$?
   capture "$tree_log" cargo tree -i "$crate" || true
 
   local advisory_remains=0
@@ -290,6 +293,10 @@ prepare() {
   [ "$clippy_rc" -eq 0 ] || gate_failed=1
   [ "$test_rc" -eq 0 ] || gate_failed=1
   [ "$build_rc" -eq 0 ] || gate_failed=1
+  # A non-zero audit is expected while the target advisory is still reported.
+  if [ "$audit_after_rc" -ne 0 ] && [ "$advisory_remains" -eq 0 ]; then
+    gate_failed=1
+  fi
   # cargo-deny reports the same advisory we are migrating. Treat that as the
   # needs-human path instead of an infrastructure failure.
   if [ "$deny_rc" -ne 0 ] && [ "$advisory_remains" -eq 0 ]; then
@@ -476,9 +483,12 @@ publish() {
   current="$(git rev-parse --abbrev-ref HEAD)"
   if [ "$current" != "$branch" ]; then
     if [ "$DRY_RUN" -eq 1 ]; then
-      printf '+ git checkout -B %s\n' "$branch"
+      printf '+ git fetch origin +refs/heads/%s:refs/remotes/origin/%s\n' \
+        "$BASE_BRANCH" "$BASE_BRANCH"
+      printf '+ git checkout -B %s origin/%s\n' "$branch" "$BASE_BRANCH"
     else
-      git checkout -B "$branch"
+      git fetch origin "+refs/heads/${BASE_BRANCH}:refs/remotes/origin/${BASE_BRANCH}"
+      git checkout -B "$branch" "origin/${BASE_BRANCH}"
     fi
   fi
 
@@ -499,6 +509,10 @@ publish() {
     return 0
   fi
 
+  local outside
+  outside="$(git diff --name-only "origin/${BASE_BRANCH}...HEAD" -- . ':(exclude)Cargo.lock')"
+  [ -z "$outside" ] || die "refusing to publish commits outside Cargo.lock: ${outside}"
+
   git add -- Cargo.lock
   git commit -m "$pr_title"
   git push --force-with-lease origin "$branch"
@@ -513,16 +527,24 @@ publish() {
 
   if [ -n "$existing" ]; then
     gh pr edit "$existing" --repo "$REPO" --title "$pr_title" --body-file "$report"
+    local draft
+    draft="$(gh pr view "$existing" --repo "$REPO" --json isDraft --jq '.isDraft')"
+    if [ "$status" = "ok" ] && [ "$draft" = "true" ]; then
+      gh pr ready "$existing" --repo "$REPO"
+    elif [ "$status" != "ok" ] && [ "$draft" = "false" ]; then
+      gh pr ready "$existing" --repo "$REPO" --undo
+    fi
+    gh pr edit "$existing" --repo "$REPO" \
+      --remove-label needs-human >/dev/null 2>&1 || true
+    gh pr edit "$existing" --repo "$REPO" \
+      --remove-label agent:failed >/dev/null 2>&1 || true
   else
     gh "${create_args[@]}"
+    existing="$(gh pr view "$branch" --repo "$REPO" --json number --jq '.number')"
   fi
 
   if [ -n "$label" ]; then
-    local number="$existing"
-    if [ -z "$number" ]; then
-      number="$(gh pr view "$branch" --repo "$REPO" --json number --jq '.number')"
-    fi
-    gh pr edit "$number" --repo "$REPO" --add-label "$label"
+    gh pr edit "$existing" --repo "$REPO" --add-label "$label"
   fi
 
   echo "secfix: published ${branch} with status ${status}"
@@ -533,12 +555,14 @@ close_fixed() {
   local issue=""
   local advisory=""
   local audit_log=""
+  local audit_rc=""
 
   while (($#)); do
     case "$1" in
       --issue) need_value "$1" "${2:-}"; issue="$2"; shift 2 ;;
       --advisory) need_value "$1" "${2:-}"; advisory="$2"; shift 2 ;;
       --audit-log) need_value "$1" "${2:-}"; audit_log="$2"; shift 2 ;;
+      --audit-rc) need_value "$1" "${2:-}"; audit_rc="$2"; shift 2 ;;
       --repo) need_value "$1" "${2:-}"; REPO="$2"; shift 2 ;;
       --dry-run) DRY_RUN=1; shift ;;
       -h|--help) usage; exit 0 ;;
@@ -553,7 +577,14 @@ close_fixed() {
   [ -n "$audit_log" ] || die "--audit-log is required"
   [ -f "$audit_log" ] || die "audit log not found: $audit_log"
   [ -s "$audit_log" ] || die "audit log is empty: $audit_log"
+  [ -n "$audit_rc" ] || die "--audit-rc is required"
+  [[ "$audit_rc" =~ ^[0-9]+$ ]] || die "--audit-rc must be numeric"
   require_repo
+
+  if [ "$audit_rc" -ne 0 ]; then
+    echo "secfix: cargo audit exited ${audit_rc}; leaving #${issue} open"
+    return 0
+  fi
 
   if grep -Fq -- "$advisory" "$audit_log"; then
     echo "secfix: ${advisory} is still reported; leaving #${issue} open"
