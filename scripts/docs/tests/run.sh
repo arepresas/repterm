@@ -51,6 +51,9 @@ cp "$ROOT/README.md" "$ROOT/settings.example.json" "$FIXTURE/"
 cp "$FIXTURE/README.md" "$TMP/README.good"
 cp "$FIXTURE/settings.example.json" "$TMP/settings.good"
 cp "$FIXTURE/docs/SECURITY-AGENT.md" "$TMP/security.good"
+cp "$FIXTURE/src/app/tools_turn.rs" "$TMP/tools_turn.good"
+cp "$FIXTURE/src/exec.rs" "$TMP/exec.good"
+cp "$FIXTURE/src/app/footer.rs" "$TMP/footer.good"
 
 run_check() {
   set +e
@@ -102,6 +105,55 @@ else
   fail "missing approval decision is reported (rc=$RC): $OUTPUT"
 fi
 cp "$TMP/security.good" "$FIXTURE/docs/SECURITY-AGENT.md"
+
+# A moved or missing source file must fail closed instead of skipping the check.
+mv "$FIXTURE/src/app/tools_turn.rs" "$TMP/tools_turn.absent"
+run_check
+if [ "$RC" -ne 0 ] && contains "$OUTPUT" "missing $FIXTURE/src/app/tools_turn.rs"; then
+  pass "missing PermissionDecision source is reported"
+else
+  fail "missing PermissionDecision source is reported (rc=$RC): $OUTPUT"
+fi
+mv "$TMP/tools_turn.absent" "$FIXTURE/src/app/tools_turn.rs"
+
+mv "$FIXTURE/src/exec.rs" "$TMP/exec.absent"
+run_check
+if [ "$RC" -ne 0 ] && contains "$OUTPUT" "missing $FIXTURE/src/exec.rs"; then
+  pass "missing ExecRisk source is reported"
+else
+  fail "missing ExecRisk source is reported (rc=$RC): $OUTPUT"
+fi
+mv "$TMP/exec.absent" "$FIXTURE/src/exec.rs"
+
+mv "$FIXTURE/src/app/footer.rs" "$TMP/footer.absent"
+run_check
+if [ "$RC" -ne 0 ] && contains "$OUTPUT" "missing $FIXTURE/src/app/footer.rs"; then
+  pass "missing footer source is reported"
+else
+  fail "missing footer source is reported (rc=$RC): $OUTPUT"
+fi
+mv "$TMP/footer.absent" "$FIXTURE/src/app/footer.rs"
+
+# A reformatted enum that yields no variants must not be treated as "nothing to
+# document".
+sed_i 's/pub enum PermissionDecision {/pub enum RenamedPermissionDecision {/' \
+  "$FIXTURE/src/app/tools_turn.rs"
+run_check
+if [ "$RC" -ne 0 ] && contains "$OUTPUT" "could not read PermissionDecision variants"; then
+  pass "empty PermissionDecision extraction is reported"
+else
+  fail "empty PermissionDecision extraction is reported (rc=$RC): $OUTPUT"
+fi
+cp "$TMP/tools_turn.good" "$FIXTURE/src/app/tools_turn.rs"
+
+sed_i 's/pub enum ExecRisk {/pub enum RenamedExecRisk {/' "$FIXTURE/src/exec.rs"
+run_check
+if [ "$RC" -ne 0 ] && contains "$OUTPUT" "could not read ExecRisk variants"; then
+  pass "empty ExecRisk extraction is reported"
+else
+  fail "empty ExecRisk extraction is reported (rc=$RC): $OUTPUT"
+fi
+cp "$TMP/exec.good" "$FIXTURE/src/exec.rs"
 
 sed_i 's/FOOTER_MIN_WIDTH: f32 = 700.0/FOOTER_MIN_WIDTH: f32 = 640.0/' \
   "$FIXTURE/src/app/footer.rs"

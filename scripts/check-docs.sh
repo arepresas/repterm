@@ -262,42 +262,56 @@ if [ ! -f "$security_doc" ]; then
   fail "missing $security_doc"
 else
   permission_src="$ROOT/src/app/tools_turn.rs"
-  if [ -f "$permission_src" ]; then
+  if [ ! -f "$permission_src" ]; then
+    fail "missing $permission_src"
+  else
     sed -n '/^pub enum PermissionDecision {/,/^}/p' "$permission_src" |
       sed -n 's/^[[:space:]]*\([A-Za-z][A-Za-z0-9]*\),\{0,1\}[[:space:]]*$/\1/p' > "$TMP/permission-variants"
-    while IFS= read -r variant; do
-      [ -n "$variant" ] || continue
-      case "$variant" in
-        AllowOnce) needle='**Run**' ;;
-        AllowAlways) needle='**Always allow this command in this directory**' ;;
-        Deny) needle='**Deny**' ;;
-        *)
-          fail "PermissionDecision::$variant is new; document it in docs/SECURITY-AGENT.md"
-          continue
-          ;;
-      esac
-      if ! grep -Fq -- "$needle" "$security_doc"; then
-        fail "docs/SECURITY-AGENT.md is missing PermissionDecision::$variant ($needle)"
-      fi
-    done < "$TMP/permission-variants"
+    if [ ! -s "$TMP/permission-variants" ]; then
+      fail "could not read PermissionDecision variants from $permission_src"
+    else
+      while IFS= read -r variant; do
+        [ -n "$variant" ] || continue
+        case "$variant" in
+          AllowOnce) needle='**Run**' ;;
+          AllowAlways) needle='**Always allow this command in this directory**' ;;
+          Deny) needle='**Deny**' ;;
+          *)
+            fail "PermissionDecision::$variant is new; document it in docs/SECURITY-AGENT.md"
+            continue
+            ;;
+        esac
+        if ! grep -Fq -- "$needle" "$security_doc"; then
+          fail "docs/SECURITY-AGENT.md is missing PermissionDecision::$variant ($needle)"
+        fi
+      done < "$TMP/permission-variants"
+    fi
   fi
 
   exec_src="$ROOT/src/exec.rs"
-  if [ -f "$exec_src" ]; then
+  if [ ! -f "$exec_src" ]; then
+    fail "missing $exec_src"
+  else
     sed -n '/^pub enum ExecRisk {/,/^}/p' "$exec_src" |
       sed -n 's/^[[:space:]]*\([A-Za-z][A-Za-z0-9]*\),\{0,1\}[[:space:]]*$/\1/p' > "$TMP/risk-variants"
-    while IFS= read -r risk; do
-      [ -n "$risk" ] || continue
-      if ! grep -Fq "| $risk |" "$security_doc"; then
-        fail "docs/SECURITY-AGENT.md command policy table is missing ExecRisk::$risk"
-      fi
-    done < "$TMP/risk-variants"
+    if [ ! -s "$TMP/risk-variants" ]; then
+      fail "could not read ExecRisk variants from $exec_src"
+    else
+      while IFS= read -r risk; do
+        [ -n "$risk" ] || continue
+        if ! grep -Fq "| $risk |" "$security_doc"; then
+          fail "docs/SECURITY-AGENT.md command policy table is missing ExecRisk::$risk"
+        fi
+      done < "$TMP/risk-variants"
+    fi
   fi
 fi
 
 # 4. Footer minimum width mentioned in the README.
 footer_src="$ROOT/src/app/footer.rs"
-if [ -f "$footer_src" ] && [ -f "$readme" ]; then
+if [ ! -f "$footer_src" ]; then
+  fail "missing $footer_src"
+elif [ -f "$readme" ]; then
   footer_width="$(sed -n 's/.*FOOTER_MIN_WIDTH: f32 = \([0-9][0-9.]*\).*/\1/p' "$footer_src" | head -n 1)"
   if [ -z "$footer_width" ]; then
     fail "could not read FOOTER_MIN_WIDTH from src/app/footer.rs"

@@ -7,10 +7,11 @@ performance budgets, status labels, timing metrics, commit titles, lock hygiene,
 docs drift, flaky quarantine, retriggering, and secret rotation.
 
 Helper scripts live in [`scripts/agent/`](../scripts/agent/),
-[`scripts/ci/`](../scripts/ci/), [`scripts/perf/`](../scripts/perf/), and
-[`scripts/repro/`](../scripts/repro/). They use the same `gh api` and `jq`
-tooling as the workflows and do not require a local checkout of any other
-service.
+[`scripts/ci/`](../scripts/ci/), [`scripts/perf/`](../scripts/perf/),
+[`scripts/repro/`](../scripts/repro/), and
+[`scripts/check-docs.sh`](../scripts/check-docs.sh). They use the same `gh api`
+and `jq` tooling as the workflows and do not require a local checkout of any
+other service.
 
 > **Scope note:** `agent-todo` rejects agent changes under `.github/`,
 > `.env*`, `scripts/agent/`, `scripts/perf/`, `scripts/repro/`, `AGENTS.md`,
@@ -51,7 +52,7 @@ These labels mirror the issue status and make queue depth visible:
 | `duplicate` | Triage linked a duplicate candidate | A maintainer confirms the link or removes the label |
 | `security` | Triage detected a RUSTSEC/GHSA report | The advisory is fixed or a maintainer removes it |
 | `area:*` | Triage inferred `area:tabs`, `area:git`, `area:llm`, `area:clipboard`, `area:shell`, `area:build`, or `area:other` | Triage replaces it on the next edit; a maintainer may correct it |
-| `docs:drift` | A PR changes code without the matching README, sample settings, or security docs | The missing docs land and the check passes |
+| `docs:drift` | A PR changes code without the matching README, sample settings, or security docs | A maintainer clears it after the check passes |
 
 `agent:triaged`, `needs-info`, `duplicate`, `security`, and `area:*` are written
 by `agent-triage`. The unprefixed `needs-info` label is the intake gate;
