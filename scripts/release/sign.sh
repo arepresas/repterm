@@ -49,8 +49,7 @@ collect_dir() {
   local dir="$1"
   [ -d "$dir" ] || die "not a directory: $dir"
   find "$dir" -maxdepth 1 -type f \
-    ! -name '*.asc' ! -name '*.sigstore.json' ! -name 'SHA256SUMS' -print0 \
-    | sort -z
+    ! -name '*.asc' ! -name '*.sigstore.json' ! -name 'SHA256SUMS' -print0
 }
 
 cmd_sign() {

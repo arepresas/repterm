@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# shellcheck disable=SC2016 # jq uses $var; the shell must not expand it
 # Turn `cargo audit --json` output into an actionable Markdown issue/comment.
 #
 # The audit workflow is maintainer-owned because agents cannot edit

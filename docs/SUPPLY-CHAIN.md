@@ -2,13 +2,14 @@
 
 This page is the runbook for issue #64: dependency policy, workflow auditing,
 spelling and Markdown checks, SBOMs, signed release assets, and the faster CI
-layout. It also lists the workflow wiring that closes the loop.
+layout. It also lists the workflow wiring that still has to be applied.
 
 The configuration and helper scripts live in the repository now. The workflow
 YAML is maintainer-owned because agents cannot edit `.github/workflows/*`, so a
 maintainer must apply the snippets below and mark the new jobs required on
 `main`. Until that happens, run the same checks locally. Keep issue #64 open
-with `Refs #64` until every checklist item below is verified in the workflow.
+with `Refs #64` until every checklist item below is verified in the workflow;
+this change only adds the configuration and helper scripts.
 
 ## Local gates
 
@@ -99,12 +100,12 @@ merging the workflow.
       security-events: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - uses: github/codeql-action/init@v3
+      - uses: github/codeql-action/init@<pinned-sha> # v3
         with:
           languages: rust
           build-mode: none
           config-file: ./codeql-config.yml
-      - uses: github/codeql-action/analyze@v3
+      - uses: github/codeql-action/analyze@<pinned-sha> # v3
 ```
 
 ### zizmor, typos, and markdownlint
@@ -216,18 +217,32 @@ it:
             scripts/release/sign.sh sign --key "$RELEASE_GPG_KEY_ID" --dir dist
 ```
 
-Verify the signatures in the upload job before publishing:
+The `upload` job in `.github/workflows/release.yml` does not check out the
+repository, so `scripts/release/sign.sh` is absent there. Add a checkout with
+`persist-credentials: false` at the start of the upload job (before downloading
+artifacts), or run the verification in the package job where the repository is
+already checked out:
 
-```bash
-scripts/release/sign.sh verify dist/*.asc
+```yaml
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - run: scripts/release/sign.sh verify dist/*.asc
 ```
 
 The release smoke in `scripts/release/release-check.sh` already requires an
-SBOM. Rebuild `SHA256SUMS` after the SBOM and `.asc` files are in `dist/` so the
-aggregate checksum covers them, then let `gh release upload` publish the whole
-directory. Cosign is an alternative to GPG: run
-`scripts/release/sign.sh sign --cosign --dir dist` with `id-token: write` and
-publish the resulting `*.sigstore.json` bundles.
+SBOM. The existing `Build SHA256SUMS` step only concatenates `./*.sha256`, which
+does not cover the SBOM or signature files. Rebuild the aggregate after the SBOM
+and `.asc` files are in `dist/` and exclude the aggregate itself:
+
+```bash
+find dist -maxdepth 1 -type f ! -name 'SHA256SUMS' -print0 \
+  | sort -z | xargs -0 sha256sum > dist/SHA256SUMS
+```
+
+Then let `gh release upload` publish the whole directory. Cosign is an
+alternative to GPG: run `scripts/release/sign.sh sign --cosign --dir dist` with
+`id-token: write` and publish the resulting `*.sigstore.json` bundles.
 
 ## Audit issue enrichment
 
@@ -266,7 +281,7 @@ checks pass:
 
 ```yaml
 name: dependabot-automerge
-on: pull_request
+on: pull_request_target # no PR code is checked out
 permissions:
   contents: write
   pull-requests: write
@@ -275,7 +290,7 @@ jobs:
     if: github.actor == 'dependabot[bot]'
     runs-on: ubuntu-latest
     steps:
-      - uses: dependabot/fetch-metadata@v2
+      - uses: dependabot/fetch-metadata@<pinned-sha> # v2
         id: metadata
       - if: >-
           steps.metadata.outputs.update-type == 'version-update:semver-patch'
