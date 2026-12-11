@@ -34,7 +34,7 @@
       ],
       "steps": [
         {
-          "cmd": "git push -u origin {{branch}}",
+          "cmd": "git push -u origin '{{branch}}'",
           "cwd": ".",
           "confirm": true
         },

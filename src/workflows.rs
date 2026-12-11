@@ -613,7 +613,11 @@ pub fn parse_param_values(
         }
     }
     for name in workflow.placeholders() {
-        if !values.contains_key(&name) {
+        let has_default = workflow
+            .params
+            .iter()
+            .any(|param| param.name == name && !param.default.is_empty());
+        if !values.contains_key(&name) && !has_default {
             return Err(format!("assistant did not fill parameter {name}"));
         }
     }
@@ -1242,6 +1246,17 @@ steps:
         let values =
             parse_param_values("```json\n{\"branch\": \"feature/login\"}\n```", &workflow).unwrap();
         assert_eq!(values["branch"], "feature/login");
+    }
+
+    #[test]
+    fn omitted_defaulted_parameters_are_accepted() {
+        let workflow = workflow();
+        let values = parse_param_values("{}", &workflow).unwrap();
+        assert!(values.is_empty());
+
+        let mut required = workflow;
+        required.params[0].default.clear();
+        assert!(parse_param_values("{}", &required).is_err());
     }
 
     #[test]

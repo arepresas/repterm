@@ -9,9 +9,6 @@ pub(super) struct WorkflowPreview {
     workflow: Workflow,
     values: BTreeMap<String, String>,
     pane_id: Option<u64>,
-    /// Idle-prompt snapshot captured when the preview opened. Typing in the
-    /// preview must not make the shell look busy.
-    at_prompt: bool,
     error: Option<String>,
 }
 
@@ -20,24 +17,14 @@ impl App {
         &mut self,
         workflow: Workflow,
         provided: Option<BTreeMap<String, String>>,
-        prompt: Option<(u64, bool)>,
         ctx: &egui::Context,
     ) {
         let values = workflow.initial_values(provided.as_ref());
         let pane_id = self.tabs.active_pane_id();
-        // Reuse the snapshot captured when the palette opened; keys typed into
-        // the palette must not make the shell look busy. Direct callers pass
-        // `None` and get a fresh reading.
-        let at_prompt = match (pane_id, prompt) {
-            (Some(id), Some((prompt_id, at_prompt))) => prompt_id == id && at_prompt,
-            (Some(id), None) => self.tabs.pane_at_prompt(id),
-            (None, _) => false,
-        };
         self.workflow_preview = Some(WorkflowPreview {
             workflow,
             values,
             pane_id,
-            at_prompt,
             error: None,
         });
         self.palette.open = false;
@@ -186,12 +173,7 @@ impl App {
         let mut keep_open = !close;
         if let Some((index, run)) = action {
             match workflow_line(&preview.workflow.steps[index], &preview.values) {
-                Ok(line) => match self.write_workflow_lines(
-                    preview.pane_id,
-                    preview.at_prompt,
-                    &[line],
-                    run,
-                ) {
+                Ok(line) => match self.write_workflow_lines(preview.pane_id, &[line], run) {
                     Ok(()) => keep_open = false,
                     Err(err) => preview.error = Some(err),
                 },
@@ -215,8 +197,7 @@ impl App {
                 } else {
                     lines
                 };
-                match self.write_workflow_lines(preview.pane_id, preview.at_prompt, &lines, run_all)
-                {
+                match self.write_workflow_lines(preview.pane_id, &lines, run_all) {
                     Ok(()) => keep_open = false,
                     Err(err) => preview.error = Some(err),
                 }
@@ -231,7 +212,6 @@ impl App {
     fn write_workflow_lines(
         &mut self,
         pane_id: Option<u64>,
-        at_prompt: bool,
         lines: &[String],
         run: bool,
     ) -> Result<(), String> {
@@ -244,7 +224,10 @@ impl App {
         if !self.tabs.pane_running(pane_id) {
             return Err("The shell process has exited; open a new tab".to_owned());
         }
-        if !at_prompt {
+        // Re-check the live shell instead of trusting a snapshot taken when the
+        // preview opened. Keys typed into the preview set the input flag even
+        // though they never reach the PTY, so only that flag is ignored.
+        if !self.tabs.pane_at_prompt_from_modal(pane_id) {
             return Err(
                 "The shell is busy or has a partly typed command; wait for an empty prompt"
                     .to_owned(),
@@ -282,6 +265,13 @@ impl App {
             ctx.request_repaint();
             return;
         };
+        self.chat.input.clear();
+        if workflow.placeholders().is_empty() {
+            self.chat.pending_workflow = None;
+            self.clear_inline_agent_output();
+            self.open_workflow_preview(workflow, None, ctx);
+            return;
+        }
         let prompt = workflow.fill_prompt();
         self.chat.pending_workflow = Some(workflow);
         self.chat.input = prompt;
@@ -289,6 +279,15 @@ impl App {
         self.send_chat(ctx, focus_composer);
         if self.chat.rx.is_none() {
             self.chat.pending_workflow = None;
+        }
+    }
+
+    fn clear_inline_agent_output(&mut self) {
+        if self.inline_agent_open {
+            self.agent_output_committed = true;
+            self.inline_agent_open = false;
+            self.agent_conversation = false;
+            self.agent_pane = None;
         }
     }
 
@@ -302,14 +301,19 @@ impl App {
             ctx.request_repaint();
             return;
         }
-        let answer = self
+        // The answer must be the assistant reply for this turn. A tool-only or
+        // empty turn has no such reply, and an older message would be stale.
+        let Some(answer) = self
             .chat
             .messages
-            .iter()
-            .rev()
-            .find(|message| message.role == crate::llm::Role::Assistant)
+            .last()
+            .filter(|message| message.role == crate::llm::Role::Assistant)
             .map(|message| message.content.clone())
-            .unwrap_or_default();
+        else {
+            self.chat.error = Some("The assistant returned no workflow parameters".to_owned());
+            ctx.request_repaint();
+            return;
+        };
         let values = match workflows::parse_param_values(&answer, &workflow) {
             Ok(values) => values,
             Err(err) => {
@@ -320,13 +324,8 @@ impl App {
         };
         // The assistant response is data for the preview, not something to
         // replay into the terminal scrollback.
-        if self.inline_agent_open {
-            self.agent_output_committed = true;
-            self.inline_agent_open = false;
-            self.agent_conversation = false;
-            self.agent_pane = None;
-        }
-        self.open_workflow_preview(workflow, Some(values), None, ctx);
+        self.clear_inline_agent_output();
+        self.open_workflow_preview(workflow, Some(values), ctx);
     }
 }
 
@@ -358,11 +357,14 @@ fn workflow_line(step: &WorkflowStep, values: &BTreeMap<String, String>) -> Resu
     if !cwd.is_empty() && cwd != "." {
         let home = std::env::var("HOME").ok();
         let cwd = expand_home(cwd, home.as_deref()).unwrap_or_else(|| cwd.to_owned());
-        line.push_str("cd -- ");
+        line.push_str("(cd -- ");
         line.push_str(&shell_quote(Path::new(&cwd)));
         line.push_str(" && ");
+        line.push_str(&cmd);
+        line.push(')');
+    } else {
+        line.push_str(&cmd);
     }
-    line.push_str(&cmd);
     Ok(line)
 }
 
@@ -386,7 +388,7 @@ mod tests {
         assert_eq!(line, "git push origin feature/x");
 
         let line = workflow_line(&step("cargo test", "crates/core"), &values).unwrap();
-        assert_eq!(line, "cd -- 'crates/core' && cargo test");
+        assert_eq!(line, "(cd -- 'crates/core' && cargo test)");
     }
 
     #[test]

@@ -432,8 +432,7 @@ impl App {
             }
             PaletteAction::OpenSettings => self.open_settings(ctx),
             PaletteAction::OpenWorkflow(workflow) => {
-                let prompt = self.palette.prompt;
-                self.open_workflow_preview(workflow, None, prompt, ctx)
+                self.open_workflow_preview(workflow, None, ctx)
             }
         }
         ctx.request_repaint();

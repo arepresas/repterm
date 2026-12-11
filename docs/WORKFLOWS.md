@@ -65,7 +65,9 @@ steps:
 ```
 
 Parameters are written as `{{name}}` in `cmd` or `cwd`. The preview collects
-each missing value once and reuses it across every step:
+each missing value once and reuses it across every step. Values are
+substituted verbatim, so quote data values in `cmd` or treat them as trusted
+input:
 
 ```yaml
 name: new-pr
@@ -73,7 +75,7 @@ description: Push the branch and open a pull request
 params:
   - branch
 steps:
-  - cmd: git push -u origin {{branch}}
+  - cmd: git push -u origin '{{branch}}'
   - cmd: gh pr create --fill
 ```
 
