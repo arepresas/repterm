@@ -1,0 +1,18 @@
+//! Runs the release helper shell tests as part of `cargo test`.
+
+#[cfg(unix)]
+#[test]
+fn release_helper_scripts() {
+    use std::path::PathBuf;
+    use std::process::Command;
+
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let runner = root.join("scripts/release/tests/run.sh");
+    let status = Command::new("bash")
+        .arg(&runner)
+        .current_dir(&root)
+        .status()
+        .expect("could not run scripts/release/tests/run.sh");
+
+    assert!(status.success(), "release helper tests failed: {status}");
+}
