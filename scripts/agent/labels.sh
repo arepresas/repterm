@@ -1,6 +1,5 @@
 #!/usr/bin/env bash
-# Apply and remove the agent:* labels used for CI observability, and create
-# the docs:drift label used by agent-docsync.
+# Apply and remove the agent:* labels used for CI observability.
 #
 # Usage:
 #   scripts/agent/labels.sh sync
@@ -74,9 +73,7 @@ sync_labels() {
     --color 'D93F0B' --description 'Agent could not finish; manual action needed' >/dev/null
   gh label create 'agent:stuck' --force \
     --color 'B60205' --description 'Agent lock is stale or work is blocked' >/dev/null
-  gh label create 'docs:drift' --force \
-    --color 'FBCA04' --description 'Docs drift detected on a pull request' >/dev/null
-  echo "Agent and docs labels are present."
+  echo "Agent labels are present."
 }
 
 if (($# < 1)); then

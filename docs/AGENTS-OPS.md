@@ -550,8 +550,8 @@ it from Conventional Commits.
 docs-only fixes; it is not required for the #81 check and is not yet landed in
 `.github/workflows/`. When a maintainer wires it, the workflow must run the
 read-only check first, then post or update a `Docs drift` comment with the
-checker output and apply `docs:drift` (created by `scripts/agent/labels.sh
-sync`). Keep PR-controlled code away from write tokens: the check job has
+checker output and apply `docs:drift` (created once by a maintainer). Keep
+PR-controlled code away from write tokens: the check job has
 `contents: read` and persists no credentials, and a separate job downloads the
 log and performs the comment and label writes. The optional `fix(docs)` push
 uses the same `AGENT_PAT` flow as `agent-fix-review`, touches docs only, and is
