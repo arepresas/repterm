@@ -1,0 +1,7 @@
+# zizmor configuration for GitHub Actions workflow auditing.
+#
+# Run locally with `zizmor .github/workflows` (or install the action shown in
+# docs/SUPPLY-CHAIN.md). Keep this file empty by default: a new finding should
+# be fixed or ignored at the exact workflow line with a short rationale, not
+# disabled globally.
+rules: {}
