@@ -12,4 +12,4 @@ extend-exclude = [
 ]
 
 [default]
-locale = "en-us"
+locale = "en"

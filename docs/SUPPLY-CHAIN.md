@@ -147,7 +147,7 @@ action. A maintainer creates `.github/actions/setup/action.yml`:
 
 ```yaml
 name: setup
-description: Checkout, pinned Rust toolchain, and cache
+description: Pinned Rust toolchain and cache
 inputs:
   components:
     description: Extra rustup components
@@ -155,7 +155,6 @@ inputs:
 runs:
   using: composite
   steps:
-    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
     - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
       with:
         toolchain: 1.99.1
@@ -163,7 +162,8 @@ runs:
     - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 ```
 
-Then each job uses `steps: [{ uses: ./.github/actions/setup }]`. Switch the
+Add `actions/checkout` before the local action in each job, then use
+`steps: [{ uses: ./.github/actions/setup }]`. Switch the
 test job to `cargo nextest run` (keep `cargo test` as a fallback for doctests
 and the shell-helper tests), and add `sccache` only if the cache hit rate pays
 for its setup time. Use this build matrix:
@@ -234,6 +234,7 @@ issue body:
 
 ```yaml
       - name: Audit JSON
+        id: audit
         run: |
           set +e
           cargo install cargo-audit --locked
@@ -249,8 +250,8 @@ version, CVSS vector or severity, patched range, and a ready-to-run
 `cargo update -p <crate>` command. Reuse the existing open `security` issue
 title search so repeated weeks add a comment instead of opening duplicates.
 When no patched release exists, the issue stays open with the
-`cargo tree -i <crate>` reverse-dependency path; `scripts/agent/secfix.sh` is
-the follow-up path for a tested lockfile fix.
+`cargo tree -i <crate>` reverse-dependency path; add a tested lockfile fix
+to the security issue before closing it.
 
 ## Dependabot patch auto-merge
 
@@ -272,7 +273,6 @@ jobs:
       - uses: dependabot/fetch-metadata@v2
         id: metadata
       - if: >-
-          steps.metadata.outputs.package-ecosystem == 'cargo' &&
           steps.metadata.outputs.update-type == 'version-update:semver-patch'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}

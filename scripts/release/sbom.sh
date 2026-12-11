@@ -214,8 +214,8 @@ cmd_generate() {
   if { [ "$generator" = "auto" ] || [ "$generator" = "cargo-sbom" ]; } \
     && command -v cargo >/dev/null 2>&1 \
     && cargo sbom --version >/dev/null 2>&1; then
-    local cargo_format="cyclonedx-json"
-    [ "$format" = "spdx-json" ] && cargo_format="spdx-json"
+    local cargo_format="cyclone_dx_json_1_4"
+    [ "$format" = "spdx-json" ] && cargo_format="spdx_json_2_3"
     if (cd "$root" && cargo sbom --output-format "$cargo_format") > "$tmp" 2>/dev/null \
       && [ -s "$tmp" ] && jq -e . "$tmp" >/dev/null 2>&1; then
       mv -- "$tmp" "$output"

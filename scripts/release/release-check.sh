@@ -690,7 +690,7 @@ find_sbom() {
   local root="$1"
   find "$root" -maxdepth 2 -type f \
     \( -iname 'sbom*.json' -o -iname 'sbom*.xml' -o -iname '*spdx*.json' \
-       -o -iname '*cdx*.json' -o -iname 'bom.json' \) 2>/dev/null \
+       -o -iname '*.sbom.json' -o -iname '*cdx*.json' -o -iname 'bom.json' \) 2>/dev/null \
     | grep -vE '/(target|vendor|node_modules)/' \
     | sort | head -n 1 || true
 }
