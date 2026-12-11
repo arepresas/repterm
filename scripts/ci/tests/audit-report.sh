@@ -30,9 +30,9 @@ cat > "$TMP/audit.json" <<'EOF'
           "package": "foo",
           "title": "foo is vulnerable",
           "url": "https://rustsec.org/advisories/RUSTSEC-2026-0001",
-          "cvss": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H",
-          "patched_versions": [">= 1.2.3"]
+          "cvss": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H"
         },
+        "versions": {"patched": [">= 1.2.3"]},
         "package": {"name": "foo", "version": "1.0.0"}
       }
     ]
@@ -52,10 +52,11 @@ run() {
 run render --input "$TMP/audit.json"
 if [ "$RC" -eq 0 ] && contains "$OUT" "RUSTSEC-2026-0001" \
   && contains "$OUT" "foo" && contains "$OUT" "CVSS:3.1" \
-  && contains "$OUT" "cargo update -p foo"; then
-  pass "render includes advisory, crate, CVSS, and fix command"
+  && contains "$OUT" "cargo update -p foo" \
+  && contains "$OUT" ">= 1.2.3"; then
+  pass "render includes advisory, crate, CVSS, patched range, and fix command"
 else
-  fail "render includes advisory, crate, CVSS, and fix command (rc=$RC): $OUT"
+  fail "render includes advisory, crate, CVSS, patched range, and fix command (rc=$RC): $OUT"
 fi
 
 set +e

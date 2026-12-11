@@ -71,7 +71,7 @@ render() {
     def cvss:
       (.advisory.cvss // .advisory.severity // "") | text;
     def patched:
-      (.advisory.patched_versions // .advisory.versions.patched // .advisory.patched // [])
+      (.versions.patched // .advisory.patched_versions // .advisory.versions.patched // .advisory.patched // [])
       | if type == "array" then map(text) | join(", ")
         elif . == null then ""
         else text
