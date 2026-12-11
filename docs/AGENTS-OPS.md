@@ -2,9 +2,9 @@
 
 This runbook covers the GitHub-native automation around `agent-triage`,
 `agent-repro`, `agent-perf`, `agent-todo`, `agent-review`, `agent-fix-review`,
-and the flaky-test hunter: issue intake, repro gating, performance budgets,
-status labels, timing metrics, commit titles, lock hygiene, flaky quarantine,
-retriggering, and secret rotation.
+`agent-secfix`, and the flaky-test hunter: issue intake, repro gating,
+performance budgets, status labels, timing metrics, commit titles, lock hygiene,
+security fixes, flaky quarantine, retriggering, and secret rotation.
 
 Helper scripts live in [`scripts/agent/`](../scripts/agent/),
 [`scripts/ci/`](../scripts/ci/), [`scripts/perf/`](../scripts/perf/), and
@@ -49,8 +49,9 @@ These labels mirror the issue status and make queue depth visible:
 | `agent:triaged` | `agent-triage` classified a new or edited issue | A later `labels.sh` status transition replaces `agent:*` labels, or a maintainer removes it |
 | `needs-info` | Triage found missing template fields | The reporter fills the checklist or a maintainer removes it |
 | `duplicate` | Triage linked a duplicate candidate | A maintainer confirms the link or removes the label |
-| `security` | Triage detected a RUSTSEC/GHSA report | The advisory is fixed or a maintainer removes the label |
+| `security` | Triage detected a RUSTSEC/GHSA report | The advisory is fixed or a maintainer removes it |
 | `area:*` | Triage inferred `area:tabs`, `area:git`, `area:llm`, `area:clipboard`, `area:shell`, `area:build`, or `area:other` | Triage replaces it on the next edit; a maintainer may correct it |
+| `needs-human` | A secfix needs a migration, major bump, or unmaintained-crate replacement | A human lands the fix or closes the issue |
 
 `agent:triaged`, `needs-info`, `duplicate`, `security`, and `area:*` are written
 by `agent-triage`. The unprefixed `needs-info` label is the intake gate;
@@ -358,6 +359,150 @@ The helper also appends `#N: attempt N/3 - retry queued`,
 Deterministic guard failures (`validation failed`, protected paths,
 credential-like strings) follow the same path and stop after the cap instead of
 retrying forever.
+
+## Security fixes
+
+`scripts/agent/secfix.sh` turns a RUSTSEC advisory into a tested Cargo.lock
+change or a `needs-human` migration plan. It is the helper behind #82; the
+workflow YAML is maintainer-owned because agents cannot edit
+`.github/workflows/*`. The helper and its tests land first, so keep #82 open
+until the workflow below is active. The `audit` workflow remains the source of
+the advisory list; this helper only fixes one advisory at a time.
+
+```bash
+# Prepare a safe update and write the PR/comment body plus a status file.
+scripts/agent/secfix.sh prepare --issue 48 --crate zvariant \
+  --advisory RUSTSEC-2026-0370 \
+  --output /tmp/secfix-report.md --status-file /tmp/secfix-status.env
+
+# An audit issue carries both values; --crate/--advisory are optional.
+scripts/agent/secfix.sh prepare --issue 48 --output /tmp/secfix-report.md
+
+# Publish the prepared change, or comment the plan when no safe update exists.
+scripts/agent/secfix.sh publish --report /tmp/secfix-report.md \
+  --issue 48 --dry-run
+
+# One-shot workflow entry point: prepare, then publish.
+scripts/agent/secfix.sh run --issue 48 --crate zvariant \
+  --advisory RUSTSEC-2026-0370 --dry-run
+
+# After a later audit is clean, close the RUSTSEC issue from the audit workflow.
+scripts/agent/secfix.sh close-fixed --issue 48 \
+  --advisory RUSTSEC-2026-0370 --audit-log audit.log --repo arepresas/repterm
+```
+
+`prepare` runs `cargo update -p <crate>`, captures `cargo audit` before and
+after, runs `cargo deny check advisories`, and runs `cargo fmt --all --
+--check`, `cargo clippy --all-targets -- -D warnings`, `cargo test`, and
+`cargo build`. The report contains the before/after audit logs, the gate table,
+the `Cargo.lock` diff, and `cargo tree -i <crate>` reverse dependencies. When
+`--crate` or `--advisory` is omitted, `prepare` reads the issue title/body and
+the audit-style `| Package | ... |` row; the issue title
+`RUSTSEC-...: <crate> is unmaintained` is the fallback. The only allowed
+change is `Cargo.lock`; `.github/`, `.env*`, `scripts/agent/`,
+`scripts/perf/`, `scripts/repro/`, `AGENTS.md`, `commitlint.config.js`, source
+files, and credential-like strings fail closed.
+A failed gate or guardrail writes `Status: failed` and exits 1 so the caller
+opens a draft PR and applies `agent:failed`.
+
+A patch or minor update that clears the advisory and passes every gate is
+published with a PR title such as
+`fix(deps): bump zvariant past RUSTSEC-2026-0370`. A major version transition,
+an update that leaves the advisory in the audit, or an unmaintained crate with
+no patched release produces `Status: needs-human`: the report explains the
+reverse dependency path and migration options, the PR is draft, and the
+`needs-human` label is applied. The helper does not rewrite source code or
+remove an advisory from `.cargo/audit.toml`; a human owns that migration.
+`Fixes #N` is emitted only when the after-audit is clean. Otherwise the report
+uses `Refs #N`.
+
+`publish` never commits or pushes anything except `Cargo.lock`, and it refuses
+a branch that contains any other tracked or untracked path. When there is no
+lock change to publish, it posts the plan as an issue comment instead of
+creating an empty PR. `close-fixed` only closes the issue when `cargo audit`
+exits zero and the advisory string is absent; a still-reported advisory keeps
+the issue open.
+
+The `audit` workflow opens/updates the security issue. Add a step after its
+`cargo audit` success path, or to a separate trusted job, that runs
+`close-fixed` for each open RUSTSEC issue. Do not close from a PR comment alone:
+the audit log is the evidence. The helper needs `contents: write`,
+`pull-requests: write`, and `issues: write`; pass `AGENT_PAT` only to the
+publish/close steps so downstream CI runs. A minimal maintainer wiring is:
+
+```yaml
+name: agent-secfix
+on:
+  schedule:
+    - cron: '0 7 * * 1'
+  workflow_dispatch:
+    inputs:
+      crate:
+        description: Cargo package name
+        required: true
+        type: string
+      advisory:
+        description: RUSTSEC id
+        required: true
+        type: string
+      issue:
+        description: Issue number
+        required: false
+        type: string
+  workflow_run:
+    workflows: [audit]
+    types: [completed]
+
+permissions: {}
+
+jobs:
+  secfix:
+    if: >-
+      github.event_name != 'workflow_run' ||
+      github.event.workflow_run.conclusion == 'failure'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: write
+      pull-requests: write
+      issues: write
+      actions: read
+    env:
+      CRATE: ${{ inputs.crate }}
+      ADVISORY: ${{ inputs.advisory }}
+      ISSUE: ${{ inputs.issue }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: 1.99.1
+      - run: cargo install cargo-audit cargo-deny --locked
+      # A schedule or audit failure has no dispatch inputs. Resolve the oldest
+      # open RUSTSEC/security issue in a token-scoped step and export CRATE and
+      # ADVISORY before this step; keep GH_TOKEN out of the cargo gates.
+      - name: Prepare branch
+        run: git checkout -B "agent/secfix-${CRATE}" origin/main
+      - name: Prepare
+        run: |
+          scripts/agent/secfix.sh prepare --crate "$CRATE" --advisory "$ADVISORY" \
+            ${ISSUE:+--issue "$ISSUE"} \
+            --output "$RUNNER_TEMP/secfix-report.md" \
+            --status-file "$RUNNER_TEMP/secfix-status.env"
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ secrets.AGENT_PAT || secrets.GITHUB_TOKEN }}
+        run: |
+          scripts/agent/secfix.sh publish --report "$RUNNER_TEMP/secfix-report.md" \
+            --issue "$ISSUE"
+```
+
+`run` is the same prepare/publish pair for a single job. It exits nonzero when
+validation failed, but still publishes the draft/comment first so the evidence
+is visible. Keep the trusted `scripts/agent/` restore/clean rules from the scope
+note above: `publish` runs with a token, while the cargo gates run with
+`GH_TOKEN`/`OPENCODE_API_KEY` unset.
 
 ## Metrics
 
@@ -1039,6 +1184,12 @@ output format.
   `bug` issues in `Todo`, so a manual run is only for a retry. Re-run
   `scripts/repro/repro.sh run --issue N --artifacts-url URL` directly to test
   prompt or redaction changes.
+- `agent-secfix`: use **Actions → agent-secfix → Run workflow** with `crate`,
+  `advisory`, and optional `issue` once the maintainer workflow above is
+  wired. Re-run `scripts/agent/secfix.sh run --issue N --crate CRATE
+  --advisory RUSTSEC-YYYY-NNNN --dry-run` locally to inspect the PR body. A
+  `needs-human` plan is not retried automatically; a human lands the migration
+  and then the audit workflow calls `close-fixed`.
 - `agent-perf`: use **Actions → agent-perf → Run workflow**, or re-run the
   `scripts/perf/perf.sh measure` and `publish` commands locally with the latest
   `main` artifact as `--base`. Nightly `main` refreshes the trend.
@@ -1135,6 +1286,8 @@ activity.
 | Perf job is red | `perf:regression` comment and `perf.json` artifact | Fix growth over 20% or startup growth over 100 ms, or document an accepted budget change |
 | No perf baseline on a PR | Latest successful `main` run and `perf` artifact | Land one nightly run, then re-run the PR job |
 | Issue stays `In progress` | `refs/agent-locks/issue-N`, workflow run log | Run the janitor dry-run; if the run is gone, release and set `Todo` |
+| Secfix PR is draft with `needs-human` | Report `Migration plan`, `cargo tree -i` path, and advisory state | Land the migration or upgrade the parent dependency; do not remove the advisory from the ignore list until the audit is clean |
+| Secfix report says no lock change | `cargo update -p` log and the after-audit | The crate has no patched release; use the reverse dependency path to upgrade or replace the parent, then re-run `prepare` |
 | Issue keeps being skipped | Lock age and `agent:stuck` label | Wait for TTL or release the stale lock manually |
 | Agent PR has no labels | Bookkeeping step did not run | Run `scripts/agent/labels.sh apply N "In review"` |
 | No timing summary | Validation stopped before metrics | Fix the failing gate, then rerun; summary is best-effort |

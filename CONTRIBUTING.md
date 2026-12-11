@@ -189,6 +189,9 @@ from an issue, `scripts/agent/labels.sh` for `agent:*` labels,
 `scripts/agent/triage.sh` for the read-only intake gate that applies
 `area:*`, `needs-info`, `duplicate`, and `security` labels without closing an
 issue.
+Use `scripts/agent/secfix.sh` to turn a RUSTSEC advisory into a tested
+`Cargo.lock` fix or a `needs-human` migration plan; the workflow that schedules
+it is maintainer-owned (see [docs/AGENTS-OPS.md](docs/AGENTS-OPS.md)).
 
 ## Releases
 
