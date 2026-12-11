@@ -96,7 +96,7 @@ capture() {
   return "$rc"
 }
 
-lock_version() {
+lock_versions() {
   local lock="$1"
   local crate="$2"
   awk -v want="$crate" '
@@ -112,14 +112,25 @@ lock_version() {
       sub(/"$/, "", version)
       if (name == want) {
         print version
-        exit
       }
     }
   ' "$lock"
 }
 
-major_of() {
-  printf '%s' "$1" | cut -d. -f1
+version_majors() {
+  printf '%s\n' "$1" | sed '/^$/d' | cut -d. -f1 | sort -u
+}
+
+lock_sha256() {
+  sha256sum -- Cargo.lock | awk '{print $1}'
+}
+
+commit_title() {
+  local title="fix(deps): bump ${1} past ${2}"
+  if [ "${#title}" -gt 100 ]; then
+    title="fix(deps): bump ${1}"
+  fi
+  printf '%s' "${title:0:100}"
 }
 
 unexpected_changes() {
@@ -137,8 +148,13 @@ unexpected_changes() {
 }
 
 credential_diff() {
-  git diff --no-color HEAD -- Cargo.lock \
-    | grep -Eiq '(_token|token[[:space:]]*[:=]|_secret|secret[[:space:]]*[:=]|_key|key[[:space:]]*[:=]|_password|password[[:space:]]*[:=]|_passwd|passwd[[:space:]]*[:=]|api[_-]?key|access[_-]?token|auth[_-]?token|private[ _-]?key|ghp_|github[_]pat_|sk-|bearer[[:space:]])'
+  # Only added lines matter: a credential removed from the base lock cannot be
+  # published by this branch. The token patterns match the ones used by
+  # agent-todo, and `sk-` requires a long key so package names such as
+  # `task-runner` are not false positives.
+  git diff -U0 --no-color HEAD -- Cargo.lock \
+    | grep -E '^\+' \
+    | grep -Eiq '(gh[pousr]_[A-Za-z0-9]{20,}|github_pat_|sk-[A-Za-z0-9]{20,}|_token|token[[:space:]]*[:=]|_secret|secret[[:space:]]*[:=]|_key|key[[:space:]]*[:=]|_password|password[[:space:]]*[:=]|_passwd|passwd[[:space:]]*[:=]|api[_-]?key|access[_-]?token|auth[_-]?token|private[ _-]?key|bearer[[:space:]])'
 }
 
 resolve_issue() {
@@ -155,19 +171,38 @@ resolve_issue() {
   fi
 
   if [ -z "$crate" ]; then
-    # Prefer the audit table row: a package name followed by a version.
-    crate="$(printf '%s\n' "$body" | awk -F'|' '
+    # Prefer the row that mentions this advisory. A multi-advisory issue with
+    # no matching row is ambiguous: fail instead of pairing advisory A with
+    # package B.
+    crate="$(printf '%s\n' "$body" | awk -F'|' -v adv="$advisory" '
       /^\|/ {
         name = $2
         version = $3
         gsub(/^[ \t]+|[ \t]+$/, "", name)
         gsub(/^[ \t]+|[ \t]+$/, "", version)
         if (name ~ /^[A-Za-z0-9][A-Za-z0-9._-]*$/ && version ~ /^[0-9]/) {
-          print name
-          exit
+          rows++
+          if (index($0, adv) > 0) {
+            matched = name
+          } else if (first == "") {
+            first = name
+          }
+        }
+      }
+      END {
+        if (matched != "") {
+          print matched
+        } else if (rows == 1) {
+          print first
+        } else if (rows > 1) {
+          print "__AMBIGUOUS__"
         }
       }
     ')"
+  fi
+
+  if [ "$crate" = "__AMBIGUOUS__" ]; then
+    die "issue #${issue} has multiple advisory rows; pass --crate explicitly"
   fi
 
   if [ -z "$crate" ]; then
@@ -195,6 +230,7 @@ write_status_file() {
   local advisory="$4"
   local issue="$5"
   local pr_title="$6"
+  local lock_sha="$7"
   mkdir -p -- "$(dirname -- "$path")"
   {
     printf 'STATUS=%s\n' "$status"
@@ -202,6 +238,7 @@ write_status_file() {
     printf 'ADVISORY=%s\n' "$advisory"
     printf 'ISSUE=%s\n' "$issue"
     printf 'PR_TITLE=%q\n' "$pr_title"
+    printf 'LOCK_SHA256=%s\n' "$lock_sha"
   } >"$path"
 }
 
@@ -249,8 +286,8 @@ prepare() {
   local tree_log="$WORK_TMP/tree.log"
 
   cp -- Cargo.lock "$old_lock"
-  local old_version
-  old_version="$(lock_version "$old_lock" "$crate")"
+  local old_versions
+  old_versions="$(lock_versions "$old_lock" "$crate")"
 
   local update_rc=0
   local audit_after_rc=0
@@ -266,8 +303,12 @@ prepare() {
   capture "$audit_before" "${no_token[@]}" cargo audit || true
   capture "$update_log" "${no_token[@]}" cargo update -p "$crate" || update_rc=$?
 
-  local new_version
-  new_version="$(lock_version Cargo.lock "$crate")"
+  local new_versions lock_sha_after_update
+  new_versions="$(lock_versions Cargo.lock "$crate")"
+  # `cargo update` does not run build scripts. Snapshot the lock here so a
+  # dependency build script cannot rewrite it during the gates below and have
+  # that rewrite published.
+  lock_sha_after_update="$(lock_sha256)"
 
   capture "$audit_after" "${no_token[@]}" cargo audit || audit_after_rc=$?
   capture "$fmt_log" "${no_token[@]}" cargo fmt --all -- --check || fmt_rc=$?
@@ -288,7 +329,7 @@ prepare() {
   # suppression as evidence that the advisory was fixed.
   local advisory_ignored=0
   if [ -f .cargo/audit.toml ] \
-    && grep -Fq -- "\"$advisory\"" .cargo/audit.toml; then
+    && grep -Eq -- "[\"']${advisory}[\"']" .cargo/audit.toml; then
     advisory_ignored=1
   fi
 
@@ -299,10 +340,20 @@ prepare() {
     advisory_seen_before=1
   fi
 
-  local audit_clean=0
-  if [ "$audit_after_rc" -eq 0 ] && [ "$advisory_remains" -eq 0 ] \
-    && [ "$advisory_ignored" -eq 0 ] && [ "$advisory_seen_before" -eq 1 ]; then
-    audit_clean=1
+  # cargo audit exits non-zero whenever *any* advisory remains. Only treat this
+  # target as unfixed when its own id is still reported, or when audit itself
+  # failed before it could produce a report.
+  local audit_tool_error=0
+  if [ "$audit_after_rc" -ne 0 ] && [ "$advisory_remains" -eq 0 ] \
+    && grep -Eqi 'error: (failed|.*advisory database)|failed to (fetch|load)' "$audit_after"; then
+    audit_tool_error=1
+  fi
+
+  local target_fixed=0
+  if [ "$audit_tool_error" -eq 0 ] && [ "$advisory_remains" -eq 0 ] \
+    && [ "$advisory_ignored" -eq 0 ] && [ "$advisory_seen_before" -eq 1 ] \
+    && [ "$update_rc" -eq 0 ]; then
+    target_fixed=1
   fi
 
   local gate_failed=0
@@ -310,10 +361,7 @@ prepare() {
   [ "$clippy_rc" -eq 0 ] || gate_failed=1
   [ "$test_rc" -eq 0 ] || gate_failed=1
   [ "$build_rc" -eq 0 ] || gate_failed=1
-  # A non-zero audit is expected while the target advisory is still reported.
-  if [ "$audit_after_rc" -ne 0 ] && [ "$advisory_remains" -eq 0 ]; then
-    gate_failed=1
-  fi
+  [ "$audit_tool_error" -eq 0 ] || gate_failed=1
 
   local guardrail_failed=0
   local unexpected
@@ -324,10 +372,15 @@ prepare() {
   if credential_diff; then
     guardrail_failed=1
   fi
+  local lock_tampered=0
+  if [ "$(lock_sha256)" != "$lock_sha_after_update" ]; then
+    lock_tampered=1
+    guardrail_failed=1
+  fi
 
   local major_change=0
-  if [ -n "$old_version" ] && [ -n "$new_version" ] \
-    && [ "$(major_of "$old_version")" != "$(major_of "$new_version")" ]; then
+  if [ -n "$old_versions" ] && [ -n "$new_versions" ] \
+    && [ "$(version_majors "$old_versions")" != "$(version_majors "$new_versions")" ]; then
     major_change=1
   fi
 
@@ -340,9 +393,10 @@ prepare() {
     status="needs-human"
   fi
 
-  local pr_title="fix(deps): bump ${crate} past ${advisory}"
+  local pr_title
+  pr_title="$(commit_title "$crate" "$advisory")"
   local ref="Refs #${issue}"
-  if [ "$audit_clean" -eq 1 ]; then
+  if [ "$target_fixed" -eq 1 ]; then
     ref="Fixes #${issue}"
   fi
 
@@ -353,6 +407,7 @@ prepare() {
     echo "Status: ${status}"
     echo "Crate: ${crate}"
     echo "Advisory: ${advisory}"
+    echo "Lock SHA256: ${lock_sha_after_update}"
     echo "PR title: ${pr_title}"
     echo
     echo "${ref}"
@@ -408,6 +463,20 @@ prepare() {
         tail -n 80 "$log" 2>/dev/null || true
         echo '```'
       done
+      if [ -n "$unexpected" ]; then
+        echo
+        echo "## Unexpected paths"
+        echo
+        echo '```text'
+        printf '%s\n' "$unexpected"
+        echo '```'
+      fi
+      if [ "$lock_tampered" -eq 1 ]; then
+        echo
+        echo "## Lock integrity"
+        echo
+        echo "Cargo.lock changed after cargo update during the gates; refusing to publish it."
+      fi
     fi
     if [ "$status" = "needs-human" ]; then
       echo
@@ -421,7 +490,8 @@ prepare() {
     fi
   } >"$output"
 
-  write_status_file "$status_file" "$status" "$crate" "$advisory" "$issue" "$pr_title"
+  write_status_file "$status_file" "$status" "$crate" "$advisory" "$issue" "$pr_title" \
+    "$lock_sha_after_update"
 
   echo "secfix: ${status} (${crate} ${advisory})"
   echo "secfix: report ${output}"
@@ -461,10 +531,11 @@ publish() {
   fi
   [ -n "$REPO" ] || REPO="OWNER/REPO"
 
-  local status crate advisory pr_title branch
+  local status crate advisory pr_title lock_sha branch
   status="$(report_field "$report" Status)"
   crate="$(report_field "$report" Crate)"
   advisory="$(report_field "$report" Advisory)"
+  lock_sha="$(report_field "$report" 'Lock SHA256')"
   pr_title="$(report_field "$report" 'PR title')"
   [ -n "$status" ] && [ -n "$crate" ] && [ -n "$advisory" ] && [ -n "$pr_title" ] \
     || die "report is missing secfix metadata"
@@ -474,7 +545,11 @@ publish() {
 
   local unexpected
   unexpected="$(unexpected_changes)"
-  [ -z "$unexpected" ] || die "refusing to publish with unexpected paths: ${unexpected}"
+  # A failed run keeps its non-lock evidence in the report and working tree;
+  # only Cargo.lock is committed below. A ready/needs-human run must be clean.
+  if [ -n "$unexpected" ] && [ "$status" != "failed" ]; then
+    die "refusing to publish with unexpected paths: ${unexpected}"
+  fi
   if credential_diff; then
     die "refusing to publish a credential-like Cargo.lock diff"
   fi
@@ -482,6 +557,12 @@ publish() {
   local lock_changed=0
   if ! git diff --quiet HEAD -- Cargo.lock; then
     lock_changed=1
+  fi
+  if [ "$lock_changed" -eq 1 ]; then
+    [ -n "$lock_sha" ] || die "report is missing the Cargo.lock integrity hash"
+    if [ "$(lock_sha256)" != "$lock_sha" ]; then
+      die "Cargo.lock changed after prepare; refusing to publish"
+    fi
   fi
 
   local label=""
@@ -501,7 +582,7 @@ publish() {
     fi
     gh "${comment_args[@]}"
     if [ -n "$label" ]; then
-      gh label create "$label" --force >/dev/null 2>&1 || true
+      gh label create "$label" --repo "$REPO" --force >/dev/null 2>&1 || true
       gh issue edit "$issue" --repo "$REPO" --add-label "$label"
     fi
     echo "secfix: no Cargo.lock change; commented the plan on #${issue}"
@@ -522,10 +603,10 @@ publish() {
 
   if [ "$DRY_RUN" -eq 1 ]; then
     printf '+ git add -- Cargo.lock\n'
-    printf '+ git commit -m %q\n' "$pr_title"
+    printf '+ git commit --no-verify --only -m %q -- Cargo.lock\n' "$pr_title"
     printf '+ git fetch origin +refs/heads/%s:refs/remotes/origin/%s || true\n' \
       "$branch" "$branch"
-    printf '+ git push --force-with-lease origin %s\n' "$branch"
+    printf '+ git push --no-verify --force-with-lease origin %s\n' "$branch"
     if [ "$status" = "ok" ]; then
       printf '+ gh pr create --repo %s --base %s --head %s --title %q --body-file %s\n' \
         "$REPO" "$BASE_BRANCH" "$branch" "$pr_title" "$report"
@@ -534,6 +615,7 @@ publish() {
         "$REPO" "$BASE_BRANCH" "$branch" "$pr_title" "$report"
     fi
     if [ -n "$label" ]; then
+      printf '+ gh issue edit %s --repo %s --add-label %s\n' "$issue" "$REPO" "$label"
       printf '+ gh pr edit <number> --repo %s --add-label %s\n' "$REPO" "$label"
     fi
     return 0
@@ -544,11 +626,11 @@ publish() {
   [ -z "$outside" ] || die "refusing to publish commits outside Cargo.lock: ${outside}"
 
   git add -- Cargo.lock
-  git commit -m "$pr_title"
+  git commit --no-verify --only -m "$pr_title" -- Cargo.lock
   # Refresh the lease target: on a re-run the remote branch already exists
   # and pushing without fetching it is rejected as stale.
   git fetch origin "+refs/heads/${branch}:refs/remotes/origin/${branch}" || true
-  git push --force-with-lease origin "$branch"
+  git push --no-verify --force-with-lease origin "$branch"
 
   local existing
   existing="$(gh pr list --repo "$REPO" --head "$branch" --json number --jq '.[0].number // empty')"
@@ -577,7 +659,8 @@ publish() {
   fi
 
   if [ -n "$label" ]; then
-    gh label create "$label" --force >/dev/null 2>&1 || true
+    gh label create "$label" --repo "$REPO" --force >/dev/null 2>&1 || true
+    gh issue edit "$issue" --repo "$REPO" --add-label "$label"
     gh pr edit "$existing" --repo "$REPO" --add-label "$label"
   fi
 
@@ -610,9 +693,13 @@ close_fixed() {
   valid_advisory "$advisory" || die "--advisory must look like RUSTSEC-YYYY-NNNN"
   [ -n "$audit_log" ] || die "--audit-log is required"
   [ -f "$audit_log" ] || die "audit log not found: $audit_log"
-  [ -s "$audit_log" ] || die "audit log is empty: $audit_log"
   [ -n "$audit_rc" ] || die "--audit-rc is required"
   [[ "$audit_rc" =~ ^[0-9]+$ ]] || die "--audit-rc must be numeric"
+  # A clean cargo audit may print its summary to stderr; an empty captured
+  # stdout is fine when the exit status is zero.
+  if [ ! -s "$audit_log" ] && [ "$audit_rc" -ne 0 ]; then
+    die "audit log is empty: $audit_log"
+  fi
   require_repo
 
   if [ "$audit_rc" -ne 0 ]; then
@@ -625,7 +712,8 @@ close_fixed() {
     return 0
   fi
 
-  if [ -f .cargo/audit.toml ] && grep -Fq -- "\"$advisory\"" .cargo/audit.toml; then
+  if [ -f .cargo/audit.toml ] \
+    && grep -Eq -- "[\"']${advisory}[\"']" .cargo/audit.toml; then
     echo "secfix: ${advisory} is still ignored in .cargo/audit.toml; leaving #${issue} open"
     return 0
   fi

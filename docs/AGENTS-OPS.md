@@ -398,19 +398,28 @@ after, and runs `cargo fmt --all -- --check`,
 `cargo clippy --all-targets -- -D warnings`, `cargo test`, and `cargo build`.
 Every one of these runs with `GH_TOKEN`, `GITHUB_TOKEN`,
 `AGENT_PAT`, and `OPENCODE_API_KEY` unset, so dependency build scripts cannot
-read a token from the environment. The report contains the before/after audit logs, the gate table,
-the `Cargo.lock` diff, and `cargo tree -i <crate>` reverse dependencies. When
-`--crate` or `--advisory` is omitted, `prepare` reads the issue title/body and
-the audit-style `| Package | ... |` row; the issue title
-`RUSTSEC-...: <crate> is unmaintained` is the fallback. The automatic path
-requires the audit issue to contain both the RUSTSEC id and a package/version
-row: update the audit workflow to emit those fields, or pass `--crate` and
-`--advisory` explicitly on a manual run. The only allowed
-change is `Cargo.lock`; `.github/`, `.env*`, `scripts/agent/`,
-`scripts/perf/`, `scripts/repro/`, `AGENTS.md`, `commitlint.config.js`, source
-files, and credential-like strings fail closed.
-A failed gate or guardrail writes `Status: failed` and exits 1 so the caller
-opens a draft PR and applies `agent:failed`.
+read a token from the environment. Run `prepare` in its own job with no write
+token; the build scripts still share the checkout with the helper, so the
+publish job must use a fresh checkout and run no untrusted code. The report
+contains the before/after audit logs, the gate table, the `Cargo.lock` diff,
+`cargo tree -i <crate>` reverse dependencies, and a SHA-256 snapshot of the
+lock taken immediately after `cargo update`. If a gate rewrites the lock, the
+snapshot no longer matches and the result is `Status: failed`; `publish`
+refuses any lock whose hash differs from the report. When `--crate` or
+`--advisory` is omitted, `prepare` reads the issue title/body and the
+audit-style `| Package | ... |` row; the issue title
+`RUSTSEC-...: <crate> is unmaintained` is the fallback. If the body has
+multiple advisory rows, the row that names the selected advisory wins; an
+ambiguous issue requires `--crate`. The automatic path requires the audit
+issue to contain both the RUSTSEC id and a package/version row: update the
+audit workflow to emit those fields, or pass `--crate` and `--advisory`
+explicitly on a manual run. The only allowed change is `Cargo.lock`;
+`.github/`, `.env*`, `scripts/agent/`, `scripts/perf/`, `scripts/repro/`,
+`AGENTS.md`, `commitlint.config.js`, source files, and credential-like strings
+fail closed.
+A failed gate or guardrail writes `Status: failed`, lists the offending path
+or lock change in the report, and exits 1 so the caller opens a draft PR and
+applies `agent:failed` to both the issue and the PR.
 
 A patch or minor update that clears the advisory and passes every gate is
 published with a PR title such as
@@ -426,13 +435,20 @@ that is still ignored is always `needs-human` and never counts as fixed.
 is absent from the after-audit, and is not listed in `.cargo/audit.toml`.
 Otherwise the report uses `Refs #N`.
 
-`publish` never commits or pushes anything except `Cargo.lock`, and it refuses
-a branch that contains any other tracked or untracked path. When there is no
-lock change to publish, it posts the plan as an issue comment instead of
-creating an empty PR. `close-fixed` only closes the issue when its `--audit-rc`
+`publish` never commits or pushes anything except `Cargo.lock`, verifies the
+lock against the report hash, and disables commit/push hooks (`--no-verify`).
+A ready or `needs-human` branch that contains any other tracked or untracked
+path is refused. A `failed` branch keeps the extra evidence in the working tree
+and report but commits only `Cargo.lock`, so the draft PR still exists. When
+there is no lock change to publish, it posts the plan as an issue comment
+instead of creating an empty PR. The `needs-human` and `agent:failed` labels
+are applied to the issue as well as the PR, so the next scheduled run skips a
+`needs-human` or `agent:failed` issue. `close-fixed` only closes the issue when its `--audit-rc`
 is zero, the advisory string is absent, and `.cargo/audit.toml` no longer
 ignores it; a failed audit, a still-reported advisory, or a still-ignored
-advisory keeps the issue open.
+advisory keeps the issue open. An empty audit log is accepted only when
+`--audit-rc` is zero, because a clean audit may write its summary to stderr
+(`cargo audit >audit.log 2>&1` still captures both).
 
 The `audit` workflow opens/updates the security issue. Add a step to the audit
 workflow that captures the `cargo audit` exit status and runs `close-fixed` for
@@ -467,18 +483,25 @@ on:
 
 permissions: {}
 
+concurrency:
+  group: agent-secfix
+  cancel-in-progress: false
+
 jobs:
-  secfix:
+  prepare:
     if: >-
       github.event_name != 'workflow_run' ||
-      github.event.workflow_run.conclusion == 'failure'
+      github.event.workflow_run.conclusion != 'cancelled'
     runs-on: ubuntu-latest
     timeout-minutes: 60
     permissions:
-      contents: write
-      pull-requests: write
-      issues: write
+      contents: read
+      issues: read
       actions: read
+    outputs:
+      crate: ${{ steps.meta.outputs.crate }}
+      advisory: ${{ steps.meta.outputs.advisory }}
+      issue: ${{ steps.meta.outputs.issue }}
     env:
       CRATE: ${{ inputs.crate }}
       ADVISORY: ${{ inputs.advisory }}
@@ -492,8 +515,8 @@ jobs:
           toolchain: 1.99.1
       - run: cargo install cargo-audit --locked
       # A schedule or workflow_run has no dispatch inputs. Resolve the oldest
-      # open RUSTSEC issue in a token-scoped step and export the same values the
-      # dispatch inputs provide. The cargo gates below do not see this token.
+      # open RUSTSEC issue with a read-only token. This job has no write token;
+      # the cargo gates also unset this value for their child processes.
       - name: Resolve advisory
         if: github.event_name != 'workflow_dispatch'
         env:
@@ -504,7 +527,8 @@ jobs:
             --label security --json number,title,body,labels --jq '
               map(select((((.title // "") + " " + (.body // ""))
                 | test("RUSTSEC-[0-9]{4}-[0-9]{4}"))))
-              | map(select(([.labels[]?.name] | index("needs-human")) == null))
+              | map(select(([.labels[]?.name] | index("needs-human") == null)
+                and ([.labels[]?.name] | index("agent:failed") == null)))
               | sort_by(.number) | first // empty')"
           if [ -z "$issue_json" ]; then
             echo "No open RUSTSEC issue to fix."
@@ -513,17 +537,27 @@ jobs:
           issue="$(jq -r '.number' <<<"$issue_json")"
           advisory="$(jq -r '.title + "\n" + (.body // "")' <<<"$issue_json" \
             | grep -oE 'RUSTSEC-[0-9]{4}-[0-9]{4}' | head -n1 || true)"
-          crate="$(jq -r '.body // ""' <<<"$issue_json" | awk -F'|' '
+          crate="$(jq -r '.body // ""' <<<"$issue_json" | awk -F'|' -v adv="$advisory" '
             /^\|/ {
               n = $2
               v = $3
               gsub(/^[ \t]+|[ \t]+$/, "", n)
               gsub(/^[ \t]+|[ \t]+$/, "", v)
               if (n ~ /^[A-Za-z0-9][A-Za-z0-9._-]*$/ && v ~ /^[0-9]/) {
-                print n
-                exit
+                rows++
+                if (index($0, adv) > 0) matched = n
+                else if (first == "") first = n
               }
+            }
+            END {
+              if (matched != "") print matched
+              else if (rows == 1) print first
+              else if (rows > 1) print "__AMBIGUOUS__"
             }')"
+          if [ "$crate" = "__AMBIGUOUS__" ]; then
+            echo "Issue #${issue} has multiple advisory rows; pass --crate." >&2
+            exit 1
+          fi
           if [ -z "$crate" ]; then
             crate="$(jq -r '.title' <<<"$issue_json" \
               | sed -nE 's/^RUSTSEC-[0-9]{4}-[0-9]{4}: ([A-Za-z0-9._-]+) is unmaintained.*/\1/p' \
@@ -538,6 +572,14 @@ jobs:
             echo "ADVISORY=$advisory"
             echo "ISSUE=$issue"
           } >>"$GITHUB_ENV"
+      - name: Export metadata
+        id: meta
+        run: |
+          {
+            echo "crate=${CRATE}"
+            echo "advisory=${ADVISORY}"
+            echo "issue=${ISSUE}"
+          } >>"$GITHUB_OUTPUT"
       - name: Prepare branch
         if: env.CRATE != ''
         run: git checkout -B "agent/secfix-${CRATE}" origin/main
@@ -548,33 +590,83 @@ jobs:
         run: |
           scripts/agent/secfix.sh prepare --crate "$CRATE" --advisory "$ADVISORY" \
             --issue "$ISSUE" \
-            --output "$RUNNER_TEMP/secfix-report.md" \
-            --status-file "$RUNNER_TEMP/secfix-status.env"
-      # prepare runs untrusted dependency build scripts. Restore the helpers and
-      # drop any PATH entry they added before this token-bearing step.
-      - name: Restore trusted helpers
+            --output "$RUNNER_TEMP/secfix/secfix-report.md" \
+            --status-file "$RUNNER_TEMP/secfix/secfix-status.env"
+      - name: Upload prepared lock
         if: env.CRATE != ''
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: secfix-lock
+          path: Cargo.lock
+          if-no-files-found: error
+      - name: Upload report and status
+        if: env.CRATE != ''
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: secfix-evidence
+          path: ${{ runner.temp }}/secfix
+          if-no-files-found: error
+
+  publish:
+    needs: prepare
+    if: needs.prepare.outputs.crate != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write
+      pull-requests: write
+      issues: write
+      actions: read
+    env:
+      CRATE: ${{ needs.prepare.outputs.crate }}
+      ADVISORY: ${{ needs.prepare.outputs.advisory }}
+      ISSUE: ${{ needs.prepare.outputs.issue }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: main
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: secfix-lock
+          path: ${{ runner.temp }}/secfix-lock
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: secfix-evidence
+          path: ${{ runner.temp }}/secfix
+      # This job never ran the untrusted build scripts. The helper is a fresh
+      # checkout and only the prepared lock and report cross the job boundary.
+      - name: Apply prepared lock
         run: |
-          git checkout origin/main -- scripts/agent scripts/perf scripts/repro
-          git clean -ffd -- scripts/agent scripts/perf scripts/repro
+          set -euo pipefail
+          git checkout -B "agent/secfix-${CRATE}" origin/main
+          cp -- "$RUNNER_TEMP/secfix-lock/Cargo.lock" Cargo.lock
       - name: Publish
-        if: env.CRATE != ''
         env:
           GH_TOKEN: ${{ secrets.AGENT_PAT || secrets.GITHUB_TOKEN }}
         run: |
+          set -euo pipefail
           export PATH="/usr/local/bin:/usr/bin:/bin"
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          export GIT_CONFIG_GLOBAL=/dev/null
+          git config --local user.name "github-actions[bot]"
+          git config --local user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git config --local core.hooksPath /dev/null
           gh auth setup-git
-          scripts/agent/secfix.sh publish --report "$RUNNER_TEMP/secfix-report.md" \
+          scripts/agent/secfix.sh publish \
+            --report "$RUNNER_TEMP/secfix/secfix-report.md" \
             --issue "$ISSUE"
 ```
 
-`run` is the same prepare/publish pair for a single job. It exits nonzero when
-validation failed, but still publishes the draft/comment first so the evidence
-is visible. Keep the trusted `scripts/agent/` restore/clean rules from the scope
-note above: `publish` runs with a token, while the cargo gates run with
-`GH_TOKEN`/`OPENCODE_API_KEY` unset.
+The prepare job has no write token: the only secret it can reach is the
+read-only `GITHUB_TOKEN`, and the helper unsets it for the cargo gates. The
+publish job is a fresh checkout that downloads only `Cargo.lock`, the report,
+and the status file, so a dependency build script cannot rewrite the helper,
+`$GITHUB_PATH`, `$GITHUB_ENV`, or `.git` in the token-bearing job. The report
+hash binds the prepared lock to the publish step. `run` remains the same
+prepare/publish pair for a single local job; it is convenient for inspection
+but is not the trusted isolation boundary. If you use `run` in one job, keep
+the publish step in a separate job or sandbox after the gates.
 
 ## Metrics
 
