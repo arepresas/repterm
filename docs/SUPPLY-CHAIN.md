@@ -196,7 +196,7 @@ metadata fallback works on a runner without `cargo-sbom` or `syft`; prefer
 ```bash
 for artifact in dist/*; do
   case "$artifact" in
-    *.sbom.json | *.asc | *.sha256 | SHA256SUMS) continue ;;
+    *.sbom.json | *.asc | *.sha256 | */SHA256SUMS) continue ;;
   esac
   scripts/release/sbom.sh generate --artifact "$artifact"
 done
@@ -231,6 +231,10 @@ already checked out:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
+      - name: Import release public key
+        env:
+          RELEASE_GPG_PUBLIC_KEY: ${{ secrets.RELEASE_GPG_PUBLIC_KEY }}
+        run: printf '%s' "$RELEASE_GPG_PUBLIC_KEY" | gpg --batch --import
       - run: scripts/release/sign.sh verify dist/*.asc
 ```
 
