@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# shellcheck disable=SC2016 # jq uses $var; the shell must not expand it
 # Generate a CycloneDX SBOM for a release asset.
 #
 # Preference order: `cargo sbom` (cargo-sbom), `syft`, then a
