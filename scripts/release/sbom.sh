@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Generate a CycloneDX SBOM for a release asset.
 #
-# Preference order: `cargo sbom` (cargo-sbom), `syft`, then a deterministic
+# Preference order: `cargo sbom` (cargo-sbom), `syft`, then a
 # `cargo metadata` fallback so the release workflow still produces an SBOM on a
 # runner without the optional tools. The CI wiring is maintainer-owned because
 # agents cannot edit `.github/workflows/*`; see docs/SUPPLY-CHAIN.md.
@@ -39,8 +39,7 @@ Options:
   --artifact PATH    Release asset to describe.
   --output PATH      SBOM path.
   --version X.Y.Z    Component version (default: Cargo.toml).
-  --format FORMAT    cyclonedx-json (default). spdx-json is accepted when an
-                     external generator supports it.
+  --format FORMAT    cyclonedx-json (default) or spdx-json.
   -h, --help         Show this help.
 
 Environment:
@@ -108,27 +107,75 @@ write_metadata_sbom() {
     jq -r \
       --arg version "$version" --arg artifact "$artifact_name" --arg sha "$sha" \
       --arg timestamp "$timestamp" '
-        {
-          spdxVersion: "SPDX-2.3",
-          dataLicense: "CC0-1.0",
-          SPDXID: "SPDXRef-DOCUMENT",
-          name: ("repterm-" + $version),
-          documentNamespace: ("https://github.com/arepresas/repterm/sbom/" + $version + "/" + $artifact),
-          creationInfo: {
-            created: $timestamp,
-            creators: ["Tool: scripts/release/sbom.sh"]
-          },
-          packages: [
-            {
-              name: "repterm",
-              SPDXID: "SPDXRef-Package-repterm",
-              versionInfo: $version,
-              downloadLocation: "NOASSERTION",
-              filesAnalyzed: false,
-              checksums: (if $sha == "unknown" then [] else [{algorithm: "SHA256", checksumValue: $sha}] end)
-            }
-          ]
-        }
+        .packages as $packages
+        | ([$packages[]
+            | select(.name != "repterm")
+            | . as $package
+            | ($package.name | gsub("[^A-Za-z0-9.-]"; "-")) as $slug
+            | ($package.version | gsub("[^A-Za-z0-9.-]"; "-")) as $package_version
+            | {
+                id: ("SPDXRef-Package-" + $slug + "-" + $package_version),
+                package: $package
+              }
+           ]) as $dependencies
+        | {
+            spdxVersion: "SPDX-2.3",
+            dataLicense: "CC0-1.0",
+            SPDXID: "SPDXRef-DOCUMENT",
+            name: ("repterm-" + $version),
+            documentNamespace: ("https://github.com/arepresas/repterm/sbom/" + $version + "/" + $artifact),
+            creationInfo: {
+              created: $timestamp,
+              creators: ["Tool: scripts/release/sbom.sh"]
+            },
+            packages: [
+              {
+                name: "repterm",
+                SPDXID: "SPDXRef-Package-repterm",
+                versionInfo: $version,
+                downloadLocation: "NOASSERTION",
+                filesAnalyzed: false,
+                licenseConcluded: "MIT",
+                licenseDeclared: "MIT",
+                copyrightText: "NOASSERTION",
+                checksums: (if $sha == "unknown" then [] else [{algorithm: "SHA256", checksumValue: $sha}] end)
+              }
+            ] + [
+              $dependencies[]
+              | . as $dependency
+              | {
+                  name: $dependency.package.name,
+                  SPDXID: $dependency.id,
+                  versionInfo: $dependency.package.version,
+                  downloadLocation: "NOASSERTION",
+                  filesAnalyzed: false,
+                  licenseConcluded: "NOASSERTION",
+                  licenseDeclared: (if ($dependency.package.license // "") != "" then $dependency.package.license else "NOASSERTION" end),
+                  copyrightText: "NOASSERTION",
+                  externalRefs: [
+                    {
+                      referenceCategory: "PACKAGE-MANAGER",
+                      referenceType: "purl",
+                      referenceLocator: ("pkg:cargo/" + $dependency.package.name + "@" + $dependency.package.version)
+                    }
+                  ]
+                }
+            ],
+            relationships: [
+              {
+                spdxElementId: "SPDXRef-DOCUMENT",
+                relationshipType: "DESCRIBES",
+                relatedSpdxElement: "SPDXRef-Package-repterm"
+              }
+            ] + [
+              $dependencies[]
+              | {
+                  spdxElementId: "SPDXRef-Package-repterm",
+                  relationshipType: "DEPENDS_ON",
+                  relatedSpdxElement: .id
+                }
+            ]
+          }
       ' "$metadata" > "$tmp"
   else
     jq -r \

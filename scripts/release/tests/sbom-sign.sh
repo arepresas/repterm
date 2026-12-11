@@ -43,10 +43,16 @@ fi
 run env SBOM_GENERATOR=metadata "$SBOM" generate \
   --repo-root "$ROOT" --artifact "$TMP/artifact.tar.gz" \
   --output "$TMP/explicit.sbom.json" --format spdx-json
-if [ "$RC" -eq 0 ] && jq -e '.spdxVersion == "SPDX-2.3"' "$TMP/explicit.sbom.json" >/dev/null 2>&1; then
-  pass "explicit SPDX output is supported by the fallback"
+if [ "$RC" -eq 0 ] && jq -e '
+    .spdxVersion == "SPDX-2.3"
+    and (.packages | length > 1)
+    and ([.packages[] | has("licenseConcluded") and has("licenseDeclared")
+      and has("copyrightText")] | all)
+    and (.relationships | length > 1)
+  ' "$TMP/explicit.sbom.json" >/dev/null 2>&1; then
+  pass "explicit SPDX output includes dependency packages and required fields"
 else
-  fail "explicit SPDX output is supported by the fallback (rc=$RC): $OUT"
+  fail "explicit SPDX output includes dependency packages and required fields (rc=$RC): $OUT"
 fi
 
 run "$SBOM" generate --artifact "$TMP/missing.tar.gz"
