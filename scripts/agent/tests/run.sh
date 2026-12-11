@@ -61,6 +61,15 @@ case "$args" in
     fi
     printf '%s\n' "Todo"
     ;;
+  *"issues/"*"/labels"*)
+    if [ "${GH_LABELS_MODE:-ok}" = "fail" ]; then
+      echo "gh: HTTP 500: could not list labels" >&2
+      exit 1
+    fi
+    if [ -n "${GH_LABELS:-}" ]; then
+      printf '%s\n' "$GH_LABELS"
+    fi
+    ;;
   *issues/*state*)
     if [ "${GH_ISSUE_STATE:-open}" = "error" ]; then
       echo "gh: HTTP 500" >&2; exit 1
@@ -99,6 +108,8 @@ run_case() {
   local ref_mode="$2"
   local patch_mode="$3"
   local issue_state="${4:-open}"
+  local labels="${5:-}"
+  local labels_mode="${6:-ok}"
 
   export GH_LOG="$TMP/$name.log"
   : > "$GH_LOG"
@@ -111,6 +122,8 @@ run_case() {
     GH_REF_MODE="$ref_mode" \
     GH_PATCH_MODE="$patch_mode" \
     GH_ISSUE_STATE="$issue_state" \
+    GH_LABELS="$labels" \
+    GH_LABELS_MODE="$labels_mode" \
     bash "$JANITOR" 2>&1)"
   RC=$?
   set -e
@@ -146,6 +159,22 @@ if [ "$RC" -eq 0 ] && logged "-X DELETE" && logged "-X PATCH" \
   pass "stale lock is released and status reset"
 else
   fail "stale lock is released and status reset (rc=$RC): $OUTPUT"
+fi
+
+run_case "needs-info" "same" "ok" "open" "needs-info"
+if [ "$RC" -eq 0 ] && logged "-X DELETE" && ! logged "-X PATCH" \
+  && logged "needs-info status left unchanged"; then
+  pass "needs-info issue lock is released without a Todo reset"
+else
+  fail "needs-info issue lock is released without a Todo reset (rc=$RC): $OUTPUT"
+fi
+
+run_case "labels-error" "same" "ok" "open" "" "fail"
+if [ "$RC" -eq 1 ] && logged "-X DELETE" && ! logged "-X PATCH" \
+  && logged "Could not read labels"; then
+  pass "label read failure leaves status unchanged"
+else
+  fail "label read failure leaves status unchanged (rc=$RC): $OUTPUT"
 fi
 
 run_case "reset-failed" "same" "fail"
@@ -470,6 +499,15 @@ if [ "$RC" -eq 0 ] \
   pass "todo retry keeps the issue queued when dispatch fails"
 else
   fail "todo retry keeps the issue queued when dispatch fails (rc=$RC): $OUTPUT"
+fi
+
+# Triage tests live in their own file to keep the lock-janitor and retry
+# fixtures together; run them from this shared entry point so `cargo test`
+# exercises the intake gate too.
+if bash "$ROOT/scripts/agent/tests/triage.sh"; then
+  pass "triage helper"
+else
+  fail "triage helper"
 fi
 
 if [ "$FAIL" -ne 0 ]; then
