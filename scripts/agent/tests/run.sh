@@ -514,4 +514,12 @@ if [ "$FAIL" -ne 0 ]; then
   exit 1
 fi
 
+if ! bash "$ROOT/scripts/agent/tests/secfix.sh"; then
+  fail "secfix helper tests"
+fi
+
+if [ "$FAIL" -ne 0 ]; then
+  exit 1
+fi
+
 echo "All agent helper tests passed."

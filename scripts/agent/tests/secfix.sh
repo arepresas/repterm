@@ -1,0 +1,297 @@
+#!/usr/bin/env bash
+# Exercise scripts/agent/secfix.sh with stub cargo and gh binaries.
+#
+# Each case uses a throwaway git repository so the guardrail, dry-run publish,
+# and close-fixed paths stay deterministic and never touch the real checkout.
+command -v jq >/dev/null 2>&1 || { echo "jq not installed; skipping secfix tests"; exit 0; }
+set -euo pipefail
+
+ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../../.." && pwd)"
+HELPER="$ROOT/scripts/agent/secfix.sh"
+TMP="$(mktemp -d)"
+trap 'rm -rf -- "$TMP"' EXIT
+
+BIN="$TMP/bin"
+mkdir -p "$BIN"
+PROJ=""
+CASE=""
+OUTPUT=""
+RC=0
+FAIL=0
+
+pass() {
+  echo "ok - $*"
+}
+
+fail() {
+  echo "not ok - $*" >&2
+  FAIL=1
+}
+
+contains() {
+  case "$1" in
+    *"$2"*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+cat > "$BIN/cargo" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+printf '%s\n' "$*" >> "${CARGO_LOG:?CARGO_LOG must be set}"
+case "$1" in
+  update)
+    [ "${CARGO_UPDATE_MODE:-ok}" = "fail" ] && { echo "no patched release" >&2; exit 101; }
+    sed -i 's/version = "1.0.0"/version = "1.0.1"/' Cargo.lock
+    if [ "${CARGO_TOUCH_SOURCE:-0}" = "1" ]; then
+      mkdir -p src
+      echo 'pub fn changed() {}' > src/lib.rs
+    fi
+    ;;
+  audit)
+    count=0
+    [ -f "${CARGO_STATE:?CARGO_STATE must be set}" ] && count="$(cat "$CARGO_STATE")"
+    count=$((count + 1))
+    printf '%s\n' "$count" > "$CARGO_STATE"
+    if [ "${CARGO_ADVISORY_REMAINS:-0}" = "1" ] || [ "$count" -le 1 ]; then
+      echo "error: RUSTSEC-2026-0370: demo is unmaintained"
+      exit 1
+    fi
+    echo "No vulnerabilities found"
+    ;;
+  deny)
+    if [ "${CARGO_ADVISORY_REMAINS:-0}" = "1" ]; then
+      echo "error: RUSTSEC-2026-0370: demo is unmaintained"
+      exit 1
+    fi
+    [ "${CARGO_DENY_RC:-0}" = "0" ] || exit "${CARGO_DENY_RC}"
+    ;;
+  fmt)
+    [ "${CARGO_FMT_RC:-0}" = "0" ] || exit "${CARGO_FMT_RC}"
+    ;;
+  clippy)
+    [ "${CARGO_CLIPPY_RC:-0}" = "0" ] || exit "${CARGO_CLIPPY_RC}"
+    ;;
+  test)
+    [ "${CARGO_TEST_RC:-0}" = "0" ] || exit "${CARGO_TEST_RC}"
+    ;;
+  build)
+    [ "${CARGO_BUILD_RC:-0}" = "0" ] || exit "${CARGO_BUILD_RC}"
+    ;;
+  tree)
+    echo "demo v1.0.1"
+    echo "demo"
+    ;;
+  *)
+    echo "unexpected cargo call: $*" >&2
+    exit 1
+    ;;
+esac
+EOF
+chmod +x "$BIN/cargo"
+
+cat > "$BIN/gh" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+printf '%s\n' "$*" >> "${GH_LOG:?GH_LOG must be set}"
+case "$*" in
+  api*"issues/48"*)
+    printf '%s\n' "${GH_ISSUE_JSON:?GH_ISSUE_JSON must be set}"
+    ;;
+  "issue close "*)
+    ;;
+  *)
+    echo "unexpected gh call: $*" >&2
+    exit 1
+    ;;
+esac
+EOF
+chmod +x "$BIN/gh"
+
+new_case() {
+  CASE="$TMP/$1"
+  PROJ="$CASE/repo"
+  mkdir -p "$PROJ"
+  git -C "$PROJ" init -q
+  git -C "$PROJ" config user.email test@example.com
+  git -C "$PROJ" config user.name test
+  cat > "$PROJ/Cargo.lock" <<'LOCK'
+version = 3
+
+[[package]]
+name = "demo"
+version = "1.0.0"
+LOCK
+  git -C "$PROJ" add Cargo.lock
+  git -C "$PROJ" commit -q -m init
+  git -C "$PROJ" branch -M main
+  export CARGO_LOG="$CASE/cargo.log"
+  export CARGO_STATE="$CASE/audit-count"
+  export GH_LOG="$CASE/gh.log"
+  : > "$CARGO_LOG"
+  : > "$GH_LOG"
+  : > "$CARGO_STATE"
+}
+
+run_secfix() {
+  set +e
+  OUTPUT="$(cd "$PROJ" && PATH="$BIN:$PATH" bash "$HELPER" "$@" 2>&1)"
+  RC=$?
+  set -e
+}
+
+status_of() {
+  sed -n 's/^STATUS=//p' "$1"
+}
+
+new_case help
+run_secfix --help
+if [ "$RC" -eq 0 ] && contains "$OUTPUT" "Usage: scripts/agent/secfix.sh prepare"; then
+  pass "secfix help"
+else
+  fail "secfix help (rc=$RC): $OUTPUT"
+fi
+
+new_case safe
+run_secfix prepare --issue 48 --crate demo --advisory RUSTSEC-2026-0370 \
+  --output "$CASE/report.md" --status-file "$CASE/status.env"
+if [ "$RC" -eq 0 ] \
+  && [ "$(status_of "$CASE/status.env")" = "ok" ] \
+  && contains "$(cat "$CASE/report.md")" "Status: ok" \
+  && contains "$(cat "$CASE/report.md")" "Fixes #48" \
+  && contains "$(cat "$CASE/report.md")" 'version = "1.0.1"' \
+  && contains "$(cat "$CASE/report.md")" "No vulnerabilities found"; then
+  pass "safe update is tested and marked ok"
+else
+  fail "safe update is tested and marked ok (rc=$RC): $OUTPUT"
+fi
+
+new_case needs-human
+export CARGO_ADVISORY_REMAINS=1
+run_secfix prepare --issue 48 --crate demo --advisory RUSTSEC-2026-0370 \
+  --output "$CASE/report.md" --status-file "$CASE/status.env"
+unset CARGO_ADVISORY_REMAINS
+if [ "$RC" -eq 0 ] \
+  && [ "$(status_of "$CASE/status.env")" = "needs-human" ] \
+  && contains "$(cat "$CASE/report.md")" "Migration plan" \
+  && contains "$(cat "$CASE/report.md")" "Refs #48"; then
+  pass "remaining advisory becomes a needs-human plan"
+else
+  fail "remaining advisory becomes a needs-human plan (rc=$RC): $OUTPUT"
+fi
+
+new_case gate-fail
+export CARGO_TEST_RC=1
+run_secfix prepare --issue 48 --crate demo --advisory RUSTSEC-2026-0370 \
+  --output "$CASE/report.md" --status-file "$CASE/status.env"
+unset CARGO_TEST_RC
+if [ "$RC" -eq 1 ] && [ "$(status_of "$CASE/status.env")" = "failed" ]; then
+  pass "failed cargo gate exits nonzero"
+else
+  fail "failed cargo gate exits nonzero (rc=$RC): $OUTPUT"
+fi
+
+new_case guardrail
+export CARGO_TOUCH_SOURCE=1
+run_secfix prepare --issue 48 --crate demo --advisory RUSTSEC-2026-0370 \
+  --output "$CASE/report.md" --status-file "$CASE/status.env"
+unset CARGO_TOUCH_SOURCE
+if [ "$RC" -eq 1 ] && [ "$(status_of "$CASE/status.env")" = "failed" ]; then
+  pass "a non-lock path fails closed"
+else
+  fail "a non-lock path fails closed (rc=$RC): $OUTPUT"
+fi
+
+new_case publish
+run_secfix prepare --issue 48 --crate demo --advisory RUSTSEC-2026-0370 \
+  --output "$CASE/report.md" --status-file "$CASE/status.env"
+before="$(git -C "$PROJ" rev-list --count HEAD)"
+run_secfix publish --report "$CASE/report.md" --issue 48 --repo owner/repo --dry-run
+after="$(git -C "$PROJ" rev-list --count HEAD)"
+if [ "$RC" -eq 0 ] \
+  && contains "$OUTPUT" "git push --force-with-lease origin agent/secfix-demo" \
+  && contains "$OUTPUT" "gh pr create" \
+  && [ "$before" = "$after" ] \
+  && [ -n "$(git -C "$PROJ" status --porcelain -- Cargo.lock)" ]; then
+  pass "publish dry-run plans a PR without committing"
+else
+  fail "publish dry-run plans a PR without committing (rc=$RC): $OUTPUT"
+fi
+
+new_case no-change
+cat > "$CASE/report.md" <<'REPORT'
+# Secfix report for #48
+
+Status: ok
+Crate: demo
+Advisory: RUSTSEC-2026-0370
+PR title: fix(deps): bump demo past RUSTSEC-2026-0370
+REPORT
+run_secfix publish --report "$CASE/report.md" --issue 48 --repo owner/repo --dry-run
+if [ "$RC" -eq 0 ] && contains "$OUTPUT" "gh issue comment 48"; then
+  pass "publish comments a plan when the lock is unchanged"
+else
+  fail "publish comments a plan when the lock is unchanged (rc=$RC): $OUTPUT"
+fi
+
+new_case close-clean
+echo "No vulnerabilities found" > "$CASE/audit.log"
+run_secfix close-fixed --issue 48 --advisory RUSTSEC-2026-0370 \
+  --audit-log "$CASE/audit.log" --repo owner/repo
+if [ "$RC" -eq 0 ] && contains "$(cat "$GH_LOG")" "issue close 48"; then
+  pass "close-fixed closes after a clean audit"
+else
+  fail "close-fixed closes after a clean audit (rc=$RC): $OUTPUT"
+fi
+
+new_case close-open
+echo "error: RUSTSEC-2026-0370: demo is unmaintained" > "$CASE/audit.log"
+run_secfix close-fixed --issue 48 --advisory RUSTSEC-2026-0370 \
+  --audit-log "$CASE/audit.log" --repo owner/repo
+if [ "$RC" -eq 0 ] && ! contains "$(cat "$GH_LOG")" "issue close"; then
+  pass "close-fixed keeps an open advisory issue open"
+else
+  fail "close-fixed keeps an open advisory issue open (rc=$RC): $OUTPUT"
+fi
+
+new_case resolve
+export GH_ISSUE_JSON='{"title":"RUSTSEC-2026-0370: demo is unmaintained","body":""}'
+run_secfix prepare --issue 48 --output "$CASE/report.md" --status-file "$CASE/status.env" \
+  --repo owner/repo
+unset GH_ISSUE_JSON
+if [ "$RC" -eq 0 ] \
+  && [ "$(status_of "$CASE/status.env")" = "ok" ] \
+  && contains "$(cat "$CASE/report.md")" "Crate: demo"; then
+  pass "prepare resolves the crate and advisory from the issue"
+else
+  fail "prepare resolves the crate and advisory from the issue (rc=$RC): $OUTPUT"
+fi
+
+new_case run
+run_secfix run --issue 48 --crate demo --advisory RUSTSEC-2026-0370 --dry-run
+if [ "$RC" -eq 0 ] \
+  && contains "$OUTPUT" "secfix: ok" \
+  && contains "$OUTPUT" "gh pr create"; then
+  pass "run prepares and publishes in one command"
+else
+  fail "run prepares and publishes in one command (rc=$RC): $OUTPUT"
+fi
+
+new_case run-fail
+export CARGO_TEST_RC=1
+run_secfix run --issue 48 --crate demo --advisory RUSTSEC-2026-0370 --dry-run
+unset CARGO_TEST_RC
+if [ "$RC" -eq 1 ] \
+  && contains "$OUTPUT" "secfix: failed" \
+  && contains "$OUTPUT" "gh pr create" \
+  && contains "$OUTPUT" "--draft"; then
+  pass "run publishes failed evidence before exiting nonzero"
+else
+  fail "run publishes failed evidence before exiting nonzero (rc=$RC): $OUTPUT"
+fi
+
+if [ "$FAIL" -ne 0 ]; then
+  exit 1
+fi
+
+echo "All secfix helper tests passed."

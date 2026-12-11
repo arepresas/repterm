@@ -447,7 +447,7 @@ on:
         type: string
       issue:
         description: Issue number
-        required: false
+        required: true
         type: string
   workflow_run:
     workflows: [audit]
@@ -480,17 +480,65 @@ jobs:
           toolchain: 1.99.1
       - run: cargo install cargo-audit cargo-deny --locked
       # A schedule or audit failure has no dispatch inputs. Resolve the oldest
-      # open RUSTSEC/security issue in a token-scoped step and export CRATE and
-      # ADVISORY before this step; keep GH_TOKEN out of the cargo gates.
+      # open RUSTSEC issue in a token-scoped step and export the same values the
+      # dispatch inputs provide. The cargo gates below do not see this token.
+      - name: Resolve advisory
+        if: github.event_name != 'workflow_dispatch'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          issue_json="$(gh issue list --repo "$GITHUB_REPOSITORY" --state open \
+            --label security --json number,title,body --jq '
+              map(select((((.title // "") + " " + (.body // ""))
+                | test("RUSTSEC-[0-9]{4}-[0-9]{4}"))))
+              | sort_by(.number) | first // empty')"
+          if [ -z "$issue_json" ]; then
+            echo "No open RUSTSEC issue to fix."
+            exit 0
+          fi
+          issue="$(jq -r '.number' <<<"$issue_json")"
+          advisory="$(jq -r '.title + "\n" + (.body // "")' <<<"$issue_json" \
+            | grep -oE 'RUSTSEC-[0-9]{4}-[0-9]{4}' | head -n1 || true)"
+          crate="$(jq -r '.body // ""' <<<"$issue_json" | awk -F'|' '
+            /^\|/ {
+              n = $2
+              v = $3
+              gsub(/^[ \t]+|[ \t]+$/, "", n)
+              gsub(/^[ \t]+|[ \t]+$/, "", v)
+              if (n ~ /^[A-Za-z0-9][A-Za-z0-9._-]*$/ && v ~ /^[0-9]/) {
+                print n
+                exit
+              }
+            }')"
+          if [ -z "$crate" ]; then
+            crate="$(jq -r '.title' <<<"$issue_json" \
+              | sed -nE 's/^RUSTSEC-[0-9]{4}-[0-9]{4}: ([A-Za-z0-9._-]+) is unmaintained.*/\1/p' \
+              | head -n1)"
+          fi
+          if [ -z "$advisory" ] || [ -z "$crate" ]; then
+            echo "Could not parse the advisory issue." >&2
+            exit 1
+          fi
+          {
+            echo "CRATE=$crate"
+            echo "ADVISORY=$advisory"
+            echo "ISSUE=$issue"
+          } >>"$GITHUB_ENV"
       - name: Prepare branch
+        if: env.CRATE != ''
         run: git checkout -B "agent/secfix-${CRATE}" origin/main
       - name: Prepare
+        if: env.CRATE != ''
+        # A failed gate still needs the draft PR and its evidence.
+        continue-on-error: true
         run: |
           scripts/agent/secfix.sh prepare --crate "$CRATE" --advisory "$ADVISORY" \
-            ${ISSUE:+--issue "$ISSUE"} \
+            --issue "$ISSUE" \
             --output "$RUNNER_TEMP/secfix-report.md" \
             --status-file "$RUNNER_TEMP/secfix-status.env"
       - name: Publish
+        if: env.CRATE != ''
         env:
           GH_TOKEN: ${{ secrets.AGENT_PAT || secrets.GITHUB_TOKEN }}
         run: |
