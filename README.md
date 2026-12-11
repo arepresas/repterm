@@ -320,6 +320,23 @@ cargo test
 cargo build
 ```
 
+## Supply chain
+
+Dependency policy and workflow checks live in `deny.toml`,
+`codeql-config.yml`, `zizmor.yml`, `typos.toml`, and
+`.markdownlint-cli2.jsonc`. Releases can carry a `*.sbom.json` per asset and a
+detached `.asc` signature. The local commands, required CI jobs, and
+maintainer-owned workflow wiring are in
+[docs/SUPPLY-CHAIN.md](docs/SUPPLY-CHAIN.md).
+
+```bash
+cargo deny check
+cargo audit
+zizmor .github/workflows
+typos
+markdownlint-cli2 "**/*.md"
+```
+
 ## Performance
 
 Binary size, release build time, startup, and optional 10k-line scrollback

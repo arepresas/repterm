@@ -60,6 +60,7 @@ cargo fmt --all -- --check
 cargo clippy --all-targets -- -D warnings
 cargo test
 cargo audit
+cargo deny check
 ```
 
 If you built the `.deb` locally, smoke it in the same container the issue
@@ -78,8 +79,18 @@ scripts/release/release-check.sh smoke \
 `smoke` checks that `repterm --version` matches `Cargo.toml`, the `.deb` control
 version and `/usr/bin/repterm` payload, the `.deb` checksum file, and an SBOM. With
 `--container` it installs the `.deb` in `ubuntu:24.04` and runs
-`repterm --help`. Add `--allow-missing-sbom` only until the SBOM work in #64
-lands; after that the check is a hard failure.
+`repterm --help`. Generate a local SBOM and signature when you are inspecting
+artifacts by hand:
+
+```bash
+scripts/release/sbom.sh generate --artifact dist/repterm_<X.Y.Z>_amd64.deb
+scripts/release/sign.sh sign --key "$GPG_KEY_ID" --dir dist
+scripts/release/sign.sh verify dist/*.asc
+```
+
+Use `--allow-missing-sbom` only while a release job has not been wired to
+generate the SBOM; once the job in
+[docs/SUPPLY-CHAIN.md](SUPPLY-CHAIN.md) is active, the check is a hard failure.
 
 ### 4. Merge the Release PR yourself
 
@@ -91,8 +102,9 @@ Windows artifacts plus `SHA256SUMS`.
 ### 5. Verify the published release
 
 Confirm the GitHub Release has the expected version, the human-approved notes,
-the `.deb` (with its SBOM and checksum), and the platform archives. Download the
-Linux `.deb` and run:
+the `.deb` (with its SBOM, checksum, and `.asc` signature), the platform
+archives, and the SBOM/signature files for each asset. Verify the signatures
+with the published key, then download the Linux `.deb` and run:
 
 ```bash
 sudo apt install ./repterm_<X.Y.Z>_amd64.deb
@@ -182,7 +194,8 @@ merging.
 
 The `.deb` smoke belongs in the release workflow because the package does not
 exist until after the Release PR is merged. Add it to the Linux package job in
-`release.yml` after `Build Debian package`, once #64 produces the SBOM:
+`release.yml` after the SBOM and signing steps in
+[docs/SUPPLY-CHAIN.md](SUPPLY-CHAIN.md):
 
 ```yaml
       - name: Release smoke

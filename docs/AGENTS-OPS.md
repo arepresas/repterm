@@ -359,6 +359,35 @@ Deterministic guard failures (`validation failed`, protected paths,
 credential-like strings) follow the same path and stop after the cap instead of
 retrying forever.
 
+## Supply chain
+
+The dependency and release policy lives in `deny.toml`, `codeql-config.yml`,
+`zizmor.yml`, `typos.toml`, and `.markdownlint-cli2.jsonc`. The full wiring for
+the `deny`, `codeql`, `zizmor`, `typos`, and `markdownlint` jobs, SBOM/signature
+assets, and patch-only Dependabot auto-merge is in
+[docs/SUPPLY-CHAIN.md](SUPPLY-CHAIN.md). The workflow YAML is maintainer-owned
+because agents cannot edit `.github/workflows/*`.
+
+Render an audit failure with the RUSTSEC ID, affected crate, CVSS, and fix
+command before posting the `security` issue:
+
+```bash
+cargo audit --json > audit.json || true
+scripts/ci/audit-report.sh render --input audit.json --output audit-report.md
+```
+
+Generate and verify release artifacts locally with:
+
+```bash
+scripts/release/sbom.sh generate --artifact dist/repterm_<version>_amd64.deb
+scripts/release/sign.sh sign --key "$GPG_KEY_ID" --dir dist
+scripts/release/sign.sh verify dist/*.asc
+```
+
+Keep the signing key in `RELEASE_GPG_PRIVATE_KEY`/`RELEASE_GPG_KEY_ID` secrets,
+with any passphrase in `RELEASE_GPG_PASSPHRASE`, and import it only inside the
+signing step. Never place a private key in a helper, argument, or log.
+
 ## Metrics
 
 Record one entry per issue run after validation:

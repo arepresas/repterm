@@ -1,0 +1,62 @@
+# cargo-deny policy for repterm.
+#
+# Run locally with:
+#   cargo install cargo-deny --locked
+#   cargo deny check
+#
+# The CI `deny` job is maintainer-owned because agents cannot edit
+# `.github/workflows/*`; the wiring snippet lives in docs/SUPPLY-CHAIN.md.
+
+[advisories]
+db-urls = ["https://github.com/RustSec/advisory-db"]
+# The current lockfile pins a few yanked versions that still build; warn so a
+# dependency refresh fixes them without blocking an unrelated PR. Flip to
+# "deny" once `cargo update` resolves the yanked entries.
+yanked = "warn"
+# Keep the same exceptions as .cargo/audit.toml so `cargo audit` and
+# `cargo deny` do not disagree. Each entry is an unmaintained transitive crate
+# with no patched release; remove it when the parent dependency upgrades.
+ignore = [
+  "RUSTSEC-2026-0370", # zvariant: unmaintained, no patched release
+  "RUSTSEC-2026-0371", # zvariant_derive: unmaintained, no patched release
+  "RUSTSEC-2026-0372", # zbus_names: unmaintained, no patched release
+  "RUSTSEC-2026-0192", # ttf-parser: unmaintained, no patched release
+]
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+highlight = "all"
+# Add crate bans here as the dependency policy grows, for example:
+# deny = [{ crate = "openssl", use-instead = "rustls" }]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []
+
+[licenses]
+# Direct dependencies are MIT/Apache-2.0. The additional permissive licenses
+# below are required by existing transitive dependencies (fonts, Unicode
+# tables, and small utility crates); GPL/AGPL and other copyleft-only terms
+# stay denied. Add an exception instead of widening this list for one crate.
+confidence-threshold = 0.9
+allow = [
+  "0BSD",
+  "Apache-2.0",
+  "Apache-2.0 WITH LLVM-exception",
+  "BSD-2-Clause",
+  "BSD-3-Clause",
+  "BSL-1.0",
+  "CC0-1.0",
+  "CDLA-Permissive-2.0",
+  "ISC",
+  "MIT",
+  "MIT-0",
+  "OFL-1.1",
+  "Ubuntu-font-1.0",
+  "Unicode-3.0",
+  "Unlicense",
+  "Zlib",
+]

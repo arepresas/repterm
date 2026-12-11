@@ -1,0 +1,24 @@
+{
+  // markdownlint-cli2 configuration. Run locally with:
+  //   markdownlint-cli2 "**/*.md"
+  // The CI job is maintainer-owned because agents cannot edit
+  // `.github/workflows/*`.
+  "$schema": "https://raw.githubusercontent.com/DavidAnson/markdownlint-cli2/main/schema/markdownlint-cli2-config-schema.json",
+  "config": {
+    // Release notes and long tables are intentionally wide.
+    "MD013": false,
+    // The README uses inline HTML for badges and screenshots.
+    "MD033": false,
+    // Some docs start with an HTML comment or a badge.
+    "MD041": false
+  },
+  "globs": [
+    "**/*.md"
+  ],
+  "ignores": [
+    "CHANGELOG.md",
+    "docs/superpowers/**",
+    "target/**",
+    "vendor/**"
+  ]
+}

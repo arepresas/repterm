@@ -1,0 +1,15 @@
+# typos configuration for repterm.
+#
+# Run locally with `typos` (cargo install typos-cli --locked). The CI `typos`
+# job is maintainer-owned because agents cannot edit `.github/workflows/*`.
+
+[files]
+extend-exclude = [
+  "Cargo.lock",
+  "target",
+  "vendor",
+  "assets",
+]
+
+[default]
+locale = "en"

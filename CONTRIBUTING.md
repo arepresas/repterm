@@ -41,6 +41,29 @@ The toolchain is pinned in `rust-toolchain.toml` (1.99.1 with rustfmt and clippy
 `scripts/release/tests/run.sh`, which exercise the helper scripts and run
 `shellcheck` when it is installed.
 
+## Supply chain
+
+Dependency policy, workflow auditing, and release artifacts are configured in
+`deny.toml`, `codeql-config.yml`, `zizmor.yml`, `typos.toml`, and
+`.markdownlint-cli2.jsonc`. Run the optional gates before a dependency or
+release change:
+
+```bash
+cargo deny check
+cargo audit
+zizmor .github/workflows
+typos
+markdownlint-cli2 "**/*.md"
+```
+
+`scripts/ci/audit-report.sh` renders a RUSTSEC advisory with the affected crate,
+CVSS, and the `cargo update -p` fix. `scripts/release/sbom.sh` writes a
+`*.sbom.json` next to a release asset, and `scripts/release/sign.sh` creates and
+verifies detached `.asc` signatures. The workflow jobs that run these checks are
+maintainer-owned because agents cannot edit `.github/workflows/*`; see
+[docs/SUPPLY-CHAIN.md](docs/SUPPLY-CHAIN.md) for the required jobs, signing
+steps, and Dependabot auto-merge wiring.
+
 ## Flaky tests
 
 Never treat a flaky test as a code bug or start a `fix(ci)` retry loop. A retry
@@ -113,11 +136,16 @@ cargo llvm-cov report --open
 
 ## Pull requests
 
-Use the repository PR template. `main` requires all seven checks (`ci / fmt`, `ci / clippy`, `ci / test`, `ci / build`, `ci / coverage`, `ci / actionlint`, `commitlint / lint`). The `ci / coverage` job was added by a maintainer because it required `.github/workflows` access and now runs on PRs. No approval is required. Direct pushes to `main` are blocked for non-admins; admins can bypass protection and force a merge with failing checks via `gh pr merge --admin`.
+Use the repository PR template. `main` requires the original seven checks (`ci / fmt`, `ci / clippy`, `ci / test`, `ci / build`, `ci / coverage`, `ci / actionlint`, `commitlint / lint`) plus the supply-chain jobs once they are required. The `ci / coverage` job was added by a maintainer because it required `.github/workflows` access and now runs on PRs. No approval is required. Direct pushes to `main` are blocked for non-admins; admins can bypass protection and force a merge with failing checks via `gh pr merge --admin`.
 
-Dependabot opens weekly grouped updates for Cargo and GitHub Actions. It does not auto-merge.
+Dependabot opens weekly grouped updates for Cargo and GitHub Actions. It does not
+auto-merge; [docs/SUPPLY-CHAIN.md](docs/SUPPLY-CHAIN.md) shows the patch-only
+auto-merge wiring that waits for the required checks.
 
-A weekly `cargo audit` job runs outside the PR gate and opens a `security` issue on failure.
+A weekly `cargo audit` job runs outside the PR gate and opens a `security` issue
+on failure. `scripts/ci/audit-report.sh` turns `cargo audit --json` into the
+issue body: RUSTSEC ID, affected crate and version, CVSS, patched range, and the
+`cargo update -p <crate>` fix command.
 
 ## Agent workflow token
 
