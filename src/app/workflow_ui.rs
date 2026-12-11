@@ -9,6 +9,9 @@ pub(super) struct WorkflowPreview {
     workflow: Workflow,
     values: BTreeMap<String, String>,
     pane_id: Option<u64>,
+    /// Idle-prompt snapshot captured when the preview opened. Typing in the
+    /// preview must not make the shell look busy.
+    at_prompt: bool,
     error: Option<String>,
 }
 
@@ -17,13 +20,24 @@ impl App {
         &mut self,
         workflow: Workflow,
         provided: Option<BTreeMap<String, String>>,
+        prompt: Option<(u64, bool)>,
         ctx: &egui::Context,
     ) {
         let values = workflow.initial_values(provided.as_ref());
+        let pane_id = self.tabs.active_pane_id();
+        // Reuse the snapshot captured when the palette opened; keys typed into
+        // the palette must not make the shell look busy. Direct callers pass
+        // `None` and get a fresh reading.
+        let at_prompt = match (pane_id, prompt) {
+            (Some(id), Some((prompt_id, at_prompt))) => prompt_id == id && at_prompt,
+            (Some(id), None) => self.tabs.pane_at_prompt(id),
+            (None, _) => false,
+        };
         self.workflow_preview = Some(WorkflowPreview {
             workflow,
             values,
-            pane_id: self.tabs.active_pane_id(),
+            pane_id,
+            at_prompt,
             error: None,
         });
         self.palette.open = false;
@@ -115,12 +129,14 @@ impl App {
                                     ui.with_layout(
                                         egui::Layout::right_to_left(egui::Align::Center),
                                         |ui| {
-                                            if ui.small_button("Run").clicked() {
-                                                action = Some((index, true));
-                                            }
-                                            if ui.small_button("Insert").clicked() {
-                                                action = Some((index, false));
-                                            }
+                                            ui.add_enabled_ui(missing.is_empty(), |ui| {
+                                                if ui.small_button("Run").clicked() {
+                                                    action = Some((index, true));
+                                                }
+                                                if ui.small_button("Insert").clicked() {
+                                                    action = Some((index, false));
+                                                }
+                                            });
                                         },
                                     );
                                 });
@@ -170,7 +186,12 @@ impl App {
         let mut keep_open = !close;
         if let Some((index, run)) = action {
             match workflow_line(&preview.workflow.steps[index], &preview.values) {
-                Ok(line) => match self.write_workflow_lines(preview.pane_id, &[line], run) {
+                Ok(line) => match self.write_workflow_lines(
+                    preview.pane_id,
+                    preview.at_prompt,
+                    &[line],
+                    run,
+                ) {
                     Ok(()) => keep_open = false,
                     Err(err) => preview.error = Some(err),
                 },
@@ -194,7 +215,8 @@ impl App {
                 } else {
                     lines
                 };
-                match self.write_workflow_lines(preview.pane_id, &lines, run_all) {
+                match self.write_workflow_lines(preview.pane_id, preview.at_prompt, &lines, run_all)
+                {
                     Ok(()) => keep_open = false,
                     Err(err) => preview.error = Some(err),
                 }
@@ -209,6 +231,7 @@ impl App {
     fn write_workflow_lines(
         &mut self,
         pane_id: Option<u64>,
+        at_prompt: bool,
         lines: &[String],
         run: bool,
     ) -> Result<(), String> {
@@ -221,7 +244,7 @@ impl App {
         if !self.tabs.pane_running(pane_id) {
             return Err("The shell process has exited; open a new tab".to_owned());
         }
-        if !self.tabs.pane_at_prompt(pane_id) {
+        if !at_prompt {
             return Err(
                 "The shell is busy or has a partly typed command; wait for an empty prompt"
                     .to_owned(),
@@ -264,12 +287,21 @@ impl App {
         self.chat.input = prompt;
         let focus_composer = self.tabs.chat_open();
         self.send_chat(ctx, focus_composer);
+        if self.chat.rx.is_none() {
+            self.chat.pending_workflow = None;
+        }
     }
 
     pub(super) fn finish_workflow_fill(&mut self, ctx: &egui::Context) {
         let Some(workflow) = self.chat.pending_workflow.take() else {
             return;
         };
+        // A failed request leaves no new assistant reply, so never fall back to
+        // a stale answer from an earlier turn.
+        if self.chat.error.is_some() {
+            ctx.request_repaint();
+            return;
+        }
         let answer = self
             .chat
             .messages
@@ -294,7 +326,7 @@ impl App {
             self.agent_conversation = false;
             self.agent_pane = None;
         }
-        self.open_workflow_preview(workflow, Some(values), ctx);
+        self.open_workflow_preview(workflow, Some(values), None, ctx);
     }
 }
 

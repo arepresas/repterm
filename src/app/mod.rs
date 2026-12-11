@@ -1592,7 +1592,6 @@ impl eframe::App for App {
                             || settings_open
                             || picker_open
                             || palette_open
-                            || history_palette_open
                             || workflow_preview_open
                             || permission_pending
                             || pending_close

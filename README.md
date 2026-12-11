@@ -66,7 +66,7 @@ A fast, simple terminal emulator built with Rust, egui, and egui_term.
 
 ### Command palette
 
-Press `Ctrl+Shift+P`, or `Ctrl+K` at an empty shell prompt, to open the command palette. Type to filter actions by fuzzy subsequence, use `↑`/`↓` to move, `Enter` to run and `Esc` to close. Entries are grouped into Commands, Workspaces, Tabs, Git, AI and Settings, and each row shows the matching shortcut or UI location. The palette matches tab titles and directories, current and local/remote git branches, and the listed actions. Recent picks are ranked first within each section and stored as `palette_history` in `settings.json`. Every entry calls the same handler as its shortcut, button or menu action, and closing the palette returns focus to the active terminal.
+Press `Ctrl+Shift+P`, or `Ctrl+K` at an empty shell prompt, to open the command palette. Type to filter actions by fuzzy subsequence, use `↑`/`↓` to move, `Enter` to run and `Esc` to close. Entries are grouped into Commands, Workflows, Workspaces, Tabs, Git, AI and Settings, and each row shows the matching shortcut or UI location. The palette matches tab titles and directories, current and local/remote git branches, and the listed actions. Recent picks are ranked first within each section and stored as `palette_history` in `settings.json`. Every entry calls the same handler as its shortcut, button or menu action, and closing the palette returns focus to the active terminal.
 
 ### Workflows
 

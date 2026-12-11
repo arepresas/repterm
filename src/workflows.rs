@@ -770,7 +770,9 @@ fn parse_mapping(
         let (key, rest) = split_key(&line.text)?;
         index += 1;
         if rest.is_empty() {
-            if index < lines.len() && lines[index].indent > indent {
+            if index < lines.len()
+                && (lines[index].indent > indent || is_sequence_line(&lines[index].text))
+            {
                 let child_indent = lines[index].indent;
                 let (value, next) = parse_block(lines, index, child_indent)?;
                 index = next;
@@ -1194,6 +1196,20 @@ steps:
         assert!(workflow.steps[0].confirm);
         assert!(workflow.steps[1].confirm);
         assert_eq!(workflow.placeholders(), vec!["branch"]);
+    }
+
+    #[test]
+    fn yaml_accepts_a_sequence_at_the_same_indent_as_its_key() {
+        let yaml = "\
+name: fix-ci
+steps:
+- cmd: cargo test
+- cargo fmt
+";
+        let workflow = parse_workflows(yaml, "fallback").unwrap().remove(0);
+        assert_eq!(workflow.steps.len(), 2);
+        assert_eq!(workflow.steps[0].cmd, "cargo test");
+        assert_eq!(workflow.steps[1].cmd, "cargo fmt");
     }
 
     #[test]
