@@ -48,8 +48,10 @@ check_no_tokens() {
 case "$1" in
   update)
     check_no_tokens update
-    [ "${CARGO_UPDATE_MODE:-ok}" = "fail" ] && { echo "no patched release" >&2; exit 101; }
-    sed -i 's/version = "1.0.0"/version = "1.0.1"/' Cargo.lock
+    sed -i "s/version = \"1.0.0\"/version = \"${CARGO_UPDATE_VERSION:-1.0.1}\"/" Cargo.lock
+    if [ "${CARGO_CREDENTIAL_LEAK:-0}" = "1" ]; then
+      printf 'token = "test-leak-value"\n' >> Cargo.lock
+    fi
     if [ "${CARGO_TOUCH_SOURCE:-0}" = "1" ]; then
       mkdir -p src
       echo 'pub fn changed() {}' > src/lib.rs
@@ -257,6 +259,33 @@ if [ "$RC" -eq 0 ] && contains "$OUTPUT" "gh issue comment 48"; then
   pass "publish comments a plan when the lock is unchanged"
 else
   fail "publish comments a plan when the lock is unchanged (rc=$RC): $OUTPUT"
+fi
+
+new_case major
+export CARGO_UPDATE_VERSION=2.0.0
+run_secfix prepare --issue 48 --crate demo --advisory RUSTSEC-2026-0370 \
+  --output "$CASE/report.md" --status-file "$CASE/status.env"
+unset CARGO_UPDATE_VERSION
+if [ "$RC" -eq 0 ] \
+  && [ "$(status_of "$CASE/status.env")" = "needs-human" ] \
+  && contains "$(cat "$CASE/report.md")" "Migration plan"; then
+  pass "a major bump becomes a needs-human plan"
+else
+  fail "a major bump becomes a needs-human plan (rc=$RC): $OUTPUT"
+fi
+
+new_case credential
+export CARGO_CREDENTIAL_LEAK=1
+run_secfix prepare --issue 48 --crate demo --advisory RUSTSEC-2026-0370 \
+  --output "$CASE/report.md" --status-file "$CASE/status.env"
+prepare_rc=$RC
+run_secfix publish --report "$CASE/report.md" --issue 48 --repo owner/repo --dry-run
+unset CARGO_CREDENTIAL_LEAK
+if [ "$prepare_rc" -ne 0 ] && [ "$RC" -ne 0 ] \
+  && ! contains "$OUTPUT" "gh pr create"; then
+  pass "a credential-like lock diff never reaches publish"
+else
+  fail "a credential-like lock diff never reaches publish (rc=$RC): $OUTPUT"
 fi
 
 new_case close-clean
