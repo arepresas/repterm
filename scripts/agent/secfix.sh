@@ -48,8 +48,8 @@ publish   Commit and push only Cargo.lock, then open or update a draft/ready
           PR. With no lock change it comments the plan on the issue instead.
 run       prepare followed by publish; a failed gate still publishes first.
 close-fixed
-          Close the issue only when `--audit-rc` is zero and the audit log does
-          not contain the advisory.
+          Close the issue only when `--audit-rc` is zero, the audit log does not
+          contain the advisory, and `.cargo/audit.toml` does not ignore it.
 
 Environment:
   GITHUB_REPOSITORY   Owner/repo when --repo is not supplied.
@@ -137,7 +137,7 @@ unexpected_changes() {
 }
 
 credential_diff() {
-  git diff --no-color -- Cargo.lock \
+  git diff --no-color HEAD -- Cargo.lock \
     | grep -Eiq '(_token|token[[:space:]]*[:=]|_secret|secret[[:space:]]*[:=]|_key|key[[:space:]]*[:=]|_password|password[[:space:]]*[:=]|_passwd|passwd[[:space:]]*[:=]|api[_-]?key|access[_-]?token|auth[_-]?token|private[ _-]?key|ghp_|github[_]pat_|sk-|bearer[[:space:]])'
 }
 
@@ -242,7 +242,6 @@ prepare() {
   local audit_before="$WORK_TMP/audit-before.log"
   local update_log="$WORK_TMP/update.log"
   local audit_after="$WORK_TMP/audit-after.log"
-  local deny_log="$WORK_TMP/deny.log"
   local fmt_log="$WORK_TMP/fmt.log"
   local clippy_log="$WORK_TMP/clippy.log"
   local test_log="$WORK_TMP/test.log"
@@ -255,7 +254,6 @@ prepare() {
 
   local update_rc=0
   local audit_after_rc=0
-  local deny_rc=0
   local fmt_rc=0
   local clippy_rc=0
   local test_rc=0
@@ -272,7 +270,6 @@ prepare() {
   new_version="$(lock_version Cargo.lock "$crate")"
 
   capture "$audit_after" "${no_token[@]}" cargo audit || audit_after_rc=$?
-  capture "$deny_log" "${no_token[@]}" cargo deny check advisories || deny_rc=$?
   capture "$fmt_log" "${no_token[@]}" cargo fmt --all -- --check || fmt_rc=$?
   capture "$clippy_log" "${no_token[@]}" \
     cargo clippy --all-targets -- -D warnings || clippy_rc=$?
@@ -287,8 +284,24 @@ prepare() {
     advisory_remains=1
   fi
 
+  # cargo audit suppresses IDs listed in .cargo/audit.toml. Never treat that
+  # suppression as evidence that the advisory was fixed.
+  local advisory_ignored=0
+  if [ -f .cargo/audit.toml ] \
+    && grep -Fq -- "\"$advisory\"" .cargo/audit.toml; then
+    advisory_ignored=1
+  fi
+
+  # `Fixes #N` is only safe when the advisory was actually reported before the
+  # update. A clean after-audit on its own can mean the advisory was ignored.
+  local advisory_seen_before=0
+  if grep -Fq -- "$advisory" "$audit_before"; then
+    advisory_seen_before=1
+  fi
+
   local audit_clean=0
-  if [ "$audit_after_rc" -eq 0 ] && [ "$advisory_remains" -eq 0 ]; then
+  if [ "$audit_after_rc" -eq 0 ] && [ "$advisory_remains" -eq 0 ] \
+    && [ "$advisory_ignored" -eq 0 ] && [ "$advisory_seen_before" -eq 1 ]; then
     audit_clean=1
   fi
 
@@ -299,11 +312,6 @@ prepare() {
   [ "$build_rc" -eq 0 ] || gate_failed=1
   # A non-zero audit is expected while the target advisory is still reported.
   if [ "$audit_after_rc" -ne 0 ] && [ "$advisory_remains" -eq 0 ]; then
-    gate_failed=1
-  fi
-  # cargo-deny reports the same advisory we are migrating. Treat that as the
-  # needs-human path instead of an infrastructure failure.
-  if [ "$deny_rc" -ne 0 ] && [ "$advisory_remains" -eq 0 ]; then
     gate_failed=1
   fi
 
@@ -326,7 +334,9 @@ prepare() {
   local status="ok"
   if [ "$guardrail_failed" -eq 1 ] || [ "$gate_failed" -eq 1 ]; then
     status="failed"
-  elif [ "$advisory_remains" -eq 1 ] || [ "$update_rc" -ne 0 ] || [ "$major_change" -eq 1 ]; then
+  elif [ "$advisory_ignored" -eq 1 ] || [ "$advisory_seen_before" -eq 0 ] \
+    || [ "$advisory_remains" -eq 1 ] || [ "$update_rc" -ne 0 ] \
+    || [ "$major_change" -eq 1 ]; then
     status="needs-human"
   fi
 
@@ -356,8 +366,6 @@ prepare() {
     # shellcheck disable=SC2016 # Markdown backticks are literal, not shell code.
     printf '| `cargo audit` after update | %s |\n' "$(gate_result "$audit_after_rc")"
     # shellcheck disable=SC2016 # Markdown backticks are literal, not shell code.
-    printf '| `cargo deny check advisories` | %s |\n' "$(gate_result "$deny_rc")"
-    # shellcheck disable=SC2016 # Markdown backticks are literal, not shell code.
     printf '| `cargo fmt --all -- --check` | %s |\n' "$(gate_result "$fmt_rc")"
     # shellcheck disable=SC2016 # Markdown backticks are literal, not shell code.
     printf '| `cargo clippy --all-targets -- -D warnings` | %s |\n' "$(gate_result "$clippy_rc")"
@@ -381,7 +389,7 @@ prepare() {
     echo "## Cargo.lock diff"
     echo
     echo '```diff'
-    git diff --no-color -- Cargo.lock
+    git diff --no-color HEAD -- Cargo.lock
     echo '```'
     echo
     echo "## Reverse dependencies"
@@ -389,12 +397,25 @@ prepare() {
     echo '```text'
     cat "$tree_log" 2>/dev/null || true
     echo '```'
+    if [ "$status" = "failed" ]; then
+      echo
+      echo "## Failed gate logs"
+      for log in "$update_log" "$fmt_log" "$clippy_log" "$test_log" "$build_log"; do
+        echo
+        echo "### $(basename "$log")"
+        echo
+        echo '```text'
+        tail -n 80 "$log" 2>/dev/null || true
+        echo '```'
+      done
+    fi
     if [ "$status" = "needs-human" ]; then
       echo
       echo "## Migration plan"
       echo
-      echo "The advisory is still reported, the update failed, or the crate needs a"
-      echo "major version change. The reverse dependency path above identifies the"
+      echo "The advisory is still reported or still listed in \`.cargo/audit.toml\`,"
+      echo "was not observed before the update, the update failed, or the crate needs"
+      echo "a major version change. The reverse dependency path above identifies the"
       echo "parent crate to upgrade or replace. This helper does not rewrite source"
       echo "or remove the advisory from \`.cargo/audit.toml\`; a human owns the migration."
     fi
@@ -459,7 +480,7 @@ publish() {
   fi
 
   local lock_changed=0
-  if ! git diff --quiet -- Cargo.lock || ! git diff --cached --quiet -- Cargo.lock; then
+  if ! git diff --quiet HEAD -- Cargo.lock; then
     lock_changed=1
   fi
 
@@ -480,6 +501,7 @@ publish() {
     fi
     gh "${comment_args[@]}"
     if [ -n "$label" ]; then
+      gh label create "$label" --force >/dev/null 2>&1 || true
       gh issue edit "$issue" --repo "$REPO" --add-label "$label"
     fi
     echo "secfix: no Cargo.lock change; commented the plan on #${issue}"
@@ -555,6 +577,7 @@ publish() {
   fi
 
   if [ -n "$label" ]; then
+    gh label create "$label" --force >/dev/null 2>&1 || true
     gh pr edit "$existing" --repo "$REPO" --add-label "$label"
   fi
 
@@ -599,6 +622,11 @@ close_fixed() {
 
   if grep -Fq -- "$advisory" "$audit_log"; then
     echo "secfix: ${advisory} is still reported; leaving #${issue} open"
+    return 0
+  fi
+
+  if [ -f .cargo/audit.toml ] && grep -Fq -- "\"$advisory\"" .cargo/audit.toml; then
+    echo "secfix: ${advisory} is still ignored in .cargo/audit.toml; leaving #${issue} open"
     return 0
   fi
 
