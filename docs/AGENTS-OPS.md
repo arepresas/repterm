@@ -50,7 +50,7 @@ These labels mirror the issue status and make queue depth visible:
 | `agent:triaged` | `agent-triage` classified a new or edited issue | A later `labels.sh` status transition replaces `agent:*` labels, or a maintainer removes it |
 | `needs-info` | Triage found missing template fields | The reporter fills the checklist or a maintainer removes it |
 | `duplicate` | Triage linked a duplicate candidate | A maintainer confirms the link or removes the label |
-| `security` | Triage detected a RUSTSEC/GHSA report | The advisory is fixed or a maintainer removes it |
+| `security` | Triage detected a RUSTSEC/GHSA report | The advisory is fixed or a maintainer removes the label |
 | `area:*` | Triage inferred `area:tabs`, `area:git`, `area:llm`, `area:clipboard`, `area:shell`, `area:build`, or `area:other` | Triage replaces it on the next edit; a maintainer may correct it |
 | `docs:drift` | A PR changes code without the matching README, sample settings, or security docs | A maintainer clears it after the check passes |
 
@@ -523,9 +523,11 @@ scripts/ci/check-run.sh finish --name agent-review --check-run-id 12345 \
 
 ## Docs sync
 
-`scripts/check-docs.sh` implements the #81 docs drift check. `cargo test` runs
-it through `tests/docs_scripts.rs`, so drift fails the existing `ci / test` job
-without editing a workflow. Run it directly before opening a PR:
+`scripts/check-docs.sh` is the landed local part of #81 (refs only).
+`cargo test` runs it through `tests/docs_scripts.rs`, so drift fails the
+existing `ci / test` job without editing a workflow. Issue #81 stays open until
+the maintainer-owned `agent-docsync` workflow and the capped docs-only autofix
+land. Run the check directly before opening a PR:
 
 ```bash
 scripts/check-docs.sh
@@ -538,7 +540,8 @@ The check compares code with docs in both directions:
   README default must match `settings.example.json`;
 - every `Ctrl` shortcut handled by `consume_key` or an explicitly listed manual
   binding must have a README Controls row, and every Controls row must still
-  match a shortcut in the code;
+  match a shortcut in the code; a new raw `key_pressed` or `egui_term::Binding`
+  shortcut fails the check until it is added to the manual list;
 - every `PermissionDecision` variant and `ExecRisk` level must appear in
   `docs/SECURITY-AGENT.md`;
 - the README footer width must match `FOOTER_MIN_WIDTH`.
@@ -546,14 +549,15 @@ The check compares code with docs in both directions:
 `CHANGELOG.md` is intentionally not checked: release-please owns it and rewrites
 it from Conventional Commits.
 
-`agent-docsync` is optional follow-up automation for PR comments, labels, and
-docs-only fixes; it is not required for the #81 check and is not yet landed in
-`.github/workflows/`. When a maintainer wires it, the workflow must run the
-read-only check first, then post or update a `Docs drift` comment with the
-checker output and apply `docs:drift` (created once by a maintainer). Keep
+`agent-docsync` is the remaining #81 automation for PR comments, labels, and
+docs-only fixes; it is not yet landed in `.github/workflows/`, so #81 stays open
+until it does. The remaining work includes a `Docs drift` comment with a
+suggested docs patch and the capped docs-only autofix. When a maintainer wires
+it, the workflow must run the read-only check first, then post or update the
+comment and apply `docs:drift` (created once by a maintainer). Keep
 PR-controlled code away from write tokens: the check job has
 `contents: read` and persists no credentials, and a separate job downloads the
-log and performs the comment and label writes. The optional `fix(docs)` push
+log and performs the comment and label writes. The capped `fix(docs)` push
 uses the same `AGENT_PAT` flow as `agent-fix-review`, touches docs only, and is
 capped at one commit per PR; a human still merges. The workflow YAML is
 maintainer-owned because agents cannot edit `.github/workflows/*`. A minimal

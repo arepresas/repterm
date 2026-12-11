@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Exercise scripts/check-docs.sh against a temporary copy of the docs.
-command -v jq >/dev/null 2>&1 || { echo "jq not installed; skipping docs drift tests"; exit 0; }
+command -v jq >/dev/null 2>&1 || { echo "error: jq is required for docs drift tests" >&2; exit 1; }
 set -euo pipefail
 
 ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../../.." && pwd)"

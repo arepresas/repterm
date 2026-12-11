@@ -251,6 +251,28 @@ if grep -Fq 'fn is_link_modifier' "$ROOT/src/app/mod.rs" 2>/dev/null; then
   printf '%s\n' 'Ctrl+Click' >> "$SOURCE_CONTROLS"
 fi
 
+# Raw key_pressed checks and rebuilt egui_term bindings bypass the consume_key
+# parser above. Fail closed on new instances so a shortcut cannot silently miss
+# its README Controls row. Ctrl+K and Ctrl+Shift+P are the known key_pressed
+# keys and are already covered by the manual entry and consume_key scan.
+while IFS= read -r key; do
+  [ -n "$key" ] || continue
+  case "$key" in
+    K|P) ;;
+    *)
+      fail "key_pressed(egui::Key::$key) bypasses the Controls check; add it to the manual bindings and README.md Controls"
+      ;;
+  esac
+done < <(
+  grep -oE 'key_pressed\(egui::Key::[A-Za-z0-9_]+\)' "$controls_source" |
+    sed -E 's/.*egui::Key::([A-Za-z0-9_]+)\).*/\1/' |
+    sort -u
+)
+binding_count="$(grep -oF 'Binding {' "$controls_source" | wc -l | tr -d ' ' || true)"
+if [ "$binding_count" -gt 1 ]; then
+  fail "found $binding_count egui_term::Binding structs; add each shortcut to the manual bindings and README.md Controls"
+fi
+
 sort -u "$SOURCE_CONTROLS" -o "$SOURCE_CONTROLS"
 report_missing "README.md Controls table" "$(comm -23 "$SOURCE_CONTROLS" "$README_CONTROLS")"
 report_extra "README.md Controls table" "$(comm -13 "$SOURCE_CONTROLS" "$README_CONTROLS")"
