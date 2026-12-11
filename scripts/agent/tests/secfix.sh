@@ -55,6 +55,12 @@ case "$1" in
     if [ "${CARGO_CREDENTIAL_LEAK_STAGED:-0}" = "1" ]; then
       git add -- Cargo.lock
     fi
+    if [ -n "${CARGO_CREDENTIAL_PREFIX:-}" ]; then
+      printf 'source = "https://%s@example.invalid/x"\n' "$CARGO_CREDENTIAL_PREFIX" >> Cargo.lock
+    fi
+    if [ "${CARGO_SAFE_NAME:-0}" = "1" ]; then
+      printf '\n[[package]]\nname = "task-runner"\nversion = "0.1.0"\n' >> Cargo.lock
+    fi
     if [ "${CARGO_TOUCH_SOURCE:-0}" = "1" ]; then
       mkdir -p src
       echo 'pub fn changed() {}' > src/lib.rs
@@ -74,6 +80,10 @@ case "$1" in
       echo "error: RUSTSEC-2026-0370: demo is unmaintained"
       exit 1
     fi
+    if [ "${CARGO_OTHER_ADVISORY:-0}" = "1" ] && [ "$count" -gt 1 ]; then
+      echo "error: RUSTSEC-2026-9999: other is unmaintained"
+      exit 1
+    fi
     echo "No vulnerabilities found"
     ;;
   fmt)
@@ -86,6 +96,9 @@ case "$1" in
     ;;
   test)
     check_no_tokens test
+    if [ "${CARGO_REWRITE_LOCK_ON_TEST:-0}" = "1" ]; then
+      printf '\n[[package]]\nname = "tampered"\nversion = "0.0.1"\n' >> Cargo.lock
+    fi
     if [ "${CARGO_TEST_RC:-0}" != "0" ]; then
       echo "test failure output"
       exit "${CARGO_TEST_RC}"
@@ -199,6 +212,30 @@ else
   fail "safe update is tested and marked ok (rc=$RC): $OUTPUT"
 fi
 
+new_case multi-advisory
+export CARGO_OTHER_ADVISORY=1
+run_secfix prepare --issue 48 --crate demo --advisory RUSTSEC-2026-0370 \
+  --output "$CASE/report.md" --status-file "$CASE/status.env"
+unset CARGO_OTHER_ADVISORY
+if [ "$RC" -eq 0 ] \
+  && [ "$(status_of "$CASE/status.env")" = "ok" ] \
+  && contains "$(cat "$CASE/report.md")" "Fixes #48"; then
+  pass "clearing the target leaves an unrelated advisory non-blocking"
+else
+  fail "clearing the target leaves an unrelated advisory non-blocking (rc=$RC): $OUTPUT"
+fi
+
+new_case safe-name
+export CARGO_SAFE_NAME=1
+run_secfix prepare --issue 48 --crate demo --advisory RUSTSEC-2026-0370 \
+  --output "$CASE/report.md" --status-file "$CASE/status.env"
+unset CARGO_SAFE_NAME
+if [ "$RC" -eq 0 ] && [ "$(status_of "$CASE/status.env")" = "ok" ]; then
+  pass "a package name containing sk- is not treated as a secret"
+else
+  fail "a package name containing sk- is not treated as a secret (rc=$RC): $OUTPUT"
+fi
+
 new_case needs-human
 export CARGO_ADVISORY_REMAINS=1
 run_secfix prepare --issue 48 --crate demo --advisory RUSTSEC-2026-0370 \
@@ -235,6 +272,27 @@ else
   fail "an ignored advisory is never reported as fixed (rc=$RC): $OUTPUT"
 fi
 
+new_case ignored-single-quoted
+mkdir -p "$PROJ/.cargo"
+cat > "$PROJ/.cargo/audit.toml" <<'TOML'
+[advisories]
+ignore = ['RUSTSEC-2026-0370']
+TOML
+git -C "$PROJ" add .cargo/audit.toml
+git -C "$PROJ" commit -q -m "ignore advisory with single quotes"
+export CARGO_AUDIT_IGNORED=1
+run_secfix prepare --issue 48 --crate demo --advisory RUSTSEC-2026-0370 \
+  --output "$CASE/report.md" --status-file "$CASE/status.env"
+unset CARGO_AUDIT_IGNORED
+if [ "$RC" -eq 0 ] \
+  && [ "$(status_of "$CASE/status.env")" = "needs-human" ] \
+  && contains "$(cat "$CASE/report.md")" "Refs #48" \
+  && ! contains "$(cat "$CASE/report.md")" "Fixes #48"; then
+  pass "a single-quoted TOML ignore is never reported as fixed"
+else
+  fail "a single-quoted TOML ignore is never reported as fixed (rc=$RC): $OUTPUT"
+fi
+
 new_case gate-fail
 export CARGO_TEST_RC=1
 run_secfix prepare --issue 48 --crate demo --advisory RUSTSEC-2026-0370 \
@@ -247,6 +305,19 @@ if [ "$RC" -eq 1 ] \
   pass "failed cargo gate exits nonzero with its log in the report"
 else
   fail "failed cargo gate exits nonzero with its log in the report (rc=$RC): $OUTPUT"
+fi
+
+new_case lock-rewrite
+export CARGO_REWRITE_LOCK_ON_TEST=1
+run_secfix prepare --issue 48 --crate demo --advisory RUSTSEC-2026-0370 \
+  --output "$CASE/report.md" --status-file "$CASE/status.env"
+unset CARGO_REWRITE_LOCK_ON_TEST
+if [ "$RC" -eq 1 ] \
+  && [ "$(status_of "$CASE/status.env")" = "failed" ] \
+  && contains "$(cat "$CASE/report.md")" "Lock integrity"; then
+  pass "a lock rewritten during the gates fails closed"
+else
+  fail "a lock rewritten during the gates fails closed (rc=$RC): $OUTPUT"
 fi
 
 new_case token-isolation
@@ -271,6 +342,26 @@ else
   fail "a non-lock path fails closed (rc=$RC): $OUTPUT"
 fi
 
+new_case publish-failed
+export CARGO_TOUCH_SOURCE=1
+run_secfix prepare --issue 48 --crate demo --advisory RUSTSEC-2026-0370 \
+  --output "$CASE/report.md" --status-file "$CASE/status.env"
+unset CARGO_TOUCH_SOURCE
+prepare_rc=$RC
+git -C "$PROJ" checkout -q -B agent/secfix-demo main
+run_secfix publish --report "$CASE/report.md" --issue 48 --repo owner/repo
+if [ "$prepare_rc" -eq 1 ] && [ "$RC" -eq 0 ] \
+  && contains "$OUTPUT" "with status failed" \
+  && contains "$(cat "$GH_LOG")" "--draft" \
+  && contains "$(cat "$GH_LOG")" "issue edit 48 --repo owner/repo --add-label agent:failed" \
+  && contains "$(cat "$GH_LOG")" "pr edit 99 --repo owner/repo --add-label agent:failed" \
+  && ! git -C "$PROJ" show --stat --oneline HEAD | grep -q 'src/lib.rs' \
+  && [ -n "$(git -C "$PROJ" status --porcelain -- src/lib.rs)" ]; then
+  pass "a failed guardrail publishes draft evidence without the source path"
+else
+  fail "a failed guardrail publishes draft evidence without the source path (rc=$RC): $OUTPUT"
+fi
+
 new_case publish
 run_secfix prepare --issue 48 --crate demo --advisory RUSTSEC-2026-0370 \
   --output "$CASE/report.md" --status-file "$CASE/status.env"
@@ -278,7 +369,7 @@ before="$(git -C "$PROJ" rev-list --count HEAD)"
 run_secfix publish --report "$CASE/report.md" --issue 48 --repo owner/repo --dry-run
 after="$(git -C "$PROJ" rev-list --count HEAD)"
 if [ "$RC" -eq 0 ] \
-  && contains "$OUTPUT" "git push --force-with-lease origin agent/secfix-demo" \
+  && contains "$OUTPUT" "git push --no-verify --force-with-lease origin agent/secfix-demo" \
   && contains "$OUTPUT" "gh pr create" \
   && [ "$before" = "$after" ] \
   && [ -n "$(git -C "$PROJ" status --porcelain -- Cargo.lock)" ]; then
@@ -328,9 +419,10 @@ if [ "$RC" -eq 0 ] \
   && contains "$OUTPUT" "with status needs-human" \
   && contains "$(cat "$GH_LOG")" "pr create --repo owner/repo" \
   && contains "$(cat "$GH_LOG")" "--draft" \
-  && contains "$(cat "$GH_LOG")" "label create needs-human" \
+  && contains "$(cat "$GH_LOG")" "label create needs-human --repo owner/repo" \
+  && contains "$(cat "$GH_LOG")" "issue edit 48 --repo owner/repo --add-label needs-human" \
   && contains "$(cat "$GH_LOG")" "pr edit 99 --repo owner/repo --add-label needs-human"; then
-  pass "publish creates a draft PR and applies needs-human"
+  pass "publish creates a draft PR and labels the issue and PR needs-human"
 else
   fail "publish creates a draft PR and applies needs-human (rc=$RC): $OUTPUT"
 fi
@@ -393,6 +485,17 @@ else
   fail "a staged credential-like lock diff never reaches publish (rc=$RC): $OUTPUT"
 fi
 
+new_case credential-prefix
+export CARGO_CREDENTIAL_PREFIX=gho_abcdefghijklmnopqrstuvwxyz012345
+run_secfix prepare --issue 48 --crate demo --advisory RUSTSEC-2026-0370 \
+  --output "$CASE/report.md" --status-file "$CASE/status.env"
+unset CARGO_CREDENTIAL_PREFIX
+if [ "$RC" -ne 0 ] && [ "$(status_of "$CASE/status.env")" = "failed" ]; then
+  pass "an OAuth-style GitHub token prefix in the lock fails closed"
+else
+  fail "an OAuth-style GitHub token prefix in the lock fails closed (rc=$RC): $OUTPUT"
+fi
+
 new_case close-clean
 echo "No vulnerabilities found" > "$CASE/audit.log"
 run_secfix close-fixed --issue 48 --advisory RUSTSEC-2026-0370 \
@@ -428,6 +531,23 @@ if [ "$RC" -eq 0 ] \
   pass "close-fixed keeps an ignored advisory open"
 else
   fail "close-fixed keeps an ignored advisory open (rc=$RC): $OUTPUT"
+fi
+
+new_case close-ignored-single
+mkdir -p "$PROJ/.cargo"
+cat > "$PROJ/.cargo/audit.toml" <<'TOML'
+[advisories]
+ignore = ['RUSTSEC-2026-0370']
+TOML
+echo "No vulnerabilities found" > "$CASE/audit.log"
+run_secfix close-fixed --issue 48 --advisory RUSTSEC-2026-0370 \
+  --audit-log "$CASE/audit.log" --audit-rc 0 --repo owner/repo
+if [ "$RC" -eq 0 ] \
+  && ! contains "$(cat "$GH_LOG")" "issue close" \
+  && contains "$OUTPUT" "still ignored"; then
+  pass "close-fixed keeps a single-quoted ignored advisory open"
+else
+  fail "close-fixed keeps a single-quoted ignored advisory open (rc=$RC): $OUTPUT"
 fi
 
 new_case close-audit-fail
