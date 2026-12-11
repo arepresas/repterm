@@ -429,8 +429,10 @@ if [ "$RC" -eq 0 ] \
   && contains "$OUTPUT" "secfix: published agent/secfix-demo with status ok" \
   && [ "$(git -C "$PROJ" log -1 --format=%s)" = "fix(deps): bump demo past RUSTSEC-2026-0370" ] \
   && git -C "$CASE/origin.git" rev-parse --verify -q refs/heads/agent/secfix-demo >/dev/null \
-  && contains "$(cat "$GH_LOG")" "pr create --repo owner/repo"; then
-  pass "publish commits, pushes, and opens a PR"
+  && contains "$(cat "$GH_LOG")" "pr create --repo owner/repo" \
+  && contains "$(cat "$GH_LOG")" "issue edit 48 --repo owner/repo --remove-label needs-human" \
+  && contains "$(cat "$GH_LOG")" "issue edit 48 --repo owner/repo --remove-label agent:failed"; then
+  pass "publish commits, pushes, opens a PR, and clears sticky issue labels"
 else
   fail "publish commits, pushes, and opens a PR (rc=$RC): $OUTPUT"
 fi

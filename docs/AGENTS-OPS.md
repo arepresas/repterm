@@ -49,7 +49,7 @@ These labels mirror the issue status and make queue depth visible:
 | `agent:triaged` | `agent-triage` classified a new or edited issue | A later `labels.sh` status transition replaces `agent:*` labels, or a maintainer removes it |
 | `needs-info` | Triage found missing template fields | The reporter fills the checklist or a maintainer removes it |
 | `duplicate` | Triage linked a duplicate candidate | A maintainer confirms the link or removes the label |
-| `security` | Triage detected a RUSTSEC/GHSA report | The advisory is fixed or a maintainer removes it |
+| `security` | Triage detected a RUSTSEC/GHSA report | The advisory is fixed or a maintainer removes the label |
 | `area:*` | Triage inferred `area:tabs`, `area:git`, `area:llm`, `area:clipboard`, `area:shell`, `area:build`, or `area:other` | Triage replaces it on the next edit; a maintainer may correct it |
 | `needs-human` | A secfix needs a migration, major bump, or unmaintained-crate replacement | A human lands the fix or closes the issue |
 
@@ -443,13 +443,15 @@ Otherwise the report uses `Refs #N`.
 `publish` never commits or pushes anything except `Cargo.lock`, verifies the
 lock against the report hash, and disables commit/push hooks (`--no-verify`).
 A ready or `needs-human` branch that contains any other tracked or untracked
-path is refused. A `failed` branch keeps the extra evidence in the working tree
-and report but commits only `Cargo.lock`, so the draft PR still exists. When
+path is refused. A `failed` branch commits only `Cargo.lock` and keeps the gate
+evidence in the report, so the draft PR still exists. When
 there is no lock change to publish, it posts the plan as an issue comment
 instead of creating an empty PR. The `needs-human` and `agent:failed` labels
 are applied to the issue as well as the PR, so the next scheduled run skips a
-`needs-human` or `agent:failed` issue. `close-fixed` only closes the issue when its `--audit-rc`
-is zero, the advisory string is absent, and `.cargo/audit.toml` no longer
+`needs-human` or `agent:failed` issue. A successful rerun clears both labels
+from the issue so the resolver can pick it up again. `close-fixed` only closes
+the issue when its `--audit-rc` is zero, the advisory string is absent, and
+`.cargo/audit.toml` no longer
 ignores it; a failed audit, a still-reported advisory, or a still-ignored
 advisory keeps the issue open. An empty audit log is accepted only when
 `--audit-rc` is zero, because a clean audit may write its summary to stderr
@@ -507,7 +509,7 @@ jobs:
       crate: ${{ steps.meta.outputs.crate }}
       advisory: ${{ steps.meta.outputs.advisory }}
       issue: ${{ steps.meta.outputs.issue }}
-      credential_failed: ${{ steps.meta.outputs.credential_failed }}
+      credential_failed: ${{ steps.status.outputs.CREDENTIAL_FAILED }}
     env:
       CRATE: ${{ inputs.crate }}
       ADVISORY: ${{ inputs.advisory }}
@@ -519,7 +521,6 @@ jobs:
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           toolchain: 1.99.1
-      - run: cargo install cargo-audit --locked
       # A schedule or workflow_run has no dispatch inputs. Resolve the oldest
       # open RUSTSEC issue with a read-only token. This job has no write token;
       # the cargo gates also unset this value for their child processes.
@@ -578,9 +579,23 @@ jobs:
             echo "ADVISORY=$advisory"
             echo "ISSUE=$issue"
           } >>"$GITHUB_ENV"
+      # Capture the trusted identities before any cargo build script runs. A
+      # compromised dependency can append to $GITHUB_ENV, so the publish job
+      # must not read crate/advisory/issue back after the gates.
+      - name: Export metadata
+        id: meta
+        if: env.CRATE != ''
+        run: |
+          {
+            echo "crate=${CRATE}"
+            echo "advisory=${ADVISORY}"
+            echo "issue=${ISSUE}"
+          } >>"$GITHUB_OUTPUT"
       - name: Prepare branch
         if: env.CRATE != ''
         run: git checkout -B "agent/secfix-${CRATE}" origin/main
+      - run: cargo install cargo-audit --locked
+        if: env.CRATE != ''
       - name: Prepare
         if: env.CRATE != ''
         # A failed gate still needs the draft PR and its evidence.
@@ -595,32 +610,23 @@ jobs:
       # the restored lock and redacted report are safe, but there is nothing
       # to publish and no evidence worth keeping as an artifact.
       - name: Read prepare status
+        id: status
         if: env.CRATE != ''
         continue-on-error: true
         run: |
           if [ -f "$RUNNER_TEMP/secfix/secfix-status.env" ]; then
-            grep -E '^(STATUS|CREDENTIAL_FAILED)=' \
-              "$RUNNER_TEMP/secfix/secfix-status.env" >>"$GITHUB_ENV" || true
+            grep -E '^CREDENTIAL_FAILED=' \
+              "$RUNNER_TEMP/secfix/secfix-status.env" >>"$GITHUB_OUTPUT" || true
           fi
-      - name: Export metadata
-        id: meta
-        if: env.CRATE != ''
-        run: |
-          {
-            echo "crate=${CRATE}"
-            echo "advisory=${ADVISORY}"
-            echo "issue=${ISSUE}"
-            echo "credential_failed=${CREDENTIAL_FAILED:-}"
-          } >>"$GITHUB_OUTPUT"
       - name: Upload prepared lock
-        if: env.CRATE != '' && env.CREDENTIAL_FAILED != '1'
+        if: env.CRATE != '' && steps.status.outputs.CREDENTIAL_FAILED != '1'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: secfix-lock
           path: Cargo.lock
           if-no-files-found: error
       - name: Upload report and status
-        if: env.CRATE != '' && env.CREDENTIAL_FAILED != '1'
+        if: env.CRATE != '' && steps.status.outputs.CREDENTIAL_FAILED != '1'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: secfix-evidence
