@@ -70,12 +70,21 @@ case "$1" in
     [ "${CARGO_FMT_RC:-0}" = "0" ] || exit "${CARGO_FMT_RC}"
     ;;
   clippy)
+    for var in GH_TOKEN GITHUB_TOKEN AGENT_PAT OPENCODE_API_KEY; do
+      [ -z "${!var:-}" ] || { echo "token $var leaked to cargo clippy" >&2; exit 98; }
+    done
     [ "${CARGO_CLIPPY_RC:-0}" = "0" ] || exit "${CARGO_CLIPPY_RC}"
     ;;
   test)
+    for var in GH_TOKEN GITHUB_TOKEN AGENT_PAT OPENCODE_API_KEY; do
+      [ -z "${!var:-}" ] || { echo "token $var leaked to cargo test" >&2; exit 98; }
+    done
     [ "${CARGO_TEST_RC:-0}" = "0" ] || exit "${CARGO_TEST_RC}"
     ;;
   build)
+    for var in GH_TOKEN GITHUB_TOKEN AGENT_PAT OPENCODE_API_KEY; do
+      [ -z "${!var:-}" ] || { echo "token $var leaked to cargo build" >&2; exit 98; }
+    done
     [ "${CARGO_BUILD_RC:-0}" = "0" ] || exit "${CARGO_BUILD_RC}"
     ;;
   tree)
@@ -191,6 +200,17 @@ else
   fail "failed cargo gate exits nonzero (rc=$RC): $OUTPUT"
 fi
 
+new_case token-isolation
+export GH_TOKEN=ghs_test GITHUB_TOKEN=ghs_test AGENT_PAT=ghs_test OPENCODE_API_KEY=test
+run_secfix prepare --issue 48 --crate demo --advisory RUSTSEC-2026-0370 \
+  --output "$CASE/report.md" --status-file "$CASE/status.env"
+unset GH_TOKEN GITHUB_TOKEN AGENT_PAT OPENCODE_API_KEY
+if [ "$RC" -eq 0 ] && [ "$(status_of "$CASE/status.env")" = "ok" ]; then
+  pass "cargo gates run without GitHub tokens"
+else
+  fail "cargo gates run without GitHub tokens (rc=$RC): $OUTPUT"
+fi
+
 new_case guardrail
 export CARGO_TOUCH_SOURCE=1
 run_secfix prepare --issue 48 --crate demo --advisory RUSTSEC-2026-0370 \
@@ -237,7 +257,7 @@ fi
 new_case close-clean
 echo "No vulnerabilities found" > "$CASE/audit.log"
 run_secfix close-fixed --issue 48 --advisory RUSTSEC-2026-0370 \
-  --audit-log "$CASE/audit.log" --repo owner/repo
+  --audit-log "$CASE/audit.log" --audit-rc 0 --repo owner/repo
 if [ "$RC" -eq 0 ] && contains "$(cat "$GH_LOG")" "issue close 48"; then
   pass "close-fixed closes after a clean audit"
 else
@@ -247,11 +267,23 @@ fi
 new_case close-open
 echo "error: RUSTSEC-2026-0370: demo is unmaintained" > "$CASE/audit.log"
 run_secfix close-fixed --issue 48 --advisory RUSTSEC-2026-0370 \
-  --audit-log "$CASE/audit.log" --repo owner/repo
+  --audit-log "$CASE/audit.log" --audit-rc 1 --repo owner/repo
 if [ "$RC" -eq 0 ] && ! contains "$(cat "$GH_LOG")" "issue close"; then
   pass "close-fixed keeps an open advisory issue open"
 else
   fail "close-fixed keeps an open advisory issue open (rc=$RC): $OUTPUT"
+fi
+
+new_case close-audit-fail
+echo "error: failed to fetch advisory database" > "$CASE/audit.log"
+run_secfix close-fixed --issue 48 --advisory RUSTSEC-2026-0370 \
+  --audit-log "$CASE/audit.log" --audit-rc 2 --repo owner/repo
+if [ "$RC" -eq 0 ] \
+  && ! contains "$(cat "$GH_LOG")" "issue close" \
+  && contains "$OUTPUT" "leaving #48 open"; then
+  pass "close-fixed does not close after a failed audit"
+else
+  fail "close-fixed does not close after a failed audit (rc=$RC): $OUTPUT"
 fi
 
 new_case resolve
