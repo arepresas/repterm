@@ -384,9 +384,9 @@ scripts/release/sign.sh sign --key "$GPG_KEY_ID" --dir dist
 scripts/release/sign.sh verify dist/*.asc
 ```
 
-Keep the signing key in `RELEASE_GPG_PRIVATE_KEY`/`RELEASE_GPG_KEY_ID` secrets and
-import it only inside the signing step. Never place a private key in a helper,
-argument, or log.
+Keep the signing key in `RELEASE_GPG_PRIVATE_KEY`/`RELEASE_GPG_KEY_ID` secrets,
+with any passphrase in `RELEASE_GPG_PASSPHRASE`, and import it only inside the
+signing step. Never place a private key in a helper, argument, or log.
 
 ## Metrics
 

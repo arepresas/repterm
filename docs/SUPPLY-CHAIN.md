@@ -7,7 +7,8 @@ layout. It also lists the workflow wiring that closes the loop.
 The configuration and helper scripts live in the repository now. The workflow
 YAML is maintainer-owned because agents cannot edit `.github/workflows/*`, so a
 maintainer must apply the snippets below and mark the new jobs required on
-`main`. Until that happens, run the same checks locally.
+`main`. Until that happens, run the same checks locally. Keep issue #64 open
+with `Refs #64` until every checklist item below is verified in the workflow.
 
 ## Local gates
 
@@ -101,8 +102,8 @@ merging the workflow.
       - uses: github/codeql-action/init@v3
         with:
           languages: rust
+          build-mode: none
           config-file: ./codeql-config.yml
-      - run: cargo build --locked
       - uses: github/codeql-action/analyze@v3
 ```
 
@@ -206,11 +207,13 @@ it:
         env:
           RELEASE_GPG_PRIVATE_KEY: ${{ secrets.RELEASE_GPG_PRIVATE_KEY }}
           RELEASE_GPG_KEY_ID: ${{ secrets.RELEASE_GPG_KEY_ID }}
+          RELEASE_GPG_PASSPHRASE: ${{ secrets.RELEASE_GPG_PASSPHRASE }}
         run: |
           set -euo pipefail
           printf '%s' "$RELEASE_GPG_PRIVATE_KEY" | base64 --decode \
             | gpg --batch --import
-          scripts/release/sign.sh sign --key "$RELEASE_GPG_KEY_ID" --dir dist
+          GPG_PASSPHRASE="$RELEASE_GPG_PASSPHRASE" \
+            scripts/release/sign.sh sign --key "$RELEASE_GPG_KEY_ID" --dir dist
 ```
 
 Verify the signatures in the upload job before publishing:
@@ -255,9 +258,11 @@ to the security issue before closing it.
 
 ## Dependabot patch auto-merge
 
-Dependabot already groups Cargo and Actions updates and does not auto-merge.
-Add a workflow that uses GitHub's native auto-merge so a patch update merges
-only after the required checks pass:
+Dependabot currently groups minor+patch updates and does not auto-merge. Split
+patch updates into a separate group before enabling this workflow;
+`fetch-metadata` leaves `update-type` empty for grouped PRs. Add a workflow that
+uses GitHub's native auto-merge so a patch update merges only after the required
+checks pass:
 
 ```yaml
 name: dependabot-automerge
@@ -280,8 +285,8 @@ jobs:
         run: gh pr merge --auto --squash "$PR_URL"
 ```
 
-Only patch updates qualify. Minor and major updates still need a human, and
-branch protection remains the final gate.
+Only patch updates qualify after the split. Minor and major updates still need a
+human, and branch protection remains the final gate.
 
 ## Checklist
 

@@ -6,6 +6,7 @@
 #   - uses: github/codeql-action/init@<sha>
 #     with:
 #       languages: rust
+#       build-mode: none
 #       config-file: ./codeql-config.yml
 #
 # See docs/SUPPLY-CHAIN.md for the complete job and the required-check setup.

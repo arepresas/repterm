@@ -29,6 +29,10 @@ Options:
   --keyring FILE     Keyring for verify (default: the current GPG keyring).
   --cosign           Use cosign instead of GPG.
   -h, --help         Show this help.
+
+Environment:
+  GPG_KEY_ID         Default signing key id.
+  GPG_PASSPHRASE     Passphrase for a protected signing key.
 EOF
 }
 
@@ -81,12 +85,18 @@ cmd_sign() {
   fi
 
   command -v gpg >/dev/null 2>&1 || die "gpg is not installed"
-  local args=(--batch --yes --armor --detach-sign)
+  local args=(--batch --yes --pinentry-mode loopback --armor --detach-sign)
   [ -n "$key" ] && args+=(--local-user "$key")
+  local passphrase="${GPG_PASSPHRASE:-}"
   local file
   for file in "${files[@]}"; do
     [ -f "$file" ] || die "file not found: $file"
-    gpg "${args[@]}" --output "${file}.asc" "$file"
+    if [ -n "$passphrase" ]; then
+      gpg "${args[@]}" --passphrase-fd 3 --output "${file}.asc" "$file" \
+        3<<<"$passphrase"
+    else
+      gpg "${args[@]}" --output "${file}.asc" "$file"
+    fi
     echo "sign: wrote ${file}.asc"
   done
 }
