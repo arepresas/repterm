@@ -52,6 +52,9 @@ case "$1" in
     if [ "${CARGO_CREDENTIAL_LEAK:-0}" = "1" ]; then
       printf 'token = "test-leak-value"\n' >> Cargo.lock
     fi
+    if [ "${CARGO_CREDENTIAL_LEAK_STAGED:-0}" = "1" ]; then
+      git add -- Cargo.lock
+    fi
     if [ "${CARGO_TOUCH_SOURCE:-0}" = "1" ]; then
       mkdir -p src
       echo 'pub fn changed() {}' > src/lib.rs
@@ -63,19 +66,15 @@ case "$1" in
     [ -f "${CARGO_STATE:?CARGO_STATE must be set}" ] && count="$(cat "$CARGO_STATE")"
     count=$((count + 1))
     printf '%s\n' "$count" > "$CARGO_STATE"
+    if [ "${CARGO_AUDIT_IGNORED:-0}" = "1" ]; then
+      echo "No vulnerabilities found"
+      exit 0
+    fi
     if [ "${CARGO_ADVISORY_REMAINS:-0}" = "1" ] || [ "$count" -le 1 ]; then
       echo "error: RUSTSEC-2026-0370: demo is unmaintained"
       exit 1
     fi
     echo "No vulnerabilities found"
-    ;;
-  deny)
-    check_no_tokens deny
-    if [ "${CARGO_ADVISORY_REMAINS:-0}" = "1" ]; then
-      echo "error: RUSTSEC-2026-0370: demo is unmaintained"
-      exit 1
-    fi
-    [ "${CARGO_DENY_RC:-0}" = "0" ] || exit "${CARGO_DENY_RC}"
     ;;
   fmt)
     check_no_tokens fmt
@@ -87,7 +86,10 @@ case "$1" in
     ;;
   test)
     check_no_tokens test
-    [ "${CARGO_TEST_RC:-0}" = "0" ] || exit "${CARGO_TEST_RC}"
+    if [ "${CARGO_TEST_RC:-0}" != "0" ]; then
+      echo "test failure output"
+      exit "${CARGO_TEST_RC}"
+    fi
     ;;
   build)
     check_no_tokens build
@@ -114,7 +116,18 @@ case "$*" in
   api*"issues/48"*)
     printf '%s\n' "${GH_ISSUE_JSON:?GH_ISSUE_JSON must be set}"
     ;;
-  "issue close "*)
+  "label create "*|"issue close "*|"issue comment "*|"issue edit "*|"pr create "*|"pr edit "*|"pr ready "*)
+    ;;
+  "pr list "*)
+    if [ "${GH_PR_EXISTS:-0}" = "1" ]; then
+      printf '99\n'
+    fi
+    ;;
+  "pr view "*"--json number"*)
+    printf '99\n'
+    ;;
+  "pr view "*"--json isDraft"*)
+    printf '%s\n' "${GH_PR_IS_DRAFT:-false}"
     ;;
   *)
     echo "unexpected gh call: $*" >&2
@@ -141,6 +154,10 @@ LOCK
   git -C "$PROJ" add Cargo.lock
   git -C "$PROJ" commit -q -m init
   git -C "$PROJ" branch -M main
+  git init -q --bare "$CASE/origin.git"
+  git -C "$PROJ" remote add origin "$CASE/origin.git"
+  git -C "$PROJ" push -q origin main
+  git -C "$PROJ" fetch -q origin
   export CARGO_LOG="$CASE/cargo.log"
   export CARGO_STATE="$CASE/audit-count"
   export GH_LOG="$CASE/gh.log"
@@ -196,15 +213,40 @@ else
   fail "remaining advisory becomes a needs-human plan (rc=$RC): $OUTPUT"
 fi
 
+new_case ignored
+mkdir -p "$PROJ/.cargo"
+cat > "$PROJ/.cargo/audit.toml" <<'TOML'
+[advisories]
+ignore = ["RUSTSEC-2026-0370"]
+TOML
+git -C "$PROJ" add .cargo/audit.toml
+git -C "$PROJ" commit -q -m "ignore advisory"
+export CARGO_AUDIT_IGNORED=1
+run_secfix prepare --issue 48 --crate demo --advisory RUSTSEC-2026-0370 \
+  --output "$CASE/report.md" --status-file "$CASE/status.env"
+unset CARGO_AUDIT_IGNORED
+if [ "$RC" -eq 0 ] \
+  && [ "$(status_of "$CASE/status.env")" = "needs-human" ] \
+  && contains "$(cat "$CASE/report.md")" "Refs #48" \
+  && ! contains "$(cat "$CASE/report.md")" "Fixes #48" \
+  && contains "$(cat "$CASE/report.md")" "Migration plan"; then
+  pass "an ignored advisory is never reported as fixed"
+else
+  fail "an ignored advisory is never reported as fixed (rc=$RC): $OUTPUT"
+fi
+
 new_case gate-fail
 export CARGO_TEST_RC=1
 run_secfix prepare --issue 48 --crate demo --advisory RUSTSEC-2026-0370 \
   --output "$CASE/report.md" --status-file "$CASE/status.env"
 unset CARGO_TEST_RC
-if [ "$RC" -eq 1 ] && [ "$(status_of "$CASE/status.env")" = "failed" ]; then
-  pass "failed cargo gate exits nonzero"
+if [ "$RC" -eq 1 ] \
+  && [ "$(status_of "$CASE/status.env")" = "failed" ] \
+  && contains "$(cat "$CASE/report.md")" "Failed gate logs" \
+  && contains "$(cat "$CASE/report.md")" "test failure output"; then
+  pass "failed cargo gate exits nonzero with its log in the report"
 else
-  fail "failed cargo gate exits nonzero (rc=$RC): $OUTPUT"
+  fail "failed cargo gate exits nonzero with its log in the report (rc=$RC): $OUTPUT"
 fi
 
 new_case token-isolation
@@ -243,6 +285,54 @@ if [ "$RC" -eq 0 ] \
   pass "publish dry-run plans a PR without committing"
 else
   fail "publish dry-run plans a PR without committing (rc=$RC): $OUTPUT"
+fi
+
+new_case publish-real
+run_secfix prepare --issue 48 --crate demo --advisory RUSTSEC-2026-0370 \
+  --output "$CASE/report.md" --status-file "$CASE/status.env"
+git -C "$PROJ" checkout -q -B agent/secfix-demo main
+run_secfix publish --report "$CASE/report.md" --issue 48 --repo owner/repo
+if [ "$RC" -eq 0 ] \
+  && contains "$OUTPUT" "secfix: published agent/secfix-demo with status ok" \
+  && [ "$(git -C "$PROJ" log -1 --format=%s)" = "fix(deps): bump demo past RUSTSEC-2026-0370" ] \
+  && git -C "$CASE/origin.git" rev-parse --verify -q refs/heads/agent/secfix-demo >/dev/null \
+  && contains "$(cat "$GH_LOG")" "pr create --repo owner/repo"; then
+  pass "publish commits, pushes, and opens a PR"
+else
+  fail "publish commits, pushes, and opens a PR (rc=$RC): $OUTPUT"
+fi
+
+new_case publish-update
+run_secfix prepare --issue 48 --crate demo --advisory RUSTSEC-2026-0370 \
+  --output "$CASE/report.md" --status-file "$CASE/status.env"
+git -C "$PROJ" checkout -q -B agent/secfix-demo main
+export GH_PR_EXISTS=1 GH_PR_IS_DRAFT=true
+run_secfix publish --report "$CASE/report.md" --issue 48 --repo owner/repo
+unset GH_PR_EXISTS GH_PR_IS_DRAFT
+if [ "$RC" -eq 0 ] \
+  && contains "$(cat "$GH_LOG")" "pr edit 99 --repo owner/repo" \
+  && contains "$(cat "$GH_LOG")" "pr ready 99 --repo owner/repo"; then
+  pass "publish updates an existing draft PR and marks it ready"
+else
+  fail "publish updates an existing draft PR and marks it ready (rc=$RC): $OUTPUT"
+fi
+
+new_case publish-needs-human
+export CARGO_ADVISORY_REMAINS=1
+run_secfix prepare --issue 48 --crate demo --advisory RUSTSEC-2026-0370 \
+  --output "$CASE/report.md" --status-file "$CASE/status.env"
+unset CARGO_ADVISORY_REMAINS
+git -C "$PROJ" checkout -q -B agent/secfix-demo main
+run_secfix publish --report "$CASE/report.md" --issue 48 --repo owner/repo
+if [ "$RC" -eq 0 ] \
+  && contains "$OUTPUT" "with status needs-human" \
+  && contains "$(cat "$GH_LOG")" "pr create --repo owner/repo" \
+  && contains "$(cat "$GH_LOG")" "--draft" \
+  && contains "$(cat "$GH_LOG")" "label create needs-human" \
+  && contains "$(cat "$GH_LOG")" "pr edit 99 --repo owner/repo --add-label needs-human"; then
+  pass "publish creates a draft PR and applies needs-human"
+else
+  fail "publish creates a draft PR and applies needs-human (rc=$RC): $OUTPUT"
 fi
 
 new_case no-change
@@ -288,6 +378,21 @@ else
   fail "a credential-like lock diff never reaches publish (rc=$RC): $OUTPUT"
 fi
 
+new_case credential-staged
+export CARGO_CREDENTIAL_LEAK=1 CARGO_CREDENTIAL_LEAK_STAGED=1
+run_secfix prepare --issue 48 --crate demo --advisory RUSTSEC-2026-0370 \
+  --output "$CASE/report.md" --status-file "$CASE/status.env"
+prepare_rc=$RC
+run_secfix publish --report "$CASE/report.md" --issue 48 --repo owner/repo --dry-run
+unset CARGO_CREDENTIAL_LEAK CARGO_CREDENTIAL_LEAK_STAGED
+if [ "$prepare_rc" -ne 0 ] && [ "$RC" -ne 0 ] \
+  && ! contains "$OUTPUT" "gh pr create" \
+  && contains "$OUTPUT" "credential-like"; then
+  pass "a staged credential-like lock diff never reaches publish"
+else
+  fail "a staged credential-like lock diff never reaches publish (rc=$RC): $OUTPUT"
+fi
+
 new_case close-clean
 echo "No vulnerabilities found" > "$CASE/audit.log"
 run_secfix close-fixed --issue 48 --advisory RUSTSEC-2026-0370 \
@@ -306,6 +411,23 @@ if [ "$RC" -eq 0 ] && ! contains "$(cat "$GH_LOG")" "issue close"; then
   pass "close-fixed keeps an open advisory issue open"
 else
   fail "close-fixed keeps an open advisory issue open (rc=$RC): $OUTPUT"
+fi
+
+new_case close-ignored
+mkdir -p "$PROJ/.cargo"
+cat > "$PROJ/.cargo/audit.toml" <<'TOML'
+[advisories]
+ignore = ["RUSTSEC-2026-0370"]
+TOML
+echo "No vulnerabilities found" > "$CASE/audit.log"
+run_secfix close-fixed --issue 48 --advisory RUSTSEC-2026-0370 \
+  --audit-log "$CASE/audit.log" --audit-rc 0 --repo owner/repo
+if [ "$RC" -eq 0 ] \
+  && ! contains "$(cat "$GH_LOG")" "issue close" \
+  && contains "$OUTPUT" "still ignored"; then
+  pass "close-fixed keeps an ignored advisory open"
+else
+  fail "close-fixed keeps an ignored advisory open (rc=$RC): $OUTPUT"
 fi
 
 new_case close-audit-fail

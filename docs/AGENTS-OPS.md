@@ -394,9 +394,9 @@ scripts/agent/secfix.sh close-fixed --issue 48 \
 ```
 
 `prepare` runs `cargo update -p <crate>`, captures `cargo audit` before and
-after, runs `cargo deny check advisories`, and runs `cargo fmt --all --
---check`, `cargo clippy --all-targets -- -D warnings`, `cargo test`, and
-`cargo build`. Every one of these runs with `GH_TOKEN`, `GITHUB_TOKEN`,
+after, and runs `cargo fmt --all -- --check`,
+`cargo clippy --all-targets -- -D warnings`, `cargo test`, and `cargo build`.
+Every one of these runs with `GH_TOKEN`, `GITHUB_TOKEN`,
 `AGENT_PAT`, and `OPENCODE_API_KEY` unset, so dependency build scripts cannot
 read a token from the environment. The report contains the before/after audit logs, the gate table,
 the `Cargo.lock` diff, and `cargo tree -i <crate>` reverse dependencies. When
@@ -420,14 +420,18 @@ no patched release produces `Status: needs-human`: the report explains the
 reverse dependency path and migration options, the PR is draft, and the
 `needs-human` label is applied. The helper does not rewrite source code or
 remove an advisory from `.cargo/audit.toml`; a human owns that migration.
-`Fixes #N` is emitted only when the after-audit is clean. Otherwise the report
-uses `Refs #N`.
+Because `cargo audit` suppresses IDs listed in `.cargo/audit.toml`, an advisory
+that is still ignored is always `needs-human` and never counts as fixed.
+`Fixes #N` is emitted only when the advisory was reported by the before-audit,
+is absent from the after-audit, and is not listed in `.cargo/audit.toml`.
+Otherwise the report uses `Refs #N`.
 
 `publish` never commits or pushes anything except `Cargo.lock`, and it refuses
 a branch that contains any other tracked or untracked path. When there is no
 lock change to publish, it posts the plan as an issue comment instead of
 creating an empty PR. `close-fixed` only closes the issue when its `--audit-rc`
-is zero and the advisory string is absent; a failed audit or a still-reported
+is zero, the advisory string is absent, and `.cargo/audit.toml` no longer
+ignores it; a failed audit, a still-reported advisory, or a still-ignored
 advisory keeps the issue open.
 
 The `audit` workflow opens/updates the security issue. Add a step to the audit
@@ -467,7 +471,7 @@ jobs:
   secfix:
     if: >-
       github.event_name != 'workflow_run' ||
-      github.event.workflow_run.conclusion == 'success'
+      github.event.workflow_run.conclusion == 'failure'
     runs-on: ubuntu-latest
     timeout-minutes: 60
     permissions:
@@ -486,7 +490,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           toolchain: 1.99.1
-      - run: cargo install cargo-audit cargo-deny --locked
+      - run: cargo install cargo-audit --locked
       # A schedule or workflow_run has no dispatch inputs. Resolve the oldest
       # open RUSTSEC issue in a token-scoped step and export the same values the
       # dispatch inputs provide. The cargo gates below do not see this token.
@@ -497,9 +501,10 @@ jobs:
         run: |
           set -euo pipefail
           issue_json="$(gh issue list --repo "$GITHUB_REPOSITORY" --state open \
-            --label security --json number,title,body --jq '
+            --label security --json number,title,body,labels --jq '
               map(select((((.title // "") + " " + (.body // ""))
                 | test("RUSTSEC-[0-9]{4}-[0-9]{4}"))))
+              | map(select(([.labels[]?.name] | index("needs-human")) == null))
               | sort_by(.number) | first // empty')"
           if [ -z "$issue_json" ]; then
             echo "No open RUSTSEC issue to fix."
@@ -545,11 +550,19 @@ jobs:
             --issue "$ISSUE" \
             --output "$RUNNER_TEMP/secfix-report.md" \
             --status-file "$RUNNER_TEMP/secfix-status.env"
+      # prepare runs untrusted dependency build scripts. Restore the helpers and
+      # drop any PATH entry they added before this token-bearing step.
+      - name: Restore trusted helpers
+        if: env.CRATE != ''
+        run: |
+          git checkout origin/main -- scripts/agent scripts/perf scripts/repro
+          git clean -ffd -- scripts/agent scripts/perf scripts/repro
       - name: Publish
         if: env.CRATE != ''
         env:
           GH_TOKEN: ${{ secrets.AGENT_PAT || secrets.GITHUB_TOKEN }}
         run: |
+          export PATH="/usr/local/bin:/usr/bin:/bin"
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           gh auth setup-git
@@ -1246,9 +1259,10 @@ output format.
 - `agent-secfix`: use **Actions → agent-secfix → Run workflow** with `crate`,
   `advisory`, and optional `issue` once the maintainer workflow above is
   wired. Re-run `scripts/agent/secfix.sh run --issue N --crate CRATE
-  --advisory RUSTSEC-YYYY-NNNN --dry-run` locally to inspect the PR body. A
-  `needs-human` plan is not retried automatically; a human lands the migration
-  and then the audit workflow calls `close-fixed`.
+  --advisory RUSTSEC-YYYY-NNNN --dry-run` locally to inspect the PR body; this
+  still runs `cargo update` and leaves `Cargo.lock` modified in the caller's
+  checkout. A `needs-human` plan is not retried automatically; a human lands
+  the migration and then the audit workflow calls `close-fixed`.
 - `agent-perf`: use **Actions → agent-perf → Run workflow**, or re-run the
   `scripts/perf/perf.sh measure` and `publish` commands locally with the latest
   `main` artifact as `--base`. Nightly `main` refreshes the trend.
@@ -1345,7 +1359,7 @@ activity.
 | Perf job is red | `perf:regression` comment and `perf.json` artifact | Fix growth over 20% or startup growth over 100 ms, or document an accepted budget change |
 | No perf baseline on a PR | Latest successful `main` run and `perf` artifact | Land one nightly run, then re-run the PR job |
 | Issue stays `In progress` | `refs/agent-locks/issue-N`, workflow run log | Run the janitor dry-run; if the run is gone, release and set `Todo` |
-| Secfix PR is draft with `needs-human` | Report `Migration plan`, `cargo tree -i` path, and advisory state | Land the migration or upgrade the parent dependency; do not remove the advisory from the ignore list until the audit is clean |
+| Secfix PR is draft with `needs-human` | Report `Migration plan`, `cargo tree -i` path, and advisory state | Land the migration or upgrade the parent dependency; remove the ignore only after the upgraded tree no longer contains the advisory, because an ignored id can never make the audit prove the fix |
 | Secfix report says no lock change | `cargo update -p` log and the after-audit | The crate has no patched release; use the reverse dependency path to upgrade or replace the parent, then re-run `prepare` |
 | Issue keeps being skipped | Lock age and `agent:stuck` label | Wait for TTL or release the stale lock manually |
 | Agent PR has no labels | Bookkeeping step did not run | Run `scripts/agent/labels.sh apply N "In review"` |
