@@ -522,9 +522,10 @@ scripts/ci/check-run.sh finish --name agent-review --check-run-id 12345 \
 
 ## Docs sync
 
-`scripts/check-docs.sh` is the docs drift gate behind #81. `cargo test` runs it
-through `tests/docs_scripts.rs`, so drift fails the existing `ci / test` job
-without editing a workflow. Run it directly before opening a PR:
+`scripts/check-docs.sh` is the landed local part of #81 (refs only). `cargo
+test` runs it through `tests/docs_scripts.rs`, so drift fails the existing
+`ci / test` job without editing a workflow. Run it directly before opening a
+PR:
 
 ```bash
 scripts/check-docs.sh
@@ -533,7 +534,8 @@ scripts/check-docs.sh
 The check compares code with docs in both directions:
 
 - every `Settings` field must have a `Settings::default` entry, a
-  `settings.example.json` key, and a README `## Settings file` row;
+  `settings.example.json` key, and a README `## Settings file` row, and every
+  README default must match `settings.example.json`;
 - every `Ctrl` shortcut consumed in `src/` must have a README Controls row, and
   every Controls row must still match a shortcut in the code;
 - every `PermissionDecision` variant and `ExecRisk` level must appear in
@@ -543,13 +545,17 @@ The check compares code with docs in both directions:
 `CHANGELOG.md` is intentionally not checked: release-please owns it and rewrites
 it from Conventional Commits.
 
-`agent-docsync` is the proposed PR workflow: run the read-only check, then post
-or update a `Docs drift` comment with the checker output and a unified-diff
-suggestion, and apply `docs:drift` (created by `scripts/agent/labels.sh sync`).
-The optional `fix(docs)` push uses the same
-`AGENT_PAT` flow as `agent-fix-review`, touches docs only, and is capped at one
-commit per PR; a human still merges. The workflow YAML is maintainer-owned
-because agents cannot edit `.github/workflows/*`. A minimal wiring is:
+`agent-docsync` is proposed but not yet landed in `.github/workflows/`; keep
+#81 open (`Refs #81`) until a maintainer wires it. The workflow must run the
+read-only check first, then post or update a `Docs drift` comment with the
+checker output and apply `docs:drift` (created by `scripts/agent/labels.sh
+sync`). Keep PR-controlled code away from write tokens: the check job has
+`contents: read` and persists no credentials, and a separate job downloads the
+log and performs the comment and label writes. The optional `fix(docs)` push
+uses the same `AGENT_PAT` flow as `agent-fix-review`, touches docs only, and is
+capped at one commit per PR; a human still merges. The workflow YAML is
+maintainer-owned because agents cannot edit `.github/workflows/*`. A minimal
+same-repo wiring is:
 
 ```yaml
 name: agent-docsync
@@ -557,21 +563,41 @@ on:
   pull_request:
 permissions:
   contents: read
-  pull-requests: write
-  issues: write
 jobs:
   check:
     runs-on: ubuntu-latest
+    outputs:
+      failed: ${{ steps.docs.outputs.failed }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
       - name: Check docs
         id: docs
         run: |
           set +e
           scripts/check-docs.sh > docs-drift.log 2>&1
           echo "failed=$?" >> "$GITHUB_OUTPUT"
-      - name: Comment drift
+      - name: Keep the drift log
         if: steps.docs.outputs.failed != '0'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: docs-drift
+          path: docs-drift.log
+  comment:
+    needs: check
+    if: needs.check.outputs.failed != '0'
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: read
+      pull-requests: write
+      issues: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: docs-drift
+      - name: Comment drift
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
@@ -580,6 +606,11 @@ jobs:
           gh pr comment "${{ github.event.pull_request.number }}" --body "$body"
           gh pr edit "${{ github.event.pull_request.number }}" --add-label docs:drift
 ```
+
+Fork PRs get a read-only `GITHUB_TOKEN` under `pull_request`, so the comment
+job cannot write there. Add a `workflow_run` companion like `agent-review` that
+runs with `pull-requests: write`, downloads the artifact, and never checks out
+or executes PR code.
 
 Put any docs-only autofix in a separate job that checks out the PR with
 `persist-credentials: false` and receives `AGENT_PAT` only in the publish step.
@@ -1109,9 +1140,10 @@ output format.
 - `agent-perf`: use **Actions → agent-perf → Run workflow**, or re-run the
   `scripts/perf/perf.sh measure` and `publish` commands locally with the latest
   `main` artifact as `--base`. Nightly `main` refreshes the trend.
-- `agent-docsync`: re-run the PR workflow, or run `scripts/check-docs.sh`
-  locally and add the missing README, sample settings, or security docs before
-  pushing. The check is also part of `cargo test`.
+- `agent-docsync`: once the maintainer lands the workflow, re-run the PR
+  workflow. Until then run `scripts/check-docs.sh` locally and add the missing
+  README, sample settings, or security docs before pushing. The check is also
+  part of `cargo test`.
 - `agent-todo`: use **Actions → agent-todo → Run workflow**
   (`workflow_dispatch`). It also runs every 15 minutes, fires on newly opened
   or reopened issues, and polls `Todo` status each run. Once the maintainer

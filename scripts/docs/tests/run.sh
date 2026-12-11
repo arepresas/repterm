@@ -26,6 +26,14 @@ contains() {
   esac
 }
 
+# BSD/macOS sed needs a backup suffix for -i; edit through a temp file instead.
+sed_i() {
+  local script="$1"
+  local file="$2"
+  sed "$script" "$file" > "$file.tmp"
+  mv "$file.tmp" "$file"
+}
+
 if command -v shellcheck >/dev/null 2>&1; then
   if shellcheck -x "$HELPER" "$ROOT/scripts/docs/tests/"*.sh; then
     pass "shellcheck"
@@ -58,12 +66,21 @@ else
   fail "clean tree passes (rc=$RC): $OUTPUT"
 fi
 
-sed -i '/Ctrl+F3/d' "$FIXTURE/README.md"
+sed_i '/Ctrl+F3/d' "$FIXTURE/README.md"
 run_check
 if [ "$RC" -ne 0 ] && contains "$OUTPUT" "Ctrl+F3"; then
   pass "missing Controls row is reported"
 else
   fail "missing Controls row is reported (rc=$RC): $OUTPUT"
+fi
+cp "$TMP/README.good" "$FIXTURE/README.md"
+
+sed_i '/font_size/ s/14\.0/13.0/' "$FIXTURE/README.md"
+run_check
+if [ "$RC" -ne 0 ] && contains "$OUTPUT" "Settings file defaults"; then
+  pass "README default drift is reported"
+else
+  fail "README default drift is reported (rc=$RC): $OUTPUT"
 fi
 cp "$TMP/README.good" "$FIXTURE/README.md"
 
@@ -77,7 +94,7 @@ else
 fi
 cp "$TMP/settings.good" "$FIXTURE/settings.example.json"
 
-sed -i '/\*\*Deny\*\*/d' "$FIXTURE/docs/SECURITY-AGENT.md"
+sed_i '/\*\*Deny\*\*/d' "$FIXTURE/docs/SECURITY-AGENT.md"
 run_check
 if [ "$RC" -ne 0 ] && contains "$OUTPUT" "PermissionDecision::Deny"; then
   pass "missing approval decision is reported"
@@ -86,7 +103,7 @@ else
 fi
 cp "$TMP/security.good" "$FIXTURE/docs/SECURITY-AGENT.md"
 
-sed -i 's/FOOTER_MIN_WIDTH: f32 = 700.0/FOOTER_MIN_WIDTH: f32 = 640.0/' \
+sed_i 's/FOOTER_MIN_WIDTH: f32 = 700.0/FOOTER_MIN_WIDTH: f32 = 640.0/' \
   "$FIXTURE/src/app/footer.rs"
 run_check
 if [ "$RC" -ne 0 ] && contains "$OUTPUT" "FOOTER_MIN_WIDTH"; then

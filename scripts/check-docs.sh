@@ -3,7 +3,7 @@
 #
 # Checks:
 #   - every `Settings` field is documented in README.md, has a default, and is
-#     present in settings.example.json;
+#     present in settings.example.json, with matching README defaults;
 #   - every Ctrl shortcut handled by the app has a README Controls row (and no
 #     Controls row documents a shortcut the code no longer handles);
 #   - agent approval decisions and exec risk levels are documented in
@@ -146,7 +146,8 @@ else
   if [ ! -f "$readme" ]; then
     fail "missing $readme"
   else
-    awk '
+    : > "$TMP/settings-readme-defaults-raw"
+    awk -v defaults="$TMP/settings-readme-defaults-raw" '
       /^## Settings file/ { in_section = 1; next }
       in_section && /^## / { exit }
       in_section && /^\|/ {
@@ -156,6 +157,15 @@ else
         if (count >= 2 && match(cells[2], /`[A-Za-z_][A-Za-z0-9_]*`/)) {
           key = substr(cells[2], RSTART + 1, RLENGTH - 2)
           print key
+          if (count >= 4) {
+            value = cells[3]
+            gsub(/^[[:space:]]+|[[:space:]]+$/, "", value)
+            gsub(/`/, "", value)
+            sub(/^"/, "", value)
+            sub(/"$/, "", value)
+            sub(/\.0$/, "", value)
+            printf "%s\t%s\n", key, value > defaults
+          }
         }
       }
     ' "$readme" > "$TMP/settings-readme-raw"
@@ -164,6 +174,23 @@ else
       fail "README.md has no '## Settings file' key table"
     else
       compare_with_settings "README.md Settings file table" "$TMP/settings-readme" "README.md Settings file table"
+      if [ -f "$sample_json" ]; then
+        jq -r 'to_entries[] | "\(.key)\t\(.value | tojson)"' "$sample_json" |
+          awk -F '\t' '{
+            value = $2
+            sub(/^"/, "", value)
+            sub(/"$/, "", value)
+            sub(/\.0$/, "", value)
+            printf "%s\t%s\n", $1, value
+          }' | sort > "$TMP/settings-sample-defaults"
+        sort "$TMP/settings-readme-defaults-raw" > "$TMP/settings-readme-defaults"
+        if ! diff -u "$TMP/settings-sample-defaults" "$TMP/settings-readme-defaults" \
+          > "$TMP/settings-defaults.diff"; then
+          status=1
+          echo "error: README.md Settings file defaults do not match settings.example.json:" >&2
+          sed 's/^/  /' "$TMP/settings-defaults.diff" >&2
+        fi
+      fi
     fi
   fi
 fi
