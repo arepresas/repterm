@@ -43,7 +43,8 @@ canonicalized path, so a symlink cannot claim to be inside the tab directory.
 | Read/list outside the tab directory | Approval card |
 | `write_file` / `edit_file` anywhere | Approval card with diff |
 | `write_file` / `edit_file` under `.git` | Approval card on every call |
-| `write_file` / `edit_file` with a symlink component below the tab (including dangling links) | Always deny |
+| `write_file` / `edit_file` whose resolved path still has a symlink below the tab (e.g., a dangling link) | Always deny |
+| `write_file` / `edit_file` through an existing symlink that resolves elsewhere | Approval card for the resolved path |
 | `.ssh`, `.aws`, `.kube`, `.netrc`, `.git-credentials`, `.npmrc`, `.pypirc`, `*.pem`, `*.key`, `.env*`, `id_rsa*`, `id_ed25519*` | Always deny |
 
 The approval card shows the tool, path, tab directory, reason, and for writes a
@@ -140,8 +141,9 @@ tool, path, directory, and decision. A policy allowlist match is recorded as
 recorded as `session-allow`, while a command run through the approval card is
 recorded as `approve`, so an auditor can tell automatic runs from human-approved
 ones. The directory is created with mode `0700` and the file with mode `0600` on
-Unix. File contents and API keys are never written to the audit log. Logging
-failures never block the command or the chat.
+Unix. Filesystem entries contain metadata only; file contents and the API key
+are never written to the audit log. Logging failures never block the command or
+the chat.
 
 ## Tool loop limit
 
@@ -175,8 +177,8 @@ completion cannot be tracked.
   to wrap the already-running user shell, and a full VM/namespace sandbox is
   outside the scope of this change. The approval cards and the denylist remain
   the final human gate.
-- A symlink is resolved before the path check, and writes through any symlink
-  component below the tab are denied, but a symlink created between the
+- A symlink is resolved before the path check, and writes whose resolved path
+  still has a symlink component are denied, but a symlink created between the
   approval and the write can still race the policy. Keep automatic commands
   limited to paths you trust.
 - Cancellation sends Ctrl+C only. A process that ignores SIGINT, or a child that
