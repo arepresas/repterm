@@ -94,7 +94,9 @@ pub struct App {
     model_error: Option<String>,
     models_loading: bool,
     allowed_tools: HashSet<PermissionKey>,
-    allowed_tools_cwd: Option<std::path::PathBuf>,
+    /// Raw active directory, compared to clear grants on cd or tab changes
+    /// without canonicalizing on every frame.
+    allowed_tools_raw: Option<std::path::PathBuf>,
     copy_toast: Option<std::time::Instant>,
     stats: SessionStats,
     pane_prefix: bool,
@@ -233,7 +235,7 @@ impl App {
             model_error: None,
             models_loading: false,
             allowed_tools: HashSet::new(),
-            allowed_tools_cwd: None,
+            allowed_tools_raw: None,
             copy_toast: None,
             stats: SessionStats::new(),
             pane_prefix: false,
@@ -1344,6 +1346,11 @@ impl eframe::App for App {
                 self.resolve_permission(PermissionDecision::Deny, ctx);
             }
         } else if self.tabs.chat_open()
+            && !self.settings_open
+            && !self.palette.open
+            && !self.history.palette.open
+            && !workflow_preview_open
+            && !pending_close
             && (self.chat.rx.is_some()
                 || self.chat.turn.is_some()
                 || self.chat.running_exec.is_some())

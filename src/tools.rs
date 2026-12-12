@@ -214,6 +214,12 @@ pub fn sensitive_path_reason(path: &Path) -> Option<&'static str> {
         if name == ".aws" {
             return Some("AWS credentials are always denied");
         }
+        if matches!(
+            name.as_str(),
+            ".netrc" | ".git-credentials" | ".npmrc" | ".pypirc" | ".kube"
+        ) {
+            return Some("credential files are always denied");
+        }
         if name.starts_with(".env") {
             return Some("environment files are always denied");
         }
@@ -223,7 +229,7 @@ pub fn sensitive_path_reason(path: &Path) -> Option<&'static str> {
     }
     if path
         .extension()
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("pem"))
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("pem") || ext.eq_ignore_ascii_case("key"))
     {
         return Some("certificate and key files are always denied");
     }
@@ -278,19 +284,31 @@ pub fn change_preview(call: &ToolCall, cwd: &Path, home: Option<&str>) -> Result
     let (before, after) = match name {
         ToolName::WriteFile => {
             let content = string_field(&args, "content")?;
-            let before = std::fs::read_to_string(&path).unwrap_or_default();
+            let before = read_preview_text(&path)?;
             (before, content)
         }
         ToolName::EditFile => {
             let old = string_field(&args, "old")?;
             let new = string_field(&args, "new")?;
-            let before = read_text(&path)?;
+            let before = read_preview_text(&path)?;
             let after = before.replacen(&old, &new, 1);
             (before, after)
         }
         _ => return Err("Diff preview is only available for write_file and edit_file".into()),
     };
     Ok(preview_text(&relative_path(&path, cwd), &before, &after))
+}
+
+/// Reads an existing file for the approval preview without following FIFOs,
+/// devices, or files large enough to stall or exhaust the UI thread. The real
+/// `write_file`/`edit_file` paths keep their own size checks.
+fn read_preview_text(path: &Path) -> Result<String, String> {
+    match std::fs::metadata(path) {
+        Ok(meta) if meta.is_file() && meta.len() as usize <= MAX_WRITE_BYTES => read_text(path),
+        Ok(_) => Err("Diff preview is unavailable for this file".into()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+        Err(err) => Err(format!("Could not read: {err}")),
+    }
 }
 
 fn preview_text(label: &str, before: &str, after: &str) -> String {
@@ -643,7 +661,19 @@ mod tests {
         std::fs::write(root.join(".env.local"), "TOKEN=1").unwrap();
         std::fs::write(root.join("cert.pem"), "key").unwrap();
         std::fs::write(root.join("id_rsa"), "key").unwrap();
-        for path in [".ssh/config", ".env", ".env.local", "cert.pem", "id_rsa"] {
+        for path in [
+            ".ssh/config",
+            ".env",
+            ".env.local",
+            "cert.pem",
+            "credentials.key",
+            "id_rsa",
+            ".netrc",
+            ".git-credentials",
+            ".npmrc",
+            ".pypirc",
+            ".kube/config",
+        ] {
             let read = call("read_file", &format!(r#"{{"path":"{path}","reason":"x"}}"#));
             assert!(
                 matches!(
@@ -708,6 +738,18 @@ mod tests {
         assert!(preview.contains("-two"), "{preview}");
         assert!(preview.contains("+three"), "{preview}");
         assert!(preview.contains("--- a/a.txt"), "{preview}");
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn change_preview_refuses_non_files() {
+        let root = std::env::temp_dir().join(format!("repterm-preview-dir-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("folder")).unwrap();
+        let write = call(
+            "write_file",
+            r#"{"path":"folder","content":"x","reason":"edit"}"#,
+        );
+        assert!(change_preview(&write, &root, None).is_err());
         std::fs::remove_dir_all(&root).ok();
     }
 }

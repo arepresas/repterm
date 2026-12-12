@@ -2,8 +2,8 @@ use super::ChatState;
 use crate::exec::{self, ExecDecision, ExecPolicy};
 use crate::llm::ChatMessage;
 use crate::tools::{
-    classify_tool, requires_fresh_approval, PermissionKey, ToolCall, ToolDecision, ToolName,
-    ToolOutcome,
+    change_preview, classify_tool, requires_fresh_approval, PermissionKey, ToolCall, ToolDecision,
+    ToolName, ToolOutcome,
 };
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -15,6 +15,8 @@ pub struct PermissionRequest {
     pub reason: String,
     pub index: usize,
     pub total: usize,
+    /// Computed once when the card opens, never on every repaint.
+    pub preview: Option<Result<String, String>>,
 }
 
 pub struct ToolTurn {
@@ -198,6 +200,7 @@ pub(super) fn next_tool_action_with_policy(
             reason: call_reason(call),
             index: turn.next + 1,
             total: turn.calls.len(),
+            preview: None,
         });
     }
     let Some(key) = call_permission_key(call, &turn.cwd) else {
@@ -232,9 +235,12 @@ pub(super) fn next_tool_action_with_policy(
                     grant: Grant::Once,
                 };
             }
-            // A session grant is a path prefix, but `.git` writes always need
-            // a fresh human decision.
-            if !requires_fresh_approval(&key.path) && granted_path(allowed, &key) {
+            // A session grant is a path prefix, but writes always need a fresh
+            // human decision with a diff, and `.git` paths need the same.
+            if !key.tool.is_write()
+                && !requires_fresh_approval(&key.path)
+                && granted_path(allowed, &key)
+            {
                 return ToolAction::Execute {
                     call: call.clone(),
                     grant: Grant::Session,
@@ -246,9 +252,15 @@ pub(super) fn next_tool_action_with_policy(
                 reason: call_reason(call),
                 index: turn.next + 1,
                 total: turn.calls.len(),
+                preview: write_preview(call, &turn.cwd),
             })
         }
     }
+}
+
+fn write_preview(call: &ToolCall, cwd: &Path) -> Option<Result<String, String>> {
+    matches!(call.name.as_str(), "write_file" | "edit_file")
+        .then(|| change_preview(call, cwd, std::env::var("HOME").ok().as_deref()))
 }
 
 fn granted_path(allowed: &HashSet<PermissionKey>, key: &PermissionKey) -> bool {

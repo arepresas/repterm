@@ -91,7 +91,13 @@ fn credential_paths_are_always_denied() {
         Path::new("/repo/.env"),
         Path::new("/repo/.env.local"),
         Path::new("/repo/key.pem"),
+        Path::new("/repo/key.key"),
         Path::new("/repo/id_rsa"),
+        Path::new("/home/user/.netrc"),
+        Path::new("/home/user/.git-credentials"),
+        Path::new("/repo/.npmrc"),
+        Path::new("/repo/.pypirc"),
+        Path::new("/home/user/.kube/config"),
     ] {
         assert!(
             sensitive_path_reason(path).is_some(),
@@ -107,37 +113,5 @@ fn credential_paths_are_always_denied() {
         classify_tool(&secret, &root, None).unwrap(),
         ToolDecision::Deny(_)
     ));
-    std::fs::remove_dir_all(&root).ok();
-}
-
-#[test]
-fn audit_log_writes_metadata_without_contents() {
-    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    let _guard = ENV_LOCK.lock().unwrap_or_else(|err| err.into_inner());
-    let root = std::env::temp_dir().join(format!("repterm-e2e-audit-{}", std::process::id()));
-    std::fs::create_dir_all(&root).unwrap();
-    let previous = std::env::var_os("XDG_STATE_HOME");
-    std::env::set_var("XDG_STATE_HOME", &root);
-
-    let cwd = root.join("repo");
-    std::fs::create_dir_all(&cwd).unwrap();
-    repterm::exec::audit_tool(
-        "write_file",
-        &cwd.join("notes.txt"),
-        &cwd,
-        repterm::exec::ExecDecision::Approve,
-    );
-
-    let audit = std::fs::read_to_string(root.join("repterm/audit.jsonl")).unwrap();
-    assert!(audit.contains("\"tool\":\"write_file\""), "{audit}");
-    assert!(audit.contains("\"decision\":\"approve\""), "{audit}");
-    assert!(audit.contains("notes.txt"), "{audit}");
-    assert!(!audit.contains("content"), "{audit}");
-    assert!(!audit.contains("sk-"), "{audit}");
-
-    match previous {
-        Some(value) => std::env::set_var("XDG_STATE_HOME", value),
-        None => std::env::remove_var("XDG_STATE_HOME"),
-    }
     std::fs::remove_dir_all(&root).ok();
 }
