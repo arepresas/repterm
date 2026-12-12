@@ -17,6 +17,23 @@ pub enum ToolName {
 }
 
 impl ToolName {
+    pub fn is_write(self) -> bool {
+        matches!(self, Self::WriteFile | Self::EditFile)
+    }
+}
+
+/// Result of evaluating a filesystem tool call against the path policy.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ToolDecision {
+    /// Read-only call inside the tab directory.
+    Allow,
+    /// Needs an explicit human decision (all writes and every outside path).
+    Prompt,
+    /// Never allowed, even with a previously granted session permission.
+    Deny(&'static str),
+}
+
+impl ToolName {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::ListDir => "list_dir",
@@ -176,6 +193,221 @@ pub fn resolve_path(raw: &str, cwd: &Path, home: Option<&str>) -> Result<PathBuf
 
 pub fn is_within(path: &Path, cwd: &Path) -> bool {
     path.starts_with(cwd)
+}
+
+/// True when any component below `cwd` is a symlink. A dangling link cannot be
+/// canonicalized, so it would otherwise look like a harmless in-tab path while
+/// the actual write follows the link outside the tab.
+fn has_symlink_component(path: &Path, cwd: &Path) -> bool {
+    let Ok(relative) = path.strip_prefix(cwd) else {
+        return false;
+    };
+    let mut current = cwd.to_path_buf();
+    for component in relative.components() {
+        current.push(component);
+        if std::fs::symlink_metadata(&current)
+            .is_ok_and(|metadata| metadata.file_type().is_symlink())
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn component_eq(path: &Path, name: &str) -> bool {
+    path.components()
+        .any(|component| component.as_os_str().eq_ignore_ascii_case(name))
+}
+
+/// Paths that must never be touched by the agent, even inside the tab
+/// directory. Credentials and private keys are the final red line.
+pub fn sensitive_path_reason(path: &Path) -> Option<&'static str> {
+    for component in path.components() {
+        let std::path::Component::Normal(name) = component else {
+            continue;
+        };
+        let name = name.to_string_lossy().to_ascii_lowercase();
+        if name == ".ssh" {
+            return Some("SSH directory is always denied");
+        }
+        if name == ".aws" {
+            return Some("AWS credentials are always denied");
+        }
+        if matches!(
+            name.as_str(),
+            ".netrc" | ".git-credentials" | ".npmrc" | ".pypirc" | ".kube"
+        ) {
+            return Some("credential files are always denied");
+        }
+        if name.starts_with(".env") {
+            return Some("environment files are always denied");
+        }
+        if name.starts_with("id_rsa") || name.starts_with("id_ed25519") {
+            return Some("private keys are always denied");
+        }
+    }
+    if path
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("pem") || ext.eq_ignore_ascii_case("key"))
+    {
+        return Some("certificate and key files are always denied");
+    }
+    None
+}
+
+/// Writes inside `.git` must be approved on every call: a session grant must
+/// not silently rewrite hooks, config, or object files.
+pub fn requires_fresh_approval(path: &Path) -> bool {
+    component_eq(path, ".git")
+}
+
+/// A regular file with more than one hard link can alias a denied path (for
+/// example `~/.ssh/id_rsa`) under a harmless name inside the tab directory.
+/// The name-based denylist cannot see the alias, so reject multi-linked files.
+#[cfg(unix)]
+fn hardlinked_reason(path: &Path) -> Option<&'static str> {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::metadata(path)
+        .ok()
+        .filter(|metadata| metadata.is_file() && metadata.nlink() > 1)
+        .map(|_| "hard-linked files can alias protected paths and are always denied")
+}
+
+#[cfg(not(unix))]
+fn hardlinked_reason(_path: &Path) -> Option<&'static str> {
+    None
+}
+
+/// Applies the filesystem policy. Writes always prompt so the UI can show a
+/// diff; reads inside the tab directory run automatically; sensitive paths are
+/// denied before any permission can be granted.
+pub fn classify_tool(
+    call: &ToolCall,
+    cwd: &Path,
+    home: Option<&str>,
+) -> Result<ToolDecision, String> {
+    let name =
+        ToolName::from_str(&call.name).ok_or_else(|| format!("Unknown tool: {}", call.name))?;
+    if name == ToolName::Exec {
+        return Err("exec commands run through the active terminal".into());
+    }
+    let args: Value = serde_json::from_str(&call.arguments)
+        .map_err(|e| format!("Invalid JSON arguments: {e}"))?;
+    let raw = string_field(&args, "path")?;
+    // Check the lexical path as well as the resolved one: a symlink such as
+    // `~/.ssh -> ~/dotfiles/ssh` would otherwise lose the sensitive name after
+    // canonicalization and fall back to an approval prompt.
+    if let Some(reason) = sensitive_path_reason(Path::new(&raw)) {
+        return Ok(ToolDecision::Deny(reason));
+    }
+    let path = resolve_path(&raw, cwd, home)?;
+    if let Some(reason) = sensitive_path_reason(&path) {
+        return Ok(ToolDecision::Deny(reason));
+    }
+    if let Some(reason) = hardlinked_reason(&path) {
+        return Ok(ToolDecision::Deny(reason));
+    }
+    if name.is_write() {
+        // A dangling symlink stays unresolved, so the path still looks like it
+        // is inside the tab even though the write would follow it elsewhere.
+        if has_symlink_component(&path, cwd) {
+            return Ok(ToolDecision::Deny(
+                "writes through symlinks are always denied",
+            ));
+        }
+        return Ok(ToolDecision::Prompt);
+    }
+    if requires_fresh_approval(&path) || requires_fresh_approval(Path::new(&raw)) {
+        return Ok(ToolDecision::Prompt);
+    }
+    if is_within(&path, cwd) {
+        Ok(ToolDecision::Allow)
+    } else {
+        Ok(ToolDecision::Prompt)
+    }
+}
+
+/// Builds a compact before/after preview for the approval card. It is data for
+/// the human reviewer and is never written to the audit log.
+pub fn change_preview(call: &ToolCall, cwd: &Path, home: Option<&str>) -> Result<String, String> {
+    let name =
+        ToolName::from_str(&call.name).ok_or_else(|| format!("Unknown tool: {}", call.name))?;
+    let args: Value = serde_json::from_str(&call.arguments)
+        .map_err(|e| format!("Invalid JSON arguments: {e}"))?;
+    let raw = string_field(&args, "path")?;
+    let path = resolve_path(&raw, cwd, home)?;
+    let (before, after) = match name {
+        ToolName::WriteFile => {
+            let content = string_field(&args, "content")?;
+            let before = read_preview_text(&path)?;
+            (before, content)
+        }
+        ToolName::EditFile => {
+            let old = string_field(&args, "old")?;
+            let new = string_field(&args, "new")?;
+            let before = read_preview_text(&path)?;
+            let after = before.replacen(&old, &new, 1);
+            (before, after)
+        }
+        _ => return Err("Diff preview is only available for write_file and edit_file".into()),
+    };
+    Ok(preview_text(&relative_path(&path, cwd), &before, &after))
+}
+
+/// Reads an existing file for the approval preview without following FIFOs,
+/// devices, or files large enough to stall or exhaust the UI thread. The real
+/// `write_file`/`edit_file` paths keep their own size checks.
+fn read_preview_text(path: &Path) -> Result<String, String> {
+    match std::fs::metadata(path) {
+        Ok(meta) if meta.is_file() && meta.len() as usize <= MAX_WRITE_BYTES => read_text(path),
+        Ok(_) => Err("Diff preview is unavailable for this file".into()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+        Err(err) => Err(format!("Could not read: {err}")),
+    }
+}
+
+fn preview_text(label: &str, before: &str, after: &str) -> String {
+    const MAX_PREVIEW_LINES: usize = 160;
+    let old: Vec<&str> = before.lines().collect();
+    let new: Vec<&str> = after.lines().collect();
+    let mut start = 0;
+    while start < old.len() && start < new.len() && old[start] == new[start] {
+        start += 1;
+    }
+    let mut old_end = old.len();
+    let mut new_end = new.len();
+    while old_end > start && new_end > start && old[old_end - 1] == new[new_end - 1] {
+        old_end -= 1;
+        new_end -= 1;
+    }
+
+    let mut out = format!("--- a/{label}\n+++ b/{label}\n");
+    if old_end == start && new_end == start {
+        out.push_str("(no changes)\n");
+        return out;
+    }
+    let mut lines = 0;
+    for line in &old[start..old_end] {
+        if lines >= MAX_PREVIEW_LINES {
+            out.push_str("... (preview truncated)\n");
+            return out;
+        }
+        out.push('-');
+        out.push_str(line);
+        out.push('\n');
+        lines += 1;
+    }
+    for line in &new[start..new_end] {
+        if lines >= MAX_PREVIEW_LINES {
+            out.push_str("... (preview truncated)\n");
+            return out;
+        }
+        out.push('+');
+        out.push_str(line);
+        out.push('\n');
+        lines += 1;
+    }
+    out
 }
 
 fn relative_path(path: &Path, cwd: &Path) -> String {
@@ -446,5 +678,202 @@ mod tests {
                 .unwrap();
             assert!(required.iter().any(|v| v == "reason"));
         }
+    }
+
+    fn call(name: &str, arguments: &str) -> ToolCall {
+        ToolCall {
+            id: "test".into(),
+            name: name.into(),
+            arguments: arguments.into(),
+        }
+    }
+
+    #[test]
+    fn writes_always_need_a_diff_prompt_even_inside_cwd() {
+        let root =
+            std::env::temp_dir().join(format!("repterm-policy-write-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let root = std::fs::canonicalize(&root).unwrap();
+        let write = call(
+            "write_file",
+            r#"{"path":"notes.txt","content":"hello\n","reason":"create"}"#,
+        );
+        assert_eq!(
+            classify_tool(&write, &root, None).unwrap(),
+            ToolDecision::Prompt
+        );
+        let read = call("read_file", r#"{"path":"notes.txt","reason":"inspect"}"#);
+        assert_eq!(
+            classify_tool(&read, &root, None).unwrap(),
+            ToolDecision::Allow
+        );
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn sensitive_paths_are_denied_before_any_grant() {
+        let root = std::env::temp_dir().join(format!("repterm-secret-{}", std::process::id()));
+        std::fs::create_dir_all(root.join(".ssh")).unwrap();
+        std::fs::write(root.join(".env.local"), "TOKEN=1").unwrap();
+        std::fs::write(root.join("cert.pem"), "key").unwrap();
+        std::fs::write(root.join("id_rsa"), "key").unwrap();
+        for path in [
+            ".ssh/config",
+            ".env",
+            ".env.local",
+            "cert.pem",
+            "credentials.key",
+            "id_rsa",
+            ".netrc",
+            ".git-credentials",
+            ".npmrc",
+            ".pypirc",
+            ".kube/config",
+        ] {
+            let read = call("read_file", &format!(r#"{{"path":"{path}","reason":"x"}}"#));
+            assert!(
+                matches!(
+                    classify_tool(&read, &root, None).unwrap(),
+                    ToolDecision::Deny(_)
+                ),
+                "{path} must be denied"
+            );
+        }
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn git_directory_writes_require_fresh_approval() {
+        let root = std::env::temp_dir().join(format!("repterm-git-write-{}", std::process::id()));
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        let write = call(
+            "write_file",
+            r#"{"path":".git/config","content":"[core]\n","reason":"edit"}"#,
+        );
+        assert_eq!(
+            classify_tool(&write, &root, None).unwrap(),
+            ToolDecision::Prompt
+        );
+        let read = call("read_file", r#"{"path":".git/config","reason":"inspect"}"#);
+        assert_eq!(
+            classify_tool(&read, &root, None).unwrap(),
+            ToolDecision::Prompt,
+            "reads under .git must not auto-run; config can hold credentials"
+        );
+        assert!(requires_fresh_approval(
+            &resolve_path(".git/config", &root, None).unwrap()
+        ));
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn outside_writes_and_reads_prompt() {
+        let root = std::env::temp_dir().join(format!("repterm-outside-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("repo")).unwrap();
+        let cwd = root.join("repo");
+        let write = call(
+            "write_file",
+            r#"{"path":"../escape.txt","content":"owned","reason":"x"}"#,
+        );
+        let read = call("read_file", r#"{"path":"../secret","reason":"x"}"#);
+        assert_eq!(
+            classify_tool(&write, &cwd, None).unwrap(),
+            ToolDecision::Prompt
+        );
+        assert_eq!(
+            classify_tool(&read, &cwd, None).unwrap(),
+            ToolDecision::Prompt
+        );
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn change_preview_shows_removed_and_added_lines() {
+        let root = std::env::temp_dir().join(format!("repterm-preview-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let root = std::fs::canonicalize(&root).unwrap();
+        std::fs::write(root.join("a.txt"), "one\ntwo\n").unwrap();
+        let write = call(
+            "write_file",
+            r#"{"path":"a.txt","content":"one\nthree\n","reason":"edit"}"#,
+        );
+        let preview = change_preview(&write, &root, None).unwrap();
+        assert!(preview.contains("-two"), "{preview}");
+        assert!(preview.contains("+three"), "{preview}");
+        assert!(preview.contains("--- a/a.txt"), "{preview}");
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn change_preview_shows_edit_file_change() {
+        let root =
+            std::env::temp_dir().join(format!("repterm-preview-edit-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let root = std::fs::canonicalize(&root).unwrap();
+        std::fs::write(root.join("a.txt"), "one\ntwo\n").unwrap();
+        let edit = call(
+            "edit_file",
+            r#"{"path":"a.txt","old":"two","new":"three","reason":"edit"}"#,
+        );
+        let preview = change_preview(&edit, &root, None).unwrap();
+        assert!(preview.contains("-two"), "{preview}");
+        assert!(preview.contains("+three"), "{preview}");
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_sensitive_directory_is_denied_by_name() {
+        let root = std::env::temp_dir().join(format!("repterm-symlink-ssh-{}", std::process::id()));
+        let cwd = root.join("repo");
+        std::fs::create_dir_all(cwd.join("keys")).unwrap();
+        std::fs::write(cwd.join("keys/config"), "Host *").unwrap();
+        std::os::unix::fs::symlink(cwd.join("keys"), cwd.join(".ssh")).unwrap();
+        let cwd = std::fs::canonicalize(&cwd).unwrap();
+        let read = call("read_file", r#"{"path":".ssh/config","reason":"x"}"#);
+        assert!(matches!(
+            classify_tool(&read, &cwd, None).unwrap(),
+            ToolDecision::Deny(_)
+        ));
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hard_linked_files_are_denied() {
+        let root = std::env::temp_dir().join(format!("repterm-hardlink-{}", std::process::id()));
+        let cwd = root.join("repo");
+        std::fs::create_dir_all(&cwd).unwrap();
+        std::fs::write(root.join("secret"), "TOKEN=1").unwrap();
+        std::fs::hard_link(root.join("secret"), cwd.join("notes.txt")).unwrap();
+        let cwd = std::fs::canonicalize(&cwd).unwrap();
+        for (name, arguments) in [
+            ("read_file", r#"{"path":"notes.txt","reason":"x"}"#),
+            (
+                "write_file",
+                r#"{"path":"notes.txt","content":"owned","reason":"x"}"#,
+            ),
+        ] {
+            assert!(
+                matches!(
+                    classify_tool(&call(name, arguments), &cwd, None).unwrap(),
+                    ToolDecision::Deny(_)
+                ),
+                "{name} on a hardlink must be denied"
+            );
+        }
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn change_preview_refuses_non_files() {
+        let root = std::env::temp_dir().join(format!("repterm-preview-dir-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("folder")).unwrap();
+        let write = call(
+            "write_file",
+            r#"{"path":"folder","content":"x","reason":"edit"}"#,
+        );
+        assert!(change_preview(&write, &root, None).is_err());
+        std::fs::remove_dir_all(&root).ok();
     }
 }

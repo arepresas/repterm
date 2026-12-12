@@ -60,6 +60,8 @@ pub struct Settings {
     pub agent_exec: bool,
     /// Commands that run without a prompt while agent execute mode is on.
     pub exec_allowlist: Vec<String>,
+    /// Per-turn tool loop cap: 4, 8 (default), or 16.
+    pub agent_max_rounds: u8,
 }
 
 impl std::fmt::Debug for Settings {
@@ -92,6 +94,7 @@ impl std::fmt::Debug for Settings {
             .field("palette_history", &self.palette_history)
             .field("agent_exec", &self.agent_exec)
             .field("exec_allowlist", &self.exec_allowlist)
+            .field("agent_max_rounds", &self.agent_max_rounds)
             .finish()
     }
 }
@@ -126,6 +129,18 @@ impl Default for Settings {
                 .iter()
                 .map(|command| (*command).to_owned())
                 .collect(),
+            agent_max_rounds: 8,
+        }
+    }
+}
+
+impl Settings {
+    /// Only the documented choices are accepted; unknown values fall back to 8.
+    pub fn max_tool_rounds(&self) -> usize {
+        match self.agent_max_rounds {
+            4 => 4,
+            16 => 16,
+            _ => 8,
         }
     }
 }
@@ -224,6 +239,19 @@ mod tests {
                 .map(|command| (*command).to_owned())
                 .collect::<Vec<_>>()
         );
+        assert_eq!(s.agent_max_rounds, 8);
+        assert_eq!(s.max_tool_rounds(), 8);
+    }
+
+    #[test]
+    fn max_tool_rounds_accepts_documented_values_only() {
+        for (raw, expected) in [(4, 4), (8, 8), (16, 16), (5, 8)] {
+            let settings = Settings {
+                agent_max_rounds: raw,
+                ..Settings::default()
+            };
+            assert_eq!(settings.max_tool_rounds(), expected);
+        }
     }
 
     #[test]
@@ -268,6 +296,7 @@ mod tests {
             palette_history: vec!["command.new-tab".into(), "git.branch.main".into()],
             agent_exec: true,
             exec_allowlist: vec!["make test".into(), "git status --short".into()],
+            agent_max_rounds: 16,
         };
         s.save_to(&path).unwrap();
         assert_eq!(load_from(&path).api_key, "secret");
@@ -301,6 +330,7 @@ mod tests {
             load_from(&path).exec_allowlist,
             vec!["make test".to_owned(), "git status --short".to_owned()]
         );
+        assert_eq!(load_from(&path).agent_max_rounds, 16);
         std::fs::remove_dir_all(&dir).ok();
     }
 

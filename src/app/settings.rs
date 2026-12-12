@@ -27,6 +27,7 @@ pub(super) struct SettingsForm {
     pub palette_history: Vec<String>,
     pub agent_exec: bool,
     pub exec_allowlist: String,
+    pub agent_max_rounds: u8,
 }
 
 impl SettingsForm {
@@ -51,6 +52,12 @@ impl SettingsForm {
             palette_history: settings.palette_history.clone(),
             agent_exec: settings.agent_exec,
             exec_allowlist: settings.exec_allowlist.join("\n"),
+            // Normalize persisted values so the combo box matches the rounds
+            // actually used by max_tool_rounds().
+            agent_max_rounds: match settings.agent_max_rounds {
+                4 | 16 => settings.agent_max_rounds,
+                _ => 8,
+            },
         }
     }
 
@@ -94,6 +101,7 @@ impl SettingsForm {
                 .filter(|line| !line.is_empty())
                 .map(str::to_owned)
                 .collect(),
+            agent_max_rounds: self.agent_max_rounds,
         }
     }
 }
@@ -303,6 +311,24 @@ impl App {
                         .desired_width(f32::INFINITY)
                         .hint_text("ls\nmake test"),
                 );
+                ui.horizontal(|ui| {
+                    ui.label("Max tool rounds");
+                    egui::ComboBox::from_id_salt("agent-max-rounds")
+                        .selected_text(form.agent_max_rounds.to_string())
+                        .show_ui(ui, |ui| {
+                            for rounds in [4u8, 8, 16] {
+                                if ui
+                                    .selectable_label(
+                                        form.agent_max_rounds == rounds,
+                                        rounds.to_string(),
+                                    )
+                                    .clicked()
+                                {
+                                    form.agent_max_rounds = rounds;
+                                }
+                            }
+                        });
+                });
                 ui.checkbox(&mut show_footer, "Show session footer")
                     .on_hover_text("Shows directory, shell, tab, CPU/RAM, model and clock at the bottom.");
                 ui.horizontal(|ui| {
@@ -601,6 +627,7 @@ mod tests {
             palette_history: vec!["command.new-tab".into()],
             agent_exec: true,
             exec_allowlist: "ls\nmake test\n".into(),
+            agent_max_rounds: 16,
         };
         assert_eq!(form.validate(), Err("base_url required"));
         form.base_url = "http://localhost:4000/v1".into();
@@ -609,11 +636,26 @@ mod tests {
         assert_eq!(settings.api_key, "k");
         assert_eq!(settings.model, "m");
         assert!(settings.agent_exec);
+        assert_eq!(settings.agent_max_rounds, 16);
         assert!(!settings.history_suggestions);
         assert_eq!(settings.palette_history, vec!["command.new-tab".to_owned()]);
         assert_eq!(
             settings.exec_allowlist,
             vec!["ls".to_owned(), "make test".to_owned()]
         );
+    }
+
+    #[test]
+    fn settings_form_normalizes_unknown_round_values() {
+        for (raw, expected) in [(4, 4), (8, 8), (16, 16), (5, 8), (0, 8)] {
+            let settings = crate::settings::Settings {
+                agent_max_rounds: raw,
+                ..Default::default()
+            };
+            assert_eq!(
+                SettingsForm::from_settings(&settings).agent_max_rounds,
+                expected
+            );
+        }
     }
 }

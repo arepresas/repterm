@@ -747,6 +747,35 @@ pub fn unique_nonce() -> String {
 /// Appends one JSON line to the agent audit log. Failures are ignored because
 /// auditing must never break the chat or the terminal.
 pub fn audit(command: &str, cwd: &Path, decision: ExecDecision, risk: ExecRisk) {
+    append_audit(serde_json::json!({
+        "timestamp": audit_timestamp(),
+        "command": command,
+        "cwd": cwd.display().to_string(),
+        "decision": decision.as_str(),
+        "risk": risk.label(),
+    }));
+}
+
+/// Records a filesystem tool decision. Only metadata is logged: the path,
+/// tool name and decision, never file contents or credentials.
+pub fn audit_tool(tool: &str, path: &Path, cwd: &Path, decision: ExecDecision) {
+    append_audit(serde_json::json!({
+        "timestamp": audit_timestamp(),
+        "tool": tool,
+        "path": path.display().to_string(),
+        "cwd": cwd.display().to_string(),
+        "decision": decision.as_str(),
+    }));
+}
+
+fn audit_timestamp() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .unwrap_or(0)
+}
+
+fn append_audit(event: serde_json::Value) {
     let Some(path) = audit_path() else {
         return;
     };
@@ -761,17 +790,6 @@ pub fn audit(command: &str, cwd: &Path, decision: ExecDecision, risk: ExecRisk) 
         use std::os::unix::fs::PermissionsExt;
         let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
     }
-    let timestamp = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_secs())
-        .unwrap_or(0);
-    let event = serde_json::json!({
-        "timestamp": timestamp,
-        "command": command,
-        "cwd": cwd.display().to_string(),
-        "decision": decision.as_str(),
-        "risk": risk.label(),
-    });
     let mut line = event.to_string();
     line.push('\n');
     #[cfg(unix)]
