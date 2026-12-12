@@ -5,7 +5,6 @@ use crate::chat_view;
 use crate::exec::{self, ExecDecision, ExecPolicy};
 use crate::llm::{ChatMessage, Role};
 use crate::theme::Theme;
-use crate::tools::change_preview;
 
 impl App {
     /// Selectable labels emit `TextSelectionSettled` when the user finishes a
@@ -68,16 +67,7 @@ impl App {
         } else {
             rows[2].1 = cwd;
         }
-        let preview =
-            if !is_exec && matches!(request.call.name.as_str(), "write_file" | "edit_file") {
-                Some(change_preview(
-                    &request.call,
-                    &turn.cwd,
-                    std::env::var("HOME").ok().as_deref(),
-                ))
-            } else {
-                None
-            };
+        let preview = request.preview.as_ref();
         let mut decision = None;
 
         let modal = egui::Modal::new(egui::Id::unique("repterm-tool-permission")).show(ctx, |ui| {
@@ -103,7 +93,7 @@ impl App {
                     ui.monospace(value);
                 });
             }
-            if let Some(preview) = &preview {
+            if let Some(preview) = preview {
                 ui.separator();
                 ui.strong("Diff preview");
                 match preview {

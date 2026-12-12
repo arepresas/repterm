@@ -40,14 +40,6 @@ impl App {
                 format!("AI {}", self.settings.model)
             }
         });
-        let usage = self.tabs.chat_open().then(|| {
-            let usage = self.chat.usage;
-            let cost = usage.cost(
-                self.settings.input_cost_per_million,
-                self.settings.output_cost_per_million,
-            );
-            format!("AI ~{} tok ${cost:.4}", usage.total())
-        });
         let cpu = self.stats.cpu_label();
         let ram = self.stats.ram_label();
         let clock = self.stats.clock.clone();
@@ -68,9 +60,6 @@ impl App {
                         footer_text(ui, &clock);
                         if let Some(model) = &model {
                             footer_text(ui, model);
-                        }
-                        if let Some(usage) = &usage {
-                            footer_text(ui, usage);
                         }
                         if let Some(broadcast) = broadcast {
                             footer_text(ui, broadcast);
