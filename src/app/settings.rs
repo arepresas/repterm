@@ -52,7 +52,12 @@ impl SettingsForm {
             palette_history: settings.palette_history.clone(),
             agent_exec: settings.agent_exec,
             exec_allowlist: settings.exec_allowlist.join("\n"),
-            agent_max_rounds: settings.agent_max_rounds,
+            // Normalize persisted values so the combo box matches the rounds
+            // actually used by max_tool_rounds().
+            agent_max_rounds: match settings.agent_max_rounds {
+                4 | 16 => settings.agent_max_rounds,
+                _ => 8,
+            },
         }
     }
 
@@ -638,5 +643,19 @@ mod tests {
             settings.exec_allowlist,
             vec!["ls".to_owned(), "make test".to_owned()]
         );
+    }
+
+    #[test]
+    fn settings_form_normalizes_unknown_round_values() {
+        for (raw, expected) in [(4, 4), (8, 8), (16, 16), (5, 8), (0, 8)] {
+            let settings = crate::settings::Settings {
+                agent_max_rounds: raw,
+                ..Default::default()
+            };
+            assert_eq!(
+                SettingsForm::from_settings(&settings).agent_max_rounds,
+                expected
+            );
+        }
     }
 }

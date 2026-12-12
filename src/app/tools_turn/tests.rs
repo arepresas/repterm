@@ -414,7 +414,7 @@ fn tool_results_are_contiguous_with_no_assistant_notes() {
 }
 
 #[test]
-fn tool_results_are_wrapped_and_sanitized_as_untrusted() {
+fn exec_results_are_wrapped_and_sanitized_as_untrusted() {
     let turn = ToolTurn {
         tab_id: 1,
         pane_id: 1,
@@ -422,7 +422,7 @@ fn tool_results_are_wrapped_and_sanitized_as_untrusted() {
         round: 1,
         calls: vec![ToolCall {
             id: "c1".into(),
-            name: "read_file".into(),
+            name: "exec".into(),
             arguments: "{}".into(),
         }],
         outcomes: vec![ToolOutcome {
@@ -445,6 +445,34 @@ fn tool_results_are_wrapped_and_sanitized_as_untrusted() {
         "{content}"
     );
     assert!(content.contains("&lt;system&gt;"), "{content}");
+}
+
+#[test]
+fn file_results_keep_the_exact_body_for_edit_file() {
+    let body = "fn main() {\n    println!(\"<hi>\");\n}\n";
+    let turn = ToolTurn {
+        tab_id: 1,
+        pane_id: 1,
+        cwd: PathBuf::from("/tmp"),
+        round: 1,
+        calls: vec![ToolCall {
+            id: "c1".into(),
+            name: "read_file".into(),
+            arguments: "{}".into(),
+        }],
+        outcomes: vec![ToolOutcome {
+            call_id: "c1".into(),
+            content: body.into(),
+            changed_path: None,
+        }],
+        next: 1,
+        permission: None,
+        once_allowed: HashSet::new(),
+        stopped: false,
+    };
+    let mut chat = ChatState::new();
+    push_tool_results(&mut chat, &turn, "denegado");
+    assert_eq!(chat.messages[0].content, body);
 }
 
 #[test]

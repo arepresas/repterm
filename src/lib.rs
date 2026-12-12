@@ -1,6 +1,6 @@
 //! Library surface for headless tests.
 //!
-<//! The desktop application is still built from `src/main.rs`; integration tests
+//! The desktop application is still built from `src/main.rs`; integration tests
 //! link this target to arrange real tabs, PTYs, and saved workspaces without
 //! starting a display server, and to exercise the window-independent execute
 //! policy and tool/LLM helpers (`tests/exec_policy.rs`, `tests/agent_policy.rs`)
