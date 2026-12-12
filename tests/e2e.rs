@@ -206,10 +206,20 @@ fn gui_smoke_keeps_the_window_alive() {
         .spawn()
         .expect("spawn the repterm GUI");
 
-    // A successful launch opens a window and stays in the event loop. Any exit
-    // during this window means the GUI failed to initialize.
-    std::thread::sleep(Duration::from_secs(2));
-    if let Some(status) = child.try_wait().expect("poll the GUI process") {
+    // A successful launch opens a window and stays in the event loop. Poll for
+    // a bounded window so an early crash fails instead of being killed after a
+    // sleep and counted as a pass.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut exited = None;
+    while Instant::now() < deadline {
+        if let Some(status) = child.try_wait().expect("poll the GUI process") {
+            exited = Some(status);
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+
+    if let Some(status) = exited {
         let output = child.wait_with_output().expect("read GUI output");
         let stderr = String::from_utf8_lossy(&output.stderr);
         // Minimal containers can provide xvfb but omit winit's X11 keyboard
