@@ -17,6 +17,23 @@ pub enum ToolName {
 }
 
 impl ToolName {
+    pub fn is_write(self) -> bool {
+        matches!(self, Self::WriteFile | Self::EditFile)
+    }
+}
+
+/// Result of evaluating a filesystem tool call against the path policy.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ToolDecision {
+    /// Read-only call inside the tab directory.
+    Allow,
+    /// Needs an explicit human decision (all writes and every outside path).
+    Prompt,
+    /// Never allowed, even with a previously granted session permission.
+    Deny(&'static str),
+}
+
+impl ToolName {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::ListDir => "list_dir",
@@ -176,6 +193,148 @@ pub fn resolve_path(raw: &str, cwd: &Path, home: Option<&str>) -> Result<PathBuf
 
 pub fn is_within(path: &Path, cwd: &Path) -> bool {
     path.starts_with(cwd)
+}
+
+fn component_eq(path: &Path, name: &str) -> bool {
+    path.components()
+        .any(|component| component.as_os_str().eq_ignore_ascii_case(name))
+}
+
+/// Paths that must never be touched by the agent, even inside the tab
+/// directory. Credentials and private keys are the final red line.
+pub fn sensitive_path_reason(path: &Path) -> Option<&'static str> {
+    for component in path.components() {
+        let std::path::Component::Normal(name) = component else {
+            continue;
+        };
+        let name = name.to_string_lossy().to_ascii_lowercase();
+        if name == ".ssh" {
+            return Some("SSH directory is always denied");
+        }
+        if name == ".aws" {
+            return Some("AWS credentials are always denied");
+        }
+        if name.starts_with(".env") {
+            return Some("environment files are always denied");
+        }
+        if name.starts_with("id_rsa") || name.starts_with("id_ed25519") {
+            return Some("private keys are always denied");
+        }
+    }
+    if path
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("pem"))
+    {
+        return Some("certificate and key files are always denied");
+    }
+    None
+}
+
+/// Writes inside `.git` must be approved on every call: a session grant must
+/// not silently rewrite hooks, config, or object files.
+pub fn requires_fresh_approval(path: &Path) -> bool {
+    component_eq(path, ".git")
+}
+
+/// Applies the filesystem policy. Writes always prompt so the UI can show a
+/// diff; reads inside the tab directory run automatically; sensitive paths are
+/// denied before any permission can be granted.
+pub fn classify_tool(
+    call: &ToolCall,
+    cwd: &Path,
+    home: Option<&str>,
+) -> Result<ToolDecision, String> {
+    let name =
+        ToolName::from_str(&call.name).ok_or_else(|| format!("Unknown tool: {}", call.name))?;
+    if name == ToolName::Exec {
+        return Err("exec commands run through the active terminal".into());
+    }
+    let args: Value = serde_json::from_str(&call.arguments)
+        .map_err(|e| format!("Invalid JSON arguments: {e}"))?;
+    let raw = string_field(&args, "path")?;
+    let path = resolve_path(&raw, cwd, home)?;
+    if let Some(reason) = sensitive_path_reason(&path) {
+        return Ok(ToolDecision::Deny(reason));
+    }
+    if name.is_write() {
+        return Ok(ToolDecision::Prompt);
+    }
+    if is_within(&path, cwd) {
+        Ok(ToolDecision::Allow)
+    } else {
+        Ok(ToolDecision::Prompt)
+    }
+}
+
+/// Builds a compact before/after preview for the approval card. It is data for
+/// the human reviewer and is never written to the audit log.
+pub fn change_preview(call: &ToolCall, cwd: &Path, home: Option<&str>) -> Result<String, String> {
+    let name =
+        ToolName::from_str(&call.name).ok_or_else(|| format!("Unknown tool: {}", call.name))?;
+    let args: Value = serde_json::from_str(&call.arguments)
+        .map_err(|e| format!("Invalid JSON arguments: {e}"))?;
+    let raw = string_field(&args, "path")?;
+    let path = resolve_path(&raw, cwd, home)?;
+    let (before, after) = match name {
+        ToolName::WriteFile => {
+            let content = string_field(&args, "content")?;
+            let before = std::fs::read_to_string(&path).unwrap_or_default();
+            (before, content)
+        }
+        ToolName::EditFile => {
+            let old = string_field(&args, "old")?;
+            let new = string_field(&args, "new")?;
+            let before = read_text(&path)?;
+            let after = before.replacen(&old, &new, 1);
+            (before, after)
+        }
+        _ => return Err("Diff preview is only available for write_file and edit_file".into()),
+    };
+    Ok(preview_text(&relative_path(&path, cwd), &before, &after))
+}
+
+fn preview_text(label: &str, before: &str, after: &str) -> String {
+    const MAX_PREVIEW_LINES: usize = 160;
+    let old: Vec<&str> = before.lines().collect();
+    let new: Vec<&str> = after.lines().collect();
+    let mut start = 0;
+    while start < old.len() && start < new.len() && old[start] == new[start] {
+        start += 1;
+    }
+    let mut old_end = old.len();
+    let mut new_end = new.len();
+    while old_end > start && new_end > start && old[old_end - 1] == new[new_end - 1] {
+        old_end -= 1;
+        new_end -= 1;
+    }
+
+    let mut out = format!("--- a/{label}\n+++ b/{label}\n");
+    if old_end == start && new_end == start {
+        out.push_str("(no changes)\n");
+        return out;
+    }
+    let mut lines = 0;
+    for line in &old[start..old_end] {
+        if lines >= MAX_PREVIEW_LINES {
+            out.push_str("... (preview truncated)\n");
+            return out;
+        }
+        out.push('-');
+        out.push_str(line);
+        out.push('\n');
+        lines += 1;
+    }
+    for line in &new[start..new_end] {
+        if lines >= MAX_PREVIEW_LINES {
+            out.push_str("... (preview truncated)\n");
+            return out;
+        }
+        out.push('+');
+        out.push_str(line);
+        out.push('\n');
+        lines += 1;
+    }
+    out
 }
 
 fn relative_path(path: &Path, cwd: &Path) -> String {
@@ -446,5 +605,109 @@ mod tests {
                 .unwrap();
             assert!(required.iter().any(|v| v == "reason"));
         }
+    }
+
+    fn call(name: &str, arguments: &str) -> ToolCall {
+        ToolCall {
+            id: "test".into(),
+            name: name.into(),
+            arguments: arguments.into(),
+        }
+    }
+
+    #[test]
+    fn writes_always_need_a_diff_prompt_even_inside_cwd() {
+        let root =
+            std::env::temp_dir().join(format!("repterm-policy-write-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let write = call(
+            "write_file",
+            r#"{"path":"notes.txt","content":"hello\n","reason":"create"}"#,
+        );
+        assert_eq!(
+            classify_tool(&write, &root, None).unwrap(),
+            ToolDecision::Prompt
+        );
+        let read = call("read_file", r#"{"path":"notes.txt","reason":"inspect"}"#);
+        assert_eq!(
+            classify_tool(&read, &root, None).unwrap(),
+            ToolDecision::Allow
+        );
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn sensitive_paths_are_denied_before_any_grant() {
+        let root = std::env::temp_dir().join(format!("repterm-secret-{}", std::process::id()));
+        std::fs::create_dir_all(root.join(".ssh")).unwrap();
+        std::fs::write(root.join(".env.local"), "TOKEN=1").unwrap();
+        std::fs::write(root.join("cert.pem"), "key").unwrap();
+        std::fs::write(root.join("id_rsa"), "key").unwrap();
+        for path in [".ssh/config", ".env", ".env.local", "cert.pem", "id_rsa"] {
+            let read = call("read_file", &format!(r#"{{"path":"{path}","reason":"x"}}"#));
+            assert!(
+                matches!(
+                    classify_tool(&read, &root, None).unwrap(),
+                    ToolDecision::Deny(_)
+                ),
+                "{path} must be denied"
+            );
+        }
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn git_directory_writes_require_fresh_approval() {
+        let root = std::env::temp_dir().join(format!("repterm-git-write-{}", std::process::id()));
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        let write = call(
+            "write_file",
+            r#"{"path":".git/config","content":"[core]\n","reason":"edit"}"#,
+        );
+        assert_eq!(
+            classify_tool(&write, &root, None).unwrap(),
+            ToolDecision::Prompt
+        );
+        assert!(requires_fresh_approval(
+            &resolve_path(".git/config", &root, None).unwrap()
+        ));
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn outside_writes_and_reads_prompt() {
+        let root = std::env::temp_dir().join(format!("repterm-outside-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("repo")).unwrap();
+        let cwd = root.join("repo");
+        let write = call(
+            "write_file",
+            r#"{"path":"../escape.txt","content":"owned","reason":"x"}"#,
+        );
+        let read = call("read_file", r#"{"path":"../secret","reason":"x"}"#);
+        assert_eq!(
+            classify_tool(&write, &cwd, None).unwrap(),
+            ToolDecision::Prompt
+        );
+        assert_eq!(
+            classify_tool(&read, &cwd, None).unwrap(),
+            ToolDecision::Prompt
+        );
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn change_preview_shows_removed_and_added_lines() {
+        let root = std::env::temp_dir().join(format!("repterm-preview-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("a.txt"), "one\ntwo\n").unwrap();
+        let write = call(
+            "write_file",
+            r#"{"path":"a.txt","content":"one\nthree\n","reason":"edit"}"#,
+        );
+        let preview = change_preview(&write, &root, None).unwrap();
+        assert!(preview.contains("-two"), "{preview}");
+        assert!(preview.contains("+three"), "{preview}");
+        assert!(preview.contains("--- a/a.txt"), "{preview}");
+        std::fs::remove_dir_all(&root).ok();
     }
 }

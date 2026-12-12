@@ -94,6 +94,7 @@ pub struct App {
     model_error: Option<String>,
     models_loading: bool,
     allowed_tools: HashSet<PermissionKey>,
+    allowed_tools_cwd: Option<std::path::PathBuf>,
     copy_toast: Option<std::time::Instant>,
     stats: SessionStats,
     pane_prefix: bool,
@@ -232,6 +233,7 @@ impl App {
             model_error: None,
             models_loading: false,
             allowed_tools: HashSet::new(),
+            allowed_tools_cwd: None,
             copy_toast: None,
             stats: SessionStats::new(),
             pane_prefix: false,
@@ -1151,6 +1153,7 @@ impl eframe::App for App {
                 self.tabs.note_user_input(pane_id);
             }
         }
+        self.expire_tool_grants();
         self.poll_chat(ctx);
         self.commit_agent_output();
 
@@ -1311,7 +1314,11 @@ impl eframe::App for App {
             && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
         {
             exit_agent = true;
-            if self.chat.rx.is_some() {
+            if self.chat.rx.is_some()
+                || self.chat.turn.is_some()
+                || self.chat.running_exec.is_some()
+                || self.chat.pending_exec.is_some()
+            {
                 self.cancel_chat(ctx);
             }
             self.commit_agent_output();
@@ -1336,6 +1343,13 @@ impl eframe::App for App {
             if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
                 self.resolve_permission(PermissionDecision::Deny, ctx);
             }
+        } else if self.tabs.chat_open()
+            && (self.chat.rx.is_some()
+                || self.chat.turn.is_some()
+                || self.chat.running_exec.is_some())
+            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+        {
+            self.cancel_chat(ctx);
         } else if !self.settings_open
             && !self.palette.open
             && !self.history.palette.open

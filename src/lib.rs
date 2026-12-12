@@ -9,7 +9,7 @@
 #[cfg(not(test))]
 pub mod blocks;
 pub mod exec;
-#[cfg(not(test))]
+<#[cfg(not(test))]
 pub mod notifications;
 #[cfg(not(test))]
 pub mod persistence;
@@ -19,3 +19,12 @@ pub mod shell;
 // API, so `Pane` carries a targeted dead-code allow for its main-only fields.
 #[cfg(not(test))]
 pub mod tabs;
+// Exported for the headless policy tests in `tests/agent_policy.rs`. The GUI
+// binary uses these modules directly, so the library surface intentionally
+// mirrors only the pieces that can be exercised without a window.
+#[allow(dead_code)]
+mod gitinfo;
+#[allow(dead_code)]
+pub mod llm;
+#[allow(dead_code)]
+pub mod tools;

@@ -27,6 +27,9 @@ pub(super) struct SettingsForm {
     pub palette_history: Vec<String>,
     pub agent_exec: bool,
     pub exec_allowlist: String,
+    pub agent_max_rounds: u8,
+    pub input_cost_per_million: f64,
+    pub output_cost_per_million: f64,
 }
 
 impl SettingsForm {
@@ -51,6 +54,9 @@ impl SettingsForm {
             palette_history: settings.palette_history.clone(),
             agent_exec: settings.agent_exec,
             exec_allowlist: settings.exec_allowlist.join("\n"),
+            agent_max_rounds: settings.agent_max_rounds,
+            input_cost_per_million: settings.input_cost_per_million,
+            output_cost_per_million: settings.output_cost_per_million,
         }
     }
 
@@ -94,6 +100,9 @@ impl SettingsForm {
                 .filter(|line| !line.is_empty())
                 .map(str::to_owned)
                 .collect(),
+            agent_max_rounds: self.agent_max_rounds,
+            input_cost_per_million: self.input_cost_per_million,
+            output_cost_per_million: self.output_cost_per_million,
         }
     }
 }
@@ -303,6 +312,43 @@ impl App {
                         .desired_width(f32::INFINITY)
                         .hint_text("ls\nmake test"),
                 );
+                ui.horizontal(|ui| {
+                    ui.label("Max tool rounds");
+                    egui::ComboBox::from_id_salt("agent-max-rounds")
+                        .selected_text(form.agent_max_rounds.to_string())
+                        .show_ui(ui, |ui| {
+                            for rounds in [4u8, 8, 16] {
+                                if ui
+                                    .selectable_label(
+                                        form.agent_max_rounds == rounds,
+                                        rounds.to_string(),
+                                    )
+                                    .clicked()
+                                {
+                                    form.agent_max_rounds = rounds;
+                                }
+                            }
+                        });
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Input $/1M tokens");
+                    ui.add(
+                        egui::DragValue::new(&mut form.input_cost_per_million)
+                            .range(0.0..=10_000.0)
+                            .speed(0.01)
+                            .fixed_decimals(4),
+                    );
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Output $/1M tokens");
+                    ui.add(
+                        egui::DragValue::new(&mut form.output_cost_per_million)
+                            .range(0.0..=10_000.0)
+                            .speed(0.01)
+                            .fixed_decimals(4),
+                    );
+                });
+                ui.weak("Token counts are estimated from the request and reply; cost uses these prices.");
                 ui.checkbox(&mut show_footer, "Show session footer")
                     .on_hover_text("Shows directory, shell, tab, CPU/RAM, model and clock at the bottom.");
                 ui.horizontal(|ui| {
@@ -601,6 +647,9 @@ mod tests {
             palette_history: vec!["command.new-tab".into()],
             agent_exec: true,
             exec_allowlist: "ls\nmake test\n".into(),
+            agent_max_rounds: 16,
+            input_cost_per_million: 1.5,
+            output_cost_per_million: 2.5,
         };
         assert_eq!(form.validate(), Err("base_url required"));
         form.base_url = "http://localhost:4000/v1".into();
@@ -609,6 +658,9 @@ mod tests {
         assert_eq!(settings.api_key, "k");
         assert_eq!(settings.model, "m");
         assert!(settings.agent_exec);
+        assert_eq!(settings.agent_max_rounds, 16);
+        assert_eq!(settings.input_cost_per_million, 1.5);
+        assert_eq!(settings.output_cost_per_million, 2.5);
         assert!(!settings.history_suggestions);
         assert_eq!(settings.palette_history, vec!["command.new-tab".to_owned()]);
         assert_eq!(

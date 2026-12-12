@@ -1,20 +1,21 @@
 use super::exec_run::{ExecRun, PendingExec};
 use super::tools_turn::{
-    apply_permission, call_command, clear_tool_turn, is_exec_call, new_tool_turn,
+    apply_permission, audit_file_call, call_command, clear_tool_turn, is_exec_call, new_tool_turn,
     next_tool_action_with_policy, push_tool_results, settle_tool_turn, Grant, PermissionDecision,
     ToolAction, ToolTurn,
 };
 use super::App;
 use crate::exec::{self, ExecDecision, ExecPolicy};
-use crate::llm::{build_messages_with_exec, ChatMessage, LlmClient, Role, StreamUpdate};
+use crate::llm::{
+    build_messages_with_exec, estimate_messages_tokens, ChatMessage, LlmClient, Role, StreamUpdate,
+    TokenUsage,
+};
 use crate::shell::history_entry_text;
 use crate::tools::{exec_tool_definition, execute, tool_definitions, ToolCall, ToolOutcome};
 use egui_term::BackendCommand;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Receiver;
 use std::sync::Arc;
-
-pub(super) const MAX_TOOL_ROUNDS: usize = 8;
 
 pub struct ChatState {
     pub messages: Vec<ChatMessage>,
@@ -29,6 +30,11 @@ pub struct ChatState {
     pub pending_exec: Option<PendingExec>,
     pub pending_advance: bool,
     pub pending_advance_since: Option<std::time::Instant>,
+    /// Cumulative estimated token usage for the session footer.
+    pub usage: TokenUsage,
+    /// Characters received in the current stream, converted to tokens when it
+    /// settles. Kept separate so a split UTF-8 chunk is not double counted.
+    pub stream_chars: u64,
     /// Set while the assistant is filling workflow parameters from repo state.
     pub pending_workflow: Option<crate::workflows::Workflow>,
 }
@@ -48,12 +54,35 @@ impl ChatState {
             pending_exec: None,
             pending_advance: false,
             pending_advance_since: None,
+            usage: TokenUsage::default(),
+            stream_chars: 0,
             pending_workflow: None,
         }
+    }
+
+    fn settle_stream_usage(&mut self) {
+        self.usage.completion_tokens = self
+            .usage
+            .completion_tokens
+            .saturating_add(self.stream_chars.div_ceil(4));
+        self.stream_chars = 0;
     }
 }
 
 impl App {
+    /// Session grants are scoped to the tab directory that produced them. A
+    /// `cd` or tab switch clears them so a grant cannot follow the user into a
+    /// different trust boundary.
+    pub(super) fn expire_tool_grants(&mut self) {
+        let cwd = self
+            .active_cwd()
+            .and_then(|path| std::fs::canonicalize(path).ok());
+        if self.allowed_tools_cwd != cwd {
+            self.allowed_tools.clear();
+            self.allowed_tools_cwd = cwd;
+        }
+    }
+
     pub(super) fn open_chat(&mut self, ctx: &egui::Context) {
         self.tabs.set_chat_open(true);
         self.chat_focus = true;
@@ -93,6 +122,7 @@ impl App {
         {
             return;
         }
+        self.expire_tool_grants();
         // A permission dialog can leave a turn pending with no receiver. Settle
         // it before starting another question so no tool call is left unanswered.
         self.audit_pending_approval();
@@ -138,6 +168,12 @@ impl App {
         let context = self.chat_context();
         let agent_exec = self.settings.agent_exec;
         let messages = build_messages_with_exec(&context, &self.chat.messages, agent_exec);
+        self.chat.usage.prompt_tokens = self
+            .chat
+            .usage
+            .prompt_tokens
+            .saturating_add(estimate_messages_tokens(&messages));
+        self.chat.stream_chars = 0;
         let client = LlmClient {
             base_url: self.settings.base_url.clone(),
             api_key: self.settings.api_key.clone(),
@@ -172,7 +208,13 @@ impl App {
         let mut tool_calls: Option<Vec<ToolCall>> = None;
         loop {
             match rx.try_recv() {
-                Ok(StreamUpdate::Delta(delta)) => self.chat.partial.push_str(&delta),
+                Ok(StreamUpdate::Delta(delta)) => {
+                    self.chat.stream_chars = self
+                        .chat
+                        .stream_chars
+                        .saturating_add(delta.chars().count() as u64);
+                    self.chat.partial.push_str(&delta);
+                }
                 Ok(StreamUpdate::ToolCalls(calls)) => tool_calls = Some(calls),
                 Ok(StreamUpdate::Done) => {
                     finished = true;
@@ -196,6 +238,7 @@ impl App {
             }
         }
         if finished || disconnected {
+            self.chat.settle_stream_usage();
             let has_calls = self
                 .chat
                 .turn
@@ -315,6 +358,12 @@ impl App {
                             }
                         }
                     } else {
+                        let decision = match grant {
+                            Grant::None => ExecDecision::Allow,
+                            Grant::Once => ExecDecision::Approve,
+                            Grant::Session => ExecDecision::SessionAllow,
+                        };
+                        audit_file_call(&call, &turn.cwd, decision);
                         let outcome =
                             execute(&call, &turn.cwd, std::env::var("HOME").ok().as_deref())
                                 .unwrap_or_else(|err| ToolOutcome {
@@ -336,6 +385,8 @@ impl App {
                                 policy.risk(&command),
                             );
                         }
+                    } else {
+                        audit_file_call(&call, &turn.cwd, ExecDecision::Deny);
                     }
                     turn.outcomes.push(ToolOutcome {
                         call_id: call.id.clone(),
@@ -345,6 +396,9 @@ impl App {
                     turn.next += 1;
                 }
                 ToolAction::Ask(request) => {
+                    if !is_exec_call(&request.call) {
+                        audit_file_call(&request.call, &turn.cwd, ExecDecision::Prompt);
+                    }
                     turn.permission = Some(request);
                     self.chat.turn = Some(turn);
                     ctx.request_repaint();
@@ -358,9 +412,10 @@ impl App {
             &turn,
             "The user denied this operation; the rest of the round was not run.",
         );
-        if turn.round >= MAX_TOOL_ROUNDS {
+        if turn.round >= self.settings.max_tool_rounds() {
             self.chat.messages.push(ChatMessage::assistant(format!(
-                "Reached the limit of {MAX_TOOL_ROUNDS} tool rounds."
+                "Reached the limit of {} tool rounds.",
+                self.settings.max_tool_rounds()
             )));
             return;
         }
@@ -392,6 +447,8 @@ impl App {
                                 policy.risk(&command),
                             );
                         }
+                    } else {
+                        audit_file_call(&request.call, &turn.cwd, ExecDecision::Deny);
                     }
                 }
             }
@@ -415,6 +472,8 @@ impl App {
                             policy.risk(&command),
                         );
                     }
+                } else {
+                    audit_file_call(&request.call, &turn.cwd, ExecDecision::Deny);
                 }
             }
         }
@@ -462,6 +521,7 @@ impl App {
             "The user cancelled this tool, so it was not run.",
         );
         let Some(rx) = self.chat.rx.take() else {
+            self.chat.settle_stream_usage();
             self.chat.cancelled = true;
             ctx.request_repaint();
             return;
@@ -469,9 +529,14 @@ impl App {
         self.chat.cancel.store(true, Ordering::Relaxed);
         while let Ok(update) = rx.try_recv() {
             if let StreamUpdate::Delta(delta) = update {
+                self.chat.stream_chars = self
+                    .chat
+                    .stream_chars
+                    .saturating_add(delta.chars().count() as u64);
                 self.chat.partial.push_str(&delta);
             }
         }
+        self.chat.settle_stream_usage();
         if !self.chat.partial.is_empty() {
             let partial = std::mem::take(&mut self.chat.partial);
             self.chat.messages.push(ChatMessage::assistant(partial));
