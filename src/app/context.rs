@@ -1,6 +1,6 @@
 use super::App;
 use crate::gitinfo::{format_git_label, RepoStatus};
-use crate::llm::{sanitize_untrusted, wrap_untrusted};
+use crate::llm::wrap_untrusted;
 
 const MAX_TERMINAL_CONTEXT_CHARS: usize = 8000;
 const MAX_CONTEXT_LINES: usize = 120;
@@ -70,13 +70,13 @@ fn build_context(
     let mut out = String::new();
     out.push_str(&format!(
         "Directory: {}\n",
-        sanitize_untrusted(cwd.unwrap_or("(unknown)"))
+        wrap_untrusted(cwd.unwrap_or("(unknown)"))
     ));
     if let Some(repo) = repo {
         if let Some(git) = &repo.git {
             out.push_str(&format!(
                 "Branch: {}\n",
-                sanitize_untrusted(&format_git_label(git))
+                wrap_untrusted(&format_git_label(git))
             ));
         }
         if repo.changes.is_empty() {
@@ -87,7 +87,7 @@ fn build_context(
                 let staged = if file.staged { "staged" } else { "unstaged" };
                 out.push_str(&format!(
                     "- {} [{staged}] +{} −{}\n",
-                    sanitize_untrusted(&file.path),
+                    wrap_untrusted(&file.path),
                     file.added,
                     file.removed
                 ));
@@ -182,6 +182,33 @@ mod tests {
         assert!(!context.contains("SEL_PREFIX"));
         assert!(!context.contains("TERM_PREFIX"));
         assert!(context.contains("Latest terminal lines:"));
+    }
+
+    #[test]
+    fn repository_metadata_is_wrapped_as_untrusted() {
+        use crate::gitinfo::{ChangedFile, GitStatus, RepoStatus};
+        let repo = RepoStatus {
+            git: Some(GitStatus {
+                branch: "feature/<script>".into(),
+                dirty: true,
+                ahead: 0,
+                behind: 0,
+            }),
+            pr: None,
+            changes: vec![ChangedFile {
+                path: "docs/<guide>.md".into(),
+                status: 'M',
+                staged: false,
+                added: 1,
+                removed: 2,
+            }],
+        };
+        let context = build_context(Some(&repo), Some("/repo"), None, &[], false);
+        assert!(context.contains("Branch: <untrusted>"), "{context}");
+        assert!(context.contains("&lt;script&gt;"), "{context}");
+        assert!(context.contains("&lt;guide&gt;"), "{context}");
+        assert!(!context.contains("<script>"), "{context}");
+        assert_eq!(context.matches("<untrusted>").count(), 3, "{context}");
     }
 
     #[test]

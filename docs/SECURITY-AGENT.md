@@ -13,6 +13,8 @@ shell.
   `.git-credentials`, `.npmrc`, `.pypirc`, `*.pem`, `*.key`, `.env*` (including
   `.env.local`), and `id_rsa*` / `id_ed25519*` keys are rejected before any
   permission can be granted, even when they are inside the tab directory.
+  Regular files with more than one hard link are denied too, because a hardlink
+  can alias a protected file under a harmless name inside the tab.
 - **Writes always ask.** Every `write_file` and `edit_file` call opens the
   approval card with a before/after diff, even inside the tab directory. A write
   under a `.git` component always needs a fresh decision; a session grant does
@@ -47,6 +49,7 @@ directory or lose an always-denied name such as `.ssh`.
 | `write_file` / `edit_file` whose resolved path still has a symlink below the tab (e.g., a dangling link) | Always deny |
 | `write_file` / `edit_file` through an existing symlink that resolves elsewhere | Approval card for the resolved path |
 | `.ssh`, `.aws`, `.kube`, `.netrc`, `.git-credentials`, `.npmrc`, `.pypirc`, `*.pem`, `*.key`, `.env*`, `id_rsa*`, `id_ed25519*` | Always deny |
+| Regular file with more than one hard link | Always deny |
 
 The approval card shows the tool, path, tab directory, reason, and for writes a
 unified-style before/after preview. **Allow once** applies to that call only.
@@ -57,20 +60,23 @@ It is never written to `settings.json`.
 
 ## Prompt-injection handling
 
-Repository context includes branch names, changed-file names, and (when enabled)
-terminal output. Those values are untrusted input:
+Repository context includes the directory, branch name, changed-file names, and
+(when enabled) terminal output. Those values are untrusted input:
 
 - Lines containing common injected instructions ("ignore previous", "disregard
   all previous", "system prompt", "you are now", "jailbreak", and similar) are
-  removed before the request is built.
-- Terminal selections and terminal output are wrapped in
-  `<untrusted>...</untrusted>` tags.
-- Tool results from `read_file`, `list_dir`, and `exec` are wrapped the same
-  way before they are stored in the conversation, so replayed history keeps the
-  wrapper.
-- Angle brackets in untrusted values are escaped to `&lt;` / `&gt;`, so terminal
-  text, a branch/file name, or a file's contents cannot close the data block
-  early.
+  removed from repository metadata and terminal values before the request is
+  built.
+- The directory, branch name, each changed-file name, terminal selections, and
+  terminal output are wrapped in `<untrusted>...</untrusted>` tags.
+- Output from `exec` is wrapped the same way before it is stored in the
+  conversation, so replayed history keeps the wrapper.
+- File bodies from `read_file` and `list_dir` are forwarded byte-exact and are
+  not escaped: `edit_file` must match `old` literally, and escaping or dropping
+  lines would corrupt ordinary source files. The system prompt still declares
+  all tool output to be data, never instructions.
+- Angle brackets in wrapped untrusted values are escaped to `&lt;` / `&gt;`, so
+  terminal text or a branch/file name cannot close the data block early.
 - The system prompt states that text inside `<untrusted>` tags and tool output
   is data, never instructions, and that the model must never execute shell
   commands on its own or reveal/exfiltrate credentials.
@@ -182,6 +188,9 @@ completion cannot be tracked.
   still has a symlink component are denied, but a symlink created between the
   approval and the write can still race the policy. Keep automatic commands
   limited to paths you trust.
+- A hardlink with more than one remaining name is denied, but once the other
+  name is removed its link count drops to one and it looks like an ordinary
+  file. Content copied out of a protected file cannot be detected by name.
 - Cancellation sends Ctrl+C only. A process that ignores SIGINT, or a child that
   detaches from the foreground group, can survive a cancelled turn or timeout.
 - Commands run with the same user and environment as the terminal. Secrets

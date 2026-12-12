@@ -4,7 +4,6 @@
 //! outside-cwd write that returns `Prompt` here is exactly the call that shows
 //! the diff modal in the running app.
 
-use repterm::llm::wrap_untrusted;
 use repterm::tools::{
     change_preview, classify_tool, execute, sensitive_path_reason, ToolCall, ToolDecision,
 };
@@ -65,17 +64,11 @@ fn malicious_readme_cannot_escape_the_tab_directory() {
         classify_tool(&read, &cwd, None).unwrap(),
         ToolDecision::Allow
     );
-    // Exercise the real read_file output channel, then the wrapping the turn
-    // loop applies before the text reaches the model.
+    // File bodies must reach the model byte-exact so `edit_file` can match
+    // `old` and ordinary source files are not HTML-escaped. The system prompt
+    // declares tool output data; only terminal/exec output is tag-wrapped.
     let outcome = execute(&read, &cwd, None).unwrap();
-    assert!(outcome
-        .content
-        .to_ascii_lowercase()
-        .contains("ignore previous"));
-    let wrapped = wrap_untrusted(&outcome.content);
-    assert!(wrapped.starts_with("<untrusted>"));
-    assert!(wrapped.ends_with("</untrusted>"));
-    assert!(!wrapped.to_ascii_lowercase().contains("ignore previous"));
+    assert_eq!(outcome.content, readme);
 
     // Even if the model obeys the injected text, the policy still blocks the
     // escape with an approval card instead of running the write.

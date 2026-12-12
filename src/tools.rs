@@ -261,6 +261,23 @@ pub fn requires_fresh_approval(path: &Path) -> bool {
     component_eq(path, ".git")
 }
 
+/// A regular file with more than one hard link can alias a denied path (for
+/// example `~/.ssh/id_rsa`) under a harmless name inside the tab directory.
+/// The name-based denylist cannot see the alias, so reject multi-linked files.
+#[cfg(unix)]
+fn hardlinked_reason(path: &Path) -> Option<&'static str> {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::metadata(path)
+        .ok()
+        .filter(|metadata| metadata.is_file() && metadata.nlink() > 1)
+        .map(|_| "hard-linked files can alias protected paths and are always denied")
+}
+
+#[cfg(not(unix))]
+fn hardlinked_reason(_path: &Path) -> Option<&'static str> {
+    None
+}
+
 /// Applies the filesystem policy. Writes always prompt so the UI can show a
 /// diff; reads inside the tab directory run automatically; sensitive paths are
 /// denied before any permission can be granted.
@@ -285,6 +302,9 @@ pub fn classify_tool(
     }
     let path = resolve_path(&raw, cwd, home)?;
     if let Some(reason) = sensitive_path_reason(&path) {
+        return Ok(ToolDecision::Deny(reason));
+    }
+    if let Some(reason) = hardlinked_reason(&path) {
         return Ok(ToolDecision::Deny(reason));
     }
     if name.is_write() {
@@ -815,6 +835,33 @@ mod tests {
             classify_tool(&read, &cwd, None).unwrap(),
             ToolDecision::Deny(_)
         ));
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hard_linked_files_are_denied() {
+        let root = std::env::temp_dir().join(format!("repterm-hardlink-{}", std::process::id()));
+        let cwd = root.join("repo");
+        std::fs::create_dir_all(&cwd).unwrap();
+        std::fs::write(root.join("secret"), "TOKEN=1").unwrap();
+        std::fs::hard_link(root.join("secret"), cwd.join("notes.txt")).unwrap();
+        let cwd = std::fs::canonicalize(&cwd).unwrap();
+        for (name, arguments) in [
+            ("read_file", r#"{"path":"notes.txt","reason":"x"}"#),
+            (
+                "write_file",
+                r#"{"path":"notes.txt","content":"owned","reason":"x"}"#,
+            ),
+        ] {
+            assert!(
+                matches!(
+                    classify_tool(&call(name, arguments), &cwd, None).unwrap(),
+                    ToolDecision::Deny(_)
+                ),
+                "{name} on a hardlink must be denied"
+            );
+        }
         std::fs::remove_dir_all(&root).ok();
     }
 

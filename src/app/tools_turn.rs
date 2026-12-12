@@ -324,10 +324,21 @@ pub(super) fn clear_tool_turn(chat: &mut ChatState) {
 /// in the immediately following message.
 pub(super) fn push_tool_results(chat: &mut ChatState, turn: &ToolTurn, pending: &str) {
     for outcome in &turn.outcomes {
-        chat.messages.push(ChatMessage::tool_result(
-            outcome.call_id.clone(),
-            crate::llm::wrap_untrusted(&outcome.content),
-        ));
+        // Only terminal/exec output is wrapped. File bodies from `read_file`
+        // and `list_dir` must stay byte-exact: `edit_file` matches `old`
+        // literally, and escaping `<`/`>` or dropping lines would corrupt
+        // ordinary source files.
+        let content = if turn
+            .calls
+            .iter()
+            .any(|call| call.id == outcome.call_id && is_exec_call(call))
+        {
+            crate::llm::wrap_untrusted(&outcome.content)
+        } else {
+            outcome.content.clone()
+        };
+        chat.messages
+            .push(ChatMessage::tool_result(outcome.call_id.clone(), content));
     }
     for call in turn.calls.iter().skip(turn.next) {
         chat.messages.push(ChatMessage::tool_result(
