@@ -41,6 +41,24 @@ The toolchain is pinned in `rust-toolchain.toml` (1.99.1 with rustfmt and clippy
 `scripts/release/tests/run.sh`, which exercise the helper scripts and run
 `shellcheck` when it is installed.
 
+## E2E tests
+
+Layer 1 integration tests (`tests/tabs_e2e.rs`, `tests/session_restore.rs`) use
+real shell PTYs but no window; they run in the normal `cargo test` above.
+`tests/session_restore.rs` points `XDG_DATA_HOME` at a temporary directory.
+
+Layer 2 tests in `tests/e2e.rs` are `#[ignore]`d so local runs stay fast and
+display-free. Run them explicitly with a virtual display:
+
+```bash
+REPTERM_E2E=1 xvfb-run -a cargo test --test e2e -- --ignored
+```
+
+They use `assert_cmd` + `predicates` for the built binary/CLI, `expectrl` for
+the interactive PTY round-trip, and `tempfile` for throwaway directories. The
+coverage gate intentionally does not include these tests. CI does not run this
+suite yet; adding a non-required `e2e` job remains a follow-up.
+
 ## Flaky tests
 
 Never treat a flaky test as a code bug or start a `fix(ci)` retry loop. A retry
