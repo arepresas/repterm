@@ -33,8 +33,9 @@ shell.
 
 ## Filesystem tool policy
 
-`src/tools.rs` is the single policy point. The decision is made on the
-canonicalized path, so a symlink cannot claim to be inside the tab directory.
+`src/tools.rs` is the single policy point. The decision checks both the lexical
+path and the canonicalized path, so a symlink cannot claim to be inside the tab
+directory or lose an always-denied name such as `.ssh`.
 
 | Condition | Decision |
 | --- | --- |
@@ -67,7 +68,7 @@ terminal output. Those values are untrusted input:
 - Tool results from `read_file`, `list_dir`, and `exec` are wrapped the same
   way before they are stored in the conversation, so replayed history keeps the
   wrapper.
-- Tag markers in untrusted values are escaped to `&lt;` / `&gt;`, so terminal
+- Angle brackets in untrusted values are escaped to `&lt;` / `&gt;`, so terminal
   text, a branch/file name, or a file's contents cannot close the data block
   early.
 - The system prompt states that text inside `<untrusted>` tags and tool output

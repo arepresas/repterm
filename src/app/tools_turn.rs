@@ -266,7 +266,11 @@ fn write_preview(call: &ToolCall, cwd: &Path) -> Option<Result<String, String>> 
 
 fn granted_path(allowed: &HashSet<PermissionKey>, key: &PermissionKey) -> bool {
     allowed.iter().any(|grant| {
-        grant.tool == key.tool && (key.path == grant.path || key.path.starts_with(&grant.path))
+        // Path grants are path-scoped across the read-only tools; writes and
+        // exec commands are never covered by a session path grant.
+        !grant.tool.is_write()
+            && grant.tool != ToolName::Exec
+            && (key.path == grant.path || key.path.starts_with(&grant.path))
     })
 }
 
@@ -278,9 +282,12 @@ pub(super) fn audit_file_call(call: &ToolCall, cwd: &Path, decision: ExecDecisio
     let tool = ToolName::from_str(&call.name)
         .map(ToolName::as_str)
         .unwrap_or(call.name.as_str());
-    if let Some(key) = call_permission_key(call, cwd) {
-        exec::audit_tool(tool, &key.path, cwd, decision);
-    }
+    // Malformed calls have no resolvable key, but the decision (a deny) must
+    // still be audited; leave the path empty in that case.
+    let path = call_permission_key(call, cwd)
+        .map(|key| key.path)
+        .unwrap_or_default();
+    exec::audit_tool(tool, &path, cwd, decision);
 }
 
 pub(super) fn apply_permission(

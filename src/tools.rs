@@ -277,6 +277,12 @@ pub fn classify_tool(
     let args: Value = serde_json::from_str(&call.arguments)
         .map_err(|e| format!("Invalid JSON arguments: {e}"))?;
     let raw = string_field(&args, "path")?;
+    // Check the lexical path as well as the resolved one: a symlink such as
+    // `~/.ssh -> ~/dotfiles/ssh` would otherwise lose the sensitive name after
+    // canonicalization and fall back to an approval prompt.
+    if let Some(reason) = sensitive_path_reason(Path::new(&raw)) {
+        return Ok(ToolDecision::Deny(reason));
+    }
     let path = resolve_path(&raw, cwd, home)?;
     if let Some(reason) = sensitive_path_reason(&path) {
         return Ok(ToolDecision::Deny(reason));
@@ -291,7 +297,7 @@ pub fn classify_tool(
         }
         return Ok(ToolDecision::Prompt);
     }
-    if requires_fresh_approval(&path) {
+    if requires_fresh_approval(&path) || requires_fresh_approval(Path::new(&raw)) {
         return Ok(ToolDecision::Prompt);
     }
     if is_within(&path, cwd) {
@@ -765,6 +771,7 @@ mod tests {
     fn change_preview_shows_removed_and_added_lines() {
         let root = std::env::temp_dir().join(format!("repterm-preview-{}", std::process::id()));
         std::fs::create_dir_all(&root).unwrap();
+        let root = std::fs::canonicalize(&root).unwrap();
         std::fs::write(root.join("a.txt"), "one\ntwo\n").unwrap();
         let write = call(
             "write_file",
@@ -774,6 +781,40 @@ mod tests {
         assert!(preview.contains("-two"), "{preview}");
         assert!(preview.contains("+three"), "{preview}");
         assert!(preview.contains("--- a/a.txt"), "{preview}");
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn change_preview_shows_edit_file_change() {
+        let root =
+            std::env::temp_dir().join(format!("repterm-preview-edit-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let root = std::fs::canonicalize(&root).unwrap();
+        std::fs::write(root.join("a.txt"), "one\ntwo\n").unwrap();
+        let edit = call(
+            "edit_file",
+            r#"{"path":"a.txt","old":"two","new":"three","reason":"edit"}"#,
+        );
+        let preview = change_preview(&edit, &root, None).unwrap();
+        assert!(preview.contains("-two"), "{preview}");
+        assert!(preview.contains("+three"), "{preview}");
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlinked_sensitive_directory_is_denied_by_name() {
+        let root = std::env::temp_dir().join(format!("repterm-symlink-ssh-{}", std::process::id()));
+        let cwd = root.join("repo");
+        std::fs::create_dir_all(cwd.join("keys")).unwrap();
+        std::fs::write(cwd.join("keys/config"), "Host *").unwrap();
+        std::os::unix::fs::symlink(cwd.join("keys"), cwd.join(".ssh")).unwrap();
+        let cwd = std::fs::canonicalize(&cwd).unwrap();
+        let read = call("read_file", r#"{"path":".ssh/config","reason":"x"}"#);
+        assert!(matches!(
+            classify_tool(&read, &cwd, None).unwrap(),
+            ToolDecision::Deny(_)
+        ));
         std::fs::remove_dir_all(&root).ok();
     }
 
