@@ -60,6 +60,11 @@ pub struct Settings {
     pub agent_exec: bool,
     /// Commands that run without a prompt while agent execute mode is on.
     pub exec_allowlist: Vec<String>,
+    /// Per-turn tool loop cap: 4, 8 (default), or 16.
+    pub agent_max_rounds: u8,
+    /// Optional token prices for the footer cost estimate, in USD per million.
+    pub input_cost_per_million: f64,
+    pub output_cost_per_million: f64,
 }
 
 impl std::fmt::Debug for Settings {
@@ -92,6 +97,9 @@ impl std::fmt::Debug for Settings {
             .field("palette_history", &self.palette_history)
             .field("agent_exec", &self.agent_exec)
             .field("exec_allowlist", &self.exec_allowlist)
+            .field("agent_max_rounds", &self.agent_max_rounds)
+            .field("input_cost_per_million", &self.input_cost_per_million)
+            .field("output_cost_per_million", &self.output_cost_per_million)
             .finish()
     }
 }
@@ -126,6 +134,20 @@ impl Default for Settings {
                 .iter()
                 .map(|command| (*command).to_owned())
                 .collect(),
+            agent_max_rounds: 8,
+            input_cost_per_million: 0.0,
+            output_cost_per_million: 0.0,
+        }
+    }
+}
+
+impl Settings {
+    /// Only the documented choices are accepted; unknown values fall back to 8.
+    pub fn max_tool_rounds(&self) -> usize {
+        match self.agent_max_rounds {
+            4 => 4,
+            16 => 16,
+            _ => 8,
         }
     }
 }
@@ -224,6 +246,10 @@ mod tests {
                 .map(|command| (*command).to_owned())
                 .collect::<Vec<_>>()
         );
+        assert_eq!(s.agent_max_rounds, 8);
+        assert_eq!(s.max_tool_rounds(), 8);
+        assert_eq!(s.input_cost_per_million, 0.0);
+        assert_eq!(s.output_cost_per_million, 0.0);
     }
 
     #[test]
@@ -268,6 +294,9 @@ mod tests {
             palette_history: vec!["command.new-tab".into(), "git.branch.main".into()],
             agent_exec: true,
             exec_allowlist: vec!["make test".into(), "git status --short".into()],
+            agent_max_rounds: 16,
+            input_cost_per_million: 3.0,
+            output_cost_per_million: 15.0,
         };
         s.save_to(&path).unwrap();
         assert_eq!(load_from(&path).api_key, "secret");
@@ -301,6 +330,9 @@ mod tests {
             load_from(&path).exec_allowlist,
             vec!["make test".to_owned(), "git status --short".to_owned()]
         );
+        assert_eq!(load_from(&path).agent_max_rounds, 16);
+        assert_eq!(load_from(&path).input_cost_per_million, 3.0);
+        assert_eq!(load_from(&path).output_cost_per_million, 15.0);
         std::fs::remove_dir_all(&dir).ok();
     }
 

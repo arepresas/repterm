@@ -5,6 +5,7 @@ use crate::chat_view;
 use crate::exec::{self, ExecDecision, ExecPolicy};
 use crate::llm::{ChatMessage, Role};
 use crate::theme::Theme;
+use crate::tools::change_preview;
 
 impl App {
     /// Selectable labels emit `TextSelectionSettled` when the user finishes a
@@ -60,12 +61,23 @@ impl App {
         let cwd = turn.cwd.display().to_string();
         let is_exec = permission_is_exec(&request);
         let policy = ExecPolicy::from_config(&self.settings.exec_allowlist);
+        let del = self.theme.del();
         let mut rows = permission_rows(&request, &policy);
         if is_exec {
             rows[1].1 = cwd;
         } else {
             rows[2].1 = cwd;
         }
+        let preview =
+            if !is_exec && matches!(request.call.name.as_str(), "write_file" | "edit_file") {
+                Some(change_preview(
+                    &request.call,
+                    &turn.cwd,
+                    std::env::var("HOME").ok().as_deref(),
+                ))
+            } else {
+                None
+            };
         let mut decision = None;
 
         let modal = egui::Modal::new(egui::Id::unique("repterm-tool-permission")).show(ctx, |ui| {
@@ -90,6 +102,22 @@ impl App {
                     ui.strong(*label);
                     ui.monospace(value);
                 });
+            }
+            if let Some(preview) = &preview {
+                ui.separator();
+                ui.strong("Diff preview");
+                match preview {
+                    Ok(text) => {
+                        egui::ScrollArea::vertical()
+                            .max_height(180.0)
+                            .show(ui, |ui| {
+                                ui.monospace(text.as_str());
+                            });
+                    }
+                    Err(err) => {
+                        ui.colored_label(del, err);
+                    }
+                }
             }
             ui.separator();
             ui.horizontal(|ui| {
@@ -216,7 +244,10 @@ impl App {
                     let (color, hint): (egui::Color32, String) = if self.chat.error.is_some() {
                         (theme.del(), "error".to_owned())
                     } else if let Some(round) = turn_round {
-                        (theme.warn(), format!("round {round}/8"))
+                        (
+                            theme.warn(),
+                            format!("round {round}/{}", self.settings.max_tool_rounds()),
+                        )
                     } else if streaming {
                         (theme.warn(), "streaming".to_owned())
                     } else if self.settings.api_key.trim().is_empty() {

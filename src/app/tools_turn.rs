@@ -1,7 +1,10 @@
 use super::ChatState;
 use crate::exec::{self, ExecDecision, ExecPolicy};
 use crate::llm::ChatMessage;
-use crate::tools::{is_within, PermissionKey, ToolCall, ToolName, ToolOutcome};
+use crate::tools::{
+    classify_tool, requires_fresh_approval, PermissionKey, ToolCall, ToolDecision, ToolName,
+    ToolOutcome,
+};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
@@ -203,31 +206,64 @@ pub(super) fn next_tool_action_with_policy(
             grant: Grant::None,
         };
     };
-    if turn.once_allowed.contains(&key) {
-        return ToolAction::Execute {
-            call: call.clone(),
-            grant: Grant::Once,
-        };
-    }
-    if allowed.contains(&key) {
-        return ToolAction::Execute {
-            call: call.clone(),
-            grant: Grant::Session,
-        };
-    }
-    if is_within(&key.path, &turn.cwd) {
-        ToolAction::Execute {
-            call: call.clone(),
-            grant: Grant::Once,
+    let decision = match classify_tool(call, &turn.cwd, std::env::var("HOME").ok().as_deref()) {
+        Ok(decision) => decision,
+        // Invalid arguments are returned to the model by execute().
+        Err(_) => {
+            return ToolAction::Execute {
+                call: call.clone(),
+                grant: Grant::None,
+            }
         }
-    } else {
-        ToolAction::Ask(PermissionRequest {
+    };
+    match decision {
+        ToolDecision::Deny(reason) => ToolAction::Deny {
             call: call.clone(),
-            key,
-            reason: call_reason(call),
-            index: turn.next + 1,
-            total: turn.calls.len(),
-        })
+            reason: reason.to_owned(),
+        },
+        ToolDecision::Allow => ToolAction::Execute {
+            call: call.clone(),
+            grant: Grant::None,
+        },
+        ToolDecision::Prompt => {
+            if turn.once_allowed.contains(&key) {
+                return ToolAction::Execute {
+                    call: call.clone(),
+                    grant: Grant::Once,
+                };
+            }
+            // A session grant is a path prefix, but `.git` writes always need
+            // a fresh human decision.
+            if !requires_fresh_approval(&key.path) && granted_path(allowed, &key) {
+                return ToolAction::Execute {
+                    call: call.clone(),
+                    grant: Grant::Session,
+                };
+            }
+            ToolAction::Ask(PermissionRequest {
+                call: call.clone(),
+                key,
+                reason: call_reason(call),
+                index: turn.next + 1,
+                total: turn.calls.len(),
+            })
+        }
+    }
+}
+
+fn granted_path(allowed: &HashSet<PermissionKey>, key: &PermissionKey) -> bool {
+    allowed.iter().any(|grant| {
+        grant.tool == key.tool && (key.path == grant.path || key.path.starts_with(&grant.path))
+    })
+}
+
+/// Audits a filesystem tool decision with the same JSONL sink as exec.
+pub(super) fn audit_file_call(call: &ToolCall, cwd: &Path, decision: ExecDecision) {
+    if is_exec_call(call) {
+        return;
+    }
+    if let Some(key) = call_permission_key(call, cwd) {
+        exec::audit_tool(key.tool.as_str(), &key.path, cwd, decision);
     }
 }
 
