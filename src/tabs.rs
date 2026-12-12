@@ -109,6 +109,12 @@ pub struct Tabs {
     recent_commands: Vec<String>,
 }
 
+impl Default for Tabs {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl Tabs {
     pub fn new() -> Self {
         let (sender, events) = mpsc::channel();
