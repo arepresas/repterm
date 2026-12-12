@@ -84,7 +84,11 @@ pub fn markdown_layout_with_font(text: &str, visuals: &Visuals, code_font: &Font
 /// The full text still goes to the model; this is only what the user sees
 /// before expanding the message.
 pub fn tool_result_summary(content: &str) -> String {
-    let first = content.lines().next().unwrap_or("").trim();
+    let first = content
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty() && *line != "<untrusted>" && *line != "</untrusted>")
+        .unwrap_or("");
     let summary = if first.is_empty() {
         "tool result"
     } else {
@@ -161,6 +165,12 @@ mod tests {
     #[test]
     fn tool_result_summary_is_one_line() {
         let summary = tool_result_summary("list_dir: 42 entries\na.txt\nb.txt");
+        assert_eq!(summary, "list_dir: 42 entries");
+    }
+
+    #[test]
+    fn tool_result_summary_skips_untrusted_wrapper_tags() {
+        let summary = tool_result_summary("<untrusted>\nlist_dir: 42 entries\n</untrusted>");
         assert_eq!(summary, "list_dir: 42 entries");
     }
 }

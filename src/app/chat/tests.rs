@@ -1,5 +1,9 @@
-use super::{bang_command, command_target, is_bare_bang, should_commit_agent_output};
+use super::{
+    bang_command, command_target, grants_expired, is_bare_bang, permission_is_stale,
+    should_commit_agent_output,
+};
 use crate::app::exec_run::extract_exec_output;
+use std::path::Path;
 #[test]
 fn pending_tool_turn_blocks_inline_commit() {
     assert!(should_commit_agent_output(false, false, false, false));
@@ -31,6 +35,41 @@ fn bang_command_rejects_multiple_lines() {
 fn command_target_requires_active_tab() {
     assert_eq!(command_target(Some(7)), Ok(7));
     assert_eq!(command_target(None), Err(()));
+}
+
+#[test]
+fn path_grants_expire_on_tab_or_directory_change() {
+    let repo = Path::new("/repo");
+    let other = Path::new("/other");
+    assert!(!grants_expired(Some(repo), Some(1), Some(repo), Some(1)));
+    assert!(grants_expired(Some(repo), Some(1), Some(other), Some(1)));
+    assert!(grants_expired(Some(repo), Some(1), Some(repo), Some(2)));
+    assert!(grants_expired(None, None, Some(repo), Some(1)));
+}
+
+#[test]
+fn approvals_are_stale_after_a_tab_or_directory_change() {
+    let repo = Path::new("/repo");
+    let other = Path::new("/other");
+    assert!(!permission_is_stale(
+        Some(1),
+        Some(repo),
+        Some(1),
+        Some(repo)
+    ));
+    assert!(permission_is_stale(
+        Some(1),
+        Some(repo),
+        Some(2),
+        Some(repo)
+    ));
+    assert!(permission_is_stale(
+        Some(1),
+        Some(repo),
+        Some(1),
+        Some(other)
+    ));
+    assert!(permission_is_stale(None, None, Some(1), Some(repo)));
 }
 
 #[test]

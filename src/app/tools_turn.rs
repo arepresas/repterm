@@ -275,8 +275,11 @@ pub(super) fn audit_file_call(call: &ToolCall, cwd: &Path, decision: ExecDecisio
     if is_exec_call(call) {
         return;
     }
+    let tool = ToolName::from_str(&call.name)
+        .map(ToolName::as_str)
+        .unwrap_or(call.name.as_str());
     if let Some(key) = call_permission_key(call, cwd) {
-        exec::audit_tool(key.tool.as_str(), &key.path, cwd, decision);
+        exec::audit_tool(tool, &key.path, cwd, decision);
     }
 }
 

@@ -667,6 +667,7 @@ mod tests {
         let root =
             std::env::temp_dir().join(format!("repterm-policy-write-{}", std::process::id()));
         std::fs::create_dir_all(&root).unwrap();
+        let root = std::fs::canonicalize(&root).unwrap();
         let write = call(
             "write_file",
             r#"{"path":"notes.txt","content":"hello\n","reason":"create"}"#,

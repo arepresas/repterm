@@ -10,6 +10,7 @@ use crate::llm::{build_messages_with_exec, ChatMessage, LlmClient, Role, StreamU
 use crate::shell::history_entry_text;
 use crate::tools::{exec_tool_definition, execute, tool_definitions, ToolCall, ToolOutcome};
 use egui_term::BackendCommand;
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Receiver;
 use std::sync::Arc;
@@ -51,6 +52,31 @@ impl ChatState {
     }
 }
 
+/// True when the stored tab/directory boundary no longer matches the active
+/// one, meaning every non-exec session grant must be dropped.
+fn grants_expired(
+    stored_raw: Option<&Path>,
+    stored_tab: Option<u64>,
+    raw: Option<&Path>,
+    tab: Option<u64>,
+) -> bool {
+    stored_raw != raw || stored_tab != tab
+}
+
+/// True when an approval card was opened for a different tab or directory than
+/// the one that is active now, so it must be treated as a denial.
+fn permission_is_stale(
+    turn_tab: Option<u64>,
+    turn_cwd: Option<&Path>,
+    active_tab: Option<u64>,
+    active_cwd: Option<&Path>,
+) -> bool {
+    match (turn_tab, turn_cwd) {
+        (Some(tab), Some(cwd)) => active_tab != Some(tab) || active_cwd != Some(cwd),
+        _ => true,
+    }
+}
+
 impl App {
     /// Session grants are scoped to the tab and directory that produced them.
     /// A `cd` or tab switch clears path grants so a grant cannot follow the
@@ -59,7 +85,12 @@ impl App {
     pub(super) fn expire_tool_grants(&mut self) {
         let raw = self.active_cwd().map(std::path::PathBuf::from);
         let tab = self.tabs.active();
-        if self.allowed_tools_raw == raw && self.allowed_tools_tab == tab {
+        if !grants_expired(
+            self.allowed_tools_raw.as_deref(),
+            self.allowed_tools_tab,
+            raw.as_deref(),
+            tab,
+        ) {
             return;
         }
         self.allowed_tools_raw = raw;
@@ -411,7 +442,12 @@ impl App {
             .active_cwd()
             .and_then(|cwd| std::fs::canonicalize(cwd).ok());
         let stale = self.chat.turn.as_ref().is_none_or(|turn| {
-            active_tab != Some(turn.tab_id) || active_cwd.as_deref() != Some(turn.cwd.as_path())
+            permission_is_stale(
+                Some(turn.tab_id),
+                Some(turn.cwd.as_path()),
+                active_tab,
+                active_cwd.as_deref(),
+            )
         });
         let decision = if stale {
             PermissionDecision::Deny
