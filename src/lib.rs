@@ -15,8 +15,7 @@ pub mod notifications;
 pub mod persistence;
 #[cfg(not(test))]
 pub mod shell;
-// The GUI app reads these pane fields; the library only needs the public tab
-// API, so silence dead-code warnings for fields whose consumers live in main.
+// The GUI app reads the pane fields; the library only needs the public tab
+// API, so `Pane` carries a targeted dead-code allow for its main-only fields.
 #[cfg(not(test))]
-#[allow(dead_code)]
 pub mod tabs;

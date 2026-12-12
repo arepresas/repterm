@@ -59,6 +59,7 @@ pub enum SplitAxis {
     Horizontal,
 }
 
+#[allow(dead_code)]
 pub struct Pane {
     pub backend: TerminalBackend,
     pub title: String,
