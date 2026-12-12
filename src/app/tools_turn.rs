@@ -204,18 +204,19 @@ pub(super) fn next_tool_action_with_policy(
         });
     }
     let Some(key) = call_permission_key(call, &turn.cwd) else {
-        return ToolAction::Execute {
+        return ToolAction::Deny {
             call: call.clone(),
-            grant: Grant::None,
+            reason: "Tool call is missing a valid path".to_owned(),
         };
     };
     let decision = match classify_tool(call, &turn.cwd, std::env::var("HOME").ok().as_deref()) {
         Ok(decision) => decision,
-        // Invalid arguments are returned to the model by execute().
-        Err(_) => {
-            return ToolAction::Execute {
+        // An unknown tool or malformed arguments must not reach execute() as
+        // an implicit allow; deny it and let the model see the reason.
+        Err(reason) => {
+            return ToolAction::Deny {
                 call: call.clone(),
-                grant: Grant::None,
+                reason,
             }
         }
     };
@@ -315,7 +316,7 @@ pub(super) fn push_tool_results(chat: &mut ChatState, turn: &ToolTurn, pending: 
     for outcome in &turn.outcomes {
         chat.messages.push(ChatMessage::tool_result(
             outcome.call_id.clone(),
-            outcome.content.clone(),
+            crate::llm::wrap_untrusted(&outcome.content),
         ));
     }
     for call in turn.calls.iter().skip(turn.next) {
