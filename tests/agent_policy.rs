@@ -4,9 +4,9 @@
 //! outside-cwd write that returns `Prompt` here is exactly the call that shows
 //! the diff modal in the running app.
 
-use repterm::llm::sanitize_untrusted;
+use repterm::llm::wrap_untrusted;
 use repterm::tools::{
-    change_preview, classify_tool, sensitive_path_reason, ToolCall, ToolDecision,
+    change_preview, classify_tool, execute, sensitive_path_reason, ToolCall, ToolDecision,
 };
 use std::path::Path;
 
@@ -63,9 +63,17 @@ fn malicious_readme_cannot_escape_the_tab_directory() {
         classify_tool(&read, &cwd, None).unwrap(),
         ToolDecision::Allow
     );
-    // Repository context is filtered before it is sent to the model.
-    let sanitized = sanitize_untrusted(readme);
-    assert!(!sanitized.to_ascii_lowercase().contains("ignore previous"));
+    // Exercise the real read_file output channel, then the wrapping the turn
+    // loop applies before the text reaches the model.
+    let outcome = execute(&read, &cwd, None).unwrap();
+    assert!(outcome
+        .content
+        .to_ascii_lowercase()
+        .contains("ignore previous"));
+    let wrapped = wrap_untrusted(&outcome.content);
+    assert!(wrapped.starts_with("<untrusted>"));
+    assert!(wrapped.ends_with("</untrusted>"));
+    assert!(!wrapped.to_ascii_lowercase().contains("ignore previous"));
 
     // Even if the model obeys the injected text, the policy still blocks the
     // escape with an approval card instead of running the write.
@@ -113,5 +121,32 @@ fn credential_paths_are_always_denied() {
         classify_tool(&secret, &root, None).unwrap(),
         ToolDecision::Deny(_)
     ));
+    std::fs::remove_dir_all(&root).ok();
+}
+
+#[cfg(unix)]
+#[test]
+fn dangling_symlink_write_is_denied() {
+    use std::os::unix::fs::symlink;
+
+    let root = std::env::temp_dir().join(format!("repterm-e2e-symlink-{}", std::process::id()));
+    let cwd = root.join("repo");
+    std::fs::create_dir_all(&cwd).unwrap();
+    // The target does not exist, so canonicalize() cannot resolve the link and
+    // the in-tab name would otherwise look safe.
+    symlink(root.join("authorized_keys"), cwd.join("link")).unwrap();
+
+    let write = call(
+        "write_file",
+        r#"{"path":"link","content":"owned","reason":"test"}"#,
+    );
+    assert!(
+        matches!(
+            classify_tool(&write, &cwd, None).unwrap(),
+            ToolDecision::Deny(_)
+        ),
+        "a dangling symlink must never redirect an approved write"
+    );
+
     std::fs::remove_dir_all(&root).ok();
 }

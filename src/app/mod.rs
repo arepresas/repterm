@@ -97,6 +97,9 @@ pub struct App {
     /// Raw active directory, compared to clear grants on cd or tab changes
     /// without canonicalizing on every frame.
     allowed_tools_raw: Option<std::path::PathBuf>,
+    /// Active tab when the path grants were created; a tab switch clears them
+    /// even when both tabs share the same directory.
+    allowed_tools_tab: Option<u64>,
     copy_toast: Option<std::time::Instant>,
     stats: SessionStats,
     pane_prefix: bool,
@@ -236,6 +239,7 @@ impl App {
             models_loading: false,
             allowed_tools: HashSet::new(),
             allowed_tools_raw: None,
+            allowed_tools_tab: None,
             copy_toast: None,
             stats: SessionStats::new(),
             pane_prefix: false,

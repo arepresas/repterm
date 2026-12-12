@@ -16,7 +16,9 @@ shell.
 - **Writes always ask.** Every `write_file` and `edit_file` call opens the
   approval card with a before/after diff, even inside the tab directory. A write
   under a `.git` component always needs a fresh decision; a session grant does
-  not bypass it.
+  not bypass it. A write whose resolved path still contains a symlink component
+  below the tab is denied, including a dangling link whose target does not exist
+  yet.
 - **Approved commands only.** Agent execute mode is off by default. When it is
   on, the model can propose one `exec` command at a time, but the command only
   runs after the policy allows it or the user approves the card.
@@ -37,16 +39,19 @@ canonicalized path, so a symlink cannot claim to be inside the tab directory.
 | Condition | Decision |
 | --- | --- |
 | Read/list inside the tab directory, not sensitive | Auto-run |
+| Read/list under a `.git` component | Approval card |
 | Read/list outside the tab directory | Approval card |
 | `write_file` / `edit_file` anywhere | Approval card with diff |
 | `write_file` / `edit_file` under `.git` | Approval card on every call |
+| `write_file` / `edit_file` with a symlink component below the tab (including dangling links) | Always deny |
 | `.ssh`, `.aws`, `.kube`, `.netrc`, `.git-credentials`, `.npmrc`, `.pypirc`, `*.pem`, `*.key`, `.env*`, `id_rsa*`, `id_ed25519*` | Always deny |
 
 The approval card shows the tool, path, tab directory, reason, and for writes a
 unified-style before/after preview. **Allow once** applies to that call only.
 **Always allow this path** is session-only, uses the approved path as a prefix,
-and is cleared automatically when the active tab directory changes. It is never
-written to `settings.json`.
+and is cleared automatically when the active tab or tab directory changes. It is
+hidden for writes and `.git` paths, where a session grant would not be honored.
+It is never written to `settings.json`.
 
 ## Prompt-injection handling
 
@@ -58,8 +63,12 @@ terminal output. Those values are untrusted input:
   removed before the request is built.
 - Terminal selections and terminal output are wrapped in
   `<untrusted>...</untrusted>` tags.
+- Tool results from `read_file`, `list_dir`, and `exec` are wrapped the same
+  way before they are stored in the conversation, so replayed history keeps the
+  wrapper.
 - Tag markers in untrusted values are escaped to `&lt;` / `&gt;`, so terminal
-  text or a branch/file name cannot close the data block early.
+  text, a branch/file name, or a file's contents cannot close the data block
+  early.
 - The system prompt states that text inside `<untrusted>` tags and tool output
   is data, never instructions, and that the model must never execute shell
   commands on its own or reveal/exfiltrate credentials.
@@ -113,9 +122,10 @@ piped directly into a shell. Examples include `rm -rf`, `sudo`, `mkfs`, `dd`,
 - **Run** approves only the displayed call.
 - **Always allow this command in this directory** remembers the exact command
   text and canonicalized directory for the rest of the process session. It is
-  not written to settings.
+  not cleared by a tab or directory change and is not written to settings.
 - **Always allow this path** remembers the canonical path prefix for the rest
-  of the process session. It is cleared when the active tab directory changes.
+  of the process session. It is cleared when the active tab or tab directory
+  changes.
 - **Deny** rejects the call and stops the rest of that tool round. Pressing
   Escape or clicking the backdrop also denies.
 
@@ -165,7 +175,8 @@ completion cannot be tracked.
   to wrap the already-running user shell, and a full VM/namespace sandbox is
   outside the scope of this change. The approval cards and the denylist remain
   the final human gate.
-- A symlink is resolved before the path check, but a symlink created between the
+- A symlink is resolved before the path check, and writes through any symlink
+  component below the tab are denied, but a symlink created between the
   approval and the write can still race the policy. Keep automatic commands
   limited to paths you trust.
 - Cancellation sends Ctrl+C only. A process that ignores SIGINT, or a child that

@@ -52,16 +52,20 @@ impl ChatState {
 }
 
 impl App {
-    /// Session grants are scoped to the tab directory that produced them. A
-    /// `cd` or tab switch clears them so a grant cannot follow the user into a
-    /// different trust boundary.
+    /// Session grants are scoped to the tab and directory that produced them.
+    /// A `cd` or tab switch clears path grants so a grant cannot follow the
+    /// user into a different trust boundary. Exec command grants stay for the
+    /// rest of the process session, as documented.
     pub(super) fn expire_tool_grants(&mut self) {
         let raw = self.active_cwd().map(std::path::PathBuf::from);
-        if self.allowed_tools_raw == raw {
+        let tab = self.tabs.active();
+        if self.allowed_tools_raw == raw && self.allowed_tools_tab == tab {
             return;
         }
         self.allowed_tools_raw = raw;
-        self.allowed_tools.clear();
+        self.allowed_tools_tab = tab;
+        self.allowed_tools
+            .retain(|key| key.tool == crate::tools::ToolName::Exec);
     }
 
     pub(super) fn open_chat(&mut self, ctx: &egui::Context) {
@@ -399,6 +403,21 @@ impl App {
     }
 
     pub(super) fn resolve_permission(&mut self, decision: PermissionDecision, ctx: &egui::Context) {
+        // A card can stay open after a tab or directory change. The grant it
+        // would create belongs to the old trust boundary, so treat the stale
+        // approval as a denial instead of inserting it after the clear.
+        let active_tab = self.tabs.active();
+        let active_cwd = self
+            .active_cwd()
+            .and_then(|cwd| std::fs::canonicalize(cwd).ok());
+        let stale = self.chat.turn.as_ref().is_none_or(|turn| {
+            active_tab != Some(turn.tab_id) || active_cwd.as_deref() != Some(turn.cwd.as_path())
+        });
+        let decision = if stale {
+            PermissionDecision::Deny
+        } else {
+            decision
+        };
         {
             let Some(turn) = self.chat.turn.as_mut() else {
                 return;

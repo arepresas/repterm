@@ -5,6 +5,7 @@ use crate::chat_view;
 use crate::exec::{self, ExecDecision, ExecPolicy};
 use crate::llm::{ChatMessage, Role};
 use crate::theme::Theme;
+use crate::tools::requires_fresh_approval;
 
 impl App {
     /// Selectable labels emit `TextSelectionSettled` when the user finishes a
@@ -68,6 +69,10 @@ impl App {
             rows[2].1 = cwd;
         }
         let preview = request.preview.as_ref();
+        // Writes always prompt and `.git` needs a fresh decision, so a session
+        // grant button would promise an effect it cannot have.
+        let can_always_allow = is_exec
+            || (!request.key.tool.is_write() && !requires_fresh_approval(&request.key.path));
         let mut decision = None;
 
         let modal = egui::Modal::new(egui::Id::unique("repterm-tool-permission")).show(ctx, |ui| {
@@ -117,13 +122,14 @@ impl App {
                 {
                     decision = Some(PermissionDecision::AllowOnce);
                 }
-                if ui
-                    .button(if is_exec {
-                        "Always allow this command in this directory"
-                    } else {
-                        "Always allow this path"
-                    })
-                    .clicked()
+                if can_always_allow
+                    && ui
+                        .button(if is_exec {
+                            "Always allow this command in this directory"
+                        } else {
+                            "Always allow this path"
+                        })
+                        .clicked()
                 {
                     decision = Some(PermissionDecision::AllowAlways);
                 }

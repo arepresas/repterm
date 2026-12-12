@@ -195,6 +195,25 @@ pub fn is_within(path: &Path, cwd: &Path) -> bool {
     path.starts_with(cwd)
 }
 
+/// True when any component below `cwd` is a symlink. A dangling link cannot be
+/// canonicalized, so it would otherwise look like a harmless in-tab path while
+/// the actual write follows the link outside the tab.
+fn has_symlink_component(path: &Path, cwd: &Path) -> bool {
+    let Ok(relative) = path.strip_prefix(cwd) else {
+        return false;
+    };
+    let mut current = cwd.to_path_buf();
+    for component in relative.components() {
+        current.push(component);
+        if std::fs::symlink_metadata(&current)
+            .is_ok_and(|metadata| metadata.file_type().is_symlink())
+        {
+            return true;
+        }
+    }
+    false
+}
+
 fn component_eq(path: &Path, name: &str) -> bool {
     path.components()
         .any(|component| component.as_os_str().eq_ignore_ascii_case(name))
@@ -263,6 +282,16 @@ pub fn classify_tool(
         return Ok(ToolDecision::Deny(reason));
     }
     if name.is_write() {
+        // A dangling symlink stays unresolved, so the path still looks like it
+        // is inside the tab even though the write would follow it elsewhere.
+        if has_symlink_component(&path, cwd) {
+            return Ok(ToolDecision::Deny(
+                "writes through symlinks are always denied",
+            ));
+        }
+        return Ok(ToolDecision::Prompt);
+    }
+    if requires_fresh_approval(&path) {
         return Ok(ToolDecision::Prompt);
     }
     if is_within(&path, cwd) {
@@ -697,6 +726,12 @@ mod tests {
         assert_eq!(
             classify_tool(&write, &root, None).unwrap(),
             ToolDecision::Prompt
+        );
+        let read = call("read_file", r#"{"path":".git/config","reason":"inspect"}"#);
+        assert_eq!(
+            classify_tool(&read, &root, None).unwrap(),
+            ToolDecision::Prompt,
+            "reads under .git must not auto-run; config can hold credentials"
         );
         assert!(requires_fresh_approval(
             &resolve_path(".git/config", &root, None).unwrap()
