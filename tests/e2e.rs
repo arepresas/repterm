@@ -76,6 +76,14 @@ fn shell_echo_roundtrip_and_osc_hooks() {
     let mut session = expectrl::spawn(format!("{shell} --noprofile --norc -i"))
         .expect("spawn an interactive bash under a PTY");
     session.send_line(setup).expect("install prompt hooks");
+    // The setup line itself completes through the freshly installed hooks.
+    // Drop its markers so the assertions below only cover the tested command.
+    assert!(
+        wait_for_text(&events, "133;D;0"),
+        "hook setup did not finish: {}",
+        events.display()
+    );
+    std::fs::remove_file(&events).ok();
     // The literal command must not contain the token we expect, otherwise the
     // PTY echo of the command line would satisfy the expectation by itself.
     session
@@ -206,8 +214,11 @@ fn gui_smoke_keeps_the_window_alive() {
         let stderr = String::from_utf8_lossy(&output.stderr);
         // Minimal containers can provide xvfb but omit winit's X11 keyboard
         // library. Skip there so the harness still runs everywhere else.
-        if stderr.contains("libxkbcommon-x11") || stderr.contains("could not be loaded") {
-            eprintln!("skipping GUI smoke: missing X11 system library:\n{stderr}");
+        if stderr.contains("libxkbcommon-x11")
+            && (stderr.contains("could not be loaded")
+                || stderr.contains("cannot open shared object file"))
+        {
+            eprintln!("skipping GUI smoke ({status}): missing X11 system library:\n{stderr}");
             return;
         }
         panic!("repterm exited during the GUI smoke run: {status}\n{stderr}");
