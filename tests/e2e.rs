@@ -198,9 +198,11 @@ fn gui_smoke_keeps_the_window_alive() {
         return;
     }
     let data = tempfile::tempdir().unwrap();
+    let config = tempfile::tempdir().unwrap();
     let binary: PathBuf = assert_cmd::cargo::cargo_bin("repterm");
     let mut child = std::process::Command::new(binary)
         .env("XDG_DATA_HOME", data.path())
+        .env("XDG_CONFIG_HOME", config.path())
         .args(["--workspace", "e2e-smoke"])
         .stderr(std::process::Stdio::piped())
         .spawn()
