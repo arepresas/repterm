@@ -65,6 +65,7 @@ jobs:
           git fetch --depth=1 "https://github.com/${GITHUB_REPOSITORY}.git" \
             "$DEFAULT_BRANCH"
           git checkout FETCH_HEAD -- scripts/ci/
+          git clean -fdq -- scripts/ci/
           env -u GH_TOKEN scripts/ci/flaky.sh failed \
             --log artifacts/test.log --output failed.txt
           [ -s failed.txt ] || exit 0

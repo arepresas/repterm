@@ -183,10 +183,17 @@ resolve_issue() {
     # package B.
     crate="$(printf '%s\n' "$body" | awk -F'|' -v adv="$advisory" '
       /^\|/ {
-        name = $2
-        version = $3
-        gsub(/^[ \t]+|[ \t]+$/, "", name)
-        gsub(/^[ \t]+|[ \t]+$/, "", version)
+        name = $3
+        version = $4
+        gsub(/^[ \t`]+|[ \t`]+$/, "", name)
+        gsub(/^[ \t`]+|[ \t`]+$/, "", version)
+        # Legacy "| Package | Version |" rows (no advisory column) keep working.
+        if (name !~ /^[A-Za-z0-9][A-Za-z0-9._-]*$/) {
+          name = $2
+          version = $3
+          gsub(/^[ \t`]+|[ \t`]+$/, "", name)
+          gsub(/^[ \t`]+|[ \t`]+$/, "", version)
+        }
         if (name ~ /^[A-Za-z0-9][A-Za-z0-9._-]*$/ && version ~ /^[0-9]/) {
           rows++
           if (index($0, adv) > 0) {

@@ -26,7 +26,7 @@ jobs:
           path: docs-drift.log
   comment:
     needs: check
-    if: needs.check.outputs.failed != '0'
+    if: needs.check.outputs.failed != '0' && github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-latest
     permissions:
       actions: read
@@ -50,5 +50,6 @@ jobs:
             cat docs-drift.log
             echo '```'
           } > drift-body.md
+          gh label create docs:drift --force >/dev/null 2>&1 || true
           gh pr comment "$PR_NUMBER" --body-file drift-body.md
           gh pr edit "$PR_NUMBER" --add-label docs:drift

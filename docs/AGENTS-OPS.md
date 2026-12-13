@@ -26,14 +26,11 @@ other service.
 > deletes stale refs. Helper calls stay best-effort and never block an agent
 > run.
 >
-> **`scripts/ci/` is not covered yet.** The check-run helper runs with
-> `GH_TOKEN` and `checks: write`, so it needs the same trust model. Before any
-> workflow calls it, the maintainer change must add `^scripts/ci/` to the
-> protected-path regex in `agent-todo.yml` and add `scripts/ci/` to every
-> restore and `git clean` list. Until that lands, keep the helper unwired and
-> #111 open. The flaky helper in `scripts/ci/flaky.sh` is in the same protected
-> directory and needs the same restore/clean treatment before `agent-flaky.yml`
-> calls it.
+> **`scripts/ci/` and `scripts/release/` are covered.** The wiring PR adds
+> `^scripts/ci/` and `^scripts/release/` to the protected-path regex in
+> `agent-todo.yml` and to every restore and `git clean` list there, so the
+> check-run, flaky, and release helpers run under the same trust model as
+> `scripts/agent/`.
 
 ## Labels
 
@@ -434,11 +431,11 @@ lock taken immediately after `cargo update`. If a gate rewrites the lock, the
 snapshot no longer matches and the result is `Status: failed`; `publish`
 refuses any lock whose hash differs from the report. When `--crate` or
 `--advisory` is omitted, `prepare` reads the issue title/body and the
-audit-style `| Package | ... |` row; the issue title
+audit-style `| Advisory | Crate | Installed | ... |` row (legacy `| Package | Version |` also parses); the issue title
 `RUSTSEC-...: <crate> is unmaintained` is the fallback. If the body has
 multiple advisory rows, the row that names the selected advisory wins; an
-ambiguous issue requires `--crate`. The automatic path is not active yet: `.github/workflows/audit.yml` is
-`audit.yml` now runs `cargo audit --json`, renders the enriched report
+ambiguous issue requires `--crate`. `.github/workflows/audit.yml` now runs
+`cargo audit --json`, renders the enriched report
 (RUSTSEC id, crate/version row, CVSS, fix command), and calls `close-fixed`
 with the real audit exit status, so scheduled and `workflow_run` triggers
 resolve unaided. Manual runs can still pass `--crate` and `--advisory`. The only allowed change is `Cargo.lock`;
@@ -913,9 +910,9 @@ The check compares code with docs in both directions:
 `CHANGELOG.md` is intentionally not checked: release-please owns it and rewrites
 it from Conventional Commits.
 
-`agent-docsync` below carries the PR comments, labels, and docs-only fixes. The remaining work includes a `Docs drift` comment with a
-suggested docs patch and the capped docs-only autofix. When a maintainer wires
-it, the workflow must run the read-only check first, then post or update the
+`agent-docsync` below carries the PR comments and labels; the capped
+docs-only autofix is future work (the wired workflow only checks and
+comments). It must run the read-only check first, then post or update the
 comment and apply `docs:drift` (created once by a maintainer). Keep
 PR-controlled code away from write tokens: the check job has
 `contents: read` and persists no credentials, and a separate job downloads the
@@ -1237,7 +1234,7 @@ jobs:
 ```
 
 `scripts/ci/` is on the protected and restore/clean lists and `agent-flaky.yml`
-below is wired; #80 closes once verified on main.
+above is wired; #80 closes once verified on main.
 Quarantine PRs are opened for human review and never auto-merged.
 
 ## Performance tracker
