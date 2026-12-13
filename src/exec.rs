@@ -729,7 +729,8 @@ pub fn permission_path(cwd: &Path, command: &str) -> PathBuf {
     cwd.join(".repterm-exec").join(encoded)
 }
 
-/// Tag that keeps PTY output markers unique for one execution.
+/// Unique, non-cryptographic tag that frames PTY output markers for one
+/// execution.
 pub fn unique_tag() -> String {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     let nanos = SystemTime::now()
