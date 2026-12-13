@@ -173,7 +173,7 @@ jobs:
           zizmor --persona=auditor .github/workflows .github/actions 2>&1 | tee zizmor-full.txt || true
           {
             echo '## Zizmor full report (informational)'
-            echo 'Blocking gate is `--min-severity=high` above; findings below do not fail this job.'
+            echo 'Blocking gate is --min-severity=high above; findings below do not fail this job.'
             echo '```text'
             tail -n 5 zizmor-full.txt
             echo '```'
