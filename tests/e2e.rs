@@ -235,6 +235,15 @@ fn gui_smoke_keeps_the_window_alive() {
             eprintln!("skipping GUI smoke ({status}): missing X11 system library:\n{stderr}");
             return;
         }
+        // Headless runners without a GPU can fail to create a wgpu surface
+        // even under xvfb. The other Layer 2 tests still cover the binary,
+        // PTY, and tab/session paths there; only the window smoke is skipped.
+        if stderr.contains("Failed to create surface")
+            || stderr.contains("FailedToCreateSurfaceForAnyBackend")
+        {
+            eprintln!("skipping GUI smoke ({status}): no wgpu surface available:\n{stderr}");
+            return;
+        }
         panic!("repterm exited during the GUI smoke run: {status}\n{stderr}");
     }
 

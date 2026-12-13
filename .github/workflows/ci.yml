@@ -180,8 +180,10 @@ jobs:
         with:
           persist-credentials: false
       - uses: ./.github/actions/setup
-      - run: sudo apt-get update && sudo apt-get install --yes xvfb libxkbcommon-x11-0
+      - run: sudo apt-get update && sudo apt-get install --yes xvfb libxkbcommon-x11-0 mesa-vulkan-drivers
       - name: Run Layer 2 E2E tests
         env:
           REPTERM_E2E: "1"
+          WGPU_BACKEND: gl
+          LIBGL_ALWAYS_SOFTWARE: "1"
         run: xvfb-run -a cargo test --test e2e -- --ignored
