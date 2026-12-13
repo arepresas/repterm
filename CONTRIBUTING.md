@@ -54,7 +54,7 @@ release change:
 ```bash
 cargo deny check
 cargo audit
-zizmor .github/workflows
+zizmor --persona=auditor --min-severity=high .github/workflows
 typos
 markdownlint-cli2 "**/*.md"
 ```

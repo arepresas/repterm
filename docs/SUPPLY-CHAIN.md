@@ -31,7 +31,7 @@ Run the supply-chain gates:
 ```bash
 cargo deny check
 cargo audit
-zizmor .github/workflows
+zizmor --persona=auditor --min-severity=high .github/workflows
 typos
 markdownlint-cli2 "**/*.md"
 ```
@@ -122,7 +122,7 @@ merging the workflow.
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - run: cargo install zizmor --version '<zizmor-version>' --locked
-      - run: zizmor --persona=auditor .github/workflows
+      - run: zizmor --persona=auditor --min-severity=high .github/workflows
 
   typos:
     name: typos

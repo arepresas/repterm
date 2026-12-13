@@ -1,7 +1,7 @@
 name: agent-perf-comment
 
 on:
-  workflow_run:
+  workflow_run: # zizmor: ignore[dangerous-triggers] -- trusted default-branch job; never checks out PR code, artifact-only comment (see job if)
     workflows:
       - agent-perf
     types:

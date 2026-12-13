@@ -10,19 +10,22 @@ on:
         required: false
         default: "false"
 
-permissions:
-  contents: write
-  issues: write
+permissions: {}
 
 jobs:
   janitor:
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    # contents: write deletes stale lock refs; issues: write marks stuck.
+    permissions:
+      contents: write
+      issues: write
     defaults:
       run:
         shell: bash
     env:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      INPUT_DRY_RUN: ${{ inputs.dry_run }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -30,7 +33,7 @@ jobs:
       - run: |
           set -euo pipefail
           chmod +x scripts/agent/*.sh || true
-          if [ "${{ inputs.dry_run }}" = "true" ]; then
+          if [ "$INPUT_DRY_RUN" = "true" ]; then
             scripts/agent/lock-janitor.sh --dry-run --mark-stuck
           else
             scripts/agent/lock-janitor.sh --mark-stuck

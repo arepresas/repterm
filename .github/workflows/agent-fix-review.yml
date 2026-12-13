@@ -1,12 +1,12 @@
 name: agent-fix-review
 
 on:
-  workflow_run:
+  workflow_run: # zizmor: ignore[dangerous-triggers] -- job if requires success conclusion and head_repository == this repo
     workflows:
       - agent-review
     types:
       - completed
-  issue_comment:
+  issue_comment: # zizmor: ignore[dangerous-triggers] -- job if requires MEMBER/OWNER/COLLABORATOR author_association and exact /fix-review body
     types:
       - created
   workflow_dispatch:

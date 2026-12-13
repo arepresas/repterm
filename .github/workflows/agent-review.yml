@@ -1,12 +1,12 @@
 name: agent-review
 
 on:
-  workflow_run:
+  workflow_run: # zizmor: ignore[dangerous-triggers] -- runs from default branch, PR number resolved from trusted metadata only
     workflows:
       - agent-review-request
     types:
       - completed
-  issue_comment:
+  issue_comment: # zizmor: ignore[dangerous-triggers] -- job if requires MEMBER/OWNER/COLLABORATOR author_association and exact /review body
     types: [created]
   workflow_dispatch:
     inputs:
