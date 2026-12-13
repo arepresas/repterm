@@ -65,7 +65,8 @@ cargo deny check
 
 If you built the `.deb` locally, smoke it in the same container the issue
 targets; otherwise run this after step 5, when `release.yml` has produced
-the artifacts:
+the artifacts. `--sums` verifies every entry in the aggregate, so a deb-only
+local build needs the full `dist/` asset set or a deb-only sums file:
 
 ```bash
 scripts/release/release-check.sh smoke \
@@ -77,7 +78,7 @@ scripts/release/release-check.sh smoke \
 ```
 
 `smoke` checks that `repterm --version` matches `Cargo.toml`, the `.deb` control
-version and `/usr/bin/repterm` payload, the `.deb` checksum file, and an SBOM. With
+version and `/usr/bin/repterm` payload, the aggregate `SHA256SUMS`, and an SBOM. With
 `--container` it installs the `.deb` in `ubuntu:24.04` and runs
 `repterm --help`. Generate a local SBOM and signature when you are inspecting
 artifacts by hand:
@@ -102,8 +103,8 @@ Windows artifacts plus `SHA256SUMS`.
 ### 5. Verify the published release
 
 Confirm the GitHub Release has the expected version, the human-approved notes,
-the `.deb` (with its SBOM, checksum, and `.asc` signature), the platform
-archives, and the SBOM/signature files for each asset. Verify the signatures
+the `.deb` (with its SBOM and `.asc` signature), the platform archives, the
+SBOM/signature files for each asset, and the aggregate `SHA256SUMS`. Verify the signatures
 with the published key, then download the Linux `.deb` and run:
 
 ```bash

@@ -235,6 +235,7 @@ jobs:
           printf '%s' "$RELEASE_GPG_PRIVATE_KEY" | base64 --decode | gpg --batch --import
           GPG_PASSPHRASE="$RELEASE_GPG_PASSPHRASE" \
             scripts/release/sign.sh sign --key "$RELEASE_GPG_KEY_ID" dist/SHA256SUMS
+          scripts/release/sign.sh verify dist/SHA256SUMS.asc
       - name: Upload release assets
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
