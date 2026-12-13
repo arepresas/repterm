@@ -209,7 +209,7 @@ else
 fi
 
 new_case safe
-run_secfix prepare --issue 48 --crate demo --advisory RUSTSEC-2026-0370 \
+SECFIX_ADVISORY_ROWS=1 run_secfix prepare --issue 48 --crate demo --advisory RUSTSEC-2026-0370 \
   --output "$CASE/report.md" --status-file "$CASE/status.env"
 if [ "$RC" -eq 0 ] \
   && [ "$(status_of "$CASE/status.env")" = "ok" ] \
@@ -223,10 +223,10 @@ else
 fi
 
 new_case multi-advisory
-export CARGO_OTHER_ADVISORY=1
+export CARGO_OTHER_ADVISORY=1 SECFIX_ADVISORY_ROWS=1
 run_secfix prepare --issue 48 --crate demo --advisory RUSTSEC-2026-0370 \
   --output "$CASE/report.md" --status-file "$CASE/status.env"
-unset CARGO_OTHER_ADVISORY
+unset CARGO_OTHER_ADVISORY SECFIX_ADVISORY_ROWS
 if [ "$RC" -eq 0 ] \
   && [ "$(status_of "$CASE/status.env")" = "ok" ] \
   && contains "$(cat "$CASE/report.md")" "Fixes #48"; then

@@ -37,3 +37,6 @@ jobs:
           npm install --global @opencode/cli@2.4.2
           opencode --version
       - run: scripts/agent/triage.sh run --issue "$ISSUE_NUMBER"
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}

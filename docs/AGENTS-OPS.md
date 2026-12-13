@@ -401,7 +401,8 @@ scripts/agent/secfix.sh prepare --issue 48 --crate demo \
   --advisory RUSTSEC-YYYY-NNNN \
   --output /tmp/secfix-report.md --status-file /tmp/secfix-status.env
 
-# An audit issue must carry the RUSTSEC id and a `| Package | Version |` row.
+# An audit issue must carry the RUSTSEC id and either the enriched
+# `| Advisory | Crate | Installed | ... |` row or a legacy `| Package | Version |` row.
 # Otherwise pass --crate/--advisory explicitly.
 scripts/agent/secfix.sh prepare --issue 48 --output /tmp/secfix-report.md
 

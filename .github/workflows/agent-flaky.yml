@@ -92,7 +92,7 @@ jobs:
           overwrite: true
   report:
     needs: triage
-    if: always() && (needs.triage.result == 'success' || needs.triage.result == 'failure')
+    if: always() && needs.triage.result == 'success'
     runs-on: ubuntu-latest
     permissions:
       contents: write
