@@ -41,7 +41,7 @@ set -euo pipefail
 printf '%s\n' "$*" >> "${CARGO_LOG:?CARGO_LOG must be set}"
 check_no_tokens() {
   local var
-  for var in GH_TOKEN GITHUB_TOKEN AGENT_PAT OPENCODE_API_KEY TINYFISH_API_KEY; do
+  for var in GH_TOKEN GITHUB_TOKEN AGENT_PAT OPENCODE_API_KEY TINYFISH_API_KEY ACTIONS_RUNTIME_TOKEN ACTIONS_ID_TOKEN_REQUEST_TOKEN; do
     [ -z "${!var:-}" ] || { echo "token $var leaked to cargo $1" >&2; exit 98; }
   done
 }
@@ -209,7 +209,7 @@ else
 fi
 
 new_case safe
-run_secfix prepare --issue 48 --crate demo --advisory RUSTSEC-2026-0370 \
+SECFIX_ADVISORY_ROWS=1 run_secfix prepare --issue 48 --crate demo --advisory RUSTSEC-2026-0370 \
   --output "$CASE/report.md" --status-file "$CASE/status.env"
 if [ "$RC" -eq 0 ] \
   && [ "$(status_of "$CASE/status.env")" = "ok" ] \
@@ -223,10 +223,10 @@ else
 fi
 
 new_case multi-advisory
-export CARGO_OTHER_ADVISORY=1
+export CARGO_OTHER_ADVISORY=1 SECFIX_ADVISORY_ROWS=1
 run_secfix prepare --issue 48 --crate demo --advisory RUSTSEC-2026-0370 \
   --output "$CASE/report.md" --status-file "$CASE/status.env"
-unset CARGO_OTHER_ADVISORY
+unset CARGO_OTHER_ADVISORY SECFIX_ADVISORY_ROWS
 if [ "$RC" -eq 0 ] \
   && [ "$(status_of "$CASE/status.env")" = "ok" ] \
   && contains "$(cat "$CASE/report.md")" "Fixes #48"; then
@@ -363,10 +363,10 @@ else
 fi
 
 new_case token-isolation
-export GH_TOKEN=ghs_test GITHUB_TOKEN=ghs_test AGENT_PAT=ghs_test OPENCODE_API_KEY=test TINYFISH_API_KEY=test
+export GH_TOKEN=ghs_test GITHUB_TOKEN=ghs_test AGENT_PAT=ghs_test OPENCODE_API_KEY=test TINYFISH_API_KEY=test ACTIONS_RUNTIME_TOKEN=test ACTIONS_ID_TOKEN_REQUEST_TOKEN=test
 run_secfix prepare --issue 48 --crate demo --advisory RUSTSEC-2026-0370 \
   --output "$CASE/report.md" --status-file "$CASE/status.env"
-unset GH_TOKEN GITHUB_TOKEN AGENT_PAT OPENCODE_API_KEY TINYFISH_API_KEY
+unset GH_TOKEN GITHUB_TOKEN AGENT_PAT OPENCODE_API_KEY TINYFISH_API_KEY ACTIONS_RUNTIME_TOKEN ACTIONS_ID_TOKEN_REQUEST_TOKEN
 if [ "$RC" -eq 0 ] && [ "$(status_of "$CASE/status.env")" = "ok" ]; then
   pass "cargo gates run without GitHub tokens"
 else
@@ -651,6 +651,47 @@ if [ "$RC" -eq 0 ] \
   pass "prepare resolves the crate and advisory from the issue"
 else
   fail "prepare resolves the crate and advisory from the issue (rc=$RC): $OUTPUT"
+fi
+
+new_case resolve-legacy
+export GH_ISSUE_JSON='{"title":"RUSTSEC-2026-0370: demo is unmaintained","body":"| demo | 1.0.0 |"}'
+run_secfix prepare --issue 48 --output "$CASE/report.md" --status-file "$CASE/status.env" \
+  --repo owner/repo
+unset GH_ISSUE_JSON
+if [ "$RC" -eq 0 ] \
+  && [ "$(status_of "$CASE/status.env")" = "ok" ] \
+  && contains "$(cat "$CASE/report.md")" "Crate: demo"; then
+  pass "prepare resolves crate from a legacy Package/Version row"
+else
+  fail "prepare resolves crate from a legacy Package/Version row (rc=$RC): $OUTPUT"
+fi
+
+new_case resolve-enriched
+# shellcheck disable=SC2016 # Markdown backticks are literal, not shell code.
+export GH_ISSUE_JSON='{"title":"Dependency audit failed","body":"| Advisory | Crate | Installed | CVSS | Patched | Fix |\n| --- | --- | --- | --- | --- | --- |\n| [RUSTSEC-2026-0370](https://example.invalid) demo advisory | `demo` | `1.0.0` | unknown | none | `cargo update -p demo` |"}'
+run_secfix prepare --issue 48 --output "$CASE/report.md" --status-file "$CASE/status.env" \
+  --repo owner/repo
+unset GH_ISSUE_JSON
+if [ "$RC" -eq 0 ] \
+  && [ "$(status_of "$CASE/status.env")" = "ok" ] \
+  && contains "$(cat "$CASE/report.md")" "Crate: demo"; then
+  pass "prepare resolves crate from the enriched audit-report table"
+else
+  fail "prepare resolves crate from the enriched audit-report table (rc=$RC): $OUTPUT"
+fi
+
+new_case resolve-multi
+# shellcheck disable=SC2016 # Markdown backticks are literal, not shell code.
+export GH_ISSUE_JSON='{"title":"Dependency audit failed","body":"| Advisory | Crate | Installed | CVSS | Patched | Fix |\n| --- | --- | --- | --- | --- | --- |\n| [RUSTSEC-2026-0370](https://example.invalid) demo advisory | `demo` | `1.0.0` | unknown | none | x |\n| [RUSTSEC-2026-9999](https://example.invalid) other advisory | `demo` | `1.0.0` | unknown | none | x |"}'
+SECFIX_ADVISORY_ROWS=2 run_secfix prepare --issue 48 --crate demo --advisory RUSTSEC-2026-0370 \
+  --output "$CASE/report.md" --status-file "$CASE/status.env" --repo owner/repo
+unset GH_ISSUE_JSON SECFIX_ADVISORY_ROWS
+if [ "$RC" -eq 0 ] \
+  && contains "$(cat "$CASE/report.md")" "Refs #48" \
+  && ! contains "$(cat "$CASE/report.md")" "Fixes #48"; then
+  pass "a multi-advisory issue stays Refs even when the target is fixed"
+else
+  fail "a multi-advisory issue stays Refs even when the target is fixed (rc=$RC): $OUTPUT"
 fi
 
 new_case run

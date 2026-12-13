@@ -164,6 +164,8 @@ credential_diff() {
     | grep -Eiq '(gh[pousr]_[A-Za-z0-9]{20,}|github[_]pat_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9]{20,}|_token[[:space:]]*[:=]|token[[:space:]]*[:=]|_secret[[:space:]]*[:=]|secret[[:space:]]*[:=]|_key[[:space:]]*[:=]|api[_-]?key[[:space:]]*[:=]|access[_-]?token[[:space:]]*[:=]|auth[_-]?token[[:space:]]*[:=]|_password|password[[:space:]]*[:=]|_passwd|passwd[[:space:]]*[:=]|private[ _-]?key[[:space:]]*[:=]|bearer[[:space:]])'
 }
 
+ADVISORY_ROWS=0
+
 resolve_issue() {
   local issue="$1"
   local json title body
@@ -177,16 +179,36 @@ resolve_issue() {
       | grep -oE 'RUSTSEC-[0-9]{4}-[0-9]{4}' | head -n1 || true)"
   fi
 
+  ADVISORY_ROWS="$(printf '%s\n' "$body" | awk -F'|' '
+      /^\|/ {
+        n = $3; v = $4
+        gsub(/`/, "", n); gsub(/`/, "", v)
+        gsub(/^[ \t]+|[ \t]+$/, "", n); gsub(/^[ \t]+|[ \t]+$/, "", v)
+        if (n !~ /^[A-Za-z0-9][A-Za-z0-9._-]*$/ || v !~ /^[0-9]/) {
+          n = $2; v = $3
+          gsub(/`/, "", n); gsub(/`/, "", v)
+          gsub(/^[ \t]+|[ \t]+$/, "", n); gsub(/^[ \t]+|[ \t]+$/, "", v)
+        }
+        if (n ~ /^[A-Za-z0-9][A-Za-z0-9._-]*$/ && v ~ /^[0-9]/) rows++
+      }
+      END { print rows + 0 }')"
   if [ -z "$crate" ]; then
     # Prefer the row that mentions this advisory. A multi-advisory issue with
     # no matching row is ambiguous: fail instead of pairing advisory A with
     # package B.
     crate="$(printf '%s\n' "$body" | awk -F'|' -v adv="$advisory" '
       /^\|/ {
-        name = $2
-        version = $3
-        gsub(/^[ \t]+|[ \t]+$/, "", name)
-        gsub(/^[ \t]+|[ \t]+$/, "", version)
+        name = $3
+        version = $4
+        gsub(/^[ \t`]+|[ \t`]+$/, "", name)
+        gsub(/^[ \t`]+|[ \t`]+$/, "", version)
+        # Legacy "| Package | Version |" rows (no advisory column) keep working.
+        if (name !~ /^[A-Za-z0-9][A-Za-z0-9._-]*$/ || version !~ /^[0-9]/) {
+          name = $2
+          version = $3
+          gsub(/^[ \t`]+|[ \t`]+$/, "", name)
+          gsub(/^[ \t`]+|[ \t`]+$/, "", version)
+        }
         if (name ~ /^[A-Za-z0-9][A-Za-z0-9._-]*$/ && version ~ /^[0-9]/) {
           rows++
           if (index($0, adv) > 0) {
@@ -281,6 +303,10 @@ prepare() {
     require_repo
     resolve_issue "$issue"
   fi
+  # Callers that already read the issue (the agent-secfix resolver) pass the
+  # advisory row count in via SECFIX_ADVISORY_ROWS. Unknown (0) never emits
+  # Fixes: explicit local runs without an issue read stay Refs.
+  ADVISORY_ROWS="${SECFIX_ADVISORY_ROWS:-$ADVISORY_ROWS}"
   valid_crate "$crate" || die "--crate must be a Cargo package name"
   valid_advisory "$advisory" || die "--advisory must look like RUSTSEC-YYYY-NNNN"
 
@@ -319,7 +345,9 @@ prepare() {
   # GitHub token, or a compromised crate could exfiltrate it.
   local no_token=(env -u GH_TOKEN -u GITHUB_TOKEN -u AGENT_PAT -u OPENCODE_API_KEY \
     -u TINYFISH_API_KEY -u GITHUB_ENV -u GITHUB_OUTPUT -u GITHUB_PATH \
-    -u GITHUB_STEP_SUMMARY -u CARGO_REGISTRY_TOKEN \
+    -u GITHUB_STEP_SUMMARY -u ACTIONS_RUNTIME_TOKEN \
+    -u ACTIONS_ID_TOKEN_REQUEST_TOKEN -u ACTIONS_ID_TOKEN_REQUEST_URL \
+    -u CARGO_REGISTRY_TOKEN \
     -u CARGO_REGISTRIES_CRATES_IO_TOKEN)
 
   capture "$audit_before" "${no_token[@]}" cargo audit || true
@@ -431,7 +459,9 @@ prepare() {
   local pr_title
   pr_title="$(commit_title "$crate" "$advisory")"
   local ref="Refs #${issue}"
-  if [ "$target_fixed" -eq 1 ] && [ "$status" = "ok" ]; then
+  # A multi-advisory tracking issue stays open until every row is fixed.
+  if [ "$target_fixed" -eq 1 ] && [ "$status" = "ok" ] \
+    && [ "${ADVISORY_ROWS:-0}" -ge 1 ] && [ "${ADVISORY_ROWS:-0}" -le 1 ]; then
     ref="Fixes #${issue}"
   fi
 

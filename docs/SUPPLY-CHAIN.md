@@ -282,7 +282,7 @@ issue body:
 The report includes each RUSTSEC identifier, affected crate and installed
 version, CVSS vector or severity, patched range, and a ready-to-run
 `cargo update -p <crate>` command. Reuse the existing open `security` issue
-title search so repeated weeks add a comment instead of opening duplicates.
+title search so repeated weeks update the existing issue body instead of opening duplicates.
 When no patched release exists, the issue stays open with the
 `cargo tree -i <crate>` reverse-dependency path; add a tested lockfile fix
 to the security issue before closing it.

@@ -12,35 +12,53 @@ jobs:
   audit:
     name: audit
     runs-on: ubuntu-latest
-    # issues: write opens/comments the security issue; checks: write is used
-    # by the audit-check action to report its check run.
+    # issues: write opens/comments security issues and closes fixed ones.
     permissions:
       contents: read
       issues: write
-      checks: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           toolchain: 1.99.1
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Run cargo audit
         id: audit
+        run: |
+          set +e
+          cargo install cargo-audit --version '=0.23.0' --locked
+          cargo audit --json > audit.json 2> audit.stderr
+          rc=$?
+          echo "failed=$rc" >> "$GITHUB_OUTPUT"
+          cat audit.json audit.stderr
+          exit 0
+      - name: Render report
+        if: steps.audit.outputs.failed != '0'
         continue-on-error: true
-        uses: rustsec/audit-check@69366f33c96575abad1ee0dba8212993eecbe998 # v2
-        with:
-          token: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if [ -s audit.json ]; then
+            scripts/ci/audit-report.sh render --input audit.json --output body.md || true
+          fi
+          if [ ! -s body.md ]; then
+            { echo '## Dependency audit failed'; echo; echo 'cargo audit failed without a usable JSON report:'; echo; cat audit.stderr; } > body.md || true
+          fi
       - name: Open or update issue on failure
-        if: steps.audit.outcome == 'failure'
+        if: steps.audit.outputs.failed != '0'
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9
         with:
           script: |
+            const fs = require('fs');
             const title = 'Dependency audit failed';
+            const rendered = fs.existsSync('body.md') ? fs.readFileSync('body.md', 'utf8') : '';
             const body = [
               'Scheduled `cargo audit` failed.',
               '',
+              rendered.trim(),
+              '',
               `Run: ${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`,
-            ].join('\n');
+            ].filter(Boolean).join('\n');
             const { data: issues } = await github.rest.issues.listForRepo({
               owner: context.repo.owner,
               repo: context.repo.repo,
@@ -49,7 +67,7 @@ jobs:
             });
             const existing = issues.find((issue) => issue.title === title);
             if (existing) {
-              await github.rest.issues.createComment({
+              await github.rest.issues.update({
                 owner: context.repo.owner,
                 repo: context.repo.repo,
                 issue_number: existing.number,
@@ -64,3 +82,38 @@ jobs:
                 labels: ['security'],
               });
             }
+      - name: Close fixed RUSTSEC issues
+        if: steps.audit.outputs.failed == '0'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          AUDIT_RC: ${{ steps.audit.outputs.failed }}
+        run: |
+          set -euo pipefail
+          jq -e '.vulnerabilities.found == false' audit.json >/dev/null \
+            || { echo "::error::audit.json is not a clean audit report"; exit 1; }
+          cp audit.json audit.log
+          gh issue list --repo "$GITHUB_REPOSITORY" --state open --label security --limit 100 \
+            --json number,title,body \
+            --jq '.[] | select(.title == "Dependency audit failed") | [.number, .title, .body] | @tsv' \
+            | while IFS=$'\t' read -r number title body; do
+                advisories="$(printf '%s\n%s\n' "$title" "$body" \
+                  | grep -oE 'RUSTSEC-[0-9]{4}-[0-9]{4}' | sort -u || true)"
+                [ -n "$advisories" ] || continue
+                # One still-ignored id keeps the whole tracking issue open.
+                ignored=0
+                while IFS= read -r adv; do
+                  if grep -Eq "[\"']${adv}[\"']" .cargo/audit.toml 2>/dev/null; then
+                    ignored=1
+                    break
+                  fi
+                done <<<"$advisories"
+                if [ "$ignored" -eq 1 ]; then
+                  continue
+                fi
+                while IFS= read -r advisory; do
+                  [ -n "$advisory" ] || continue
+                  scripts/agent/secfix.sh close-fixed --issue "$number" \
+                    --advisory "$advisory" --audit-log audit.log \
+                    --audit-rc "$AUDIT_RC" --repo "$GITHUB_REPOSITORY"
+                done <<<"$advisories"
+              done

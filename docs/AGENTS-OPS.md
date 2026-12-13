@@ -26,14 +26,11 @@ other service.
 > deletes stale refs. Helper calls stay best-effort and never block an agent
 > run.
 >
-> **`scripts/ci/` is not covered yet.** The check-run helper runs with
-> `GH_TOKEN` and `checks: write`, so it needs the same trust model. Before any
-> workflow calls it, the maintainer change must add `^scripts/ci/` to the
-> protected-path regex in `agent-todo.yml` and add `scripts/ci/` to every
-> restore and `git clean` list. Until that lands, keep the helper unwired and
-> #111 open. The flaky helper in `scripts/ci/flaky.sh` is in the same protected
-> directory and needs the same restore/clean treatment before `agent-flaky.yml`
-> calls it.
+> **`scripts/ci/` and `scripts/release/` are covered.** The wiring PR adds
+> `^scripts/ci/` and `^scripts/release/` to the protected-path regex in
+> `agent-todo.yml` and to every restore and `git clean` list there, so the
+> check-run, flaky, and release helpers run under the same trust model as
+> `scripts/agent/`.
 
 ## Labels
 
@@ -94,15 +91,12 @@ designed to run on `issues.opened` and `issues.edited`, classify the report,
 apply labels, and post one comment. It never sets `Todo` and never closes an
 issue. The helper also ships
 [`scripts/agent/triage-prompt.md`](../scripts/agent/triage-prompt.md) for the
-read-only OpenCode agent. The helper, prompt, and tests land first; #79 stays
-open until the maintainer-owned workflow below is active. Once active, it runs
+read-only OpenCode agent. The helper, prompt, tests, and workflow land together; #79 closes once it is verified on main. Once active, it runs
 on every opened or edited issue: a misclassification can replace the `area:*`
 label and post one comment on any report. It only clears `area:*` and
 `needs-info`; `duplicate` and `security` stay for a maintainer to remove.
 
-The workflow YAML is maintainer-owned because agents cannot edit
-`.github/workflows/*`, so activation requires a maintainer to add
-`agent-triage.yml`. The helper, prompt, and tests land first, and `run --issue N`
+`agent-triage.yml` below is the wired workflow (maintainer-owned path). The helper, prompt, and tests land first, and `run --issue N`
 also works from a manual dispatch or local checkout. A minimal wiring uses the
 same `MODEL_SELECTOR` and `OPENCODE_API_KEY` as the other agents, checks out
 with `persist-credentials: false`, and grants only the intake writes:
@@ -144,7 +138,9 @@ jobs:
         run: |
           npm install --global @opencode/cli@2.4.2
           opencode --version
-      - run: scripts/agent/triage.sh run --issue "${{ github.event.issue.number || inputs.issue }}"
+      - env:
+          ISSUE_NUMBER: ${{ github.event.issue.number || inputs.issue }}
+        run: scripts/agent/triage.sh run --issue "$ISSUE_NUMBER"
 ```
 
 Create the `needs-info` status option before enabling the workflow, as the
@@ -191,9 +187,9 @@ What the helper does:
   lookup is unavailable the severity is reported as unknown and triage
   continues. The `security` label is applied automatically. An issue that
   already carries the `security` label, such as the scheduled audit workflow's
-  `Dependency audit failed` report, is treated as a security report even when
-  the body has no RUSTSEC id; it gets `P0`, an unknown severity, and no
-  crate/fix hint until someone adds the advisory details.
+  `Dependency audit failed` report, is treated as a security report; the
+  enriched body gives it the RUSTSEC id, crate, and fix command. Severity
+  comes from a `Severity:` line or GHSA lookup, else it is reported unknown.
 - **Status gate.** When `needs_info` is true, triage applies the `needs-info`
   label and moves the issue to the `needs-info` status, but never to `Todo`.
   `run` claims the same `refs/agent-locks/issue-N` compare-and-swap ref as
@@ -202,7 +198,7 @@ What the helper does:
   comment. A later concurrent `issues.opened` claim loses the ref. If
   `agent-todo` already holds the lock, triage leaves the status unchanged and
   lets the lock holder finish; the maintainer-owned `agent-todo` poll still
-  needs a `needs-info` filter before the gate is fully race-free.
+  filters `needs-info` before the gate is fully race-free.
   `agent-todo` only polls issues whose status is `Todo`, so missing reproduction
   steps or success criteria block the transition until a maintainer moves the
   issue. When an edit fills the fields, triage replaces the stale `needs-info`
@@ -395,9 +391,8 @@ signing step. Never place a private key in a helper, argument, or log.
 
 `scripts/agent/secfix.sh` turns a RUSTSEC advisory into a tested Cargo.lock
 change or a `needs-human` migration plan. It is the helper behind #82; the
-workflow YAML is maintainer-owned because agents cannot edit
-`.github/workflows/*`. The helper and its tests land first, so keep #82 open
-until the workflow below is active. The `audit` workflow remains the source of
+workflow YAML is maintainer-owned (`.github/workflows/*`); the helper, tests,
+and `agent-secfix.yml` below land together, so #82 closes once verified. The `audit` workflow remains the source of
 the advisory list; this helper only fixes one advisory at a time.
 
 ```bash
@@ -406,7 +401,8 @@ scripts/agent/secfix.sh prepare --issue 48 --crate demo \
   --advisory RUSTSEC-YYYY-NNNN \
   --output /tmp/secfix-report.md --status-file /tmp/secfix-status.env
 
-# An audit issue must carry the RUSTSEC id and a `| Package | Version |` row.
+# An audit issue must carry the RUSTSEC id and either the enriched
+# `| Advisory | Crate | Installed | ... |` row or a legacy `| Package | Version |` row.
 # Otherwise pass --crate/--advisory explicitly.
 scripts/agent/secfix.sh prepare --issue 48 --output /tmp/secfix-report.md
 
@@ -438,16 +434,14 @@ lock taken immediately after `cargo update`. If a gate rewrites the lock, the
 snapshot no longer matches and the result is `Status: failed`; `publish`
 refuses any lock whose hash differs from the report. When `--crate` or
 `--advisory` is omitted, `prepare` reads the issue title/body and the
-audit-style `| Package | ... |` row; the issue title
+audit-style `| Advisory | Crate | Installed | ... |` row (legacy `| Package | Version |` also parses); the issue title
 `RUSTSEC-...: <crate> is unmaintained` is the fallback. If the body has
 multiple advisory rows, the row that names the selected advisory wins; an
-ambiguous issue requires `--crate`. The automatic path is not active yet: `.github/workflows/audit.yml` is
-unchanged by this PR and still opens a generic `Dependency audit failed`
-issue with no RUSTSEC id or package/version row, so scheduled and
-`workflow_run` triggers cannot resolve a crate unaided. Update that workflow
-to emit both fields (and to call `close-fixed` with the audit exit status),
-or pass `--crate` and `--advisory` explicitly on a manual run, which works
-today. Keep #82 open until that maintainer wiring lands. The only allowed change is `Cargo.lock`;
+ambiguous issue requires `--crate`. `.github/workflows/audit.yml` now runs
+`cargo audit --json`, renders the enriched report
+(RUSTSEC id, crate/version row, CVSS, fix command), and calls `close-fixed`
+with the real audit exit status, so scheduled and `workflow_run` triggers
+resolve unaided. Manual runs can still pass `--crate` and `--advisory`. The only allowed change is `Cargo.lock`;
 `.github/`, `.env*`, `scripts/agent/`, `scripts/perf/`, `scripts/repro/`,
 `AGENTS.md`, `commitlint.config.js`, source files, and credential-like strings
 fail closed.
@@ -577,10 +571,20 @@ jobs:
             | grep -oE 'RUSTSEC-[0-9]{4}-[0-9]{4}' | head -n1 || true)"
           crate="$(jq -r '.body // ""' <<<"$issue_json" | awk -F'|' -v adv="$advisory" '
             /^\|/ {
-              n = $2
-              v = $3
+              n = $3
+              v = $4
+              gsub(/`/, "", n)
+              gsub(/`/, "", v)
               gsub(/^[ \t]+|[ \t]+$/, "", n)
               gsub(/^[ \t]+|[ \t]+$/, "", v)
+              if (n !~ /^[A-Za-z0-9][A-Za-z0-9._-]*$/ || v !~ /^[0-9]/) {
+                n = $2
+                v = $3
+                gsub(/`/, "", n)
+                gsub(/`/, "", v)
+                gsub(/^[ \t]+|[ \t]+$/, "", n)
+                gsub(/^[ \t]+|[ \t]+$/, "", v)
+              }
               if (n ~ /^[A-Za-z0-9][A-Za-z0-9._-]*$/ && v ~ /^[0-9]/) {
                 rows++
                 if (index($0, adv) > 0) matched = n
@@ -605,10 +609,20 @@ jobs:
             echo "Could not parse the advisory issue." >&2
             exit 1
           fi
+          advisory_rows="$(jq -r '.body // ""' <<<"$issue_json" | awk -F'|' '
+            /^\|/ {
+              n = $3; v = $4
+              gsub(/`/, "", n); gsub(/`/, "", v)
+              gsub(/^[ \t]+|[ \t]+$/, "", n); gsub(/^[ \t]+|[ \t]+$/, "", v)
+              if (n !~ /^[A-Za-z0-9][A-Za-z0-9._-]*$/ || v !~ /^[0-9]/) { n = $2; v = $3 }
+              if (n ~ /^[A-Za-z0-9][A-Za-z0-9._-]*$/ && v ~ /^[0-9]/) rows++
+            }
+            END { print rows + 0 }')"
           {
             echo "CRATE=$crate"
             echo "ADVISORY=$advisory"
             echo "ISSUE=$issue"
+            echo "SECFIX_ADVISORY_ROWS=${advisory_rows:-0}"
           } >>"$GITHUB_ENV"
       # Capture the trusted identities before any cargo build script runs. A
       # compromised dependency can append to $GITHUB_ENV, so the publish job
@@ -625,7 +639,7 @@ jobs:
       - name: Prepare branch
         if: env.CRATE != ''
         run: git checkout -B "agent/secfix-${CRATE}" origin/main
-      - run: cargo install cargo-audit --locked
+      - run: cargo install cargo-audit --version '=0.23.0' --locked
         if: env.CRATE != ''
       - name: Prepare
         if: env.CRATE != ''
@@ -895,9 +909,9 @@ scripts/ci/check-run.sh finish --name agent-review --check-run-id 12345 \
 
 `scripts/check-docs.sh` is the landed local part of #81 (refs only).
 `cargo test` runs it through `tests/docs_scripts.rs`, so drift fails the
-existing `ci / test` job without editing a workflow. Issue #81 stays open until
-the maintainer-owned `agent-docsync` workflow and the capped docs-only autofix
-land. Run the check directly before opening a PR:
+existing `ci / test` job without editing a workflow. The maintainer-owned
+`agent-docsync` workflow below adds PR comments and the `docs:drift` label;
+the capped docs-only autofix is future work. Run the check directly before opening a PR:
 
 ```bash
 scripts/check-docs.sh
@@ -919,11 +933,9 @@ The check compares code with docs in both directions:
 `CHANGELOG.md` is intentionally not checked: release-please owns it and rewrites
 it from Conventional Commits.
 
-`agent-docsync` is the remaining #81 automation for PR comments, labels, and
-docs-only fixes; it is not yet landed in `.github/workflows/`, so #81 stays open
-until it does. The remaining work includes a `Docs drift` comment with a
-suggested docs patch and the capped docs-only autofix. When a maintainer wires
-it, the workflow must run the read-only check first, then post or update the
+`agent-docsync` below carries the PR comments and labels; the capped
+docs-only autofix is future work (the wired workflow only checks and
+comments). It must run the read-only check first, then post or update the
 comment and apply `docs:drift` (created once by a maintainer). Keep
 PR-controlled code away from write tokens: the check job has
 `contents: read` and persists no credentials, and a separate job downloads the
@@ -950,7 +962,13 @@ jobs:
           persist-credentials: false
       - name: Check docs
         id: docs
+        env:
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
         run: |
+          set -euo pipefail
+          git fetch --depth=1 origin "$DEFAULT_BRANCH"
+          git checkout FETCH_HEAD -- scripts/check-docs.sh
+          git clean -fdq -- scripts/check-docs.sh
           set +e
           scripts/check-docs.sh > docs-drift.log 2>&1
           echo "failed=$?" >> "$GITHUB_OUTPUT"
@@ -1120,6 +1138,7 @@ jobs:
           git fetch --depth=1 "https://github.com/${{ github.repository }}.git" \
             "${{ github.event.repository.default_branch }}"
           git checkout FETCH_HEAD -- scripts/ci/
+          git clean -fdq -- scripts/ci/
           env -u GH_TOKEN scripts/ci/flaky.sh failed \
             --log artifacts/test.log --output failed.txt
           [ -s failed.txt ] || exit 0
@@ -1244,8 +1263,8 @@ jobs:
           if-no-files-found: ignore
 ```
 
-The helper is inert until a maintainer adds `scripts/ci/` to the protected and
-restore/clean lists and wires this workflow. Keep #80 open until that lands.
+`scripts/ci/` is on the protected and restore/clean lists and `agent-flaky.yml`
+above is wired; #80 closes once verified on main.
 Quarantine PRs are opened for human review and never auto-merged.
 
 ## Performance tracker
@@ -1505,8 +1524,7 @@ output format.
 ## Retriggering
 
 - `agent-triage`: edit the issue to emit another `issues.edited` event, or use
-  **Actions → agent-triage → Run workflow** with the issue number once the
-  maintainer workflow with the `workflow_dispatch` input above is wired. Re-run
+  **Actions → agent-triage → Run workflow** with the issue number. Re-run
   `scripts/agent/triage.sh run --issue N --skip-agent` locally (or with
   `--dry-run`) to inspect the deterministic decision.
 - `agent-repro`: use **Actions → agent-repro → Run workflow** with the issue
@@ -1515,8 +1533,7 @@ output format.
   `scripts/repro/repro.sh run --issue N --artifacts-url URL` directly to test
   prompt or redaction changes.
 - `agent-secfix`: use **Actions → agent-secfix → Run workflow** with `crate`,
-  `advisory`, and required `issue` once the maintainer workflow above is
-  wired. Re-run `scripts/agent/secfix.sh run --issue N --crate CRATE
+  `advisory`, and required `issue`. Re-run `scripts/agent/secfix.sh run --issue N --crate CRATE
   --advisory RUSTSEC-YYYY-NNNN --dry-run` locally to inspect the PR body; this
   still runs `cargo update` and leaves `Cargo.lock` modified in the caller's
   checkout. A `needs-human` plan is not retried automatically; a human lands
@@ -1524,10 +1541,9 @@ output format.
 - `agent-perf`: use **Actions → agent-perf → Run workflow**, or re-run the
   `scripts/perf/perf.sh measure` and `publish` commands locally with the latest
   `main` artifact as `--base`. Nightly `main` refreshes the trend.
-- `agent-docsync`: once the maintainer lands the workflow, re-run the PR
-  workflow. Until then run `scripts/check-docs.sh` locally and add the missing
-  README, sample settings, or security docs before pushing. The check is also
-  part of `cargo test`.
+- `agent-docsync`: re-run the PR workflow, or run `scripts/check-docs.sh`
+  locally and add the missing README, sample settings, or security docs before
+  pushing. The check is also part of `cargo test`.
 - `agent-todo`: use **Actions → agent-todo → Run workflow**
   (`workflow_dispatch`). It also runs every 15 minutes, fires on newly opened
   or reopened issues, and polls `Todo` status each run. Once the maintainer
