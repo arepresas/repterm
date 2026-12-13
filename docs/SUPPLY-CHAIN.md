@@ -96,7 +96,13 @@ shown only for readability.
 `codeql-config.yml` selects `security-and-quality` for Rust and skips generated,
 vendored, and test paths. Pin every `github/codeql-action` use by SHA before
 merging the workflow, and keep `init` and `analyze` on the same release:
-`analyze` fails when the versions differ.
+`analyze` fails when the versions differ. Dependabot can bump one action at a
+time, so a major `analyze` bump needs a maintainer to pin `init` at the same
+SHA in the same change. Group `github/codeql-action*` in
+`.github/dependabot.yml` so future updates land together. Agents cannot edit
+`.github/workflows/*`; treat a skewed `init`/`analyze` pair as a merge blocker.
+
+Target wiring, with both actions pinned to the same release:
 
 ```yaml
   codeql:
