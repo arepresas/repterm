@@ -23,7 +23,7 @@ fail() {
 }
 
 if command -v shellcheck >/dev/null 2>&1; then
-  if shellcheck -x "$HELPER" "$ROOT"/scripts/ci/tests/*.sh; then
+  if shellcheck -x "$HELPER" "$ROOT"/scripts/ci/audit-report.sh "$ROOT"/scripts/ci/tests/*.sh; then
     pass "shellcheck"
   else
     fail "shellcheck"

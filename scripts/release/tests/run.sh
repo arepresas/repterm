@@ -235,6 +235,8 @@ printf 'repterm 0.8.0\n'
 EOF
 chmod +x "$TMP/repterm"
 printf '{}\n' > "$REPO_DIR/sbom.json"
+mkdir -p "$REPO_DIR/dist"
+printf '{}\n' > "$REPO_DIR/dist/artifact.sbom.json"
 
 mkdir -p "$TMP/sums"
 printf 'artifact\n' > "$TMP/sums/artifact.txt"
@@ -277,6 +279,18 @@ elif contains "$SMOKE" '.deb control Version is 0.8.0'; then
   pass ".deb control metadata is checked"
 else
   fail ".deb control metadata is checked (rc=$RC): $SMOKE"
+fi
+
+set +e
+SMOKE_DISCOVERY="$(bash "$HELPER" smoke --repo-root "$REPO_DIR" --version 0.8.0 \
+  --binary "$TMP/repterm" ${DEB:+--deb "$DEB"} \
+  --sums "$TMP/sums/SHA256SUMS" 2>&1)"
+RC=$?
+set -e
+if [ "$RC" -eq 0 ] && contains "$SMOKE_DISCOVERY" 'artifact.sbom.json'; then
+  pass "artifact smoke discovers a *.sbom.json release artifact"
+else
+  fail "artifact smoke discovers a *.sbom.json release artifact (rc=$RC): $SMOKE_DISCOVERY"
 fi
 
 mkdir -p "$TMP/empty-root"
