@@ -129,7 +129,7 @@ write_metadata_sbom() {
               created: $timestamp,
               creators: ["Tool: scripts/release/sbom.sh"]
             },
-            packages: [
+            packages: ([
               {
                 name: "repterm",
                 SPDXID: "SPDXRef-Package-repterm",
@@ -161,8 +161,8 @@ write_metadata_sbom() {
                     }
                   ]
                 }
-            ],
-            relationships: [
+            ]),
+            relationships: ([
               {
                 spdxElementId: "SPDXRef-DOCUMENT",
                 relationshipType: "DESCRIBES",
@@ -175,7 +175,7 @@ write_metadata_sbom() {
                   relationshipType: "DEPENDS_ON",
                   relatedSpdxElement: .id
                 }
-            ]
+            ])
           }
       ' "$metadata" > "$tmp"
   else

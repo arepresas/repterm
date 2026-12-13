@@ -7,9 +7,8 @@ layout. It also lists the workflow wiring that still has to be applied.
 The configuration and helper scripts live in the repository now. The workflow
 YAML is maintainer-owned because agents cannot edit `.github/workflows/*`, so a
 maintainer must apply the snippets below and mark the new jobs required on
-`main`. Until that happens, run the same checks locally. The auto-generated PR
-body links this change with `Resolves #64`/`Fixes #64`; edit it to `Refs #64` and
-keep issue #64 open until every checklist item below is verified in the workflow,
+`main`. Until that happens, run the same checks locally. Keep issue #64 open with
+`Refs #64` until every checklist item below is verified in the workflow,
 because this change only adds the configuration and helper scripts.
 
 ## Local gates
