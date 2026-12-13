@@ -212,7 +212,7 @@ jobs:
           scripts/release/sign.sh verify "${sigs[@]}"
           for f in dist/*; do
             case "$f" in
-              *.asc | */SHA256SUMS | */SHA256SUMS.asc) continue ;;
+              *.asc) continue ;;
             esac
             [ -f "$f.asc" ] || { echo "::error::missing signature for $f"; exit 1; }
           done
