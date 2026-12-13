@@ -2,7 +2,7 @@
 
 This page is the runbook for issue #64: dependency policy, workflow auditing,
 spelling and Markdown checks, SBOMs, signed release assets, and the faster CI
-layout. It also lists the workflow wiring that still has to be applied.
+layout. The workflow wiring below is now applied in `.github/workflows/`;
 
 The configuration, helper scripts, and workflow jobs live in the repository
 now. The workflow YAML is maintainer-owned because agents cannot edit
@@ -289,11 +289,10 @@ to the security issue before closing it.
 
 ## Dependabot patch auto-merge
 
-Dependabot currently groups minor+patch updates and does not auto-merge. Split
-patch updates into a separate group before enabling this workflow;
-`fetch-metadata` leaves `update-type` empty for grouped PRs. Add a workflow that
-uses GitHub's native auto-merge so a patch update merges only after the required
-checks pass:
+Dependabot groups minor updates only; patch updates stay ungrouped so
+`fetch-metadata` reports a per-PR `update-type` (it is empty for grouped PRs).
+The auto-merge workflow uses GitHub's native auto-merge so a patch update
+merges only after the required checks pass:
 
 ```yaml
 name: dependabot-automerge

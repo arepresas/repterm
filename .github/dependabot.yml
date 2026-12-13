@@ -11,11 +11,6 @@ updates:
     commit-message:
       prefix: "chore(deps)"
     groups:
-      cargo-patch:
-        patterns:
-          - "*"
-        update-types:
-          - patch
       cargo-minor:
         patterns:
           - "*"
@@ -33,11 +28,6 @@ updates:
     commit-message:
       prefix: "chore(deps)"
     groups:
-      actions-patch:
-        patterns:
-          - "*"
-        update-types:
-          - patch
       actions-minor:
         patterns:
           - "*"
