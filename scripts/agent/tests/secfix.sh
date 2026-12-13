@@ -681,9 +681,9 @@ fi
 
 new_case resolve-multi
 export GH_ISSUE_JSON='{"title":"Dependency audit failed","body":"| Advisory | Crate | Installed | CVSS | Patched | Fix |\n| --- | --- | --- | --- | --- | --- |\n| [RUSTSEC-2026-0370](https://example.invalid) demo advisory | `demo` | `1.0.0` | unknown | none | x |\n| [RUSTSEC-2026-9999](https://example.invalid) other advisory | `demo` | `1.0.0` | unknown | none | x |"}'
-run_secfix prepare --issue 48 --crate demo --advisory RUSTSEC-2026-0370 \
+SECFIX_ADVISORY_ROWS=2 run_secfix prepare --issue 48 --crate demo --advisory RUSTSEC-2026-0370 \
   --output "$CASE/report.md" --status-file "$CASE/status.env" --repo owner/repo
-unset GH_ISSUE_JSON
+unset GH_ISSUE_JSON SECFIX_ADVISORY_ROWS
 if [ "$RC" -eq 0 ] \
   && contains "$(cat "$CASE/report.md")" "Refs #48" \
   && ! contains "$(cat "$CASE/report.md")" "Fixes #48"; then

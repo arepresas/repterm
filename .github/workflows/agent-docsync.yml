@@ -61,7 +61,14 @@ jobs:
             echo '</pre>'
           } > drift-body.md
           gh label create docs:drift --color D876E9 --description 'PR is missing matching docs updates' >/dev/null 2>&1 || true
-          gh pr comment "$PR_NUMBER" --body-file drift-body.md --edit-last --create-if-none
+          comment_id="$(gh api "repos/$GH_REPO/issues/$PR_NUMBER/comments" --paginate \
+            --jq '.[] | select(.body | startswith("<!-- docs-drift -->")) | .id' | head -n1)"
+          if [ -n "$comment_id" ]; then
+            gh api -X PATCH "repos/$GH_REPO/issues/comments/$comment_id" \
+              -F body=@drift-body.md >/dev/null
+          else
+            gh pr comment "$PR_NUMBER" --body-file drift-body.md
+          fi
           gh pr edit "$PR_NUMBER" --add-label docs:drift
   cleanup:
     needs: check

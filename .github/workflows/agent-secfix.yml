@@ -117,10 +117,20 @@ jobs:
             echo "Could not parse the advisory issue." >&2
             exit 1
           fi
+          advisory_rows="$(jq -r '.body // ""' <<<"$issue_json" | awk -F'|' '
+            /^\|/ {
+              n = $3; v = $4
+              gsub(/`/, "", n); gsub(/`/, "", v)
+              gsub(/^[ \t]+|[ \t]+$/, "", n); gsub(/^[ \t]+|[ \t]+$/, "", v)
+              if (n !~ /^[A-Za-z0-9][A-Za-z0-9._-]*$/ || v !~ /^[0-9]/) { n = $2; v = $3 }
+              if (n ~ /^[A-Za-z0-9][A-Za-z0-9._-]*$/ && v ~ /^[0-9]/) rows++
+            }
+            END { print rows + 0 }')"
           {
             echo "CRATE=$crate"
             echo "ADVISORY=$advisory"
             echo "ISSUE=$issue"
+            echo "SECFIX_ADVISORY_ROWS=${advisory_rows:-1}"
           } >>"$GITHUB_ENV"
       # Capture the trusted identities before any cargo build script runs. A
       # compromised dependency can append to $GITHUB_ENV, so the publish job

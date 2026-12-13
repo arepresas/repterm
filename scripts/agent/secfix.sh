@@ -184,7 +184,11 @@ resolve_issue() {
         n = $3; v = $4
         gsub(/`/, "", n); gsub(/`/, "", v)
         gsub(/^[ \t]+|[ \t]+$/, "", n); gsub(/^[ \t]+|[ \t]+$/, "", v)
-        if (n !~ /^[A-Za-z0-9][A-Za-z0-9._-]*$/ || v !~ /^[0-9]/) { n = $2; v = $3 }
+        if (n !~ /^[A-Za-z0-9][A-Za-z0-9._-]*$/ || v !~ /^[0-9]/) {
+          n = $2; v = $3
+          gsub(/`/, "", n); gsub(/`/, "", v)
+          gsub(/^[ \t]+|[ \t]+$/, "", n); gsub(/^[ \t]+|[ \t]+$/, "", v)
+        }
         if (n ~ /^[A-Za-z0-9][A-Za-z0-9._-]*$/ && v ~ /^[0-9]/) rows++
       }
       END { print rows + 0 }')"
@@ -298,13 +302,10 @@ prepare() {
   if [ -z "$crate" ] || [ -z "$advisory" ]; then
     require_repo
     resolve_issue "$issue"
-  elif [ -n "$REPO" ]; then
-    # Explicit crate/advisory still needs the issue row count so a
-    # multi-advisory tracking issue never gets a premature Fixes ref.
-    resolve_issue "$issue" || true
-    # resolve_issue may overwrite crate/advisory only when they were empty;
-    # both are set here, so its values are unchanged apart from the count.
   fi
+  # Callers that already read the issue (the agent-secfix resolver) pass the
+  # advisory row count in; a multi-advisory issue never gets Fixes.
+  ADVISORY_ROWS="${SECFIX_ADVISORY_ROWS:-$ADVISORY_ROWS}"
   valid_crate "$crate" || die "--crate must be a Cargo package name"
   valid_advisory "$advisory" || die "--advisory must look like RUSTSEC-YYYY-NNNN"
 
