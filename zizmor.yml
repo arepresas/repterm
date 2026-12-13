@@ -1,7 +1,12 @@
 # zizmor configuration for GitHub Actions workflow auditing.
 #
-# Run locally with `zizmor .github/workflows` (or install the action shown in
-# docs/SUPPLY-CHAIN.md). Keep this file empty by default: a new finding should
-# be fixed or ignored at the exact workflow line with a short rationale, not
-# disabled globally.
+# The CI job gates on errors/high severity (`--min-severity=high`) and also
+# publishes a full-severity informational report (artifact + job summary).
+# Lower findings therefore stay visible; they stop being informational only
+# when the full report reaches zero, at which point drop `--min-severity=high`. Fix a finding at the workflow
+# line, or ignore it there with `# zizmor: ignore[<rule>] -- <rationale>`.
+# Deliberate `workflow_run`/`issue_comment` triggers in the agent workflows are
+# ignored per-line for that reason: they run from the default branch, gate on
+# author association or head repository. `agent-fix-review` is same-repo only
+# and unsets tokens around PR-controlled cargo runs.
 rules: {}

@@ -3,6 +3,7 @@
 Repo: repterm (Rust, Cargo).
 
 Strict review rules:
+
 - Read-only review. Do not propose commits, do not push, do not merge.
 - Review the DIFF provided, not working-tree file contents. Working tree is the default branch, not the PR head.
 - Check minimal diff, no unrelated changes.

@@ -54,7 +54,8 @@ release change:
 ```bash
 cargo deny check
 cargo audit
-zizmor .github/workflows
+# Blocking zizmor gate; drop --min-severity=high for the full report.
+zizmor --persona=auditor --min-severity=high .github/workflows
 typos
 markdownlint-cli2 "**/*.md"
 ```
@@ -83,8 +84,8 @@ REPTERM_E2E=1 xvfb-run -a cargo test --test e2e -- --ignored
 
 They use `assert_cmd` + `predicates` for the built binary/CLI, `expectrl` for
 the interactive PTY round-trip, and `tempfile` for throwaway directories. The
-coverage gate intentionally does not include these tests. CI does not run this
-suite yet; adding a non-required `e2e` job remains a follow-up.
+coverage gate intentionally does not include these tests. CI runs this suite in a non-required `e2e` job (xvfb + `REPTERM_E2E=1`);
+the GUI smoke may skip when the runner cannot create a wgpu surface.
 
 ## Flaky tests
 

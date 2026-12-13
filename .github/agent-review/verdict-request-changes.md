@@ -17,6 +17,7 @@ Short paragraph: what breaks, why blocks merge.
 List each as `file:line - SEVERITY - message`.
 Severities: BLOCKER, HIGH, MEDIUM, LOW, INFO.
 Example:
+
 - `src/app.rs:42 - BLOCKER - unwrap on user input path`
 - `src/chat.rs:101 - HIGH - missing test for new branch`
 

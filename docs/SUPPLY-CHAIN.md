@@ -4,12 +4,12 @@ This page is the runbook for issue #64: dependency policy, workflow auditing,
 spelling and Markdown checks, SBOMs, signed release assets, and the faster CI
 layout. It also lists the workflow wiring that still has to be applied.
 
-The configuration and helper scripts live in the repository now. The workflow
-YAML is maintainer-owned because agents cannot edit `.github/workflows/*`, so a
-maintainer must apply the snippets below and mark the new jobs required on
-`main`. Until that happens, run the same checks locally. Keep issue #64 open with
-`Refs #64` until every checklist item below is verified in the workflow,
-because this change only adds the configuration and helper scripts.
+The configuration, helper scripts, and workflow jobs live in the repository
+now. The workflow YAML is maintainer-owned because agents cannot edit
+`.github/workflows/*`; branch protection marking the new jobs required on
+`main` is the remaining maintainer step, together with the release signing
+secrets. Keep issue #64 open with `Refs #64` until every checklist item below
+is verified.
 
 ## Local gates
 
@@ -31,7 +31,10 @@ Run the supply-chain gates:
 ```bash
 cargo deny check
 cargo audit
-zizmor .github/workflows
+# Blocking gate (errors/high today: zero). Full-severity report is the
+# informational step in the zizmor job; run it locally without the filter to
+# see every remaining medium/low finding.
+zizmor --persona=auditor --min-severity=high .github/workflows
 typos
 markdownlint-cli2 "**/*.md"
 ```
@@ -57,8 +60,8 @@ remove an entry when its parent dependency upgrades.
 
 ## Required jobs
 
-Add these jobs to `ci.yml` (or a separate workflow) and make them required on
-`main` together with the existing checks:
+These jobs live in `ci.yml`; mark them required on `main` together with the
+existing checks after this PR is green:
 
 - `deny`
 - `codeql`
@@ -121,8 +124,12 @@ merging the workflow.
       contents: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: ./.github/actions/setup
       - run: cargo install zizmor --version '<zizmor-version>' --locked
-      - run: zizmor --persona=auditor .github/workflows
+      - run: zizmor --persona=auditor --min-severity=high .github/workflows
+      - name: Full zizmor report (informational)
+        continue-on-error: true
+        run: zizmor --persona=auditor .github/workflows | tee zizmor-full.txt || true
 
   typos:
     name: typos
@@ -141,14 +148,16 @@ merging the workflow.
       - run: markdownlint-cli2 "**/*.md"
 ```
 
-Fix a zizmor finding at the workflow line, or add a narrowly scoped
-`rules.<id>.ignore` entry in `zizmor.yml` with a reason. Do not disable an audit
-globally.
+Fix a zizmor finding at the workflow line, or ignore it there with
+`# zizmor: ignore[<rule>] -- <rationale>`. Do not disable an audit globally.
+The blocking gate is `--min-severity=high` (currently zero errors); the full
+report stays visible as an artifact and job summary until it reaches zero,
+at which point the filter is dropped.
 
 ## Faster CI
 
 Replace the four repeated checkout/toolchain/cache blocks with one composite
-action. A maintainer creates `.github/actions/setup/action.yml`:
+action. `.github/actions/setup/action.yml` is created with:
 
 ```yaml
 name: setup

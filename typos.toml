@@ -13,3 +13,8 @@ extend-exclude = [
 
 [default]
 locale = "en"
+
+[default.extend-words]
+# Test fixture in src/history.rs suggest() ("echo caf"): a truncated word
+# used to exercise prefix suggestions, not prose.
+caf = "caf"
