@@ -2,9 +2,11 @@
 //!
 //! The desktop application is still built from `src/main.rs`; integration tests
 //! link this target to arrange real tabs, PTYs, and saved workspaces without
-//! starting a display server. Unit tests stay in the binary target, so the
-//! remaining modules are only compiled into the library when it is not the
-//! test harness; `exec` stays available so its unit tests also run here.
+//! starting a display server, and to exercise the window-independent execute
+//! policy and tool/LLM helpers (`tests/exec_policy.rs`, `tests/agent_policy.rs`)
+//! directly. Unit tests stay in the binary target, so the remaining modules
+//! are only compiled into the library when it is not the test harness; `exec`
+//! stays available so its unit tests also run here.
 
 #[cfg(not(test))]
 pub mod blocks;
@@ -19,3 +21,12 @@ pub mod shell;
 // API, so `Pane` carries a targeted dead-code allow for its main-only fields.
 #[cfg(not(test))]
 pub mod tabs;
+// Exported for the headless policy tests in `tests/agent_policy.rs`. The GUI
+// binary uses these modules directly, so the library surface intentionally
+// mirrors only the pieces that can be exercised without a window.
+#[allow(dead_code)]
+mod gitinfo;
+#[allow(dead_code)]
+pub mod llm;
+#[allow(dead_code)]
+pub mod tools;

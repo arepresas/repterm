@@ -291,12 +291,12 @@ impl App {
                     &turn,
                     "Terminal did not return to a prompt.",
                 );
-                if turn.round >= super::chat::MAX_TOOL_ROUNDS {
+                if turn.round >= self.settings.max_tool_rounds() {
                     self.chat
                         .messages
                         .push(crate::llm::ChatMessage::assistant(format!(
                             "Reached the limit of {} tool rounds.",
-                            super::chat::MAX_TOOL_ROUNDS
+                            self.settings.max_tool_rounds()
                         )));
                     return;
                 }

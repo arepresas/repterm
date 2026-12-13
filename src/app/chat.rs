@@ -1,6 +1,6 @@
 use super::exec_run::{ExecRun, PendingExec};
 use super::tools_turn::{
-    apply_permission, call_command, clear_tool_turn, is_exec_call, new_tool_turn,
+    apply_permission, audit_file_call, call_command, clear_tool_turn, is_exec_call, new_tool_turn,
     next_tool_action_with_policy, push_tool_results, settle_tool_turn, Grant, PermissionDecision,
     ToolAction, ToolTurn,
 };
@@ -10,11 +10,10 @@ use crate::llm::{build_messages_with_exec, ChatMessage, LlmClient, Role, StreamU
 use crate::shell::history_entry_text;
 use crate::tools::{exec_tool_definition, execute, tool_definitions, ToolCall, ToolOutcome};
 use egui_term::BackendCommand;
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Receiver;
 use std::sync::Arc;
-
-pub(super) const MAX_TOOL_ROUNDS: usize = 8;
 
 pub struct ChatState {
     pub messages: Vec<ChatMessage>,
@@ -53,7 +52,53 @@ impl ChatState {
     }
 }
 
+/// True when the stored tab/directory boundary no longer matches the active
+/// one, meaning every non-exec session grant must be dropped.
+fn grants_expired(
+    stored_raw: Option<&Path>,
+    stored_tab: Option<u64>,
+    raw: Option<&Path>,
+    tab: Option<u64>,
+) -> bool {
+    stored_raw != raw || stored_tab != tab
+}
+
+/// True when an approval card was opened for a different tab or directory than
+/// the one that is active now, so it must be treated as a denial.
+fn permission_is_stale(
+    turn_tab: Option<u64>,
+    turn_cwd: Option<&Path>,
+    active_tab: Option<u64>,
+    active_cwd: Option<&Path>,
+) -> bool {
+    match (turn_tab, turn_cwd) {
+        (Some(tab), Some(cwd)) => active_tab != Some(tab) || active_cwd != Some(cwd),
+        _ => true,
+    }
+}
+
 impl App {
+    /// Session grants are scoped to the tab and directory that produced them.
+    /// A `cd` or tab switch clears path grants so a grant cannot follow the
+    /// user into a different trust boundary. Exec command grants stay for the
+    /// rest of the process session, as documented.
+    pub(super) fn expire_tool_grants(&mut self) {
+        let raw = self.active_cwd().map(std::path::PathBuf::from);
+        let tab = self.tabs.active();
+        if !grants_expired(
+            self.allowed_tools_raw.as_deref(),
+            self.allowed_tools_tab,
+            raw.as_deref(),
+            tab,
+        ) {
+            return;
+        }
+        self.allowed_tools_raw = raw;
+        self.allowed_tools_tab = tab;
+        self.allowed_tools
+            .retain(|key| key.tool == crate::tools::ToolName::Exec);
+    }
+
     pub(super) fn open_chat(&mut self, ctx: &egui::Context) {
         self.tabs.set_chat_open(true);
         self.chat_focus = true;
@@ -93,6 +138,7 @@ impl App {
         {
             return;
         }
+        self.expire_tool_grants();
         // A permission dialog can leave a turn pending with no receiver. Settle
         // it before starting another question so no tool call is left unanswered.
         self.audit_pending_approval();
@@ -315,6 +361,12 @@ impl App {
                             }
                         }
                     } else {
+                        let decision = match grant {
+                            Grant::None => ExecDecision::Allow,
+                            Grant::Once => ExecDecision::Approve,
+                            Grant::Session => ExecDecision::SessionAllow,
+                        };
+                        audit_file_call(&call, &turn.cwd, decision);
                         let outcome =
                             execute(&call, &turn.cwd, std::env::var("HOME").ok().as_deref())
                                 .unwrap_or_else(|err| ToolOutcome {
@@ -336,6 +388,8 @@ impl App {
                                 policy.risk(&command),
                             );
                         }
+                    } else {
+                        audit_file_call(&call, &turn.cwd, ExecDecision::Deny);
                     }
                     turn.outcomes.push(ToolOutcome {
                         call_id: call.id.clone(),
@@ -345,6 +399,9 @@ impl App {
                     turn.next += 1;
                 }
                 ToolAction::Ask(request) => {
+                    if !is_exec_call(&request.call) {
+                        audit_file_call(&request.call, &turn.cwd, ExecDecision::Prompt);
+                    }
                     turn.permission = Some(request);
                     self.chat.turn = Some(turn);
                     ctx.request_repaint();
@@ -358,9 +415,10 @@ impl App {
             &turn,
             "The user denied this operation; the rest of the round was not run.",
         );
-        if turn.round >= MAX_TOOL_ROUNDS {
+        if turn.round >= self.settings.max_tool_rounds() {
             self.chat.messages.push(ChatMessage::assistant(format!(
-                "Reached the limit of {MAX_TOOL_ROUNDS} tool rounds."
+                "Reached the limit of {} tool rounds.",
+                self.settings.max_tool_rounds()
             )));
             return;
         }
@@ -376,6 +434,26 @@ impl App {
     }
 
     pub(super) fn resolve_permission(&mut self, decision: PermissionDecision, ctx: &egui::Context) {
+        // A card can stay open after a tab or directory change. The grant it
+        // would create belongs to the old trust boundary, so treat the stale
+        // approval as a denial instead of inserting it after the clear.
+        let active_tab = self.tabs.active();
+        let active_cwd = self
+            .active_cwd()
+            .and_then(|cwd| std::fs::canonicalize(cwd).ok());
+        let stale = self.chat.turn.as_ref().is_none_or(|turn| {
+            permission_is_stale(
+                Some(turn.tab_id),
+                Some(turn.cwd.as_path()),
+                active_tab,
+                active_cwd.as_deref(),
+            )
+        });
+        let decision = if stale {
+            PermissionDecision::Deny
+        } else {
+            decision
+        };
         {
             let Some(turn) = self.chat.turn.as_mut() else {
                 return;
@@ -392,6 +470,8 @@ impl App {
                                 policy.risk(&command),
                             );
                         }
+                    } else {
+                        audit_file_call(&request.call, &turn.cwd, ExecDecision::Deny);
                     }
                 }
             }
@@ -415,6 +495,8 @@ impl App {
                             policy.risk(&command),
                         );
                     }
+                } else {
+                    audit_file_call(&request.call, &turn.cwd, ExecDecision::Deny);
                 }
             }
         }

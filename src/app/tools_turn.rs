@@ -1,7 +1,10 @@
 use super::ChatState;
 use crate::exec::{self, ExecDecision, ExecPolicy};
 use crate::llm::ChatMessage;
-use crate::tools::{is_within, PermissionKey, ToolCall, ToolName, ToolOutcome};
+use crate::tools::{
+    change_preview, classify_tool, requires_fresh_approval, PermissionKey, ToolCall, ToolDecision,
+    ToolName, ToolOutcome,
+};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
@@ -12,6 +15,8 @@ pub struct PermissionRequest {
     pub reason: String,
     pub index: usize,
     pub total: usize,
+    /// Computed once when the card opens, never on every repaint.
+    pub preview: Option<Result<String, String>>,
 }
 
 pub struct ToolTurn {
@@ -195,40 +200,94 @@ pub(super) fn next_tool_action_with_policy(
             reason: call_reason(call),
             index: turn.next + 1,
             total: turn.calls.len(),
+            preview: None,
         });
     }
     let Some(key) = call_permission_key(call, &turn.cwd) else {
-        return ToolAction::Execute {
+        return ToolAction::Deny {
             call: call.clone(),
-            grant: Grant::None,
+            reason: "Tool call is missing a valid path".to_owned(),
         };
     };
-    if turn.once_allowed.contains(&key) {
-        return ToolAction::Execute {
-            call: call.clone(),
-            grant: Grant::Once,
-        };
-    }
-    if allowed.contains(&key) {
-        return ToolAction::Execute {
-            call: call.clone(),
-            grant: Grant::Session,
-        };
-    }
-    if is_within(&key.path, &turn.cwd) {
-        ToolAction::Execute {
-            call: call.clone(),
-            grant: Grant::Once,
+    let decision = match classify_tool(call, &turn.cwd, std::env::var("HOME").ok().as_deref()) {
+        Ok(decision) => decision,
+        // An unknown tool or malformed arguments must not reach execute() as
+        // an implicit allow; deny it and let the model see the reason.
+        Err(reason) => {
+            return ToolAction::Deny {
+                call: call.clone(),
+                reason,
+            }
         }
-    } else {
-        ToolAction::Ask(PermissionRequest {
+    };
+    match decision {
+        ToolDecision::Deny(reason) => ToolAction::Deny {
             call: call.clone(),
-            key,
-            reason: call_reason(call),
-            index: turn.next + 1,
-            total: turn.calls.len(),
-        })
+            reason: reason.to_owned(),
+        },
+        ToolDecision::Allow => ToolAction::Execute {
+            call: call.clone(),
+            grant: Grant::None,
+        },
+        ToolDecision::Prompt => {
+            if turn.once_allowed.contains(&key) {
+                return ToolAction::Execute {
+                    call: call.clone(),
+                    grant: Grant::Once,
+                };
+            }
+            // A session grant is a path prefix, but writes always need a fresh
+            // human decision with a diff, and `.git` paths need the same.
+            if !key.tool.is_write()
+                && !requires_fresh_approval(&key.path)
+                && granted_path(allowed, &key)
+            {
+                return ToolAction::Execute {
+                    call: call.clone(),
+                    grant: Grant::Session,
+                };
+            }
+            ToolAction::Ask(PermissionRequest {
+                call: call.clone(),
+                key,
+                reason: call_reason(call),
+                index: turn.next + 1,
+                total: turn.calls.len(),
+                preview: write_preview(call, &turn.cwd),
+            })
+        }
     }
+}
+
+fn write_preview(call: &ToolCall, cwd: &Path) -> Option<Result<String, String>> {
+    matches!(call.name.as_str(), "write_file" | "edit_file")
+        .then(|| change_preview(call, cwd, std::env::var("HOME").ok().as_deref()))
+}
+
+fn granted_path(allowed: &HashSet<PermissionKey>, key: &PermissionKey) -> bool {
+    allowed.iter().any(|grant| {
+        // Path grants are path-scoped across the read-only tools; writes and
+        // exec commands are never covered by a session path grant.
+        !grant.tool.is_write()
+            && grant.tool != ToolName::Exec
+            && (key.path == grant.path || key.path.starts_with(&grant.path))
+    })
+}
+
+/// Audits a filesystem tool decision with the same JSONL sink as exec.
+pub(super) fn audit_file_call(call: &ToolCall, cwd: &Path, decision: ExecDecision) {
+    if is_exec_call(call) {
+        return;
+    }
+    let tool = ToolName::from_str(&call.name)
+        .map(ToolName::as_str)
+        .unwrap_or(call.name.as_str());
+    // Malformed calls have no resolvable key, but the decision (a deny) must
+    // still be audited; leave the path empty in that case.
+    let path = call_permission_key(call, cwd)
+        .map(|key| key.path)
+        .unwrap_or_default();
+    exec::audit_tool(tool, &path, cwd, decision);
 }
 
 pub(super) fn apply_permission(
@@ -265,10 +324,21 @@ pub(super) fn clear_tool_turn(chat: &mut ChatState) {
 /// in the immediately following message.
 pub(super) fn push_tool_results(chat: &mut ChatState, turn: &ToolTurn, pending: &str) {
     for outcome in &turn.outcomes {
-        chat.messages.push(ChatMessage::tool_result(
-            outcome.call_id.clone(),
-            outcome.content.clone(),
-        ));
+        // Only terminal/exec output is wrapped. File bodies from `read_file`
+        // and `list_dir` must stay byte-exact: `edit_file` matches `old`
+        // literally, and escaping `<`/`>` or dropping lines would corrupt
+        // ordinary source files.
+        let content = if turn
+            .calls
+            .iter()
+            .any(|call| call.id == outcome.call_id && is_exec_call(call))
+        {
+            crate::llm::wrap_untrusted(&outcome.content)
+        } else {
+            outcome.content.clone()
+        };
+        chat.messages
+            .push(ChatMessage::tool_result(outcome.call_id.clone(), content));
     }
     for call in turn.calls.iter().skip(turn.next) {
         chat.messages.push(ChatMessage::tool_result(
