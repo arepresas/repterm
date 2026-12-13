@@ -11,12 +11,11 @@ updates:
     commit-message:
       prefix: "chore(deps)"
     groups:
-      cargo-minor-patch:
+      cargo-minor:
         patterns:
           - "*"
         update-types:
           - minor
-          - patch
 
   - package-ecosystem: github-actions
     directory: /
@@ -29,9 +28,8 @@ updates:
     commit-message:
       prefix: "chore(deps)"
     groups:
-      actions-minor-patch:
+      actions-minor:
         patterns:
           - "*"
         update-types:
           - minor
-          - patch

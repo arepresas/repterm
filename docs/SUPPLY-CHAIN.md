@@ -2,10 +2,11 @@
 
 This page is the runbook for issue #64: dependency policy, workflow auditing,
 spelling and Markdown checks, SBOMs, signed release assets, and the faster CI
-layout. It also lists the workflow wiring that still has to be applied.
+layout. The release and Dependabot wiring below is now applied in
+`.github/workflows/`.
 
-The configuration, helper scripts, and workflow jobs live in the repository
-now. The workflow YAML is maintainer-owned because agents cannot edit
+The configuration, helper scripts, and workflow jobs live in the repository.
+The workflow YAML stays maintainer-owned because agents cannot edit
 `.github/workflows/*`; branch protection marking the new jobs required on
 `main` is the remaining maintainer step, together with the release signing
 secrets. Keep issue #64 open with `Refs #64` until every checklist item below
@@ -229,15 +230,27 @@ it:
             scripts/release/sign.sh sign --key "$RELEASE_GPG_KEY_ID" --dir dist
 ```
 
-The `upload` job in `.github/workflows/release.yml` does not check out the
-repository, so `scripts/release/sign.sh` is absent there. Add a checkout with
-`persist-credentials: false` at the start of the upload job (before downloading
-artifacts), or run the verification in the package job where the repository is
-already checked out:
+Signing is optional. When `RELEASE_GPG_PRIVATE_KEY` or `RELEASE_GPG_KEY_ID` is
+absent, the package job warns and skips `.asc` files; verification then skips
+too. Set every secret below before enabling it:
+
+- `RELEASE_GPG_PRIVATE_KEY`: base64-encoded private key, decoded with
+  `base64 --decode` before import.
+- `RELEASE_GPG_KEY_ID`: key id or fingerprint used for `--local-user`.
+- `RELEASE_GPG_PUBLIC_KEY`: armored ASCII public key, imported as-is. It is
+  required whenever `.asc` files exist: signing succeeds without it, but the
+  upload job fails before publishing.
+- `RELEASE_GPG_PASSPHRASE`: optional private-key passphrase.
+
+The `upload` job checks out the release commit with `persist-credentials: false`
+before downloading artifacts, so `scripts/release/sign.sh` is available. It
+imports the public key, verifies every `.asc`, and fails if any published file
+lacks a signature:
 
 ```yaml
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
+          ref: ${{ needs.release-please.outputs.sha }}
           persist-credentials: false
       - name: Import release public key
         env:
@@ -247,18 +260,20 @@ already checked out:
 ```
 
 The release smoke in `scripts/release/release-check.sh` already requires an
-SBOM. The existing `Build SHA256SUMS` step only concatenates `./*.sha256`, which
-does not cover the SBOM or signature files. Rebuild the aggregate after the SBOM
-and `.asc` files are in `dist/` and exclude the aggregate itself:
+SBOM. The `Build SHA256SUMS` step removes the per-asset `.sha256` files (and
+their `.asc` signatures), then rebuilds the aggregate after the SBOM and `.asc`
+files are in `dist/`, excluding only `SHA256SUMS` and emitting bare basenames:
 
 ```bash
-find dist -maxdepth 1 -type f ! -name 'SHA256SUMS' -print0 \
-  | sort -z | xargs -0 sha256sum > dist/SHA256SUMS
+(cd dist && find . -maxdepth 1 -type f ! -name 'SHA256SUMS' -printf '%f\0' \
+  | sort -z | xargs -0 sha256sum > SHA256SUMS)
 ```
 
-Then let `gh release upload` publish the whole directory. Cosign is an
-alternative to GPG: run `scripts/release/sign.sh sign --cosign --dir dist` with
-`id-token: write` and publish the resulting `*.sigstore.json` bundles.
+The upload job signs `SHA256SUMS` when the GPG secrets are configured, so the
+aggregate is verifiable with the same key. Then let `gh release upload` publish
+the whole directory. Cosign is an alternative to GPG: run
+`scripts/release/sign.sh sign --cosign --dir dist` with `id-token: write` and
+publish the resulting `*.sigstore.json` bundles.
 
 ## Audit issue enrichment
 
@@ -289,22 +304,25 @@ to the security issue before closing it.
 
 ## Dependabot patch auto-merge
 
-Dependabot currently groups minor+patch updates and does not auto-merge. Split
-patch updates into a separate group before enabling this workflow;
-`fetch-metadata` leaves `update-type` empty for grouped PRs. Add a workflow that
-uses GitHub's native auto-merge so a patch update merges only after the required
-checks pass:
+Dependabot groups minor updates only; patch updates stay ungrouped so
+`fetch-metadata` reports a per-PR `update-type` (it is empty for grouped PRs).
+The auto-merge workflow uses GitHub's native auto-merge so a patch update
+merges only after the required checks pass:
 
 ```yaml
 name: dependabot-automerge
-on: pull_request_target # no PR code is checked out
-permissions:
-  contents: write
-  pull-requests: write
+on:
+  pull_request_target: # zizmor: ignore[dangerous-triggers] -- no PR code is checked out
+permissions: {}
 jobs:
   auto-merge:
-    if: github.actor == 'dependabot[bot]'
+    if: >-
+      github.event.pull_request.user.login == 'dependabot[bot]' &&
+      github.repository == 'arepresas/repterm'
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
     steps:
       - uses: dependabot/fetch-metadata@<pinned-sha> # v2
         id: metadata
@@ -317,7 +335,13 @@ jobs:
 ```
 
 Only patch updates qualify after the split. Minor and major updates still need a
-human, and branch protection remains the final gate.
+human, and branch protection remains the final gate. Auto-merge enabled with
+`GITHUB_TOKEN` suffers the same limitation as any `GITHUB_TOKEN` merge: GitHub
+does not start `push` workflows for that actor, so the auto-merged commit does
+not trigger `release.yml` or release-please until the next push. If the release
+must run immediately, put a GitHub App or PAT token in `GH_TOKEN`, or dispatch
+the release workflow after the merge. Repository auto-merge must also be enabled
+in the repository settings.
 
 ## Checklist
 
