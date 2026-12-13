@@ -110,4 +110,10 @@ jobs:
                 if [ "$ignored" -eq 1 ]; then
                   continue
                 fi
+                while IFS= read -r advisory; do
+                  [ -n "$advisory" ] || continue
+                  scripts/agent/secfix.sh close-fixed --issue "$number" \
+                    --advisory "$advisory" --audit-log audit.log \
+                    --audit-rc "$AUDIT_RC" --repo "$GITHUB_REPOSITORY"
+                done <<<"$advisories"
               done
