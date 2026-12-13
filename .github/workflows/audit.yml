@@ -42,7 +42,7 @@ jobs:
             scripts/ci/audit-report.sh render --input audit.json --output body.md || true
           fi
           if [ ! -s body.md ]; then
-            { echo '## Dependency audit failed'; echo; echo '`cargo audit` failed without a usable JSON report:'; echo; cat audit.stderr; } > body.md || true
+            { echo '## Dependency audit failed'; echo; echo 'cargo audit failed without a usable JSON report:'; echo; cat audit.stderr; } > body.md || true
           fi
       - name: Open or update issue on failure
         if: steps.audit.outputs.failed != '0'
