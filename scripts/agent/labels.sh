@@ -73,6 +73,8 @@ sync_labels() {
     --color 'D93F0B' --description 'Agent could not finish; manual action needed' >/dev/null
   gh label create 'agent:stuck' --force \
     --color 'B60205' --description 'Agent lock is stale or work is blocked' >/dev/null
+  gh label create 'needs-human' --force \
+    --color '5319E7' --description 'Secfix needs a migration or major bump' >/dev/null
   echo "Agent labels are present."
 }
 
