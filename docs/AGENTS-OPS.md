@@ -96,7 +96,7 @@ on every opened or edited issue: a misclassification can replace the `area:*`
 label and post one comment on any report. It only clears `area:*` and
 `needs-info`; `duplicate` and `security` stay for a maintainer to remove.
 
-`agent-triage.yml` is wired from the snippet below (maintainer-owned path, landed by a human PR). The helper, prompt, and tests land first, and `run --issue N`
+`agent-triage.yml` below is the wired workflow (maintainer-owned path). The helper, prompt, and tests land first, and `run --issue N`
 also works from a manual dispatch or local checkout. A minimal wiring uses the
 same `MODEL_SELECTOR` and `OPENCODE_API_KEY` as the other agents, checks out
 with `persist-credentials: false`, and grants only the intake writes:
@@ -138,7 +138,9 @@ jobs:
         run: |
           npm install --global @opencode/cli@2.4.2
           opencode --version
-      - run: scripts/agent/triage.sh run --issue "${{ github.event.issue.number || inputs.issue }}"
+      - env:
+          ISSUE_NUMBER: ${{ github.event.issue.number || inputs.issue }}
+        run: scripts/agent/triage.sh run --issue "$ISSUE_NUMBER"
 ```
 
 Create the `needs-info` status option before enabling the workflow, as the
@@ -185,8 +187,9 @@ What the helper does:
   lookup is unavailable the severity is reported as unknown and triage
   continues. The `security` label is applied automatically. An issue that
   already carries the `security` label, such as the scheduled audit workflow's
-  `Dependency audit failed` report, is treated as a security report even when
-  the body has RUSTSEC id, crate, and fix command from the enriched report; it gets `P0` and the advisory severity from the report.
+  `Dependency audit failed` report, is treated as a security report; the
+  enriched body gives it the RUSTSEC id, crate, and fix command. Severity
+  comes from a `Severity:` line or GHSA lookup, else it is reported unknown.
 - **Status gate.** When `needs_info` is true, triage applies the `needs-info`
   label and moves the issue to the `needs-info` status, but never to `Todo`.
   `run` claims the same `refs/agent-locks/issue-N` compare-and-swap ref as
@@ -625,7 +628,7 @@ jobs:
       - name: Prepare branch
         if: env.CRATE != ''
         run: git checkout -B "agent/secfix-${CRATE}" origin/main
-      - run: cargo install cargo-audit --locked
+      - run: cargo install cargo-audit --version '=0.23.0' --locked
         if: env.CRATE != ''
       - name: Prepare
         if: env.CRATE != ''
@@ -948,7 +951,13 @@ jobs:
           persist-credentials: false
       - name: Check docs
         id: docs
+        env:
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
         run: |
+          set -euo pipefail
+          git fetch --depth=1 origin "$DEFAULT_BRANCH"
+          git checkout FETCH_HEAD -- scripts/check-docs.sh
+          git clean -fdq -- scripts/check-docs.sh
           set +e
           scripts/check-docs.sh > docs-drift.log 2>&1
           echo "failed=$?" >> "$GITHUB_OUTPUT"
@@ -1118,6 +1127,7 @@ jobs:
           git fetch --depth=1 "https://github.com/${{ github.repository }}.git" \
             "${{ github.event.repository.default_branch }}"
           git checkout FETCH_HEAD -- scripts/ci/
+          git clean -fdq -- scripts/ci/
           env -u GH_TOKEN scripts/ci/flaky.sh failed \
             --log artifacts/test.log --output failed.txt
           [ -s failed.txt ] || exit 0

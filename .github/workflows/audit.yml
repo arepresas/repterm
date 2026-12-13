@@ -28,7 +28,7 @@ jobs:
         id: audit
         run: |
           set +e
-          cargo install cargo-audit --version '0.23.0' --locked
+          cargo install cargo-audit --version '=0.23.0' --locked
           cargo audit --json > audit.json 2> audit.stderr
           rc=$?
           echo "failed=$rc" >> "$GITHUB_OUTPUT"
@@ -92,7 +92,7 @@ jobs:
           jq -e '.vulnerabilities.found == false' audit.json >/dev/null \
             || { echo "::error::audit.json is not a clean audit report"; exit 1; }
           cp audit.json audit.log
-          gh issue list --repo "$GITHUB_REPOSITORY" --state open --label security \
+          gh issue list --repo "$GITHUB_REPOSITORY" --state open --label security --limit 100 \
             --json number,title,body --jq '.[] | [.number, .title, .body] | @tsv' \
             | while IFS=$'\t' read -r number title body; do
                 advisory="$(printf '%s\n%s\n' "$title" "$body" \

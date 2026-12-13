@@ -83,6 +83,7 @@ jobs:
             junit/
             artifacts/test.log
           if-no-files-found: ignore
+          overwrite: true
   report:
     needs: triage
     if: always() && (needs.triage.result == 'success' || needs.triage.result == 'failure')
@@ -193,3 +194,4 @@ jobs:
           name: flaky-history
           path: flaky-history.json
           if-no-files-found: ignore
+          overwrite: true

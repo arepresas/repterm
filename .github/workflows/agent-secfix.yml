@@ -62,7 +62,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-          issue_json="$(gh issue list --repo "$GITHUB_REPOSITORY" --state open \
+          issue_json="$(gh issue list --repo "$GITHUB_REPOSITORY" --state open --limit 100 \
             --label security --json number,title,body,labels --jq '
               map(select((((.title // "") + " " + (.body // ""))
                 | test("RUSTSEC-[0-9]{4}-[0-9]{4}"))))
@@ -136,7 +136,7 @@ jobs:
       - name: Prepare branch
         if: env.CRATE != ''
         run: git checkout -B "agent/secfix-${CRATE}" origin/main
-      - run: cargo install cargo-audit --version '0.23.0' --locked
+      - run: cargo install cargo-audit --version '=0.23.0' --locked
         if: env.CRATE != ''
       - name: Prepare
         if: env.CRATE != ''
@@ -167,6 +167,7 @@ jobs:
           name: secfix-lock
           path: Cargo.lock
           if-no-files-found: error
+          overwrite: true
       - name: Upload report and status
         if: env.CRATE != '' && steps.status.outputs.CREDENTIAL_FAILED != '1'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
@@ -174,6 +175,7 @@ jobs:
           name: secfix-evidence
           path: ${{ runner.temp }}/secfix
           if-no-files-found: error
+          overwrite: true
 
   publish:
     needs: prepare
@@ -210,8 +212,9 @@ jobs:
         with:
           name: secfix-evidence
           path: ${{ runner.temp }}/secfix
-      # This job never ran the untrusted build scripts. The helper is a fresh
-      # checkout and only the prepared lock and report cross the job boundary.
+      # This job never ran the untrusted build scripts. The prepared lock and
+      # report cross the job boundary; publish re-verifies the lock hash
+      # against the report before committing only Cargo.lock.
       - name: Apply prepared lock
         run: |
           set -euo pipefail
