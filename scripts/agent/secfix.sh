@@ -188,7 +188,7 @@ resolve_issue() {
         gsub(/^[ \t`]+|[ \t`]+$/, "", name)
         gsub(/^[ \t`]+|[ \t`]+$/, "", version)
         # Legacy "| Package | Version |" rows (no advisory column) keep working.
-        if (name !~ /^[A-Za-z0-9][A-Za-z0-9._-]*$/) {
+        if (name !~ /^[A-Za-z0-9][A-Za-z0-9._-]*$/ || version !~ /^[0-9]/) {
           name = $2
           version = $3
           gsub(/^[ \t`]+|[ \t`]+$/, "", name)

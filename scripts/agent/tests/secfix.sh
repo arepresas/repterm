@@ -653,6 +653,19 @@ else
   fail "prepare resolves the crate and advisory from the issue (rc=$RC): $OUTPUT"
 fi
 
+new_case resolve-legacy
+export GH_ISSUE_JSON='{"title":"RUSTSEC-2026-0370: demo is unmaintained","body":"| demo | 1.0.0 |"}'
+run_secfix prepare --issue 48 --output "$CASE/report.md" --status-file "$CASE/status.env" \
+  --repo owner/repo
+unset GH_ISSUE_JSON
+if [ "$RC" -eq 0 ] \
+  && [ "$(status_of "$CASE/status.env")" = "ok" ] \
+  && contains "$(cat "$CASE/report.md")" "Crate: demo"; then
+  pass "prepare resolves crate from a legacy Package/Version row"
+else
+  fail "prepare resolves crate from a legacy Package/Version row (rc=$RC): $OUTPUT"
+fi
+
 new_case resolve-enriched
 export GH_ISSUE_JSON='{"title":"Dependency audit failed","body":"| Advisory | Crate | Installed | CVSS | Patched | Fix |\n| --- | --- | --- | --- | --- | --- |\n| [RUSTSEC-2026-0370](https://example.invalid) demo advisory | `demo` | `1.0.0` | unknown | none | `cargo update -p demo` |"}'
 run_secfix prepare --issue 48 --output "$CASE/report.md" --status-file "$CASE/status.env" \

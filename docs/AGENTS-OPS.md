@@ -887,8 +887,8 @@ scripts/ci/check-run.sh finish --name agent-review --check-run-id 12345 \
 `scripts/check-docs.sh` is the landed local part of #81 (refs only).
 `cargo test` runs it through `tests/docs_scripts.rs`, so drift fails the
 existing `ci / test` job without editing a workflow. The maintainer-owned
-`agent-docsync` workflow below adds PR comments, the `docs:drift` label, and
-the capped docs-only autofix. Run the check directly before opening a PR:
+`agent-docsync` workflow below adds PR comments and the `docs:drift` label;
+the capped docs-only autofix is future work. Run the check directly before opening a PR:
 
 ```bash
 scripts/check-docs.sh

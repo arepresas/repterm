@@ -36,7 +36,14 @@ jobs:
           exit 0
       - name: Render report
         if: steps.audit.outputs.failed != '0'
-        run: scripts/ci/audit-report.sh render --input audit.json --output body.md
+        continue-on-error: true
+        run: |
+          if [ -s audit.json ]; then
+            scripts/ci/audit-report.sh render --input audit.json --output body.md || true
+          fi
+          if [ ! -s body.md ]; then
+            { echo '## Dependency audit failed'; echo; echo '`cargo audit` failed without a usable JSON report:'; echo; cat audit.stderr; } > body.md || true
+          fi
       - name: Open or update issue on failure
         if: steps.audit.outputs.failed != '0'
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9
@@ -60,7 +67,7 @@ jobs:
             });
             const existing = issues.find((issue) => issue.title === title);
             if (existing) {
-              await github.rest.issues.createComment({
+              await github.rest.issues.update({
                 owner: context.repo.owner,
                 repo: context.repo.repo,
                 issue_number: existing.number,
