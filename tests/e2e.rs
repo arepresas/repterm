@@ -210,7 +210,9 @@ fn gui_smoke_keeps_the_window_alive() {
 
     // A successful launch opens a window and stays in the event loop. Poll for
     // a bounded window so an early crash fails instead of being killed after a
-    // sleep and counted as a pass.
+    // sleep and counted as a pass. Limitation: this only proves the process
+    // stayed alive; a hang before window creation also passes, so combine it
+    // with the Layer 1 PTY round-trip (`tests/tabs_e2e.rs`) for real coverage.
     let deadline = Instant::now() + Duration::from_secs(5);
     let mut exited = None;
     while Instant::now() < deadline {

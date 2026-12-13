@@ -70,7 +70,8 @@ steps, and Dependabot auto-merge wiring.
 ## E2E tests
 
 Layer 1 integration tests (`tests/tabs_e2e.rs`, `tests/session_restore.rs`) use
-real shell PTYs but no window; they run in the normal `cargo test` above.
+real shell PTYs through `Tabs`/`TerminalBackend` (including a write-and-read
+round-trip) but no window; they run in the normal `cargo test` above.
 `tests/session_restore.rs` points `XDG_DATA_HOME` at a temporary directory.
 
 Layer 2 tests in `tests/e2e.rs` are `#[ignore]`d so local runs stay fast and
