@@ -4,12 +4,12 @@ This page is the runbook for issue #64: dependency policy, workflow auditing,
 spelling and Markdown checks, SBOMs, signed release assets, and the faster CI
 layout. It also lists the workflow wiring that still has to be applied.
 
-The configuration and helper scripts live in the repository now. The workflow
-YAML is maintainer-owned because agents cannot edit `.github/workflows/*`, so a
-maintainer must apply the snippets below and mark the new jobs required on
-`main`. Until that happens, run the same checks locally. Keep issue #64 open with
-`Refs #64` until every checklist item below is verified in the workflow,
-because this change only adds the configuration and helper scripts.
+The configuration, helper scripts, and workflow jobs live in the repository
+now. The workflow YAML is maintainer-owned because agents cannot edit
+`.github/workflows/*`; branch protection marking the new jobs required on
+`main` is the remaining maintainer step, together with the release signing
+secrets. Keep issue #64 open with `Refs #64` until every checklist item below
+is verified.
 
 ## Local gates
 
@@ -60,8 +60,8 @@ remove an entry when its parent dependency upgrades.
 
 ## Required jobs
 
-Add these jobs to `ci.yml` (or a separate workflow) and make them required on
-`main` together with the existing checks:
+These jobs live in `ci.yml` and are marked required on `main` together with
+the existing checks:
 
 - `deny`
 - `codeql`
@@ -157,7 +157,7 @@ at which point the filter is dropped.
 ## Faster CI
 
 Replace the four repeated checkout/toolchain/cache blocks with one composite
-action. A maintainer creates `.github/actions/setup/action.yml`:
+action. `.github/actions/setup/action.yml` is created with:
 
 ```yaml
 name: setup

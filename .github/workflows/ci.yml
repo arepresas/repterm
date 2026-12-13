@@ -92,9 +92,12 @@ jobs:
   build-required:
     name: build
     needs: [build]
+    if: always()
     runs-on: ubuntu-latest
     steps:
-      - run: echo "build matrix passed"
+      - name: Require all matrix builds
+        if: needs.build.result != 'success'
+        run: exit 1
 
   actionlint:
     name: actionlint
@@ -161,12 +164,13 @@ jobs:
       # Blocking gate: errors/high severity only (currently zero). The full
       # descending-severity report below is informational until the remaining
       # medium/low findings in the agent workflows reach zero; see zizmor.yml.
-      - run: zizmor --persona=auditor --min-severity=high .github/workflows
+      - run: zizmor --persona=auditor --min-severity=high .github/workflows .github/actions
       - name: Full zizmor report (informational)
+        if: always()
         continue-on-error: true
         run: |
           set -euo pipefail
-          zizmor --persona=auditor .github/workflows 2>&1 | tee zizmor-full.txt || true
+          zizmor --persona=auditor .github/workflows .github/actions 2>&1 | tee zizmor-full.txt || true
           {
             echo '## Zizmor full report (informational)'
             echo 'Blocking gate is `--min-severity=high` above; findings below do not fail this job.'
