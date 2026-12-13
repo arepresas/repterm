@@ -94,15 +94,12 @@ designed to run on `issues.opened` and `issues.edited`, classify the report,
 apply labels, and post one comment. It never sets `Todo` and never closes an
 issue. The helper also ships
 [`scripts/agent/triage-prompt.md`](../scripts/agent/triage-prompt.md) for the
-read-only OpenCode agent. The helper, prompt, and tests land first; #79 stays
-open until the maintainer-owned workflow below is active. Once active, it runs
+read-only OpenCode agent. The helper, prompt, tests, and workflow land together; #79 closes once it is verified on main. Once active, it runs
 on every opened or edited issue: a misclassification can replace the `area:*`
 label and post one comment on any report. It only clears `area:*` and
 `needs-info`; `duplicate` and `security` stay for a maintainer to remove.
 
-The workflow YAML is maintainer-owned because agents cannot edit
-`.github/workflows/*`, so activation requires a maintainer to add
-`agent-triage.yml`. The helper, prompt, and tests land first, and `run --issue N`
+`agent-triage.yml` is wired from the snippet below (maintainer-owned path, landed by a human PR). The helper, prompt, and tests land first, and `run --issue N`
 also works from a manual dispatch or local checkout. A minimal wiring uses the
 same `MODEL_SELECTOR` and `OPENCODE_API_KEY` as the other agents, checks out
 with `persist-credentials: false`, and grants only the intake writes:
@@ -395,9 +392,8 @@ signing step. Never place a private key in a helper, argument, or log.
 
 `scripts/agent/secfix.sh` turns a RUSTSEC advisory into a tested Cargo.lock
 change or a `needs-human` migration plan. It is the helper behind #82; the
-workflow YAML is maintainer-owned because agents cannot edit
-`.github/workflows/*`. The helper and its tests land first, so keep #82 open
-until the workflow below is active. The `audit` workflow remains the source of
+workflow YAML is maintainer-owned (`.github/workflows/*`); the helper, tests,
+and `agent-secfix.yml` below land together, so #82 closes once verified. The `audit` workflow remains the source of
 the advisory list; this helper only fixes one advisory at a time.
 
 ```bash
@@ -442,12 +438,10 @@ audit-style `| Package | ... |` row; the issue title
 `RUSTSEC-...: <crate> is unmaintained` is the fallback. If the body has
 multiple advisory rows, the row that names the selected advisory wins; an
 ambiguous issue requires `--crate`. The automatic path is not active yet: `.github/workflows/audit.yml` is
-unchanged by this PR and still opens a generic `Dependency audit failed`
-issue with no RUSTSEC id or package/version row, so scheduled and
-`workflow_run` triggers cannot resolve a crate unaided. Update that workflow
-to emit both fields (and to call `close-fixed` with the audit exit status),
-or pass `--crate` and `--advisory` explicitly on a manual run, which works
-today. Keep #82 open until that maintainer wiring lands. The only allowed change is `Cargo.lock`;
+`audit.yml` now runs `cargo audit --json`, renders the enriched report
+(RUSTSEC id, crate/version row, CVSS, fix command), and calls `close-fixed`
+with the real audit exit status, so scheduled and `workflow_run` triggers
+resolve unaided. Manual runs can still pass `--crate` and `--advisory`. The only allowed change is `Cargo.lock`;
 `.github/`, `.env*`, `scripts/agent/`, `scripts/perf/`, `scripts/repro/`,
 `AGENTS.md`, `commitlint.config.js`, source files, and credential-like strings
 fail closed.
@@ -895,9 +889,9 @@ scripts/ci/check-run.sh finish --name agent-review --check-run-id 12345 \
 
 `scripts/check-docs.sh` is the landed local part of #81 (refs only).
 `cargo test` runs it through `tests/docs_scripts.rs`, so drift fails the
-existing `ci / test` job without editing a workflow. Issue #81 stays open until
-the maintainer-owned `agent-docsync` workflow and the capped docs-only autofix
-land. Run the check directly before opening a PR:
+existing `ci / test` job without editing a workflow. The maintainer-owned
+`agent-docsync` workflow below adds PR comments, the `docs:drift` label, and
+the capped docs-only autofix. Run the check directly before opening a PR:
 
 ```bash
 scripts/check-docs.sh
@@ -919,9 +913,7 @@ The check compares code with docs in both directions:
 `CHANGELOG.md` is intentionally not checked: release-please owns it and rewrites
 it from Conventional Commits.
 
-`agent-docsync` is the remaining #81 automation for PR comments, labels, and
-docs-only fixes; it is not yet landed in `.github/workflows/`, so #81 stays open
-until it does. The remaining work includes a `Docs drift` comment with a
+`agent-docsync` below carries the PR comments, labels, and docs-only fixes. The remaining work includes a `Docs drift` comment with a
 suggested docs patch and the capped docs-only autofix. When a maintainer wires
 it, the workflow must run the read-only check first, then post or update the
 comment and apply `docs:drift` (created once by a maintainer). Keep
@@ -1244,8 +1236,8 @@ jobs:
           if-no-files-found: ignore
 ```
 
-The helper is inert until a maintainer adds `scripts/ci/` to the protected and
-restore/clean lists and wires this workflow. Keep #80 open until that lands.
+`scripts/ci/` is on the protected and restore/clean lists and `agent-flaky.yml`
+below is wired; #80 closes once verified on main.
 Quarantine PRs are opened for human review and never auto-merged.
 
 ## Performance tracker

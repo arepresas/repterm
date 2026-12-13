@@ -1,0 +1,45 @@
+name: agent-docsync
+on:
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    outputs:
+      failed: ${{ steps.docs.outputs.failed }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Check docs
+        id: docs
+        run: |
+          set +e
+          scripts/check-docs.sh > docs-drift.log 2>&1
+          echo "failed=$?" >> "$GITHUB_OUTPUT"
+      - name: Keep the drift log
+        if: steps.docs.outputs.failed != '0'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: docs-drift
+          path: docs-drift.log
+  comment:
+    needs: check
+    if: needs.check.outputs.failed != '0'
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: read
+      pull-requests: write
+      issues: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: docs-drift
+      - name: Comment drift
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          body="$(printf '## Docs drift\n\n
