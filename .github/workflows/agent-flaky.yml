@@ -41,11 +41,17 @@ jobs:
           if sysctl -n kernel.apparmor_restrict_unprivileged_userns >/dev/null 2>&1; then
             sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
           fi
-      - run: env -u GH_TOKEN cargo install cargo-nextest --locked
+      - run: |
+          set -euo pipefail
+          tmp="$(mktemp -d)"
+          (cd "$tmp" && env -u GH_TOKEN -u GITHUB_TOKEN -u GITHUB_ENV -u GITHUB_OUTPUT \
+            -u GITHUB_PATH -u GITHUB_STEP_SUMMARY -u ACTIONS_RUNTIME_TOKEN \
+            cargo install cargo-nextest --locked)
       - name: Download the failed run log
         id: log
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
           mkdir -p artifacts

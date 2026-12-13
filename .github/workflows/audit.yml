@@ -100,15 +100,14 @@ jobs:
                   | grep -oE 'RUSTSEC-[0-9]{4}-[0-9]{4}' | sort -u || true)"
                 [ -n "$advisories" ] || continue
                 # One still-ignored id keeps the whole tracking issue open.
-                if printf '%s' "$advisories" | while IFS= read -r adv; do
-                     grep -Eq "[\"']${adv}[\"']" .cargo/audit.toml 2>/dev/null && echo "$adv"
-                   done | grep -q .; then
+                ignored=0
+                while IFS= read -r adv; do
+                  if grep -Eq "[\"']${adv}[\"']" .cargo/audit.toml 2>/dev/null; then
+                    ignored=1
+                    break
+                  fi
+                done <<<"$advisories"
+                if [ "$ignored" -eq 1 ]; then
                   continue
                 fi
-                while IFS= read -r advisory; do
-                  [ -n "$advisory" ] || continue
-                  scripts/agent/secfix.sh close-fixed --issue "$number" \
-                    --advisory "$advisory" --audit-log audit.log \
-                    --audit-rc "$AUDIT_RC" --repo "$GITHUB_REPOSITORY"
-                done <<<"$advisories"
               done
