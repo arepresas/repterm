@@ -2,7 +2,7 @@
 
 This page is the runbook for issue #64: dependency policy, workflow auditing,
 spelling and Markdown checks, SBOMs, signed release assets, and the faster CI
-layout. The workflow wiring below is now applied in `.github/workflows/`;
+layout. The release and Dependabot wiring below is now applied in `.github/workflows/`;
 
 The configuration, helper scripts, and workflow jobs live in the repository
 now. The workflow YAML is maintainer-owned because agents cannot edit

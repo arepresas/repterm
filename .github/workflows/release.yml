@@ -158,7 +158,6 @@ jobs:
         env:
           RELEASE_GPG_PRIVATE_KEY: ${{ secrets.RELEASE_GPG_PRIVATE_KEY }}
           RELEASE_GPG_KEY_ID: ${{ secrets.RELEASE_GPG_KEY_ID }}
-          RELEASE_GPG_PUBLIC_KEY: ${{ secrets.RELEASE_GPG_PUBLIC_KEY }}
           RELEASE_GPG_PASSPHRASE: ${{ secrets.RELEASE_GPG_PASSPHRASE }}
         run: |
           set -euo pipefail
@@ -226,6 +225,7 @@ jobs:
         env:
           RELEASE_GPG_PRIVATE_KEY: ${{ secrets.RELEASE_GPG_PRIVATE_KEY }}
           RELEASE_GPG_KEY_ID: ${{ secrets.RELEASE_GPG_KEY_ID }}
+          RELEASE_GPG_PASSPHRASE: ${{ secrets.RELEASE_GPG_PASSPHRASE }}
         run: |
           set -euo pipefail
           if [ -z "${RELEASE_GPG_PRIVATE_KEY:-}" ] || [ -z "${RELEASE_GPG_KEY_ID:-}" ]; then
@@ -233,7 +233,8 @@ jobs:
             exit 0
           fi
           printf '%s' "$RELEASE_GPG_PRIVATE_KEY" | base64 --decode | gpg --batch --import
-          scripts/release/sign.sh sign --key "$RELEASE_GPG_KEY_ID" dist/SHA256SUMS
+          GPG_PASSPHRASE="$RELEASE_GPG_PASSPHRASE" \
+            scripts/release/sign.sh sign --key "$RELEASE_GPG_KEY_ID" dist/SHA256SUMS
       - name: Upload release assets
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
