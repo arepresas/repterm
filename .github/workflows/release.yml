@@ -194,11 +194,16 @@ jobs:
           merge-multiple: true
       - name: Verify signatures (when present)
         env:
+          RELEASE_GPG_PRIVATE_KEY: ${{ secrets.RELEASE_GPG_PRIVATE_KEY }}
           RELEASE_GPG_PUBLIC_KEY: ${{ secrets.RELEASE_GPG_PUBLIC_KEY }}
         run: |
           set -euo pipefail
           shopt -s nullglob
           sigs=(dist/*.asc)
+          if [ -n "${RELEASE_GPG_PRIVATE_KEY:-}" ] && [ "${#sigs[@]}" -eq 0 ]; then
+            echo "::error::signing is configured but no .asc signatures were produced."
+            exit 1
+          fi
           if [ "${#sigs[@]}" -eq 0 ]; then
             echo "::warning::no .asc signatures in dist; skipping verification."
             exit 0
