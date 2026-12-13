@@ -7,6 +7,6 @@
 # line, or ignore it there with `# zizmor: ignore[<rule>] -- <rationale>`.
 # Deliberate `workflow_run`/`issue_comment` triggers in the agent workflows are
 # ignored per-line for that reason: they run from the default branch, gate on
-# author association or head repository, and never execute PR code with a
-# write token.
+# author association or head repository. `agent-fix-review` is same-repo only
+# and unsets tokens around PR-controlled cargo runs.
 rules: {}

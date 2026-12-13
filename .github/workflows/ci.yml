@@ -73,6 +73,7 @@ jobs:
           name: test-log
           path: test.log
           if-no-files-found: ignore
+          overwrite: true
 
   build:
     name: build (${{ matrix.os }})
@@ -175,7 +176,7 @@ jobs:
             echo '## Zizmor full report (informational)'
             echo 'Blocking gate is --min-severity=high above; findings below do not fail this job.'
             echo '```text'
-            tail -n 5 zizmor-full.txt
+            cat zizmor-full.txt
             echo '```'
           } >>"$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
@@ -184,6 +185,7 @@ jobs:
           name: zizmor-full
           path: zizmor-full.txt
           if-no-files-found: ignore
+          overwrite: true
 
   typos:
     name: typos

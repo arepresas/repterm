@@ -60,8 +60,8 @@ remove an entry when its parent dependency upgrades.
 
 ## Required jobs
 
-These jobs live in `ci.yml` and are marked required on `main` together with
-the existing checks:
+These jobs live in `ci.yml`; mark them required on `main` together with the
+existing checks after this PR is green:
 
 - `deny`
 - `codeql`
