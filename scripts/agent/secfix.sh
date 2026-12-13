@@ -345,7 +345,9 @@ prepare() {
   # GitHub token, or a compromised crate could exfiltrate it.
   local no_token=(env -u GH_TOKEN -u GITHUB_TOKEN -u AGENT_PAT -u OPENCODE_API_KEY \
     -u TINYFISH_API_KEY -u GITHUB_ENV -u GITHUB_OUTPUT -u GITHUB_PATH \
-    -u GITHUB_STEP_SUMMARY -u CARGO_REGISTRY_TOKEN \
+    -u GITHUB_STEP_SUMMARY -u ACTIONS_RUNTIME_TOKEN \
+    -u ACTIONS_ID_TOKEN_REQUEST_TOKEN -u ACTIONS_ID_TOKEN_REQUEST_URL \
+    -u CARGO_REGISTRY_TOKEN \
     -u CARGO_REGISTRIES_CRATES_IO_TOKEN)
 
   capture "$audit_before" "${no_token[@]}" cargo audit || true

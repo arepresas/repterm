@@ -151,7 +151,10 @@ jobs:
       - name: Prepare branch
         if: env.CRATE != ''
         run: git checkout -B "agent/secfix-${CRATE}" origin/main
-      - run: cargo install cargo-audit --version '=0.23.0' --locked
+      - run: |
+          env -u ACTIONS_RUNTIME_TOKEN -u ACTIONS_ID_TOKEN_REQUEST_TOKEN \
+            -u ACTIONS_ID_TOKEN_REQUEST_URL \
+            cargo install cargo-audit --version '=0.23.0' --locked
         if: env.CRATE != ''
       - name: Prepare
         if: env.CRATE != ''
