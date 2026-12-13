@@ -69,7 +69,7 @@ jobs:
           env -u GH_TOKEN scripts/ci/flaky.sh failed \
             --log artifacts/test.log --output failed.txt
           [ -s failed.txt ] || exit 0
-          env -u GH_TOKEN scripts/ci/flaky.sh rerun --failed-tests failed.txt \
+          env -u GH_TOKEN -u GITHUB_TOKEN -u GITHUB_ENV -u GITHUB_OUTPUT -u GITHUB_PATH -u ACTIONS_RUNTIME_TOKEN scripts/ci/flaky.sh rerun --failed-tests failed.txt \
             --junit-dir junit --seed "$FLAKY_SEED"
           # Do not classify here: PR test code may rewrite scripts/ci/. The
           # trusted report job re-classifies the downloaded JUnit with the
@@ -113,9 +113,6 @@ jobs:
         if: env.AGENT_PAT_CONFIGURED == 'false'
         run: echo "::warning::AGENT_PAT is unset; PR checks may not run on quarantine PRs."
       - run: gh auth setup-git
-      # workflow_run.pull_requests is empty for fork PRs, so resolve the PR
-      # from the run head (same lookup agent-perf-comment.yml uses).
-      # `gh pr list --jq` takes only a jq expression, so pipe to jq for --arg.
       # workflow_run.pull_requests is empty for fork PRs, so resolve from the
       # run head SHA (same lookup agent-perf-comment.yml uses).
       - name: Resolve PR
@@ -169,7 +166,8 @@ jobs:
               --seed "$FLAKY_SEED"
           fi
           args=(--file flaky-history.json \
-            --classification triage/classification.tsv --seed "$FLAKY_SEED")
+            --classification triage/classification.tsv --seed "$FLAKY_SEED" \
+            --commit "$HEAD_SHA" --branch "$HEAD_BRANCH")
           if [ -n "$PR_NUMBER" ]; then
             args+=(--pr "$PR_NUMBER")
           fi

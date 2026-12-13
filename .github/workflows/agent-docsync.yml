@@ -77,4 +77,8 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
-        run: gh pr edit "$PR_NUMBER" --remove-label docs:drift || true
+        run: |
+          gh pr edit "$PR_NUMBER" --remove-label docs:drift || true
+          gh api "repos/$GH_REPO/issues/$PR_NUMBER/comments" \
+            --jq '.[] | select(.body | startswith("<!-- docs-drift -->")) | .id' \
+            | xargs -r -I{} gh api -X DELETE "repos/$GH_REPO/issues/comments/{}" 

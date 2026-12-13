@@ -64,7 +64,8 @@ jobs:
           set -euo pipefail
           issue_json="$(gh issue list --repo "$GITHUB_REPOSITORY" --state open --limit 100 \
             --label security --json number,title,body,labels --jq '
-              map(select((((.title // "") + " " + (.body // ""))
+              map(select(.title == "Dependency audit failed"))
+              | map(select((((.title // "") + " " + (.body // ""))
                 | test("RUSTSEC-[0-9]{4}-[0-9]{4}"))))
               | map(select(([.labels[]?.name] | index("needs-human") == null)
                 and ([.labels[]?.name] | index("agent:failed") == null)))

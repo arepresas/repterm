@@ -679,6 +679,19 @@ else
   fail "prepare resolves crate from the enriched audit-report table (rc=$RC): $OUTPUT"
 fi
 
+new_case resolve-multi
+export GH_ISSUE_JSON='{"title":"Dependency audit failed","body":"| Advisory | Crate | Installed | CVSS | Patched | Fix |\n| --- | --- | --- | --- | --- | --- |\n| [RUSTSEC-2026-0370](https://example.invalid) demo advisory | `demo` | `1.0.0` | unknown | none | x |\n| [RUSTSEC-2026-9999](https://example.invalid) other advisory | `demo` | `1.0.0` | unknown | none | x |"}'
+run_secfix prepare --issue 48 --crate demo --advisory RUSTSEC-2026-0370 \
+  --output "$CASE/report.md" --status-file "$CASE/status.env" --repo owner/repo
+unset GH_ISSUE_JSON
+if [ "$RC" -eq 0 ] \
+  && contains "$(cat "$CASE/report.md")" "Refs #48" \
+  && ! contains "$(cat "$CASE/report.md")" "Fixes #48"; then
+  pass "a multi-advisory issue stays Refs even when the target is fixed"
+else
+  fail "a multi-advisory issue stays Refs even when the target is fixed (rc=$RC): $OUTPUT"
+fi
+
 new_case run
 run_secfix run --issue 48 --crate demo --advisory RUSTSEC-2026-0370 --dry-run
 if [ "$RC" -eq 0 ] \

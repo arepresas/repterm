@@ -164,6 +164,8 @@ credential_diff() {
     | grep -Eiq '(gh[pousr]_[A-Za-z0-9]{20,}|github[_]pat_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9]{20,}|_token[[:space:]]*[:=]|token[[:space:]]*[:=]|_secret[[:space:]]*[:=]|secret[[:space:]]*[:=]|_key[[:space:]]*[:=]|api[_-]?key[[:space:]]*[:=]|access[_-]?token[[:space:]]*[:=]|auth[_-]?token[[:space:]]*[:=]|_password|password[[:space:]]*[:=]|_passwd|passwd[[:space:]]*[:=]|private[ _-]?key[[:space:]]*[:=]|bearer[[:space:]])'
 }
 
+ADVISORY_ROWS=1
+
 resolve_issue() {
   local issue="$1"
   local json title body
@@ -177,6 +179,15 @@ resolve_issue() {
       | grep -oE 'RUSTSEC-[0-9]{4}-[0-9]{4}' | head -n1 || true)"
   fi
 
+  ADVISORY_ROWS="$(printf '%s\n' "$body" | awk -F'|' '
+      /^\|/ {
+        n = $3; v = $4
+        gsub(/`/, "", n); gsub(/`/, "", v)
+        gsub(/^[ \t]+|[ \t]+$/, "", n); gsub(/^[ \t]+|[ \t]+$/, "", v)
+        if (n !~ /^[A-Za-z0-9][A-Za-z0-9._-]*$/ || v !~ /^[0-9]/) { n = $2; v = $3 }
+        if (n ~ /^[A-Za-z0-9][A-Za-z0-9._-]*$/ && v ~ /^[0-9]/) rows++
+      }
+      END { print rows + 0 }')"
   if [ -z "$crate" ]; then
     # Prefer the row that mentions this advisory. A multi-advisory issue with
     # no matching row is ambiguous: fail instead of pairing advisory A with
@@ -287,6 +298,12 @@ prepare() {
   if [ -z "$crate" ] || [ -z "$advisory" ]; then
     require_repo
     resolve_issue "$issue"
+  elif [ -n "$REPO" ]; then
+    # Explicit crate/advisory still needs the issue row count so a
+    # multi-advisory tracking issue never gets a premature Fixes ref.
+    resolve_issue "$issue" || true
+    # resolve_issue may overwrite crate/advisory only when they were empty;
+    # both are set here, so its values are unchanged apart from the count.
   fi
   valid_crate "$crate" || die "--crate must be a Cargo package name"
   valid_advisory "$advisory" || die "--advisory must look like RUSTSEC-YYYY-NNNN"
@@ -438,7 +455,9 @@ prepare() {
   local pr_title
   pr_title="$(commit_title "$crate" "$advisory")"
   local ref="Refs #${issue}"
-  if [ "$target_fixed" -eq 1 ] && [ "$status" = "ok" ]; then
+  # A multi-advisory tracking issue stays open until every row is fixed.
+  if [ "$target_fixed" -eq 1 ] && [ "$status" = "ok" ] \
+    && [ "${ADVISORY_ROWS:-1}" -le 1 ]; then
     ref="Fixes #${issue}"
   fi
 

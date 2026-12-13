@@ -93,7 +93,8 @@ jobs:
             || { echo "::error::audit.json is not a clean audit report"; exit 1; }
           cp audit.json audit.log
           gh issue list --repo "$GITHUB_REPOSITORY" --state open --label security --limit 100 \
-            --json number,title,body --jq '.[] | [.number, .title, .body] | @tsv' \
+            --json number,title,body \
+            --jq '.[] | select(.title == "Dependency audit failed") | [.number, .title, .body] | @tsv' \
             | while IFS=$'\t' read -r number title body; do
                 advisory="$(printf '%s\n%s\n' "$title" "$body" \
                   | grep -oE 'RUSTSEC-[0-9]{4}-[0-9]{4}' | head -n1 || true)"
