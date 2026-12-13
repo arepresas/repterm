@@ -729,13 +729,13 @@ pub fn permission_path(cwd: &Path, command: &str) -> PathBuf {
     cwd.join(".repterm-exec").join(encoded)
 }
 
-/// Nonce that keeps PTY output markers unique for one execution.
-pub fn unique_nonce() -> String {
+/// Tag that keeps PTY output markers unique for one execution.
+pub fn unique_tag() -> String {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_nanos() as u64)
-        .unwrap_or(0);
+        .unwrap_or_default();
     format!(
         "{:x}-{:x}-{:x}",
         std::process::id(),
@@ -1100,7 +1100,7 @@ mod tests {
     }
 
     #[test]
-    fn nonces_are_unique() {
-        assert_ne!(unique_nonce(), unique_nonce());
+    fn tags_are_unique() {
+        assert_ne!(unique_tag(), unique_tag());
     }
 }
