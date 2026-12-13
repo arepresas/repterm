@@ -2,15 +2,16 @@
 
 This runbook covers the GitHub-native automation around `agent-triage`,
 `agent-repro`, `agent-perf`, `agent-todo`, `agent-review`, `agent-fix-review`,
-and the flaky-test hunter: issue intake, repro gating, performance budgets,
-status labels, timing metrics, commit titles, lock hygiene, flaky quarantine,
-retriggering, and secret rotation.
+`agent-docsync`, and the flaky-test hunter: issue intake, repro gating,
+performance budgets, status labels, timing metrics, commit titles, lock hygiene,
+docs drift, flaky quarantine, retriggering, and secret rotation.
 
 Helper scripts live in [`scripts/agent/`](../scripts/agent/),
-[`scripts/ci/`](../scripts/ci/), [`scripts/perf/`](../scripts/perf/), and
-[`scripts/repro/`](../scripts/repro/). They use the same `gh api` and `jq`
-tooling as the workflows and do not require a local checkout of any other
-service.
+[`scripts/ci/`](../scripts/ci/), [`scripts/perf/`](../scripts/perf/),
+[`scripts/repro/`](../scripts/repro/), and
+[`scripts/check-docs.sh`](../scripts/check-docs.sh). They use the same `gh api`
+and `jq` tooling as the workflows and do not require a local checkout of any
+other service.
 
 > **Scope note:** `agent-todo` rejects agent changes under `.github/`,
 > `.env*`, `scripts/agent/`, `scripts/perf/`, `scripts/repro/`, `AGENTS.md`,
@@ -51,6 +52,7 @@ These labels mirror the issue status and make queue depth visible:
 | `duplicate` | Triage linked a duplicate candidate | A maintainer confirms the link or removes the label |
 | `security` | Triage detected a RUSTSEC/GHSA report | The advisory is fixed or a maintainer removes the label |
 | `area:*` | Triage inferred `area:tabs`, `area:git`, `area:llm`, `area:clipboard`, `area:shell`, `area:build`, or `area:other` | Triage replaces it on the next edit; a maintainer may correct it |
+| `docs:drift` | A PR changes code without the matching README, sample settings, or security docs | A maintainer clears it after the check passes |
 
 `agent:triaged`, `needs-info`, `duplicate`, `security`, and `area:*` are written
 by `agent-triage`. The unprefixed `needs-info` label is the intake gate;
@@ -518,6 +520,109 @@ scripts/ci/check-run.sh start --name agent-review --pr 111 --title "Review runni
 scripts/ci/check-run.sh finish --name agent-review --check-run-id 12345 \
   --conclusion success --title "Verdict: Approve"
 ```
+
+## Docs sync
+
+`scripts/check-docs.sh` is the landed local part of #81 (refs only).
+`cargo test` runs it through `tests/docs_scripts.rs`, so drift fails the
+existing `ci / test` job without editing a workflow. Issue #81 stays open until
+the maintainer-owned `agent-docsync` workflow and the capped docs-only autofix
+land. Run the check directly before opening a PR:
+
+```bash
+scripts/check-docs.sh
+```
+
+The check compares code with docs in both directions:
+
+- every `Settings` field must have a `Settings::default` entry, a
+  `settings.example.json` key, and a README `## Settings file` row, and every
+  README default must match `settings.example.json`;
+- every `Ctrl` shortcut handled by `consume_key` or an explicitly listed manual
+  binding must have a README Controls row, and every Controls row must still
+  match a shortcut in the code; a new raw `key_pressed` or `egui_term::Binding`
+  shortcut fails the check until it is added to the manual list;
+- every `PermissionDecision` variant and `ExecRisk` level must appear in
+  `docs/SECURITY-AGENT.md`;
+- the README footer width must match `FOOTER_MIN_WIDTH`.
+
+`CHANGELOG.md` is intentionally not checked: release-please owns it and rewrites
+it from Conventional Commits.
+
+`agent-docsync` is the remaining #81 automation for PR comments, labels, and
+docs-only fixes; it is not yet landed in `.github/workflows/`, so #81 stays open
+until it does. The remaining work includes a `Docs drift` comment with a
+suggested docs patch and the capped docs-only autofix. When a maintainer wires
+it, the workflow must run the read-only check first, then post or update the
+comment and apply `docs:drift` (created once by a maintainer). Keep
+PR-controlled code away from write tokens: the check job has
+`contents: read` and persists no credentials, and a separate job downloads the
+log and performs the comment and label writes. The capped `fix(docs)` push
+uses the same `AGENT_PAT` flow as `agent-fix-review`, touches docs only, and is
+capped at one commit per PR; a human still merges. The workflow YAML is
+maintainer-owned because agents cannot edit `.github/workflows/*`. A minimal
+same-repo wiring is:
+
+```yaml
+name: agent-docsync
+on:
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    outputs:
+      failed: ${{ steps.docs.outputs.failed }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - name: Check docs
+        id: docs
+        run: |
+          set +e
+          scripts/check-docs.sh > docs-drift.log 2>&1
+          echo "failed=$?" >> "$GITHUB_OUTPUT"
+      - name: Keep the drift log
+        if: steps.docs.outputs.failed != '0'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: docs-drift
+          path: docs-drift.log
+  comment:
+    needs: check
+    if: needs.check.outputs.failed != '0'
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: read
+      pull-requests: write
+      issues: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: docs-drift
+      - name: Comment drift
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          body="$(printf '## Docs drift\n\n```text\n%s\n```\n' \
+            "$(cat docs-drift.log)")"
+          gh pr comment "${{ github.event.pull_request.number }}" --body "$body"
+          gh pr edit "${{ github.event.pull_request.number }}" --add-label docs:drift
+```
+
+Fork PRs get a read-only `GITHUB_TOKEN` under `pull_request`, so the comment
+job cannot write there. Add a `workflow_run` companion like `agent-review` that
+runs with `pull-requests: write`, downloads the artifact, and never checks out
+or executes PR code.
+
+Put any docs-only autofix in a separate job that checks out the PR with
+`persist-credentials: false` and receives `AGENT_PAT` only in the publish step.
+Re-run the checker after the fix; do not push when another non-doc path changed
+or when the PR already has a `fix(docs)` commit.
 
 ## Flaky-test hunter
 
@@ -1042,6 +1147,10 @@ output format.
 - `agent-perf`: use **Actions → agent-perf → Run workflow**, or re-run the
   `scripts/perf/perf.sh measure` and `publish` commands locally with the latest
   `main` artifact as `--base`. Nightly `main` refreshes the trend.
+- `agent-docsync`: once the maintainer lands the workflow, re-run the PR
+  workflow. Until then run `scripts/check-docs.sh` locally and add the missing
+  README, sample settings, or security docs before pushing. The check is also
+  part of `cargo test`.
 - `agent-todo`: use **Actions → agent-todo → Run workflow**
   (`workflow_dispatch`). It also runs every 15 minutes, fires on newly opened
   or reopened issues, and polls `Todo` status each run. Once the maintainer
@@ -1138,6 +1247,7 @@ activity.
 | Issue keeps being skipped | Lock age and `agent:stuck` label | Wait for TTL or release the stale lock manually |
 | Agent PR has no labels | Bookkeeping step did not run | Run `scripts/agent/labels.sh apply N "In review"` |
 | No timing summary | Validation stopped before metrics | Fix the failing gate, then rerun; summary is best-effort |
+| Docs drift check fails | `scripts/check-docs.sh` output | Add the missing Controls row, Settings key/default/sample entry, or `SECURITY-AGENT.md` decision row |
 | Commitlint rejects the title | Scope not in `CONTRIBUTING.md` | Regenerate with `scripts/agent/commit-title.sh` |
 | Large PR review is partial | Diff cap or truncated file | Use per-file/hunk review and note it in the summary |
 | `/fix-review` does nothing | Author association or fork PR | Use `workflow_dispatch` on a same-repo PR, or ask a maintainer |

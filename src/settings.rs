@@ -199,6 +199,13 @@ mod tests {
     use super::*;
 
     #[test]
+    fn example_settings_match_defaults() {
+        let example: Settings =
+            serde_json::from_str(include_str!("../settings.example.json")).unwrap();
+        assert_eq!(example, Settings::default());
+    }
+
+    #[test]
     fn defaults_point_to_local_litellm() {
         let s = Settings::default();
         assert_eq!(s.base_url, "http://localhost:4000/v1");
