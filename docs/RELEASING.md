@@ -72,7 +72,7 @@ scripts/release/release-check.sh smoke \
   --version <X.Y.Z> \
   --binary target/release/repterm \
   --deb dist/repterm_<X.Y.Z>_amd64.deb \
-  --sums dist/repterm_<X.Y.Z>_amd64.deb.sha256 \
+  --sums dist/SHA256SUMS \
   --container
 ```
 
