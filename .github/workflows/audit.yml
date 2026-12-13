@@ -89,6 +89,8 @@ jobs:
           AUDIT_RC: ${{ steps.audit.outputs.failed }}
         run: |
           set -euo pipefail
+          jq -e '.vulnerabilities.found == false' audit.json >/dev/null \
+            || { echo "::error::audit.json is not a clean audit report"; exit 1; }
           cp audit.json audit.log
           gh issue list --repo "$GITHUB_REPOSITORY" --state open --label security \
             --json number,title,body --jq '.[] | [.number, .title, .body] | @tsv' \

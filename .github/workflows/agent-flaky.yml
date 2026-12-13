@@ -94,6 +94,7 @@ jobs:
       pull-requests: write
     env:
       GH_TOKEN: ${{ secrets.AGENT_PAT || secrets.GITHUB_TOKEN }}
+      AGENT_PAT_CONFIGURED: ${{ secrets.AGENT_PAT != '' }}
       GITHUB_REPOSITORY: ${{ github.repository }}
       FLAKY_SEED: ${{ github.event.workflow_run.id }}
       HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
@@ -107,6 +108,9 @@ jobs:
         with:
           ref: ${{ github.event.repository.default_branch }}
           persist-credentials: false
+      - name: Warn when AGENT_PAT is missing
+        if: env.AGENT_PAT_CONFIGURED == 'false'
+        run: echo "::warning::AGENT_PAT is unset; PR checks may not run on quarantine PRs."
       - run: gh auth setup-git
       # workflow_run.pull_requests is empty for fork PRs, so resolve the PR
       # from the run head (same lookup agent-perf-comment.yml uses).
@@ -152,7 +156,7 @@ jobs:
           # Restore the previous history artifact so the trend and badge reflect
           # more than this one failed run on an ephemeral runner.
           prev="$(gh run list --workflow=agent-flaky.yml --status success \
-            --branch main --limit 1 --json databaseId --jq '.[0].databaseId' 2>/dev/null || true)"
+            --branch main --limit 1 --json databaseId --jq '.[0].databaseId // empty' 2>/dev/null || true)"
           if [ -n "$prev" ]; then
             gh run download "$prev" -n flaky-history -D history || true
             cp -f history/flaky-history.json flaky-history.json 2>/dev/null || true
@@ -180,7 +184,7 @@ jobs:
               # branch and git refuses the checkout on the dirty file.
               git checkout --detach "origin/${DEFAULT_BRANCH}"
               scripts/ci/flaky.sh quarantine --test "$test" --apply \
-                --seed "$FLAKY_SEED"
+                --base-ref "$DEFAULT_BRANCH" --seed "$FLAKY_SEED"
             done < triage/classification.tsv
           fi
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7

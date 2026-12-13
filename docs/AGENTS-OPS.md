@@ -186,8 +186,7 @@ What the helper does:
   continues. The `security` label is applied automatically. An issue that
   already carries the `security` label, such as the scheduled audit workflow's
   `Dependency audit failed` report, is treated as a security report even when
-  the body has no RUSTSEC id; it gets `P0`, an unknown severity, and no
-  crate/fix hint until someone adds the advisory details.
+  the body has RUSTSEC id, crate, and fix command from the enriched report; it gets `P0` and the advisory severity from the report.
 - **Status gate.** When `needs_info` is true, triage applies the `needs-info`
   label and moves the issue to the `needs-info` status, but never to `Todo`.
   `run` claims the same `refs/agent-locks/issue-N` compare-and-swap ref as
@@ -196,7 +195,7 @@ What the helper does:
   comment. A later concurrent `issues.opened` claim loses the ref. If
   `agent-todo` already holds the lock, triage leaves the status unchanged and
   lets the lock holder finish; the maintainer-owned `agent-todo` poll still
-  needs a `needs-info` filter before the gate is fully race-free.
+  filters `needs-info` before the gate is fully race-free.
   `agent-todo` only polls issues whose status is `Todo`, so missing reproduction
   steps or success criteria block the transition until a maintainer moves the
   issue. When an edit fills the fields, triage replaces the stale `needs-info`
@@ -568,10 +567,20 @@ jobs:
             | grep -oE 'RUSTSEC-[0-9]{4}-[0-9]{4}' | head -n1 || true)"
           crate="$(jq -r '.body // ""' <<<"$issue_json" | awk -F'|' -v adv="$advisory" '
             /^\|/ {
-              n = $2
-              v = $3
+              n = $3
+              v = $4
+              gsub(/`/, "", n)
+              gsub(/`/, "", v)
               gsub(/^[ \t]+|[ \t]+$/, "", n)
               gsub(/^[ \t]+|[ \t]+$/, "", v)
+              if (n !~ /^[A-Za-z0-9][A-Za-z0-9._-]*$/ || v !~ /^[0-9]/) {
+                n = $2
+                v = $3
+                gsub(/`/, "", n)
+                gsub(/`/, "", v)
+                gsub(/^[ \t]+|[ \t]+$/, "", n)
+                gsub(/^[ \t]+|[ \t]+$/, "", v)
+              }
               if (n ~ /^[A-Za-z0-9][A-Za-z0-9._-]*$/ && v ~ /^[0-9]/) {
                 rows++
                 if (index($0, adv) > 0) matched = n
@@ -1494,8 +1503,7 @@ output format.
 ## Retriggering
 
 - `agent-triage`: edit the issue to emit another `issues.edited` event, or use
-  **Actions → agent-triage → Run workflow** with the issue number once the
-  maintainer workflow with the `workflow_dispatch` input above is wired. Re-run
+  **Actions → agent-triage → Run workflow** with the issue number. Re-run
   `scripts/agent/triage.sh run --issue N --skip-agent` locally (or with
   `--dry-run`) to inspect the deterministic decision.
 - `agent-repro`: use **Actions → agent-repro → Run workflow** with the issue
@@ -1504,8 +1512,7 @@ output format.
   `scripts/repro/repro.sh run --issue N --artifacts-url URL` directly to test
   prompt or redaction changes.
 - `agent-secfix`: use **Actions → agent-secfix → Run workflow** with `crate`,
-  `advisory`, and required `issue` once the maintainer workflow above is
-  wired. Re-run `scripts/agent/secfix.sh run --issue N --crate CRATE
+  `advisory`, and required `issue`. Re-run `scripts/agent/secfix.sh run --issue N --crate CRATE
   --advisory RUSTSEC-YYYY-NNNN --dry-run` locally to inspect the PR body; this
   still runs `cargo update` and leaves `Cargo.lock` modified in the caller's
   checkout. A `needs-human` plan is not retried automatically; a human lands
@@ -1513,10 +1520,9 @@ output format.
 - `agent-perf`: use **Actions → agent-perf → Run workflow**, or re-run the
   `scripts/perf/perf.sh measure` and `publish` commands locally with the latest
   `main` artifact as `--base`. Nightly `main` refreshes the trend.
-- `agent-docsync`: once the maintainer lands the workflow, re-run the PR
-  workflow. Until then run `scripts/check-docs.sh` locally and add the missing
-  README, sample settings, or security docs before pushing. The check is also
-  part of `cargo test`.
+- `agent-docsync`: re-run the PR workflow, or run `scripts/check-docs.sh`
+  locally and add the missing README, sample settings, or security docs before
+  pushing. The check is also part of `cargo test`.
 - `agent-todo`: use **Actions → agent-todo → Run workflow**
   (`workflow_dispatch`). It also runs every 15 minutes, fires on newly opened
   or reopened issues, and polls `Todo` status each run. Once the maintainer

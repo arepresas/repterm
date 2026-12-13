@@ -181,6 +181,7 @@ jobs:
     # (CREDENTIAL_FAILED=1) or found nothing to fix; skip instead of failing
     # on a missing download.
     if: >-
+      needs.prepare.result == 'success' &&
       needs.prepare.outputs.crate != '' &&
       needs.prepare.outputs.credential_failed != '1'
     runs-on: ubuntu-latest
@@ -191,6 +192,7 @@ jobs:
       issues: write
       actions: read
     env:
+      AGENT_PAT_CONFIGURED: ${{ secrets.AGENT_PAT != '' }}
       CRATE: ${{ needs.prepare.outputs.crate }}
       ADVISORY: ${{ needs.prepare.outputs.advisory }}
       ISSUE: ${{ needs.prepare.outputs.issue }}
@@ -215,6 +217,9 @@ jobs:
           set -euo pipefail
           git checkout -B "agent/secfix-${CRATE}" origin/main
           cp -- "$RUNNER_TEMP/secfix-lock/Cargo.lock" Cargo.lock
+      - name: Warn when AGENT_PAT is missing
+        if: env.AGENT_PAT_CONFIGURED == 'false'
+        run: echo "::warning::AGENT_PAT is unset; PR checks may not run on secfix PRs."
       - name: Publish
         env:
           GH_TOKEN: ${{ secrets.AGENT_PAT || secrets.GITHUB_TOKEN }}
