@@ -158,11 +158,13 @@ jobs:
         env:
           RELEASE_GPG_PRIVATE_KEY: ${{ secrets.RELEASE_GPG_PRIVATE_KEY }}
           RELEASE_GPG_KEY_ID: ${{ secrets.RELEASE_GPG_KEY_ID }}
+          RELEASE_GPG_PUBLIC_KEY: ${{ secrets.RELEASE_GPG_PUBLIC_KEY }}
           RELEASE_GPG_PASSPHRASE: ${{ secrets.RELEASE_GPG_PASSPHRASE }}
         run: |
           set -euo pipefail
-          if [ -z "${RELEASE_GPG_PRIVATE_KEY:-}" ] || [ -z "${RELEASE_GPG_KEY_ID:-}" ]; then
-            echo "::warning::RELEASE_GPG_PRIVATE_KEY/RELEASE_GPG_KEY_ID not configured; skipping .asc signatures (see docs/SUPPLY-CHAIN.md)."
+          if [ -z "${RELEASE_GPG_PRIVATE_KEY:-}" ] || [ -z "${RELEASE_GPG_KEY_ID:-}" ] \
+            || [ -z "${RELEASE_GPG_PUBLIC_KEY:-}" ]; then
+            echo "::warning::RELEASE_GPG_PRIVATE_KEY/RELEASE_GPG_KEY_ID/RELEASE_GPG_PUBLIC_KEY not fully configured; skipping .asc signatures (see docs/SUPPLY-CHAIN.md)."
             exit 0
           fi
           printf '%s' "$RELEASE_GPG_PRIVATE_KEY" | base64 --decode | gpg --batch --import
@@ -212,8 +214,8 @@ jobs:
       - name: Build SHA256SUMS
         run: |
           set -euo pipefail
-          rm -f dist/*.sha256 dist/*.sha256.asc dist/*.sbom.json.asc
-          (cd dist && find . -maxdepth 1 -type f ! -name 'SHA256SUMS' -print0 \
+          rm -f dist/*.sha256 dist/*.sha256.asc
+          (cd dist && find . -maxdepth 1 -type f ! -name 'SHA256SUMS' -printf '%f\0' \
             | sort -z | xargs -0 sha256sum > SHA256SUMS)
       - name: Upload release assets
         env:
