@@ -59,6 +59,7 @@ pub enum SplitAxis {
     Horizontal,
 }
 
+#[allow(dead_code)]
 pub struct Pane {
     pub backend: TerminalBackend,
     pub title: String,
@@ -107,6 +108,12 @@ pub struct Tabs {
     events: Receiver<(u64, PtyEvent)>,
     last_task_poll: Option<Instant>,
     recent_commands: Vec<String>,
+}
+
+impl Default for Tabs {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl Tabs {

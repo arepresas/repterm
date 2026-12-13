@@ -30,3 +30,13 @@ notify-rust = "4.19"
 # Vendored fork: provenance and local patches live in
 # vendor/egui_term/README.repterm.md. Sync with scripts/sync-egui-term.sh.
 egui_term = { path = "vendor/egui_term" }
+
+[dev-dependencies]
+# E2E harness: run the built binary, assert on CLI output, drive a real PTY
+# (expect-style shell round-trips), and create fake HOME/cwd/data dirs.
+# Layer 1 runs under plain `cargo test`; layer 2 lives in tests/e2e.rs behind
+# `#[ignore]` and REPTERM_E2E=1. See tests/e2e.rs for the commands.
+assert_cmd = "2.2.2"
+expectrl = "0.9.0"
+predicates = "3.1.4"
+tempfile = "3.27.0"
