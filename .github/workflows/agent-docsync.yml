@@ -43,7 +43,12 @@ jobs:
           GH_REPO: ${{ github.repository }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
         run: |
-          body="$(printf '## Docs drift\n\n```text\n%s\n```\n' \
-            "$(cat docs-drift.log)")"
-          gh pr comment "$PR_NUMBER" --body "$body"
+          {
+            echo '## Docs drift'
+            echo
+            echo '```text'
+            cat docs-drift.log
+            echo '```'
+          } > drift-body.md
+          gh pr comment "$PR_NUMBER" --body-file drift-body.md
           gh pr edit "$PR_NUMBER" --add-label docs:drift
