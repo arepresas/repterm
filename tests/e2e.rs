@@ -238,8 +238,9 @@ fn gui_smoke_keeps_the_window_alive() {
         // Headless runners without a GPU can fail to create a wgpu surface
         // even under xvfb. The other Layer 2 tests still cover the binary,
         // PTY, and tab/session paths there; only the window smoke is skipped.
-        if stderr.contains("Failed to create surface")
-            || stderr.contains("FailedToCreateSurfaceForAnyBackend")
+        if std::env::var("REPTERM_E2E_ALLOW_NO_SURFACE").as_deref() == Ok("1")
+            && (stderr.contains("Failed to create surface")
+                || stderr.contains("FailedToCreateSurfaceForAnyBackend"))
         {
             eprintln!("skipping GUI smoke ({status}): no wgpu surface available:\n{stderr}");
             return;

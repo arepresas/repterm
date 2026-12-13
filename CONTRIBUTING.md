@@ -54,6 +54,7 @@ release change:
 ```bash
 cargo deny check
 cargo audit
+# Blocking zizmor gate; drop --min-severity=high for the full report.
 zizmor --persona=auditor --min-severity=high .github/workflows
 typos
 markdownlint-cli2 "**/*.md"
