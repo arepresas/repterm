@@ -186,6 +186,7 @@ table, the sample, and the `Settings` struct stay in sync.
 | `palette_history` | `[]` | Recent command-palette picks, newest first |
 | `agent_exec` | `false` | Enable the opt-in agent execute mode |
 | `exec_allowlist` | `["ls"]` | Commands that run without an approval prompt in agent execute mode |
+| `agent_max_rounds` | `8` | Per-turn tool loop cap: `4`, `8`, or `16` |
 
 ## AI agent mode
 
