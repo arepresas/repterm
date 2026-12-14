@@ -1,7 +1,17 @@
 use crate::gitinfo::expand_home;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::ffi::OsString;
+use std::fs::{File, OpenOptions, Permissions};
+use std::io::Write;
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+/// Keep temporary names well below the common 255-byte NAME_MAX limit so
+/// writing a file with a near-limit basename still succeeds.
+const MAX_TEMP_BASENAME_BYTES: usize = 128;
 
 pub const MAX_READ_BYTES: usize = 65_536;
 pub const MAX_WRITE_BYTES: usize = 262_144;
@@ -447,6 +457,128 @@ fn read_file(path: &Path) -> Result<String, String> {
     ))
 }
 
+/// Removes the temporary file unless the write committed by renaming it into
+/// place. Kept separate from the handle so it also runs on early errors.
+struct TempFileGuard {
+    path: PathBuf,
+    armed: bool,
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
+fn temp_file_stem(file_name: &std::ffi::OsStr) -> OsString {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::{OsStrExt, OsStringExt};
+        let bytes = file_name.as_bytes();
+        OsString::from_vec(bytes[..bytes.len().min(MAX_TEMP_BASENAME_BYTES)].to_vec())
+    }
+    #[cfg(not(unix))]
+    {
+        let text = file_name.to_string_lossy();
+        let mut end = text.len().min(MAX_TEMP_BASENAME_BYTES);
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        OsString::from(&text[..end])
+    }
+}
+
+fn unique_temp_path(path: &Path) -> PathBuf {
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let file_name = path
+        .file_name()
+        .unwrap_or_else(|| std::ffi::OsStr::new("file"));
+    let sequence = TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    let mut name = OsString::from(".");
+    name.push(temp_file_stem(file_name));
+    name.push(format!(".tmp.{}.{}", std::process::id(), sequence));
+    parent.join(name)
+}
+
+fn create_temp_file(
+    path: &Path,
+    existing: Option<&Permissions>,
+) -> std::io::Result<(PathBuf, File)> {
+    #[cfg(not(unix))]
+    let _ = existing;
+    for _ in 0..32 {
+        let tmp = unique_temp_path(path);
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        if let Some(permissions) = existing {
+            use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+            // Match the existing file from creation so a restrictive mode is
+            // never briefly relaxed while the temporary file is written.
+            options.mode(permissions.mode() & 0o7777);
+        }
+        match options.open(&tmp) {
+            Ok(file) => return Ok((tmp, file)),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "could not create a unique temporary file",
+    ))
+}
+
+/// Writes `content` to a temporary file in the target directory, syncs it,
+/// preserves the target's permissions when it already exists, and renames it
+/// over the target. Any failure removes the temporary file and leaves the
+/// original untouched.
+///
+/// On Unix `rename(2)` replaces the directory entry atomically. On Windows
+/// `std::fs::rename` uses `MoveFileExW` with replace semantics, so the same
+/// guarantee holds as long as no other process holds the target open.
+fn atomic_write_with<W, R>(path: &Path, content: &str, write: W, rename: R) -> std::io::Result<()>
+where
+    W: FnOnce(&mut File, &[u8]) -> std::io::Result<()>,
+    R: FnOnce(&Path, &Path) -> std::io::Result<()>,
+{
+    let existing = std::fs::metadata(path)
+        .ok()
+        .filter(|metadata| metadata.is_file());
+    if existing.is_some() {
+        // Respect the target's write permission/ACL before replacing it.
+        OpenOptions::new().write(true).open(path)?;
+    }
+    let existing = existing.map(|metadata| metadata.permissions());
+    let (tmp, mut file) = create_temp_file(path, existing.as_ref())?;
+    let mut guard = TempFileGuard {
+        path: tmp.clone(),
+        armed: true,
+    };
+    write(&mut file, content.as_bytes())?;
+    if let Some(permissions) = existing {
+        file.set_permissions(permissions)?;
+    }
+    file.sync_all()?;
+    // Close the handle before rename so Windows does not reject replacement
+    // or deletion while the temporary file is still open.
+    drop(file);
+    rename(&guard.path, path)?;
+    guard.armed = false;
+    Ok(())
+}
+
+fn atomic_write(path: &Path, content: &str) -> std::io::Result<()> {
+    atomic_write_with(
+        path,
+        content,
+        |file, bytes| file.write_all(bytes),
+        |from, to| std::fs::rename(from, to),
+    )
+}
+
 fn write_file(path: &Path, content: &str) -> Result<(), String> {
     if content.len() > MAX_WRITE_BYTES {
         return Err(format!(
@@ -457,7 +589,7 @@ fn write_file(path: &Path, content: &str) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| format!("Could not create directory: {e}"))?;
     }
-    std::fs::write(path, content).map_err(|e| format!("Could not write: {e}"))
+    atomic_write(path, content).map_err(|e| format!("Could not write: {e}"))
 }
 
 fn edit_file(path: &Path, old: &str, new: &str) -> Result<(), String> {
@@ -479,7 +611,7 @@ fn edit_file(path: &Path, old: &str, new: &str) -> Result<(), String> {
     if text.matches(old).count() != 1 {
         return Err("The text to replace must appear exactly once".into());
     }
-    std::fs::write(path, updated).map_err(|e| format!("Could not write: {e}"))
+    atomic_write(path, &updated).map_err(|e| format!("Could not write: {e}"))
 }
 
 fn list_dir(path: &Path) -> Result<String, String> {
@@ -874,6 +1006,196 @@ mod tests {
             r#"{"path":"folder","content":"x","reason":"edit"}"#,
         );
         assert!(change_preview(&write, &root, None).is_err());
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    fn dir_names(path: &Path) -> Vec<String> {
+        let mut names: Vec<_> = std::fs::read_dir(path)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn write_file_creates_and_overwrites_atomically_without_leftover_temp_files() {
+        let root =
+            std::env::temp_dir().join(format!("repterm-atomic-create-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let write = |content: &str| {
+            let request = call(
+                "write_file",
+                &format!(r#"{{"path":"notes.txt","content":"{content}","reason":"test"}}"#),
+            );
+            execute(&request, &root, None).unwrap()
+        };
+
+        write("first");
+        assert_eq!(
+            std::fs::read_to_string(root.join("notes.txt")).unwrap(),
+            "first"
+        );
+        write("second");
+        assert_eq!(
+            std::fs::read_to_string(root.join("notes.txt")).unwrap(),
+            "second"
+        );
+        assert_eq!(dir_names(&root), vec!["notes.txt"]);
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn edit_file_replaces_content_atomically_without_leftover_temp_files() {
+        let root = std::env::temp_dir().join(format!("repterm-atomic-edit-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("notes.txt");
+        std::fs::write(&path, "before\n").unwrap();
+        let edit = call(
+            "edit_file",
+            r#"{"path":"notes.txt","old":"before","new":"after","reason":"test"}"#,
+        );
+
+        execute(&edit, &root, None).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "after\n");
+        assert_eq!(dir_names(&root), vec!["notes.txt"]);
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn injected_write_failure_leaves_original_and_cleans_up_temp() {
+        let root =
+            std::env::temp_dir().join(format!("repterm-atomic-write-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("notes.txt");
+        std::fs::write(&path, "original").unwrap();
+
+        let result = atomic_write_with(
+            &path,
+            "replacement",
+            |file, _bytes| {
+                file.write_all(b"partial")?;
+                Err(std::io::Error::other("injected write failure"))
+            },
+            |from, to| std::fs::rename(from, to),
+        );
+
+        assert!(result.is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "original");
+        assert_eq!(dir_names(&root), vec!["notes.txt"]);
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn injected_rename_failure_leaves_original_and_cleans_up_temp() {
+        let root =
+            std::env::temp_dir().join(format!("repterm-atomic-rename-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("notes.txt");
+        std::fs::write(&path, "original").unwrap();
+
+        let result = atomic_write_with(
+            &path,
+            "replacement",
+            |file, bytes| {
+                file.write_all(bytes)?;
+                file.sync_all()
+            },
+            |_from, _to| Err(std::io::Error::other("injected rename failure")),
+        );
+
+        assert!(result.is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "original");
+        assert_eq!(dir_names(&root), vec!["notes.txt"]);
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn atomic_write_and_edit_preserve_existing_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root =
+            std::env::temp_dir().join(format!("repterm-atomic-perms-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("notes.txt");
+        std::fs::write(&path, "original").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).unwrap();
+
+        let write = call(
+            "write_file",
+            r#"{"path":"notes.txt","content":"overwritten","reason":"test"}"#,
+        );
+        execute(&write, &root, None).unwrap();
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o640
+        );
+
+        let edit = call(
+            "edit_file",
+            r#"{"path":"notes.txt","old":"overwritten","new":"edited","reason":"test"}"#,
+        );
+        execute(&edit, &root, None).unwrap();
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o640
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "edited");
+        assert_eq!(dir_names(&root), vec!["notes.txt"]);
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_file_handles_near_limit_file_names() {
+        let root = std::env::temp_dir().join(format!("repterm-atomic-long-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let name = "a".repeat(250);
+        let request = call(
+            "write_file",
+            &format!(r#"{{"path":"{name}","content":"ok","reason":"test"}}"#),
+        );
+
+        execute(&request, &root, None).unwrap();
+        assert_eq!(std::fs::read_to_string(root.join(&name)).unwrap(), "ok");
+        assert_eq!(dir_names(&root), vec![name]);
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_only_target_is_not_replaced() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root =
+            std::env::temp_dir().join(format!("repterm-atomic-readonly-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("notes.txt");
+        std::fs::write(&path, "original").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o444)).unwrap();
+
+        // Skip when the current user can bypass file mode bits (e.g. root).
+        if OpenOptions::new().write(true).open(&path).is_ok() {
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+            std::fs::remove_dir_all(&root).ok();
+            return;
+        }
+
+        let write = call(
+            "write_file",
+            r#"{"path":"notes.txt","content":"overwritten","reason":"test"}"#,
+        );
+        assert!(execute(&write, &root, None).is_err());
+        let edit = call(
+            "edit_file",
+            r#"{"path":"notes.txt","old":"original","new":"edited","reason":"test"}"#,
+        );
+        assert!(execute(&edit, &root, None).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "original");
+        assert_eq!(dir_names(&root), vec!["notes.txt"]);
+
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
         std::fs::remove_dir_all(&root).ok();
     }
 }
