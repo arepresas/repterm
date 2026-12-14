@@ -514,14 +514,20 @@ fn remove_command_echo(lines: &mut Vec<String>, prompt: &str, command: &str) {
     if !matches_first {
         return;
     }
+    // Rows are right-trimmed, so a soft wrap on a space loses that space.
+    // Match the non-whitespace payload rather than relying on byte length.
+    let expected: String = command.chars().filter(|ch| !ch.is_whitespace()).collect();
     let mut echoed = String::new();
-    let mut seen = 0usize;
     let mut count = 0;
-    for line in lines.iter() {
-        echoed.push_str(line);
-        seen += line.len();
+    for (index, line) in lines.iter().enumerate() {
+        let text = if index == 0 {
+            line.strip_prefix(prompt).unwrap_or(line)
+        } else {
+            line.as_str()
+        };
+        echoed.extend(text.chars().filter(|ch| !ch.is_whitespace()));
         count += 1;
-        if echoed.contains(command) || seen >= prompt.len() + 1 + command.len() {
+        if echoed.starts_with(&expected) || echoed.len() >= expected.len() {
             break;
         }
     }
@@ -642,6 +648,21 @@ mod tests {
             "__REPTERM_EXEC_BEGIN_n__".to_owned(),
             "$  builtin cd -- '/repo' && '/usr/bin/bwrap'".to_owned(),
             " '--new-session' 'cargo test'".to_owned(),
+            "running 1 test".to_owned(),
+            "__REPTERM_EXEC_END_n__:0".to_owned(),
+        ];
+        let (output, code) = extract_exec_output(&lines, "n", "$ ", echo).unwrap();
+        assert_eq!(code, Some(0));
+        assert_eq!(output, "running 1 test");
+    }
+
+    #[test]
+    fn extraction_removes_wrapped_echo_when_a_trailing_space_was_trimmed() {
+        let echo = "builtin cd -- '/repo' && '/usr/bin/bwrap' '--new-session' 'cargo test'";
+        let lines = vec![
+            "__REPTERM_EXEC_BEGIN_n__".to_owned(),
+            "$  builtin cd -- '/repo' && '/usr/bin/bwrap'".to_owned(),
+            "'--new-session' 'cargo test'".to_owned(),
             "running 1 test".to_owned(),
             "__REPTERM_EXEC_END_n__:0".to_owned(),
         ];

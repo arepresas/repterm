@@ -204,11 +204,15 @@ impl SandboxConfig {
             resolve_program(shell)
         };
         let shell = shell.as_str();
-        let home = std::env::var_os("HOME")
-            .map(PathBuf::from)
-            .filter(|path| path.is_absolute())
-            .map(|path| std::fs::canonicalize(&path).unwrap_or(path))
-            .filter(|path| path != Path::new("/"));
+        let homes = resolved_homes();
+        if homes.is_empty() {
+            return Err(SandboxError::Unavailable(
+                "could not determine the home directory to hide".to_owned(),
+            ));
+        }
+        let env_home = homes.first().map(PathBuf::as_path);
+        let mut mask_order: Vec<&PathBuf> = homes.iter().collect();
+        mask_order.sort_by_key(|path| path.components().count());
 
         let mut args: Vec<String> = vec![
             "--die-with-parent".to_owned(),
@@ -235,20 +239,33 @@ impl SandboxConfig {
             args.push("--share-net".to_owned());
         }
 
-        // Hide the home directory behind an empty tmpfs. A workspace inside
-        // home is re-created and bind-mounted below, so it stays writable.
+        // Hide every home directory behind an empty tmpfs. Mask both the
+        // account home from passwd and $HOME: if they differ, leaving either
+        // exposed would let the command read private files as the same uid.
+        // A workspace inside home is re-created and bind-mounted below, so it
+        // stays writable.
         let mut created = HashSet::new();
-        if let Some(home) = home.as_deref() {
-            if home != Path::new("/tmp") {
-                if home.starts_with("/tmp") {
-                    // /tmp is already an empty tmpfs; create the home path
-                    // inside it instead of mounting a second tmpfs over it.
-                    add_missing_dirs(&mut args, &mut created, Path::new("/tmp"), home);
-                } else {
-                    push_sized_tmpfs(&mut args, home);
-                }
-                add_missing_dirs(&mut args, &mut created, home, &cwd);
+        let mut masked: Vec<PathBuf> = Vec::new();
+        for home in &mask_order {
+            let home = home.as_path();
+            if home == Path::new("/tmp") {
+                continue;
             }
+            let under_tmp = home.starts_with("/tmp");
+            let covered = under_tmp
+                || masked
+                    .iter()
+                    .any(|parent| home.starts_with(parent.as_path()));
+            if !covered {
+                push_sized_tmpfs(&mut args, home);
+                masked.push(home.to_path_buf());
+            }
+            if under_tmp {
+                // /tmp is already an empty tmpfs; create the home path inside
+                // it instead of mounting a second tmpfs over it.
+                add_missing_dirs(&mut args, &mut created, Path::new("/tmp"), home);
+            }
+            add_missing_dirs(&mut args, &mut created, home, &cwd);
         }
         add_missing_dirs(&mut args, &mut created, Path::new("/tmp"), &cwd);
 
@@ -260,13 +277,31 @@ impl SandboxConfig {
         // and re-exposes host runtime sockets and `/proc`. Re-apply every mask
         // that the bind covered.
         push_exposed_runtime_masks(&mut args, &cwd);
-        // If the workspace is an ancestor of home (for example /home or /),
+        // If the workspace is an ancestor of a home (for example /home or /),
         // the bind above re-exposed the host home tree. Hide it again so the
         // temporary home tmpfs survives the workspace bind.
-        if let Some(home) = home.as_deref() {
-            if home.starts_with(&cwd) && home != cwd.as_path() {
-                push_sized_tmpfs(&mut args, home);
+        let mut remasked: Vec<PathBuf> = Vec::new();
+        let mut recreated = HashSet::new();
+        for home in &mask_order {
+            let home = home.as_path();
+            if !(home.starts_with(&cwd) && home != cwd.as_path()) {
+                continue;
             }
+            if home.starts_with("/tmp") && !cwd.starts_with("/tmp") {
+                // The workspace covers /tmp, so the runtime mask above mounted
+                // a fresh /tmp tmpfs over the host tree; recreate the home
+                // directory for --setenv HOME.
+                add_missing_dirs(&mut args, &mut recreated, Path::new("/tmp"), home);
+                continue;
+            }
+            if remasked
+                .iter()
+                .any(|parent| home.starts_with(parent.as_path()))
+            {
+                continue;
+            }
+            push_sized_tmpfs(&mut args, home);
+            remasked.push(home.to_path_buf());
         }
         // `/etc/resolv.conf` is commonly a symlink into `/run`, which is masked
         // above. When network access is explicitly allowed, bind the resolved
@@ -285,7 +320,7 @@ impl SandboxConfig {
         push_path_arg(&mut args, "--chdir", &cwd);
 
         args.push("--clearenv".to_owned());
-        for (name, value) in self.environment(home.as_deref(), &cwd, shell) {
+        for (name, value) in self.environment(env_home, &cwd, shell) {
             args.push("--setenv".to_owned());
             args.push(name);
             args.push(value);
@@ -342,6 +377,74 @@ impl SandboxConfig {
         }
         values
     }
+}
+
+/// Resolves the account home from passwd and `$HOME`; both are masked when
+/// they differ so neither path exposes private files inside the sandbox.
+fn resolved_homes() -> Vec<PathBuf> {
+    let env_home = std::env::var_os("HOME").map(PathBuf::from);
+    home_candidates(passwd_home(), env_home)
+}
+
+fn home_candidates(passwd: Option<PathBuf>, env: Option<PathBuf>) -> Vec<PathBuf> {
+    let mut homes = Vec::new();
+    for path in [passwd, env].into_iter().flatten() {
+        let Some(path) = normalize_home(path) else {
+            continue;
+        };
+        if !homes.contains(&path) {
+            homes.push(path);
+        }
+    }
+    homes
+}
+
+fn normalize_home(path: PathBuf) -> Option<PathBuf> {
+    if !path.is_absolute() {
+        return None;
+    }
+    let path = std::fs::canonicalize(&path).ok()?;
+    (path != Path::new("/")).then_some(path)
+}
+
+#[cfg(unix)]
+fn passwd_home() -> Option<PathBuf> {
+    use std::ffi::CStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    let mut buf = vec![0u8; 16 * 1024];
+    loop {
+        let mut pwd = std::mem::MaybeUninit::<libc::passwd>::uninit();
+        let mut result: *mut libc::passwd = std::ptr::null_mut();
+        let rc = unsafe {
+            libc::getpwuid_r(
+                libc::getuid(),
+                pwd.as_mut_ptr(),
+                buf.as_mut_ptr().cast::<libc::c_char>(),
+                buf.len(),
+                &mut result,
+            )
+        };
+        if rc == libc::ERANGE && buf.len() < 1024 * 1024 {
+            buf.resize(buf.len() * 2, 0);
+            continue;
+        }
+        if rc != 0 || result.is_null() {
+            return None;
+        }
+        let pwd = unsafe { pwd.assume_init() };
+        if pwd.pw_dir.is_null() {
+            return None;
+        }
+        let dir = unsafe { CStr::from_ptr(pwd.pw_dir) };
+        let path = PathBuf::from(OsStr::from_bytes(dir.to_bytes()));
+        return (!path.as_os_str().is_empty()).then_some(path);
+    }
+}
+
+#[cfg(not(unix))]
+fn passwd_home() -> Option<PathBuf> {
+    None
 }
 
 /// Finds `bwrap` on the process `PATH`.
@@ -782,6 +885,30 @@ mod tests {
             wrapped.contains(&format!("'--bind' '{}' '{}'", cwd.display(), cwd.display())),
             "{wrapped}"
         );
+    }
+
+    #[test]
+    fn home_candidates_cover_passwd_home_when_home_is_unset_or_differs() {
+        let base = std::env::temp_dir().join(format!(
+            "repterm-sandbox-home-candidates-{}",
+            std::process::id()
+        ));
+        let account = base.join("account");
+        let decoy = base.join("decoy");
+        fs::create_dir_all(&account).unwrap();
+        fs::create_dir_all(&decoy).unwrap();
+        let account = std::fs::canonicalize(account).unwrap();
+        let decoy = std::fs::canonicalize(decoy).unwrap();
+
+        assert_eq!(
+            home_candidates(Some(account.clone()), None),
+            vec![account.clone()]
+        );
+        let homes = home_candidates(Some(account.clone()), Some(decoy.clone()));
+        assert_eq!(homes, vec![account, decoy]);
+        assert!(home_candidates(None, Some(PathBuf::from("relative/home"))).is_empty());
+
+        fs::remove_dir_all(&base).ok();
     }
 
     #[test]
