@@ -163,6 +163,26 @@ if [ "$RC" -ne 0 ] && contains "$OUTPUT" "FOOTER_MIN_WIDTH"; then
 else
   fail "footer width drift is reported (rc=$RC): $OUTPUT"
 fi
+cp "$TMP/footer.good" "$FIXTURE/src/app/footer.rs"
+
+sed_i 's/Drag a divider between panes with the mouse to resize them/Use splits/' \
+  "$FIXTURE/README.md"
+run_check
+if [ "$RC" -ne 0 ] && contains "$OUTPUT" "divider resizing"; then
+  pass "missing split divider docs are reported"
+else
+  fail "missing split divider docs are reported (rc=$RC): $OUTPUT"
+fi
+cp "$TMP/README.good" "$FIXTURE/README.md"
+
+sed_i 's/split tree/pane splits/g' "$FIXTURE/README.md"
+run_check
+if [ "$RC" -ne 0 ] && contains "$OUTPUT" "persisted split trees"; then
+  pass "missing session split tree docs are reported"
+else
+  fail "missing session split tree docs are reported (rc=$RC): $OUTPUT"
+fi
+cp "$TMP/README.good" "$FIXTURE/README.md"
 
 if [ "$FAIL" -ne 0 ]; then
   exit 1

@@ -41,7 +41,7 @@ impl App {
                 cwd: primary_cwd,
                 title: safe_title(tab.title()),
                 panes,
-                split: tab.split,
+                layout: tab.layout.clone(),
                 active_pane: tab.active_pane,
             });
         }

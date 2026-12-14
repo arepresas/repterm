@@ -9,7 +9,9 @@
 #     shortcut the code no longer handles);
 #   - agent approval decisions and exec risk levels are documented in
 #     docs/SECURITY-AGENT.md;
-#   - the footer minimum width in README.md matches FOOTER_MIN_WIDTH.
+#   - the footer minimum width in README.md matches FOOTER_MIN_WIDTH;
+#   - README.md documents mouse divider resizing and persisted split layout
+#     trees in the pane and session sections.
 #
 # Run locally before opening a PR:
 #
@@ -343,6 +345,19 @@ elif [ -f "$readme" ]; then
     if ! grep -Fq "narrower than ${footer_width} px" "$readme"; then
       fail "README.md footer text does not mention the FOOTER_MIN_WIDTH of ${footer_width} px"
     fi
+  fi
+fi
+
+# 5. Pane layout and session docs: keep resize controls and persisted split
+# tree migration documented after the mixed-layout change.
+if [ -f "$readme" ]; then
+  if ! sed -n '/^### Split panes/,/^## /p' "$readme" |
+    grep -Eiq 'divider.*resiz|resiz.*divider'; then
+    fail "README.md Split panes section must document divider resizing"
+  fi
+  if ! sed -n '/^## Sessions and workspaces/,/^## /p' "$readme" |
+    grep -Eiq 'split tree'; then
+    fail "README.md Sessions and workspaces section must document persisted split trees"
   fi
 fi
 

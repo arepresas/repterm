@@ -20,6 +20,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use repterm::persistence::{PaneSnapshot, TabSnapshot, Workspace};
+use repterm::tabs::PaneTree;
 use repterm::tabs::{SplitAxis, Tabs};
 
 /// Slow E2E tests are opt-in even when `--ignored` is passed so a developer
@@ -162,7 +163,7 @@ fn session_restore_smoke() {
                         ..PaneSnapshot::default()
                     },
                 ],
-                split: SplitAxis::Horizontal,
+                layout: PaneTree::even_split(SplitAxis::Horizontal, 2),
                 active_pane: 1,
             },
             TabSnapshot {
@@ -173,6 +174,7 @@ fn session_restore_smoke() {
                     title: Some("three".to_owned()),
                     ..PaneSnapshot::default()
                 }],
+                layout: PaneTree::pane(0),
                 ..TabSnapshot::default()
             },
         ],
@@ -186,7 +188,10 @@ fn session_restore_smoke() {
     assert_eq!(ids.len(), 2);
     assert_eq!(tabs.active(), Some(ids[1]));
     assert_eq!(tabs.tab(ids[0]).unwrap().panes.len(), 2);
-    assert_eq!(tabs.tab(ids[0]).unwrap().split, SplitAxis::Horizontal);
+    assert_eq!(
+        tabs.tab(ids[0]).unwrap().layout,
+        PaneTree::even_split(SplitAxis::Horizontal, 2)
+    );
     assert_eq!(tabs.title(ids[0]), Some("two"));
     assert_eq!(tabs.tab_cwd(ids[0]), Some(cwd.path()));
 }
