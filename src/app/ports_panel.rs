@@ -74,6 +74,7 @@ impl App {
         self.picker = None;
         self.history.palette.open = false;
         self.system.open = false;
+        self.containers.open = false;
         if self.search.open {
             self.search.close();
         }

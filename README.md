@@ -29,6 +29,7 @@ A fast, simple terminal emulator built with Rust, egui, and egui_term.
 - Local structured compiler, test-runner and linter diagnostics in a problems panel
 - Linux process, systemd service and journal panel with explicit confirmation for mutating actions
 - Linux listening-ports view with process, pane/project association, URL opening and confirmed termination
+- Linux Docker/Podman container and Kubernetes workflow panel with explicit targets and confirmation
 - Configurable shell via the `SHELL` environment variable (Oh My Zsh recommended — see [Shell setup](#shell-setup-oh-my-zsh))
 
 ## Controls
@@ -242,6 +243,17 @@ Open the command palette and choose **Listening ports…** to inspect listening 
 Opening a URL validates the listener address first, maps wildcard addresses such as `0.0.0.0`, `::` and `*` to `localhost`, formats IPv6 hosts with brackets, and then uses repterm's existing desktop browser opener (`xdg-open`). UDP sockets, invalid or scoped IPv6 addresses, and port zero do not offer a URL. Terminating a listener shows a confirmation card with the process name, PID, socket and exact `kill -TERM <pid>` command before anything runs. PID 0 and PID 1 are protected.
 
 The panel requires Linux and prefers `ss` from iproute2, falling back to `lsof` when `ss` is missing or fails. Install one of them (`iproute2` or `lsof`) to use the panel; if neither is available it shows an explicit error. Process ownership is subject to the permissions of the user running repterm: `ss` still lists sockets owned by other users but marks their process as unknown with a partial-results warning, while `lsof` may omit those sockets. Pane/project association reads `/proc/<pid>/cwd` and stays blank when that link is not readable.
+
+## Container and Kubernetes panel
+
+Open the command palette and choose **Containers and Kubernetes…** to inspect Docker or Podman containers and Kubernetes pods without leaving repterm. The panel has two tabs:
+
+- **Containers** detects `docker` and `podman` on `PATH` and lets you choose the runtime when both are installed. It lists every container with id, name, image, state, status and published ports. Select a container to open an interactive shell or streaming logs in a new repterm tab, or to start, stop, restart or remove it.
+- **Kubernetes** reads the active context and namespace from `kubectl config view --minify --output json`, shows both at the top, and lists pods in that namespace. Select or enter a pod to open a shell or streaming logs in a new repterm tab. Every pod command passes the displayed `--context` and `--namespace` explicitly.
+
+Supported tools are `docker`, `podman` and `kubectl`. Missing CLIs are reported in the panel instead of failing the action, and each tab degrades independently: a missing container runtime does not hide the Kubernetes tab and vice versa. Commands run as the user running repterm with no `sudo` or fallback escalation. Container access depends on the selected runtime's daemon/socket permissions (for example membership in the `docker` group or rootless Podman); Kubernetes access depends on the active kubeconfig and its cluster/namespace RBAC permissions. Unauthorized or unreachable daemons and clusters show the CLI error in the panel.
+
+Opening the panel, refreshing lists, switching tabs and auto-refreshing only run read-only `docker`/`podman ps` and `kubectl config view`/`kubectl get pods` commands. Logs open in a new tab immediately. Every mutating container action (start, stop, restart, remove) and both interactive shell actions open a confirmation card that shows the exact target, command and effect before anything runs; removing a container is destructive. The panel requires Linux.
 
 ## Themes and appearance
 

@@ -4,6 +4,7 @@ mod app;
 mod blocks;
 mod chat_view;
 mod cli;
+mod containers;
 mod diagnostics;
 mod events;
 mod exec;
