@@ -11,6 +11,7 @@ mod palette;
 mod problems;
 mod search;
 mod settings;
+mod system_panel;
 mod tools_turn;
 mod workflow_ui;
 
@@ -120,6 +121,7 @@ pub struct App {
     history: HistoryState,
     workflows: Vec<Workflow>,
     workflow_preview: Option<workflow_ui::WorkflowPreview>,
+    system: system_panel::SystemState,
 }
 impl App {
     pub fn new(
@@ -261,6 +263,7 @@ impl App {
             history: HistoryState::new(settings.history_suggestions),
             workflows: crate::workflows::load_all(),
             workflow_preview: None,
+            system: system_panel::SystemState::new(),
         };
         app.apply_appearance(&cc.egui_ctx);
         Ok(app)
@@ -1182,6 +1185,7 @@ impl eframe::App for App {
         let permission_pending = permission_pending(self.chat.turn.as_ref()) || pending_exec;
         let pending_close = self.pending_close_pane.is_some();
         let workflow_preview_open = self.workflow_preview.is_some();
+        let system_open = self.system.open;
 
         let search_can_open = !self.tabs.chat_open()
             && !self.settings_open
@@ -1189,6 +1193,7 @@ impl eframe::App for App {
             && !self.palette.open
             && !self.history.palette.open
             && !workflow_preview_open
+            && !system_open
             && !permission_pending
             && !pending_close
             && self.tabs.active().is_some();
@@ -1199,6 +1204,7 @@ impl eframe::App for App {
                 || self.palette.open
                 || self.history.palette.open
                 || workflow_preview_open
+                || system_open
                 || permission_pending
                 || pending_close)
         {
@@ -1208,7 +1214,12 @@ impl eframe::App for App {
         self.update_search(ctx);
         let search_open = self.search.open;
 
-        if !self.settings_open && !permission_pending && !pending_close && !workflow_preview_open {
+        if !self.settings_open
+            && !permission_pending
+            && !pending_close
+            && !workflow_preview_open
+            && !system_open
+        {
             // Keep Ctrl+Shift+P as the always-on palette shortcut. Only claim
             // Ctrl+K at an empty shell prompt (or while the palette is open)
             // so readline/TUI Ctrl+K keep editing instead of opening the UI.
@@ -1265,6 +1276,7 @@ impl eframe::App for App {
             && !self.palette.open
             && !self.history.palette.open
             && !workflow_preview_open
+            && !system_open
             && self.tabs.active().is_some();
         let ghost = self.handle_history_keys(ctx, terminal_focused);
         let needs_clipboard = ctx.input(|input| {
@@ -1336,6 +1348,7 @@ impl eframe::App for App {
             && !self.settings_open
             && !self.palette.open
             && !workflow_preview_open
+            && !system_open
             && !permission_pending
             && !pending_close
             && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
@@ -1375,6 +1388,7 @@ impl eframe::App for App {
             && !self.palette.open
             && !self.history.palette.open
             && !workflow_preview_open
+            && !system_open
             && !pending_close
             && (self.chat.rx.is_some()
                 || self.chat.turn.is_some()
@@ -1386,6 +1400,7 @@ impl eframe::App for App {
             && !self.palette.open
             && !self.history.palette.open
             && !workflow_preview_open
+            && !system_open
             && !pending_close
         {
             if ctx.input_mut(|i| {
@@ -1424,6 +1439,7 @@ impl eframe::App for App {
         self.poll_repo(ctx);
         self.poll_notifications(ctx);
         self.poll_exec(ctx);
+        self.poll_system(ctx);
 
         let events: Vec<_> = self.tabs.try_iter().take(256).collect();
         let theme = self.theme.clone();
@@ -1530,6 +1546,7 @@ impl eframe::App for App {
 
         self.show_permission(ctx);
         self.show_pending_exec(ctx);
+        self.show_system_panel(ctx);
         if self.tabs.chat_open() {
             self.show_chat(ui);
         } else {
@@ -1556,6 +1573,7 @@ impl eframe::App for App {
             let palette_open = self.palette.open;
             let history_palette_open = self.history.palette.open;
             let workflow_preview_open = self.workflow_preview.is_some();
+            let system_open = self.system.open;
             let links_enabled = self.settings.links_enabled;
             let editor_command = self.settings.editor_command.clone();
             let home = std::env::var("HOME").ok();
@@ -1611,6 +1629,7 @@ impl eframe::App for App {
                                     && !palette_open
                                     && !history_palette_open
                                     && !workflow_preview_open
+                                    && !system_open
                                     && !permission_pending
                                     && !pending_close
                                     && !search_open,
@@ -1640,6 +1659,7 @@ impl eframe::App for App {
                             || picker_open
                             || palette_open
                             || workflow_preview_open
+                            || system_open
                             || permission_pending
                             || pending_close
                             || search_open;
@@ -1656,6 +1676,7 @@ impl eframe::App for App {
                             && !palette_open
                             && !history_palette_open
                             && !workflow_preview_open
+                            && !system_open
                             && !settings_open
                             && !picker_open
                             && !permission_pending
@@ -1689,6 +1710,7 @@ impl eframe::App for App {
                             && !settings_open
                             && !picker_open
                             && !workflow_preview_open
+                            && !system_open
                             && !permission_pending
                             && !pending_close;
                         if links_active {
