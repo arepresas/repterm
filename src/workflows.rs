@@ -1029,100 +1029,45 @@ fn strip_comment(text: &str) -> &str {
     text
 }
 
-pub fn run_cli<I, S>(args: I) -> Option<i32>
-where
-    I: IntoIterator<Item = S>,
-    S: AsRef<str>,
-{
-    let args: Vec<String> = args
-        .into_iter()
-        .map(|arg| arg.as_ref().to_owned())
-        .collect();
-    if args.first().map(String::as_str) != Some("workflow") {
-        return None;
-    }
-    let Some(command) = args.get(1).map(String::as_str) else {
-        print_usage();
-        return Some(2);
-    };
+/// Runs a workflow command parsed by [`crate::cli::parse`].
+pub fn run(command: crate::cli::WorkflowCommand) -> i32 {
     match command {
-        "help" | "--help" | "-h" => {
+        crate::cli::WorkflowCommand::Help => {
             print_usage();
-            Some(0)
+            0
         }
-        "import" => {
-            let Some(path) = args.get(2) else {
-                eprintln!("repterm workflow import requires a file");
-                return Some(2);
-            };
-            match import_file(Path::new(path)) {
-                Ok(names) => {
-                    println!(
-                        "Imported {} workflow(s) into {}: {}",
-                        names.len(),
-                        workflows_dir().display(),
-                        names.join(", ")
-                    );
-                    Some(0)
-                }
-                Err(err) => {
-                    eprintln!("Import failed: {err}");
-                    Some(1)
-                }
+        crate::cli::WorkflowCommand::Import { path } => match import_file(Path::new(&path)) {
+            Ok(names) => {
+                println!(
+                    "Imported {} workflow(s) into {}: {}",
+                    names.len(),
+                    workflows_dir().display(),
+                    names.join(", ")
+                );
+                0
             }
-        }
-        "export" => {
-            let mut path = None;
-            let mut name = None;
-            let mut index = 2;
-            while index < args.len() {
-                let arg = &args[index];
-                if arg == "--name" {
-                    index += 1;
-                    let Some(value) = args.get(index) else {
-                        eprintln!("--name requires a workflow name");
-                        return Some(2);
-                    };
-                    name = Some(value.clone());
-                } else if let Some(value) = arg.strip_prefix("--name=") {
-                    name = Some(value.to_owned());
-                } else if arg == "--help" || arg == "-h" {
-                    print_usage();
-                    return Some(0);
-                } else if path.is_none() {
-                    path = Some(PathBuf::from(arg));
-                } else if name.is_none() {
-                    name = Some(arg.clone());
-                } else {
-                    eprintln!("unexpected argument: {arg}");
-                    return Some(2);
-                }
-                index += 1;
+            Err(err) => {
+                eprintln!("Import failed: {err}");
+                1
             }
-            let Some(path) = path else {
-                eprintln!("repterm workflow export requires a file");
-                return Some(2);
-            };
+        },
+        crate::cli::WorkflowCommand::Export { path, name } => {
+            let path = PathBuf::from(path);
             match export_file(&path, name.as_deref()) {
                 Ok(count) => {
                     println!("Exported {count} workflow(s) to {}", path.display());
-                    Some(0)
+                    0
                 }
                 Err(err) => {
                     eprintln!("Export failed: {err}");
-                    Some(1)
+                    1
                 }
             }
-        }
-        other => {
-            eprintln!("unknown workflow command: {other}");
-            print_usage();
-            Some(2)
         }
     }
 }
 
-fn print_usage() {
+pub fn print_usage() {
     println!(
         "Usage: repterm workflow <import|export> <file> [name]\n\n\
          import <file>          Import a workflow or pack into the workflow directory\n\

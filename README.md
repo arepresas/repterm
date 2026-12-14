@@ -340,6 +340,22 @@ cargo build
 cargo run
 ```
 
+### Command line
+
+```text
+repterm [-h|--help] [-V|--version] [--workspace NAME]
+repterm workflow <import|export> <file> [name]
+```
+
+`--help`/`-h` and `--version`/`-V` run headlessly, with help taking precedence
+if both are present. A token after `--workspace` is always consumed as the
+workspace name (so `--workspace --help` launches instead of printing help);
+invalid workspace names are ignored, and `--workspace=NAME` is also accepted.
+The first `--workspace` occurrence wins. `--` ends option parsing, and unknown
+top-level flags or positionals are ignored. Workflow commands run before GUI
+initialization; malformed workflow arguments print an error and exit with
+status 2.
+
 ### Vendored egui_term
 
 `egui_term` is vendored under `vendor/egui_term` through `[patch.crates-io]`.

@@ -329,28 +329,6 @@ pub fn needs_recovery(state: &SessionState, workspace: &str) -> bool {
             .is_some_and(|workspace| !workspace.tabs.is_empty())
 }
 
-/// Parses `--workspace NAME` and `--workspace=NAME`, ignoring empty or flag-like
-/// values. Unknown flags are left to the platform launcher.
-pub fn workspace_from_args<I, S>(args: I) -> Option<String>
-where
-    I: IntoIterator<Item = S>,
-    S: AsRef<str>,
-{
-    let mut args = args.into_iter();
-    while let Some(arg) = args.next() {
-        let arg = arg.as_ref();
-        if let Some(value) = arg.strip_prefix("--workspace=") {
-            return valid_workspace(value);
-        }
-        if arg == "--workspace" {
-            return args
-                .next()
-                .and_then(|value| valid_workspace(value.as_ref()));
-        }
-    }
-    None
-}
-
 fn valid_workspace(value: &str) -> Option<String> {
     let value = value.trim();
     (!value.is_empty() && !value.starts_with('-') && value.len() <= 64 && !contains_secret(value))
@@ -695,25 +673,6 @@ mod tests {
         );
         assert!(!needs_recovery(&state, DEFAULT_WORKSPACE));
         assert!(needs_recovery(&state, "backend"));
-    }
-
-    #[test]
-    fn workspace_flag_accepts_both_forms() {
-        assert_eq!(
-            workspace_from_args(["--workspace", "backend"]),
-            Some("backend".to_owned())
-        );
-        assert_eq!(
-            workspace_from_args(["--workspace=frontend"]),
-            Some("frontend".to_owned())
-        );
-        assert_eq!(
-            workspace_from_args(["ignored", "--workspace", " backend "]),
-            Some("backend".to_owned())
-        );
-        assert_eq!(workspace_from_args(["--workspace", "--help"]), None);
-        assert_eq!(workspace_from_args(["--workspace="]), None);
-        assert_eq!(workspace_from_args(Vec::<String>::new()), None);
     }
 
     #[test]
