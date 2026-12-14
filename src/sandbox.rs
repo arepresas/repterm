@@ -56,9 +56,11 @@ const SECRET_ENV_MARKERS: &[&str] = &[
     "CREDENTIAL",
     "PRIVATE",
     "API_KEY",
+    "ACCESS_KEY",
     "AUTH",
     "SESSION",
     "COOKIE",
+    "PWD",
 ];
 
 /// User-controlled sandbox configuration. Defaults are the safe ones: the
@@ -189,6 +191,11 @@ impl SandboxConfig {
 
         let mut args: Vec<String> = vec![
             "--die-with-parent".to_owned(),
+            // Detach the sandbox from the controlling terminal so a sandboxed
+            // command cannot inject keystrokes into the parent shell with
+            // TIOCSTI. `--die-with-parent` keeps Ctrl+C cancellation working
+            // because the foreground `bwrap` process still receives SIGINT.
+            "--new-session".to_owned(),
             "--unshare-all".to_owned(),
             "--cap-drop".to_owned(),
             "ALL".to_owned(),
@@ -197,11 +204,19 @@ impl SandboxConfig {
             "/".to_owned(),
             "--tmpfs".to_owned(),
             "/tmp".to_owned(),
-            "--dev".to_owned(),
-            "/dev".to_owned(),
-            "--proc".to_owned(),
-            "/proc".to_owned(),
         ];
+        // Host runtime sockets (systemd/D-Bus, Docker, Podman) live under
+        // /run. Hide them so a sandboxed command cannot delegate a write to a
+        // host service. /var/run is usually a symlink to /run and follows the
+        // mask; only mount it separately when the host has a real directory.
+        push_path_arg(&mut args, "--tmpfs", Path::new("/run"));
+        if std::fs::symlink_metadata("/var/run").is_ok_and(|meta| meta.is_dir()) {
+            push_path_arg(&mut args, "--tmpfs", Path::new("/var/run"));
+        }
+        args.push("--dev".to_owned());
+        args.push("/dev".to_owned());
+        args.push("--proc".to_owned());
+        args.push("/proc".to_owned());
         if self.network {
             // `--unshare-all` includes the network namespace; restore it only
             // when the user explicitly opted in.
@@ -228,6 +243,14 @@ impl SandboxConfig {
         // The approved tab directory is the only host path that is writable.
         push_path_arg(&mut args, "--bind", &cwd);
         args.push(cwd_text.clone());
+        // If the workspace is an ancestor of home (for example /home or /),
+        // the bind above re-exposed the host home tree. Hide it again so the
+        // temporary home tmpfs survives the workspace bind.
+        if let Some(home) = home.as_deref() {
+            if home.starts_with(&cwd) && home != cwd.as_path() {
+                push_path_arg(&mut args, "--tmpfs", home);
+            }
+        }
         push_path_arg(&mut args, "--chdir", &cwd);
 
         args.push("--clearenv".to_owned());
@@ -303,6 +326,12 @@ pub fn find_bwrap_in(path: Option<&OsStr>) -> Option<PathBuf> {
 fn find_executable_in(name: &str, path: Option<&OsStr>) -> Option<PathBuf> {
     let path = path?;
     std::env::split_paths(path).find_map(|dir| {
+        // A relative PATH entry resolves against the caller's directory and can
+        // point at an attacker-controlled shim. Only absolute entries are
+        // trusted for the sandbox binary and the inner shell.
+        if !dir.is_absolute() {
+            return None;
+        }
         let candidate = dir.join(name);
         is_executable(&candidate).then_some(candidate)
     })
@@ -454,6 +483,8 @@ mod tests {
         assert!(wrapped.contains("'--unshare-all'"), "{wrapped}");
         assert!(!wrapped.contains("'--share-net'"), "{wrapped}");
         assert!(wrapped.contains("'--die-with-parent'"), "{wrapped}");
+        assert!(wrapped.contains("'--new-session'"), "{wrapped}");
+        assert!(wrapped.contains("'--tmpfs' '/run'"), "{wrapped}");
         assert!(wrapped.contains("'--clearenv'"), "{wrapped}");
         assert!(wrapped.contains("'--chdir' '/repo/project'"), "{wrapped}");
         assert!(
@@ -508,10 +539,13 @@ mod tests {
         let Some(home) = home else {
             return;
         };
+        if home == Path::new("/") {
+            return;
+        }
         let cwd = home.join("project");
         let wrapped = config().wrap_with(Path::new("/usr/bin/bwrap"), "ls", &cwd, "/bin/bash");
-        // When HOME is already /tmp, the /tmp tmpfs below covers it.
-        let hidden = if home == Path::new("/tmp") {
+        // When HOME is under /tmp, the /tmp tmpfs below covers it.
+        let hidden = if home.starts_with("/tmp") {
             wrapped.contains("'--tmpfs' '/tmp'")
         } else {
             wrapped.contains(&format!("'--tmpfs' '{}'", home.display()))
@@ -531,6 +565,8 @@ mod tests {
     fn unsafe_environment_names_are_ignored() {
         for name in [
             "AWS_SECRET_ACCESS_KEY",
+            "AWS_ACCESS_KEY_ID",
+            "MYSQL_PWD",
             "GITHUB_TOKEN",
             "DATABASE_PASSWORD",
             "SSH_AUTH_SOCK",

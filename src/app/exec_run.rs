@@ -20,7 +20,11 @@ const MARKER_WRAP_LINES: usize = 12;
 pub struct ExecRun {
     pub call_id: String,
     pub pane_id: u64,
+    /// The user-facing command, without the sandbox wrapper.
     pub command: String,
+    /// The full command line written to the PTY, used to strip the echo from
+    /// the captured output.
+    pub echo_command: String,
     pub original_command: Option<String>,
     pub cwd: std::path::PathBuf,
     pub tag: String,
@@ -125,7 +129,8 @@ impl App {
         Ok(ExecRun {
             call_id: call.id.clone(),
             pane_id,
-            command: wrapped,
+            command: command.to_owned(),
+            echo_command: format!("{cd_prefix}{wrapped}"),
             original_command: None,
             cwd: cwd.to_path_buf(),
             tag,
@@ -210,7 +215,7 @@ impl App {
             &lines,
             &run.tag,
             &run.prompt,
-            &run.command,
+            &run.echo_command,
             run.started.elapsed(),
         ) {
             ExecPoll::Finished { output, code } => {
@@ -625,6 +630,21 @@ mod tests {
             "__REPTERM_EXEC_END_n__:0".to_owned(),
         ];
         let (output, code) = extract_exec_output(&lines, "n", "$ ", "cargo test").unwrap();
+        assert_eq!(code, Some(0));
+        assert_eq!(output, "running 1 test");
+    }
+
+    #[test]
+    fn extraction_removes_a_wrapped_echo_that_differs_from_the_user_command() {
+        let echo = "builtin cd -- '/repo' && '/usr/bin/bwrap' '--new-session' 'cargo test'";
+        let lines = vec![
+            "__REPTERM_EXEC_BEGIN_n__".to_owned(),
+            "$  builtin cd -- '/repo' && '/usr/bin/bwrap'".to_owned(),
+            " '--new-session' 'cargo test'".to_owned(),
+            "running 1 test".to_owned(),
+            "__REPTERM_EXEC_END_n__:0".to_owned(),
+        ];
+        let (output, code) = extract_exec_output(&lines, "n", "$ ", echo).unwrap();
         assert_eq!(code, Some(0));
         assert_eq!(output, "running 1 test");
     }

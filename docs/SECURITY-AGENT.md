@@ -176,8 +176,9 @@ piped directly into a shell. Examples include `rm -rf`, `sudo`, `mkfs`, `dd`,
 wraps each agent command in Bubblewrap (`bwrap`) on Linux. It covers commands
 auto-run from the allowlist as well as commands approved on the card, and it
 extends the approval model instead of replacing it. The command still runs as a
-visible foreground process in the active PTY, and the approval card is still
-shown. The card gains a **Sandbox** row: `off (runs unsandboxed as your user)`,
+visible foreground process in the active PTY. Approved calls still show the
+approval card; allowlisted commands still run without one. The card gains a
+**Sandbox** row: `off (runs unsandboxed as your user)`,
 `bubblewrap (network blocked)`, `bubblewrap (network allowed)`, or
 `required but unavailable: …; the command will not run`.
 
@@ -198,16 +199,17 @@ shown. The card gains a **Sandbox** row: `off (runs unsandboxed as your user)`,
 
 | Surface | Enforcement |
 | --- | --- |
-| Filesystem writes | `/` is a read-only bind mount. Only the canonical active tab directory is a writable bind mount. `/tmp` and `$HOME` are fresh tmpfs mounts, so writes there never reach the host. |
+| Filesystem writes | `/` is a read-only bind mount. Only the canonical active tab directory is a writable bind mount. `/tmp`, `/run`, and `$HOME` are fresh tmpfs mounts, so writes there never reach the host. Hiding `/run` also disconnects systemd/D-Bus, Docker, and Podman host sockets. |
 | Network | `--unshare-all` creates a new network namespace. `agent_sandbox_network = true` adds `--share-net` and shares the host network. |
-| Home directory | `$HOME` is replaced by an empty tmpfs. A workspace inside home is re-created and bind-mounted, so only that subtree is visible. |
+| Home directory | `$HOME` is replaced by an empty tmpfs. A workspace inside home is re-created and bind-mounted, so only that subtree is visible. If the workspace is an ancestor of home, the home tmpfs is mounted again after the workspace bind so the host home stays hidden. |
 | Environment | `--clearenv` starts empty. `PATH`, `HOME`, `TMPDIR`, `TERM`, `SHELL`, `PWD`, `USER`, `LOGNAME`, `LANG`, and `LC_ALL` are set explicitly. `agent_sandbox_env` can add names, but secret-looking names and shell/loader hooks (`*SECRET*`, `*TOKEN*`, `*PASSWORD*`, `*KEY*`, `LD_PRELOAD`, `BASH_ENV`, and similar) are ignored. |
+| Terminal injection | `--new-session` detaches the sandbox from the controlling terminal, so a command cannot use `TIOCSTI` to inject keystrokes into the parent shell. |
 | Process visibility | `--unshare-all` includes a PID namespace and `--proc /proc`, so the command cannot see host processes. Host tools can still see the sandboxed process. `--die-with-parent` ties it to repterm. |
 | Privileges | `--cap-drop ALL` removes capabilities from the sandboxed process. |
 
 The wrapper uses the pane's bash/zsh executable with `-c` inside the sandbox.
-Markers and Ctrl+C still work because the whole `bwrap` invocation is the
-foreground PTY process.
+Markers and Ctrl+C still work because the foreground `bwrap` process receives
+SIGINT and `--die-with-parent` tears down the sandbox.
 
 Landlock was evaluated and is not used in this release. A Landlock ruleset can
 restrict filesystem access for a process, but it cannot hide the home directory,

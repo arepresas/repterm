@@ -15,6 +15,23 @@ fn required() -> SandboxConfig {
     }
 }
 
+/// Bubblewrap can fail to create namespaces on hosts that do not allow
+/// unprivileged user namespaces. Only those specific errors may skip the live
+/// assertion; any other failure is a regression in the flags or mounts.
+fn is_known_host_limitation(output: &std::process::Output) -> bool {
+    let stderr = String::from_utf8_lossy(&output.stderr).to_ascii_lowercase();
+    [
+        "creating new namespace failed",
+        "no permissions to creating new namespace",
+        "can't create new user namespace",
+        "setting up uid map",
+        "unprivileged user namespaces",
+        "user namespaces are not allowed",
+    ]
+    .iter()
+    .any(|marker| stderr.contains(marker))
+}
+
 #[test]
 fn disabled_sandbox_is_a_passthrough() {
     let config = SandboxConfig::default();
@@ -56,21 +73,27 @@ fn sandbox_restricts_writes_network_home_environment_and_pids() {
         wrapped.contains("'--bind' '/workspace/repo' '/workspace/repo'"),
         "{wrapped}"
     );
-    // The command cannot see host processes or reach the network by default.
+    // The command cannot see host processes, reach the network, or inject
+    // keystrokes into the parent terminal by default.
     assert!(wrapped.contains("'--unshare-all'"), "{wrapped}");
     assert!(!wrapped.contains("'--share-net'"), "{wrapped}");
+    assert!(wrapped.contains("'--new-session'"), "{wrapped}");
     assert!(wrapped.contains("'--proc' '/proc'"), "{wrapped}");
     assert!(wrapped.contains("'--cap-drop' 'ALL'"), "{wrapped}");
+    // Host runtime sockets under /run are hidden.
+    assert!(wrapped.contains("'--tmpfs' '/run'"), "{wrapped}");
     // The environment starts empty and the home directory is a tmpfs.
     assert!(wrapped.contains("'--clearenv'"), "{wrapped}");
     if let Some(home) = std::env::var_os("HOME").map(std::path::PathBuf::from) {
         if let Ok(home) = std::fs::canonicalize(home) {
-            let hidden = if home == Path::new("/tmp") {
-                wrapped.contains("'--tmpfs' '/tmp'")
-            } else {
-                wrapped.contains(&format!("'--tmpfs' '{}'", home.display()))
-            };
-            assert!(hidden, "{wrapped}");
+            if home != Path::new("/") {
+                let hidden = if home.starts_with("/tmp") {
+                    wrapped.contains("'--tmpfs' '/tmp'")
+                } else {
+                    wrapped.contains(&format!("'--tmpfs' '{}'", home.display()))
+                };
+                assert!(hidden, "{wrapped}");
+            }
         }
     }
 }
@@ -94,6 +117,8 @@ fn network_is_shared_only_when_explicitly_allowed() {
 fn secret_like_environment_names_are_never_passed_through() {
     for name in [
         "AWS_SECRET_ACCESS_KEY",
+        "AWS_ACCESS_KEY_ID",
+        "MYSQL_PWD",
         "GITHUB_TOKEN",
         "SSH_AUTH_SOCK",
         "DATABASE_PASSWORD",
@@ -141,6 +166,28 @@ fn bwrap_lookup_requires_an_executable_file() {
 }
 
 #[test]
+fn relative_path_entries_are_not_searched_for_bwrap() {
+    let base = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("repterm-sandbox-relative-{}", std::process::id()));
+    std::fs::create_dir_all(&base).unwrap();
+    let bwrap = base.join("bwrap");
+    std::fs::write(&bwrap, "#!/bin/sh\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&bwrap, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let Ok(cwd) = std::env::current_dir() else {
+        std::fs::remove_dir_all(&base).ok();
+        return;
+    };
+    if let Ok(relative) = base.strip_prefix(&cwd) {
+        assert_eq!(find_bwrap_in(Some(relative.as_os_str())), None);
+    }
+    std::fs::remove_dir_all(&base).ok();
+}
+
+#[test]
 fn bubblewrap_confines_writes_when_the_host_supports_it() {
     let SandboxStatus::Ready(bwrap) = required().status() else {
         // Bubblewrap is optional on developer and CI hosts. The pure tests
@@ -168,6 +215,9 @@ fn bubblewrap_confines_writes_when_the_host_supports_it() {
     std::env::remove_var("REPTERM_SANDBOX_SENTINEL");
 
     if !output.status.success() {
+        if !is_known_host_limitation(&output) {
+            panic!("bwrap failed: {}", String::from_utf8_lossy(&output.stderr));
+        }
         // Namespace setup can be denied in containers even when bwrap is
         // installed. That is a host limitation, and the real application would
         // report the failure and not run the command.
