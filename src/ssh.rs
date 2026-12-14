@@ -401,7 +401,7 @@ pub fn parse_title_marker(title: &str) -> Option<RemoteMarker> {
         return None;
     }
     let rest = title.trim_end().strip_prefix(TITLE_MARKER_PREFIX)?;
-    let (kind, value) = rest.split_once(':')?;
+    let (kind, value) = rest.split_once([':', ';'])?;
     match kind {
         "shell" => Some(RemoteMarker::Shell(sanitize_marker_text(value))),
         "start" => Some(RemoteMarker::Started(sanitize_marker_text(value))),
@@ -709,6 +709,23 @@ Host staging backup
             parse_title_marker("repterm:shell:/bin/zsh"),
             Some(RemoteMarker::Shell("/bin/zsh".to_owned()))
         );
+        // The probe and prompt hooks emit semicolon-separated titles.
+        assert_eq!(
+            parse_title_marker("repterm:shell;/bin/bash"),
+            Some(RemoteMarker::Shell("/bin/bash".to_owned()))
+        );
+        assert_eq!(
+            parse_title_marker("repterm:start;cargo test"),
+            Some(RemoteMarker::Started("cargo test".to_owned()))
+        );
+        assert_eq!(
+            parse_title_marker("repterm:finish;1"),
+            Some(RemoteMarker::Finished(Some(1)))
+        );
+        assert_eq!(
+            parse_title_marker("repterm:cwd;/srv/app"),
+            Some(RemoteMarker::Cwd("/srv/app".to_owned()))
+        );
         assert_eq!(parse_title_marker("vim"), None);
 
         assert_eq!(
@@ -752,6 +769,35 @@ Host staging backup
         }
         assert!(remote_marker_setup_command("/bin/sh").is_none());
         assert!(remote_probe_command().contains("repterm:shell"));
+    }
+
+    #[test]
+    fn emitted_probe_and_hook_markers_parse() {
+        let probe = remote_probe_command();
+        assert!(probe.contains("repterm:shell;%s"));
+        assert_eq!(
+            parse_title_marker("repterm:shell;/bin/bash"),
+            Some(RemoteMarker::Shell("/bin/bash".to_owned()))
+        );
+
+        for shell in ["/bin/bash", "/usr/bin/zsh", "/usr/bin/fish"] {
+            let setup = remote_marker_setup_command(shell).expect(shell);
+            assert!(setup.contains("repterm:start;%s"));
+            assert!(setup.contains("repterm:finish;%s"));
+            assert!(setup.contains("repterm:cwd;%s"));
+        }
+        assert_eq!(
+            parse_title_marker("repterm:start;cargo test"),
+            Some(RemoteMarker::Started("cargo test".to_owned()))
+        );
+        assert_eq!(
+            parse_title_marker("repterm:finish;0"),
+            Some(RemoteMarker::Finished(Some(0)))
+        );
+        assert_eq!(
+            parse_title_marker("repterm:cwd;/srv/app"),
+            Some(RemoteMarker::Cwd("/srv/app".to_owned()))
+        );
     }
 
     #[test]
