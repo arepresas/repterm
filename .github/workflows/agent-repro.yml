@@ -82,7 +82,7 @@ jobs:
       run:
         shell: bash
     env:
-      MODEL_SELECTOR: opencode-go/deepseek-v4.1-flash
+      MODEL_SELECTOR: ${{ vars.OPENCODE_MODEL_SELECTOR }}
       # HOME drives rustup (RUSTUP_HOME defaults under it). CARGO_HOME is set so
       # `cargo fetch` and the helper agree on the registry path the sandbox binds.
       CARGO_HOME: /tmp/cargo
@@ -191,6 +191,10 @@ jobs:
 
           npm install --global @opencode/cli@2.4.2
           opencode --version
+          if [ -z "${MODEL_SELECTOR:-}" ]; then
+            echo "::error::OPENCODE_MODEL_SELECTOR repository variable is unset"
+            exit 1
+          fi
           opencode --standalone models > /tmp/models.txt
           grep -Fq "$MODEL_SELECTOR" /tmp/models.txt
 

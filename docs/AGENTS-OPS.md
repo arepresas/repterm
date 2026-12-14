@@ -132,7 +132,7 @@ jobs:
     env:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
-      MODEL_SELECTOR: opencode-go/deepseek-v4.1-flash
+      MODEL_SELECTOR: ${{ vars.OPENCODE_MODEL_SELECTOR }}
       TRIAGE_LOOKUP_SEVERITY: '1'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7

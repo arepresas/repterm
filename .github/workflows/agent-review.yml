@@ -50,7 +50,7 @@ jobs:
       run:
         shell: bash
     env:
-      MODEL_SELECTOR: ${{ vars.OPENCODE_MODEL_SELECTOR || 'opencode-go/deepseek-v4.1-flash' }}
+      MODEL_SELECTOR: ${{ vars.OPENCODE_MODEL_SELECTOR }}
       HOME: /tmp
       XDG_CONFIG_HOME: /tmp/opencode-config
       OPENCODE_DISABLE_PROJECT_CONFIG: "1"
@@ -85,6 +85,10 @@ jobs:
           OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
         run: |
           set -euo pipefail
+          if [ -z "${MODEL_SELECTOR:-}" ]; then
+            echo "::error::OPENCODE_MODEL_SELECTOR repository variable is unset"
+            exit 1
+          fi
           opencode --standalone models | grep -Fq "$MODEL_SELECTOR"
 
       - name: Resolve PR number
