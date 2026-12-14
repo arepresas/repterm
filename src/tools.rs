@@ -757,7 +757,9 @@ struct ToolJob {
 
 /// A single background worker for filesystem tool execution and write-preview
 /// generation. The queue and single worker keep slow disks or network mounts
-/// off the egui thread without spawning one thread per call.
+/// off the egui thread without spawning one thread per call. Cancellation is
+/// checked before dispatch, so it skips queued jobs but does not interrupt an
+/// operation that is already running.
 pub struct ToolWorker {
     tx: Sender<ToolJob>,
 }
@@ -1304,15 +1306,25 @@ mod tests {
             other => panic!("unexpected reply: {other:?}"),
         }
 
-        // Cancellation drops the receiver and skips a queued write; the worker
-        // remains usable for the next call.
+        // Queue a job that is already cancelled so the worker deterministically
+        // observes the flag before dispatch, regardless of thread scheduling.
         let cancelled_write = call(
             "write_file",
             r#"{"path":"cancelled.txt","content":"no","reason":"edit"}"#,
         );
-        let (dropped, cancel) = worker.execute(cancelled_write, root.clone(), None);
-        cancel.store(true, Ordering::Relaxed);
-        drop(dropped);
+        let (reply_tx, _reply_rx) = mpsc::channel();
+        worker
+            .tx
+            .send(ToolJob {
+                request: ToolRequest::Execute {
+                    call: cancelled_write,
+                    cwd: root.clone(),
+                    home: None,
+                },
+                reply: reply_tx,
+                cancel: Arc::new(AtomicBool::new(true)),
+            })
+            .unwrap();
         let reply = worker
             .execute(
                 call("read_file", r#"{"path":"a.txt","reason":"inspect"}"#),

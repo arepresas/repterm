@@ -65,7 +65,8 @@ Filesystem tool execution and diff-preview generation run on a bounded
 background worker so slow disks or network mounts do not block the UI thread.
 `read_file` reads at most the 64 KiB limit plus one probe byte instead of
 loading the whole file first, and reads, previews, edits, writes, and listings
-reject FIFOs, devices, and other non-regular targets promptly.
+reject FIFOs, devices, and other non-regular targets promptly. Cancellation
+skips queued worker jobs but does not interrupt a job already in progress.
 
 The approval card shows the tool, path, tab directory, reason, and for writes a
 unified-style before/after preview. **Allow once** applies to that call only.

@@ -336,6 +336,25 @@ impl App {
                     content: format!("Error: {err}"),
                     changed_path: None,
                 });
+                let active_tab = self.tabs.active();
+                let active_cwd = self
+                    .active_cwd()
+                    .and_then(|cwd| std::fs::canonicalize(cwd).ok());
+                let stale = pending_context_is_stale(
+                    pending.tab_id,
+                    &pending.cwd,
+                    self.chat.turn.as_ref().map(|turn| turn.tab_id),
+                    self.chat.turn.as_ref().map(|turn| turn.cwd.as_path()),
+                    active_tab,
+                    active_cwd.as_deref(),
+                );
+                if stale {
+                    if let Some(turn) = self.chat.turn.as_mut() {
+                        turn.stopped = true;
+                    }
+                    self.advance_tools(ctx);
+                    return;
+                }
                 if let Some(turn) = self.chat.turn.as_mut() {
                     turn.outcomes.push(outcome);
                     turn.next += 1;
