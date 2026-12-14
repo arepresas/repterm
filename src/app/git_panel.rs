@@ -1,4 +1,5 @@
-use super::{clip_title, App};
+use super::titles::clip_title;
+use super::App;
 use crate::gitinfo::{
     branches, change_totals, checkout_command, diff_for, format_git_label, open_url, probe,
     BranchInfo, ChangedFile, RepoStatus,

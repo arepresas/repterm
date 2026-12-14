@@ -244,10 +244,10 @@ fi
 if grep -Fq 'fn ctrl_backspace_bindings' "$ROOT/src/app/keymap.rs" 2>/dev/null; then
   printf '%s\n' 'Ctrl+Backspace' >> "$SOURCE_CONTROLS"
 fi
-if grep -Fq 'i.key_pressed(egui::Key::K)' "$ROOT/src/app/mod.rs" 2>/dev/null; then
+if grep -Fq 'i.key_pressed(egui::Key::K)' "$ROOT/src/app/shortcuts.rs" 2>/dev/null; then
   printf '%s\n' 'Ctrl+K' >> "$SOURCE_CONTROLS"
 fi
-if grep -Fq 'fn is_link_modifier' "$ROOT/src/app/mod.rs" 2>/dev/null; then
+if grep -Fq 'fn is_link_modifier' "$ROOT/src/app/terminal_panel.rs" 2>/dev/null; then
   printf '%s\n' 'Ctrl+Click' >> "$SOURCE_CONTROLS"
 fi
 

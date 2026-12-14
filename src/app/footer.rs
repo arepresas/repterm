@@ -1,4 +1,5 @@
-use super::{clip_title, App};
+use super::titles::clip_title;
+use super::App;
 use crate::gitinfo::abbreviate_home;
 
 pub(super) const FOOTER_HEIGHT: f32 = 24.0;

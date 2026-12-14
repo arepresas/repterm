@@ -82,7 +82,7 @@ impl App {
             .tabs
             .pane_title(pane_id)
             .and_then(|title| {
-                super::pane_cwd_from_title(title, std::env::var("HOME").ok().as_deref())
+                super::titles::pane_cwd_from_title(title, std::env::var("HOME").ok().as_deref())
             })
             .ok_or_else(|| "Unknown shell directory; request the command again".to_owned())?;
         let shell_cwd = std::fs::canonicalize(&shell_cwd).unwrap_or(shell_cwd);
