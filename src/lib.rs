@@ -10,6 +10,7 @@
 
 #[cfg(not(test))]
 pub mod blocks;
+pub mod diagnostics;
 pub mod exec;
 #[cfg(not(test))]
 pub mod notifications;

@@ -8,6 +8,7 @@ mod git_panel;
 mod history_palette;
 mod keymap;
 mod palette;
+mod problems;
 mod search;
 mod settings;
 mod tools_turn;
@@ -106,6 +107,7 @@ pub struct App {
     pending_close_pane: Option<u64>,
     search: SearchState,
     search_anchor: Option<egui::Rect>,
+    problems: problems::ProblemsState,
     session: SessionState,
     workspace: String,
     crash_snapshot: Option<SessionState>,
@@ -246,6 +248,7 @@ impl App {
             pending_close_pane: None,
             search: SearchState::default(),
             search_anchor: None,
+            problems: problems::ProblemsState::default(),
             session,
             workspace,
             crash_snapshot,
@@ -1295,6 +1298,19 @@ impl eframe::App for App {
             }
         }
 
+        // Check the shifted binding before the pane prefix: egui's consume_key
+        // also matches Ctrl+D when Shift is held.
+        if terminal_focused
+            && ctx.input_mut(|input| {
+                input.consume_key(
+                    egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
+                    egui::Key::D,
+                )
+            })
+        {
+            self.problems.toggle();
+            ctx.request_repaint();
+        }
         if !terminal_focused {
             self.pane_prefix = false;
         }
@@ -1483,6 +1499,7 @@ impl eframe::App for App {
             self.stats.refresh_if_due();
             self.show_footer(ui);
         }
+        self.show_problems(ui, ctx);
         if self
             .tabs
             .active()

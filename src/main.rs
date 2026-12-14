@@ -3,6 +3,7 @@
 mod app;
 mod blocks;
 mod chat_view;
+mod diagnostics;
 mod events;
 mod exec;
 mod fonts;
