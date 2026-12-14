@@ -21,6 +21,14 @@ shell.
   not bypass it. A write whose resolved path still contains a symlink component
   below the tab is denied, including a dangling link whose target does not exist
   yet.
+- **Approved writes are atomic.** `write_file` and `edit_file` write to a
+  temporary file in the target directory, sync it, preserve an existing file's
+  permissions, and rename it over the target. On Unix `rename(2)` replaces the
+  directory entry atomically; on Windows `std::fs::rename` uses replace
+  semantics and fails if another process holds the target open. If writing or
+  renaming fails, the temporary file is removed and the original file is left
+  unchanged. A crash before the rename can leave a hidden temporary file beside
+  the target, but never a truncated target.
 - **Approved commands only.** Agent execute mode is off by default. When it is
   on, the model can propose one `exec` command at a time, but the command only
   runs after the policy allows it or the user approves the card.
