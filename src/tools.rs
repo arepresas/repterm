@@ -484,6 +484,8 @@ fn create_temp_file(
     path: &Path,
     existing: Option<&Permissions>,
 ) -> std::io::Result<(PathBuf, File)> {
+    #[cfg(not(unix))]
+    let _ = existing;
     for _ in 0..32 {
         let tmp = unique_temp_path(path);
         let mut options = OpenOptions::new();
@@ -522,8 +524,12 @@ where
 {
     let existing = std::fs::metadata(path)
         .ok()
-        .filter(|metadata| metadata.is_file())
-        .map(|metadata| metadata.permissions());
+        .filter(|metadata| metadata.is_file());
+    if existing.is_some() {
+        // Respect the target's write permission/ACL before replacing it.
+        OpenOptions::new().write(true).open(path)?;
+    }
+    let existing = existing.map(|metadata| metadata.permissions());
     let (tmp, mut file) = create_temp_file(path, existing.as_ref())?;
     let mut guard = TempFileGuard {
         path: tmp.clone(),
@@ -532,6 +538,7 @@ where
     write(&mut file, content.as_bytes())?;
     if let Some(permissions) = existing {
         file.set_permissions(permissions)?;
+        file.sync_all()?;
     }
     // Close the handle before rename so Windows does not reject replacement
     // or deletion while the temporary file is still open.
@@ -1117,6 +1124,42 @@ mod tests {
         );
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "edited");
         assert_eq!(dir_names(&root), vec!["notes.txt"]);
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_only_target_is_not_replaced() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root =
+            std::env::temp_dir().join(format!("repterm-atomic-readonly-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("notes.txt");
+        std::fs::write(&path, "original").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o444)).unwrap();
+
+        // Skip when the current user can bypass file mode bits (e.g. root).
+        if OpenOptions::new().write(true).open(&path).is_ok() {
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+            std::fs::remove_dir_all(&root).ok();
+            return;
+        }
+
+        let write = call(
+            "write_file",
+            r#"{"path":"notes.txt","content":"overwritten","reason":"test"}"#,
+        );
+        assert!(execute(&write, &root, None).is_err());
+        let edit = call(
+            "edit_file",
+            r#"{"path":"notes.txt","old":"original","new":"edited","reason":"test"}"#,
+        );
+        assert!(execute(&edit, &root, None).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "original");
+        assert_eq!(dir_names(&root), vec!["notes.txt"]);
+
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
         std::fs::remove_dir_all(&root).ok();
     }
 }
