@@ -134,7 +134,7 @@ mod tests {
 
     #[test]
     fn markdown_layout_keeps_inline_and_fenced_code_as_monospace() {
-        let job = markdown_layout("texto `a` y\n```\ngit status\n```", &Visuals::dark());
+        let job = markdown_layout("text `a` and\n```\ngit status\n```", &Visuals::dark());
         assert!(job.text.contains("git status"));
         assert!(job
             .sections

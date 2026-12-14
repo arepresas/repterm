@@ -422,7 +422,7 @@ fn string_field(args: &Value, name: &str) -> Result<String, String> {
         .and_then(Value::as_str)
         .map(str::to_owned)
         .filter(|s| !s.is_empty())
-        .ok_or_else(|| format!("Falta el argumento '{name}'"))
+        .ok_or_else(|| format!("Missing argument '{name}'"))
 }
 
 fn read_text(path: &Path) -> Result<String, String> {
@@ -440,7 +440,7 @@ fn read_file(path: &Path) -> Result<String, String> {
         end -= 1;
     }
     Ok(format!(
-        "{}\n[truncado a {} bytes de {}]",
+        "{}\n[truncated to {} bytes of {}]",
         &text[..end],
         MAX_READ_BYTES,
         text.len()
@@ -477,7 +477,7 @@ fn edit_file(path: &Path, old: &str, new: &str) -> Result<(), String> {
         ));
     }
     if text.matches(old).count() != 1 {
-        return Err("El texto a reemplazar debe aparecer exactamente una vez".into());
+        return Err("The text to replace must appear exactly once".into());
     }
     std::fs::write(path, updated).map_err(|e| format!("Could not write: {e}"))
 }
@@ -600,7 +600,7 @@ mod tests {
         let call = ToolCall {
             id: "c1".into(),
             name: "edit_file".into(),
-            arguments: r#"{"path":"f.txt","old":"one","new":"two","reason":"cambiar"}"#.into(),
+            arguments: r#"{"path":"f.txt","old":"one","new":"two","reason":"edit"}"#.into(),
         };
         assert!(execute(&call, &root, None).is_err());
         std::fs::write(&path, [0xff, 0xfe, 0x00]).unwrap();
