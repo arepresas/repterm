@@ -321,12 +321,14 @@ impl App {
                         Err(err) => format!("`{command}` failed: {err}"),
                     };
                     self.system.message = Some(clip_message(message));
-                    match refresh {
-                        Refresh::Processes => self.refresh_processes(ctx),
-                        Refresh::Status(unit) => {
-                            self.system.units_loaded = false;
-                            self.load_units(ctx);
-                            self.load_status(ctx, &unit);
+                    if self.system.open {
+                        match refresh {
+                            Refresh::Processes => self.refresh_processes(ctx),
+                            Refresh::Status(unit) => {
+                                self.system.units_loaded = false;
+                                self.load_units(ctx);
+                                self.load_status(ctx, &unit);
+                            }
                         }
                     }
                 }
