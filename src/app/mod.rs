@@ -1308,6 +1308,11 @@ impl eframe::App for App {
                 )
             })
         {
+            ctx.input_mut(|input| {
+                input.events.retain(|event| {
+                    !matches!(event, egui::Event::Text(text) if text.eq_ignore_ascii_case("d"))
+                });
+            });
             self.problems.toggle();
             ctx.request_repaint();
         }

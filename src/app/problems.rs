@@ -1,9 +1,9 @@
 //! Problems panel for structured compiler, test and linter diagnostics.
 //!
 //! The panel is attached to the active pane and shows the diagnostics parsed
-//! from the newest command block that produced any. Parsing stays local; the
-//! panel only opens locations through the existing link/editor path and only
-//! asks the AI about an explicitly selected problem.
+//! from the newest finished command block. Parsing stays local; the panel only
+//! opens locations through the existing link/editor path and only asks the AI
+//! about an explicitly selected problem.
 
 use super::App;
 use crate::blocks::BlockStore;
@@ -73,15 +73,11 @@ pub(super) struct Problem {
     pub(super) block_id: u64,
 }
 
-/// Collects the diagnostics from the most recent block that reported any, so
-/// the panel mirrors the latest build/test/lint run instead of accumulating
-/// stale errors from earlier commands.
+/// Collects the diagnostics from the newest finished block, so the panel
+/// mirrors the latest build/test/lint run and clears when a later command
+/// finishes without diagnostics instead of showing stale errors.
 pub(super) fn collect(pane_id: u64, blocks: &BlockStore) -> Vec<Problem> {
-    let Some(block) = blocks
-        .iter()
-        .rev()
-        .find(|block| !block.diagnostics.is_empty())
-    else {
+    let Some(block) = blocks.iter().rev().find(|block| block.ended_ms.is_some()) else {
         return Vec::new();
     };
     block
@@ -201,7 +197,6 @@ impl App {
             self.problems.select(index, problems.len());
             self.ask_about_problem(&problems[index], ctx);
         }
-        ctx.request_repaint();
     }
 
     fn open_problem(&self, problem: &Problem) {
@@ -300,6 +295,17 @@ mod tests {
             problems[0].diagnostic.location().as_deref(),
             Some("src/b.rs:2:2")
         );
+    }
+
+    #[test]
+    fn collect_clears_after_a_successful_run() {
+        let mut blocks = BlockStore::default();
+        let failed = blocks.begin("cargo build", Some("/repo".to_owned()), None, 0);
+        assert!(blocks.finish(failed, Some(1), "src/a.rs:1:1: error: old", None, 1));
+        let fixed = blocks.begin("cargo build", Some("/repo".to_owned()), None, 2);
+        assert!(blocks.finish(fixed, Some(0), "Finished dev target(s)", None, 3));
+
+        assert!(collect(7, &blocks).is_empty());
     }
 
     #[test]

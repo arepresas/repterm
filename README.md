@@ -142,13 +142,13 @@ markers are unavailable.
 
 Compiler, test-runner, and linter failures are parsed locally into a problems
 panel attached to the active pane. The panel shows the severity, message,
-file/line, and source command for each problem in the most recent command block
-that reported any. Parsing is best-effort and never runs a fix or sends output
-to a network service.
+file/line, and source command for each problem in the newest finished command
+block, so it clears once a later command finishes without problems. Parsing is
+best-effort and never runs a fix or sends output to a network service.
 
 Supported formats:
 
-- `cargo`/`rustc`: `error[E0308]: ...` followed by ` --> src/main.rs:12:5`,
+- `cargo`/`rustc`: `error[E0308]: ...` followed by `--> src/main.rs:12:5`,
   and test panics such as
   `thread 'tests::adds' panicked at src/lib.rs:42:5:`
 - `gcc`/`clang`: `src/main.c:10:5: error: ...`

@@ -60,9 +60,10 @@ impl Diagnostic {
 
 /// Parses all recognized diagnostics from a command block's captured output.
 pub fn parse(output: &str) -> Vec<Diagnostic> {
-    let mut diagnostics = Vec::new();
+    let mut diagnostics: Vec<Diagnostic> = Vec::new();
     let mut pending_rust = None;
     let mut eslint_file: Option<String> = None;
+    let mut pending_panic: Option<usize> = None;
 
     for raw in output.lines() {
         let line = raw.trim_end_matches('\r');
@@ -70,6 +71,14 @@ pub fn parse(output: &str) -> Vec<Diagnostic> {
             // A rust location is always adjacent to its message; do not attach
             // an unrelated later `-->` line to an earlier message.
             pending_rust = None;
+            continue;
+        }
+
+        // A Rust panic normally puts its message on the next non-empty line.
+        if let Some(index) = pending_panic.take() {
+            if let Some(diagnostic) = diagnostics.get_mut(index) {
+                diagnostic.message = clip(format!("{}: {}", diagnostic.message, line.trim()));
+            }
             continue;
         }
 
@@ -178,11 +187,13 @@ pub fn parse(output: &str) -> Vec<Diagnostic> {
             ) {
                 let thread = capture_text(&captures, "thread");
                 let detail = capture_text(&captures, "message");
-                let message = if detail.is_empty() {
-                    format!("thread '{thread}' panicked")
-                } else {
+                let has_detail = !detail.is_empty();
+                let message = if has_detail {
                     format!("thread '{thread}' panicked: {detail}")
+                } else {
+                    format!("thread '{thread}' panicked")
                 };
+                let index = diagnostics.len();
                 push_unique(
                     &mut diagnostics,
                     Diagnostic {
@@ -190,6 +201,9 @@ pub fn parse(output: &str) -> Vec<Diagnostic> {
                         ..diagnostic
                     },
                 );
+                if !has_detail && diagnostics.len() > index {
+                    pending_panic = Some(index);
+                }
             }
             continue;
         }
@@ -274,19 +288,17 @@ pub fn ask_prompt(
         prompt.push('\n');
     }
     prompt.push_str("Diagnostic:\n<diagnostic>\n");
-    prompt.push_str(&escape(diagnostic.message.trim()));
+    prompt.push_str(&crate::llm::wrap_untrusted(diagnostic.message.trim()));
     prompt.push_str("\n</diagnostic>\n");
     if let Some(context) = context.map(str::trim).filter(|text| !text.is_empty()) {
         prompt.push_str("Context:\n<diagnostic-context>\n");
-        prompt.push_str(&escape(&tail_chars(context, MAX_CONTEXT_CHARS)));
+        prompt.push_str(&crate::llm::wrap_untrusted(&tail_chars(
+            context,
+            MAX_CONTEXT_CHARS,
+        )));
         prompt.push_str("\n</diagnostic-context>\n");
     }
     prompt
-}
-
-fn escape(text: &str) -> String {
-    text.replace("</diagnostic>", "</diagnostic >")
-        .replace("</diagnostic-context>", "</diagnostic-context >")
 }
 
 fn tail_chars(text: &str, max: usize) -> String {
@@ -364,7 +376,11 @@ fn location_diagnostic(
 /// mistaken for a file location.
 fn path_like(text: &str) -> bool {
     let path = text.trim();
-    if path.is_empty() || path.contains("://") || path.starts_with("--") {
+    if path.is_empty()
+        || path.contains("://")
+        || path.starts_with(['+', '-'])
+        || path.starts_with("@@")
+    {
         return false;
     }
     let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
@@ -570,7 +586,7 @@ assertion `left == right` failed
             diagnostics,
             vec![diag(
                 Severity::Error,
-                "thread 'tests::adds' panicked",
+                "thread 'tests::adds' panicked: assertion `left == right` failed",
                 "src/lib.rs",
                 42,
                 Some(5)
@@ -743,6 +759,19 @@ not a diagnostic at all
 https://example.com:443: error: not a file
 1.2.3:4: error: not a path
 Finished dev [unoptimized] target(s) in 1.2s
+";
+        assert!(parse(output).is_empty());
+    }
+
+    #[test]
+    fn ignores_patch_output() {
+        let output = "\
+diff --git a/src/main.rs b/src/main.rs
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -1,2 +1,2 @@
++src/main.rs:12:5: error: not a real diagnostic
+-src/main.rs:14:5: error: not a real diagnostic
 ";
         assert!(parse(output).is_empty());
     }
