@@ -25,6 +25,7 @@ A fast, simple terminal emulator built with Rust, egui, and egui_term.
 - Reusable YAML/JSON workflows with preview, parameters, per-step Run and import/export
 - Desktop notifications and red/green tab badges for long-running background commands
 - Command blocks with grouped output, copy, re-run, failure explanations, and bookmarks
+- Local structured compiler, test-runner and linter diagnostics in a problems panel
 - Configurable shell via the `SHELL` environment variable (Oh My Zsh recommended — see [Shell setup](#shell-setup-oh-my-zsh))
 
 ## Controls
@@ -42,6 +43,7 @@ A fast, simple terminal emulator built with Rust, egui, and egui_term.
 | Focus previous / next pane | `Ctrl+D`, `←`/`↑` / `→`/`↓` |
 | Toggle broadcast input | `Ctrl+D`, `B` |
 | Command palette | `Ctrl+K` at an empty prompt, or `Ctrl+Shift+P` |
+| Toggle problems panel | `Ctrl+Shift+D` |
 | Cancel pane prefix | `Esc` |
 | Find in active pane scrollback | `Ctrl+F` |
 | Find with regex | `Ctrl+Shift+F` |
@@ -135,6 +137,35 @@ mode are off, because command blocks use them too. With Oh My Zsh and the defaul
 `robbyrussell` theme, the existing prompt hooks provide exact block boundaries;
 a prompt-line fallback also recognizes that theme for output cleanup when
 markers are unavailable.
+
+## Structured diagnostics
+
+Compiler, test-runner, and linter failures are parsed locally into a problems
+panel attached to the active pane. The panel shows the severity, message,
+file/line, and source command for each problem in the newest finished command
+block, so it clears once a later command finishes without problems. Parsing is
+best-effort and never runs a fix or sends output to a network service.
+
+Supported formats:
+
+- `cargo`/`rustc`: `error[E0308]: ...` followed by `--> src/main.rs:12:5`,
+  and test panics such as
+  `thread 'tests::adds' panicked at src/lib.rs:42:5:`
+- `gcc`/`clang`: `src/main.c:10:5: error: ...`
+- `tsc`: `src/app.ts(12,5): error TS2322: ...` and the pretty
+  `src/app.ts:12:5 - error TS2322: ...` form
+- `pytest`: `FAILED tests/test_app.py::test_sum - ...` and
+  `tests/test_app.py:12: AssertionError`
+- `eslint`: the stylish file/row format and `--format=unix`
+- `javac`: `Main.java:12: error: ...`
+
+Select a file location (or its **Open** button) to open it through the
+existing link/editor behavior. **Ask AI** sends only that diagnostic, plus the
+source command and directory; the captured output excerpt is included only when
+**Include terminal context** is enabled in Settings. Malformed or unsupported
+output is ignored and does not disrupt the terminal. Press `Ctrl+Shift+D` to
+show or hide the panel; the `×` button closes it until the shortcut is used
+again.
 
 ## Session footer
 

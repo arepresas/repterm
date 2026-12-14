@@ -69,6 +69,10 @@ pub struct CommandBlock {
     /// Set when the block has more than [`AUTO_COLLAPSE_LINES`] output lines.
     #[serde(skip)]
     pub collapsed: bool,
+    /// Structured compiler, test, and linter problems parsed from the captured
+    /// output. Kept in memory only, like the raw output copy.
+    #[serde(skip)]
+    pub diagnostics: Vec<crate::diagnostics::Diagnostic>,
 }
 
 impl CommandBlock {
@@ -154,6 +158,7 @@ impl BlockStore {
             end_line: None,
             bookmarked: false,
             collapsed: false,
+            diagnostics: Vec::new(),
         });
         self.trim();
         id
@@ -180,6 +185,7 @@ impl BlockStore {
         block.ended_ms = Some(now_ms.max(block.started_ms));
         block.output_lines = output_lines;
         block.displayed_lines = displayed_lines;
+        block.diagnostics = crate::diagnostics::parse(&output);
         block.output = output;
         block.end_line = end_line;
         block.collapsed = displayed_lines > AUTO_COLLAPSE_LINES;
@@ -467,6 +473,7 @@ mod tests {
             end_line: Some(8),
             bookmarked: false,
             collapsed: false,
+            diagnostics: Vec::new(),
         }
     }
 
@@ -485,6 +492,25 @@ mod tests {
         assert_eq!(block.duration(), Some(Duration::from_millis(500)));
         assert_eq!(block.output, "error: nope");
         assert_eq!(block.output_lines, 1);
+    }
+
+    #[test]
+    fn finishing_a_block_parses_structured_diagnostics() {
+        let mut store = BlockStore::default();
+        let id = store.begin("cargo build", Some("/repo".to_owned()), None, 1_000);
+        assert!(store.finish(
+            id,
+            Some(101),
+            "src/main.rs:12:5: error: mismatched types",
+            None,
+            1_500
+        ));
+        let block = store.block(id).unwrap();
+        assert_eq!(block.diagnostics.len(), 1);
+        assert_eq!(
+            block.diagnostics[0].location().as_deref(),
+            Some("src/main.rs:12:5")
+        );
     }
 
     #[test]
