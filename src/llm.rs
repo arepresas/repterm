@@ -809,7 +809,7 @@ mod tests {
                 name: "read_file".into(),
                 arguments: "{}".into(),
             }]),
-            ChatMessage::tool_result("c1", "contenido"),
+            ChatMessage::tool_result("c1", "content"),
         ];
         let msgs = build_messages("CTX", &history);
         let roles: Vec<_> = msgs.iter().skip(1).map(|m| m.role).collect();

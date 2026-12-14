@@ -233,7 +233,7 @@ impl App {
                     let eye = if form.reveal_key { "🙈" } else { "👁" };
                     if ui
                         .button(eye)
-                        .on_hover_text("Mostrar u ocultar la clave")
+                        .on_hover_text("Show or hide the API key")
                         .clicked()
                     {
                         form.reveal_key = !form.reveal_key;

@@ -368,7 +368,7 @@ fn sample_turn() -> (ToolTurn, Vec<ToolCall>) {
         calls: calls.clone(),
         outcomes: vec![ToolOutcome {
             call_id: "c1".into(),
-            content: "contenido".into(),
+            content: "content".into(),
             changed_path: None,
         }],
         next: 1,
@@ -385,7 +385,7 @@ fn settling_turn_answers_announced_calls() {
     let mut chat = ChatState::new();
     chat.messages.push(ChatMessage::assistant_tool_calls(calls));
     chat.turn = Some(turn);
-    super::settle_tool_turn(&mut chat, "cancelado");
+    super::settle_tool_turn(&mut chat, "cancelled");
     assert!(chat.turn.is_none());
     assert_eq!(
         chat.messages
@@ -401,7 +401,7 @@ fn tool_results_are_contiguous_with_no_assistant_notes() {
     let (turn, calls) = sample_turn();
     let mut chat = ChatState::new();
     chat.messages.push(ChatMessage::assistant_tool_calls(calls));
-    push_tool_results(&mut chat, &turn, "denegado");
+    push_tool_results(&mut chat, &turn, "denied");
     let roles = chat
         .messages
         .iter()
@@ -436,7 +436,7 @@ fn exec_results_are_wrapped_and_sanitized_as_untrusted() {
         stopped: false,
     };
     let mut chat = ChatState::new();
-    push_tool_results(&mut chat, &turn, "denegado");
+    push_tool_results(&mut chat, &turn, "denied");
     let content = &chat.messages[0].content;
     assert!(content.starts_with("<untrusted>"), "{content}");
     assert!(content.ends_with("</untrusted>"), "{content}");
@@ -471,7 +471,7 @@ fn file_results_keep_the_exact_body_for_edit_file() {
         stopped: false,
     };
     let mut chat = ChatState::new();
-    push_tool_results(&mut chat, &turn, "denegado");
+    push_tool_results(&mut chat, &turn, "denied");
     assert_eq!(chat.messages[0].content, body);
 }
 
@@ -479,7 +479,7 @@ fn file_results_keep_the_exact_body_for_edit_file() {
 fn denial_answers_every_remaining_call() {
     let (turn, _) = sample_turn();
     let mut chat = ChatState::new();
-    push_tool_results(&mut chat, &turn, "denegado");
+    push_tool_results(&mut chat, &turn, "denied");
     let ids = chat
         .messages
         .iter()
@@ -498,9 +498,8 @@ fn build_messages_keeps_contiguous_results_as_one_unit() {
     let (turn, calls) = sample_turn();
     let mut chat = ChatState::new();
     chat.messages.push(ChatMessage::assistant_tool_calls(calls));
-    push_tool_results(&mut chat, &turn, "denegado");
-    chat.messages
-        .push(ChatMessage::assistant("texto posterior"));
+    push_tool_results(&mut chat, &turn, "denied");
+    chat.messages.push(ChatMessage::assistant("follow-up text"));
     let built = crate::llm::build_messages("ctx", &chat.messages);
     assert_eq!(built[1].role, Role::Assistant);
     assert!(built[1].tool_calls.is_some());
