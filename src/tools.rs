@@ -1208,7 +1208,7 @@ mod tests {
         assert!(outcome.content.starts_with(&"a".repeat(MAX_READ_BYTES)));
         assert!(outcome
             .content
-            .ends_with(&format!("[truncado a {MAX_READ_BYTES} bytes de {total}]")));
+            .ends_with(&format!("[truncated to {MAX_READ_BYTES} bytes of {total}]")));
         assert!(outcome.content.len() < total);
 
         // A multibyte character split by the limit is trimmed cleanly.
