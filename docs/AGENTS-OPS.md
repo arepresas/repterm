@@ -155,7 +155,7 @@ Create the `OPENCODE_MODEL_SELECTOR` repository variable before enabling the
 workflow, as the other agent workflows require; the Setup OpenCode CLI step
 fails fast when it is unset. Set it to a model under the `opencode-go` provider,
 such as `opencode-go/deepseek-v4.1-flash`; the embedded configs keep the
-`opencode-go` provider block and use the variable for the model name only.
+`opencode-go` provider block and use the variable only for the `model` field.
 Create the `needs-info` status option before
 enabling the workflow, as the repro gate also requires. A failed status update
 stops the triage run before it posts the comment, so the issue never shows a
