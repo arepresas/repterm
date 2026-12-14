@@ -5,8 +5,9 @@ use std::ffi::OsString;
 use std::fs::{File, OpenOptions, Permissions};
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{self, Receiver, SyncSender};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::Arc;
 
 static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
@@ -751,13 +752,14 @@ enum ToolRequest {
 struct ToolJob {
     request: ToolRequest,
     reply: mpsc::Sender<ToolReply>,
+    cancel: Arc<AtomicBool>,
 }
 
 /// A single background worker for filesystem tool execution and write-preview
-/// generation. The bounded queue and single worker keep slow disks or network
-/// mounts off the egui thread without spawning one unbounded thread per call.
+/// generation. The queue and single worker keep slow disks or network mounts
+/// off the egui thread without spawning one thread per call.
 pub struct ToolWorker {
-    tx: SyncSender<ToolJob>,
+    tx: Sender<ToolJob>,
 }
 
 impl Default for ToolWorker {
@@ -768,11 +770,14 @@ impl Default for ToolWorker {
 
 impl ToolWorker {
     pub fn new() -> Self {
-        let (tx, rx) = mpsc::sync_channel::<ToolJob>(1);
+        let (tx, rx) = mpsc::channel::<ToolJob>();
         std::thread::Builder::new()
             .name("repterm-fs-tools".to_owned())
             .spawn(move || {
                 while let Ok(job) = rx.recv() {
+                    if job.cancel.load(Ordering::Relaxed) {
+                        continue;
+                    }
                     let reply = match job.request {
                         ToolRequest::Execute { call, cwd, home } => {
                             ToolReply::Executed(execute(&call, &cwd, home.as_deref()))
@@ -793,7 +798,7 @@ impl ToolWorker {
         call: ToolCall,
         cwd: PathBuf,
         home: Option<String>,
-    ) -> Receiver<ToolReply> {
+    ) -> (Receiver<ToolReply>, Arc<AtomicBool>) {
         self.send(ToolRequest::Execute { call, cwd, home })
     }
 
@@ -802,13 +807,18 @@ impl ToolWorker {
         call: ToolCall,
         cwd: PathBuf,
         home: Option<String>,
-    ) -> Receiver<ToolReply> {
+    ) -> (Receiver<ToolReply>, Arc<AtomicBool>) {
         self.send(ToolRequest::Preview { call, cwd, home })
     }
 
-    fn send(&self, request: ToolRequest) -> Receiver<ToolReply> {
+    fn send(&self, request: ToolRequest) -> (Receiver<ToolReply>, Arc<AtomicBool>) {
         let (reply, rx) = mpsc::channel();
-        match self.tx.send(ToolJob { request, reply }) {
+        let cancel = Arc::new(AtomicBool::new(false));
+        match self.tx.send(ToolJob {
+            request,
+            reply,
+            cancel: cancel.clone(),
+        }) {
             Ok(()) => {}
             Err(err) => {
                 let job = err.0;
@@ -823,7 +833,7 @@ impl ToolWorker {
                 let _ = job.reply.send(reply);
             }
         }
-        rx
+        (rx, cancel)
     }
 }
 
@@ -1264,6 +1274,7 @@ mod tests {
         let read = call("read_file", r#"{"path":"a.txt","reason":"inspect"}"#);
         let reply = worker
             .execute(read, root.clone(), None)
+            .0
             .recv_timeout(std::time::Duration::from_secs(5))
             .unwrap();
         match reply {
@@ -1274,6 +1285,7 @@ mod tests {
         let missing = call("read_file", r#"{"path":"missing","reason":"inspect"}"#);
         let reply = worker
             .execute(missing, root.clone(), None)
+            .0
             .recv_timeout(std::time::Duration::from_secs(5))
             .unwrap();
         assert!(matches!(reply, ToolReply::Executed(Err(_))));
@@ -1284,6 +1296,7 @@ mod tests {
         );
         let reply = worker
             .preview(preview, root.clone(), None)
+            .0
             .recv_timeout(std::time::Duration::from_secs(5))
             .unwrap();
         match reply {
@@ -1291,13 +1304,14 @@ mod tests {
             other => panic!("unexpected reply: {other:?}"),
         }
 
-        // Cancellation drops the receiver; a late reply is ignored and the
-        // worker remains usable for the next call.
-        let dropped = worker.execute(
-            call("list_dir", r#"{"path":".","reason":"inspect"}"#),
-            root.clone(),
-            None,
+        // Cancellation drops the receiver and skips a queued write; the worker
+        // remains usable for the next call.
+        let cancelled_write = call(
+            "write_file",
+            r#"{"path":"cancelled.txt","content":"no","reason":"edit"}"#,
         );
+        let (dropped, cancel) = worker.execute(cancelled_write, root.clone(), None);
+        cancel.store(true, Ordering::Relaxed);
         drop(dropped);
         let reply = worker
             .execute(
@@ -1305,13 +1319,15 @@ mod tests {
                 root.clone(),
                 None,
             )
+            .0
             .recv_timeout(std::time::Duration::from_secs(5))
             .unwrap();
         assert!(matches!(reply, ToolReply::Executed(Ok(_))));
+        assert!(!root.join("cancelled.txt").exists());
 
         // A disconnected worker reports an error instead of leaving a pending
         // operation waiting forever.
-        let (tx, dead_rx) = mpsc::sync_channel(1);
+        let (tx, dead_rx) = mpsc::channel();
         drop(dead_rx);
         let dead = ToolWorker { tx };
         let reply = dead
@@ -1320,6 +1336,7 @@ mod tests {
                 root.clone(),
                 None,
             )
+            .0
             .recv_timeout(std::time::Duration::from_secs(5))
             .unwrap();
         match reply {

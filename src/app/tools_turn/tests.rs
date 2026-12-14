@@ -356,6 +356,7 @@ fn cancel_turn_clears_permission() {
 #[test]
 fn settling_or_clearing_a_turn_drops_pending_fs_work() {
     let (_tx, rx) = std::sync::mpsc::channel::<crate::tools::ToolReply>();
+    let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let mut chat = ChatState::new();
     chat.pending_fs = Some(PendingFs {
         request: PendingFsRequest::Execute {
@@ -366,13 +367,16 @@ fn settling_or_clearing_a_turn_drops_pending_fs_work() {
             },
         },
         rx,
+        cancel: cancel.clone(),
         tab_id: 1,
         cwd: PathBuf::from("/tmp"),
     });
     clear_tool_turn(&mut chat);
     assert!(chat.pending_fs.is_none());
+    assert!(cancel.load(std::sync::atomic::Ordering::Relaxed));
 
     let (_tx, rx) = std::sync::mpsc::channel::<crate::tools::ToolReply>();
+    let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     chat.pending_fs = Some(PendingFs {
         request: PendingFsRequest::Preview {
             request: PermissionRequest {
@@ -392,11 +396,13 @@ fn settling_or_clearing_a_turn_drops_pending_fs_work() {
             },
         },
         rx,
+        cancel: cancel.clone(),
         tab_id: 1,
         cwd: PathBuf::from("/tmp"),
     });
     settle_tool_turn(&mut chat, "cancelled");
     assert!(chat.pending_fs.is_none());
+    assert!(cancel.load(std::sync::atomic::Ordering::Relaxed));
 }
 
 fn sample_turn() -> (ToolTurn, Vec<ToolCall>) {

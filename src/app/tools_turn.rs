@@ -7,7 +7,9 @@ use crate::tools::{
 };
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Receiver;
+use std::sync::Arc;
 
 #[derive(Clone)]
 pub struct PermissionRequest {
@@ -52,8 +54,15 @@ pub(crate) enum PendingFsRequest {
 pub(crate) struct PendingFs {
     pub request: PendingFsRequest,
     pub rx: Receiver<ToolReply>,
+    pub cancel: Arc<AtomicBool>,
     pub tab_id: u64,
     pub cwd: PathBuf,
+}
+
+impl PendingFs {
+    pub(crate) fn cancel(&self) {
+        self.cancel.store(true, Ordering::Relaxed);
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -322,7 +331,9 @@ pub(super) fn apply_permission(
 
 pub(super) fn clear_tool_turn(chat: &mut ChatState) {
     chat.turn = None;
-    chat.pending_fs = None;
+    if let Some(pending) = chat.pending_fs.take() {
+        pending.cancel();
+    }
     chat.pending_advance = false;
     chat.pending_advance_since = None;
 }
@@ -358,7 +369,9 @@ pub(super) fn push_tool_results(chat: &mut ChatState, turn: &ToolTurn, pending: 
 }
 
 pub(super) fn settle_tool_turn(chat: &mut ChatState, pending: &str) {
-    chat.pending_fs = None;
+    if let Some(pending) = chat.pending_fs.take() {
+        pending.cancel();
+    }
     if let Some(turn) = chat.turn.take() {
         push_tool_results(chat, &turn, pending);
     }

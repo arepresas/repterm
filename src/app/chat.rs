@@ -456,7 +456,7 @@ impl App {
                             Grant::Session => ExecDecision::SessionAllow,
                         };
                         audit_file_call(&call, &turn.cwd, decision);
-                        let rx = self.chat.fs_worker.execute(
+                        let (rx, cancel) = self.chat.fs_worker.execute(
                             call.clone(),
                             turn.cwd.clone(),
                             std::env::var("HOME").ok(),
@@ -464,6 +464,7 @@ impl App {
                         self.chat.pending_fs = Some(PendingFs {
                             request: PendingFsRequest::Execute { call },
                             rx,
+                            cancel,
                             tab_id: turn.tab_id,
                             cwd: turn.cwd.clone(),
                         });
@@ -497,7 +498,7 @@ impl App {
                         audit_file_call(&request.call, &turn.cwd, ExecDecision::Prompt);
                     }
                     if request.key.tool.is_write() {
-                        let rx = self.chat.fs_worker.preview(
+                        let (rx, cancel) = self.chat.fs_worker.preview(
                             request.call.clone(),
                             turn.cwd.clone(),
                             std::env::var("HOME").ok(),
@@ -505,6 +506,7 @@ impl App {
                         self.chat.pending_fs = Some(PendingFs {
                             request: PendingFsRequest::Preview { request },
                             rx,
+                            cancel,
                             tab_id: turn.tab_id,
                             cwd: turn.cwd.clone(),
                         });
@@ -625,7 +627,9 @@ impl App {
         self.chat.pending_advance_since = None;
         self.chat.pending_workflow = None;
         self.audit_pending_approval();
-        self.chat.pending_fs = None;
+        if let Some(pending) = self.chat.pending_fs.take() {
+            pending.cancel();
+        }
         if let Some(pending) = self.chat.pending_exec.take() {
             let policy = ExecPolicy::from_config(&self.settings.exec_allowlist);
             exec::audit(
