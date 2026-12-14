@@ -26,5 +26,8 @@
   "exec_allowlist": [
     "ls"
   ],
+  "agent_sandbox": false,
+  "agent_sandbox_network": false,
+  "agent_sandbox_env": [],
   "agent_max_rounds": 8
 }

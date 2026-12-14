@@ -34,6 +34,9 @@ pub(super) struct SettingsForm {
     pub focus_on_notification_click: bool,
     pub agent_exec: bool,
     pub exec_allowlist: String,
+    pub agent_sandbox: bool,
+    pub agent_sandbox_network: bool,
+    pub agent_sandbox_env: String,
     pub agent_max_rounds: u8,
     pub save_error: Option<String>,
 }
@@ -67,6 +70,9 @@ impl SettingsForm {
             focus_on_notification_click: settings.focus_on_notification_click,
             agent_exec: settings.agent_exec,
             exec_allowlist: settings.exec_allowlist.join("\n"),
+            agent_sandbox: settings.agent_sandbox,
+            agent_sandbox_network: settings.agent_sandbox_network,
+            agent_sandbox_env: settings.agent_sandbox_env.join("\n"),
             // Normalize persisted values so the combo box matches the rounds
             // actually used by max_tool_rounds().
             agent_max_rounds: match settings.agent_max_rounds {
@@ -113,6 +119,15 @@ impl SettingsForm {
             agent_exec: self.agent_exec,
             exec_allowlist: self
                 .exec_allowlist
+                .lines()
+                .map(str::trim)
+                .filter(|line| !line.is_empty())
+                .map(str::to_owned)
+                .collect(),
+            agent_sandbox: self.agent_sandbox,
+            agent_sandbox_network: self.agent_sandbox_network,
+            agent_sandbox_env: self
+                .agent_sandbox_env
                 .lines()
                 .map(str::trim)
                 .filter(|line| !line.is_empty())
@@ -317,6 +332,28 @@ impl App {
                         .desired_width(f32::INFINITY)
                         .hint_text("ls\nmake test"),
                 );
+                ui.checkbox(&mut form.agent_sandbox, "Require kernel sandbox (Linux)")
+                    .on_hover_text(
+                        "Run agent commands inside Bubblewrap. Writes are limited to the active tab directory; home is hidden, the environment is cleared, and network is blocked unless allowed below. If Bubblewrap is unavailable the command does not run.",
+                    );
+                ui.weak(
+                    "Uses bwrap from PATH. Unsupported on non-Linux hosts; required commands then fail closed.",
+                );
+                ui.add_enabled_ui(form.agent_sandbox, |ui| {
+                    ui.checkbox(
+                        &mut form.agent_sandbox_network,
+                        "Allow network in the agent sandbox",
+                    )
+                    .on_hover_text("Off by default. Enabling this shares the host network namespace.");
+                    ui.label("Sandbox environment passthrough (one name per line)");
+                    ui.add(
+                        egui::TextEdit::multiline(&mut form.agent_sandbox_env)
+                            .desired_rows(2)
+                            .desired_width(f32::INFINITY)
+                            .hint_text("CARGO_HOME"),
+                    );
+                    ui.weak("Names that look like secrets or shell/loader hooks are ignored.");
+                });
                 ui.horizontal(|ui| {
                     ui.label("Max tool rounds");
                     egui::ComboBox::from_id_salt("agent-max-rounds")
@@ -641,6 +678,9 @@ mod tests {
             focus_on_notification_click: false,
             agent_exec: true,
             exec_allowlist: "ls\nmake test\n".into(),
+            agent_sandbox: true,
+            agent_sandbox_network: true,
+            agent_sandbox_env: "CARGO_HOME\n".into(),
             agent_max_rounds: 16,
             save_error: None,
         };
@@ -651,6 +691,9 @@ mod tests {
         assert_eq!(settings.api_key, "k");
         assert_eq!(settings.model, "m");
         assert!(settings.agent_exec);
+        assert!(settings.agent_sandbox);
+        assert!(settings.agent_sandbox_network);
+        assert_eq!(settings.agent_sandbox_env, vec!["CARGO_HOME".to_owned()]);
         assert_eq!(settings.agent_max_rounds, 16);
         assert!(!settings.history_suggestions);
         assert_eq!(settings.palette_history, vec!["command.new-tab".to_owned()]);

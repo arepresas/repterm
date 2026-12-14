@@ -38,6 +38,9 @@ shell.
   foreground process. There is no hidden subshell and no separate privilege.
   Cancelling the turn sends Ctrl+C to that PTY process. A process that ignores
   SIGINT keeps running, so cancellation is best effort rather than a guarantee.
+  With the opt-in kernel sandbox enabled, the foreground process is a Bubblewrap
+  wrapper and the kernel enforces the filesystem, network, home, environment,
+  and process-visibility limits below.
 - **Model output is untrusted.** Repository files, terminal scrollback, and tool
   output may contain prompt-injection text. The system prompt tells the model to
   use the tools, but the application enforces the path policy and command gate;
@@ -167,6 +170,72 @@ piped directly into a shell. Examples include `rm -rf`, `sudo`, `mkfs`, `dd`,
 `curl … | sh`, `env`, and `printenv`; path-qualified variants such as
 `/usr/bin/sudo` and combined flags such as `rm -vrf` are rejected too.
 
+## Kernel sandbox (opt-in)
+
+`agent_sandbox` (**Settings → Agent execute mode → Require kernel sandbox**)
+wraps each agent command in Bubblewrap (`bwrap`) on Linux. It covers commands
+auto-run from the allowlist as well as commands approved on the card, and it
+extends the approval model instead of replacing it. The command still runs as a
+visible foreground process in the active PTY, and the approval card is still
+shown. The card gains a **Sandbox** row: `off (runs unsandboxed as your user)`,
+`bubblewrap (network blocked)`, `bubblewrap (network allowed)`, or
+`required but unavailable: …; the command will not run`.
+
+### Threat model
+
+- Untrusted repository content, aliases, shell hooks, build scripts, and command
+  arguments may try to write outside the workspace, read the home directory,
+  reach the network, or inherit credentials from the environment.
+- The string policy cannot prove those effects. For commands that require it,
+  the sandbox is the enforcement boundary.
+- A malicious command is assumed to run with the user's uid inside the sandbox.
+  Kernel exploits, a compromised `bwrap`, and world-readable host files remain
+  outside this guarantee.
+- This is not a VM. It does not protect the host kernel or other processes from
+  a kernel bug, and it does not hide the sandboxed process from the host user.
+
+### Guarantees when required
+
+| Surface | Enforcement |
+| --- | --- |
+| Filesystem writes | `/` is a read-only bind mount. Only the canonical active tab directory is a writable bind mount. `/tmp` and `$HOME` are fresh tmpfs mounts, so writes there never reach the host. |
+| Network | `--unshare-all` creates a new network namespace. `agent_sandbox_network = true` adds `--share-net` and shares the host network. |
+| Home directory | `$HOME` is replaced by an empty tmpfs. A workspace inside home is re-created and bind-mounted, so only that subtree is visible. |
+| Environment | `--clearenv` starts empty. `PATH`, `HOME`, `TMPDIR`, `TERM`, `SHELL`, `PWD`, `USER`, `LOGNAME`, `LANG`, and `LC_ALL` are set explicitly. `agent_sandbox_env` can add names, but secret-looking names and shell/loader hooks (`*SECRET*`, `*TOKEN*`, `*PASSWORD*`, `*KEY*`, `LD_PRELOAD`, `BASH_ENV`, and similar) are ignored. |
+| Process visibility | `--unshare-all` includes a PID namespace and `--proc /proc`, so the command cannot see host processes. Host tools can still see the sandboxed process. `--die-with-parent` ties it to repterm. |
+| Privileges | `--cap-drop ALL` removes capabilities from the sandboxed process. |
+
+The wrapper uses the pane's bash/zsh executable with `-c` inside the sandbox.
+Markers and Ctrl+C still work because the whole `bwrap` invocation is the
+foreground PTY process.
+
+Landlock was evaluated and is not used in this release. A Landlock ruleset can
+restrict filesystem access for a process, but it cannot hide the home directory,
+clear the environment, or create network and PID namespaces, and applying it to
+the already-running user shell would not cover the command safely. Bubblewrap is
+the single mechanism so the guarantees above are consistent and testable.
+
+### Unsupported cases and fallback
+
+- Non-Linux hosts, or Linux without Bubblewrap on `PATH`: a required command
+  returns an error before it is written to the PTY. There is no automatic
+  unsandboxed fallback.
+- A kernel that denies the required namespaces makes `bwrap` exit nonzero; the
+  command does not run. This is the fail-closed path.
+- Workspaces inside `/dev`, `/proc`, or `/sys` are not supported. The mount
+  setup does not recreate those paths, so the sandbox fails closed.
+- Commands that need tools or caches under `$HOME` (for example a Cargo
+  registry in `~/.cargo`) cannot use them unless the workspace itself contains
+  them or the command runs with the sandbox off. The home tmpfs is intentional;
+  bind-mounting a real home would weaken the guarantee.
+- Reads outside the workspace are not isolated. `/` is read-only, not hidden,
+  so the command can still read world-readable host files and system
+  configuration. Do not put secrets in world-readable paths.
+- If the active tab directory is `/`, that entire tree becomes the approved
+  writable workspace.
+- `agent_sandbox_env` is a passthrough, not a secret store. Values still live in
+  the process environment and are visible to the sandboxed command.
+
 ## Approval and session scope
 
 - **Run** approves only the displayed call.
@@ -221,11 +290,15 @@ completion cannot be tracked.
 ## Known limitations
 
 - The command policy is a string filter and the filesystem policy is a path
-  check, not an operating-system sandbox. A kernel sandbox (Landlock/seccomp) or
-  a read-only bind mount for `/` is not enabled in this release: it would have
-  to wrap the already-running user shell, and a full VM/namespace sandbox is
-  outside the scope of this change. The approval cards and the denylist remain
-  the final human gate.
+  check. Without `agent_sandbox`, there is no operating-system sandbox: a full
+  VM is outside the scope of this change and the approval cards and denylist
+  remain the final human gate. With `agent_sandbox` enabled, Bubblewrap wraps
+  each command and the kernel enforces the limits above; the string policy and
+  approval card still run first, so the sandbox does not remove the human gate.
+- Bubblewrap must be installed and the host must allow the namespaces it needs.
+  A required command fails closed when it cannot establish the sandbox, so a
+  missing `bwrap` blocks agent execute mode rather than silently running
+  unsandboxed.
 - The symlink approval TOCTOU gap is closed on Unix: approved operations are
   bound to the resolved path and executed with descriptor-relative no-follow
   primitives (`openat2` with `RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS` on Linux
@@ -253,9 +326,11 @@ completion cannot be tracked.
   error promptly while the single reusable PDF worker finishes the in-progress
   parse. No additional parser threads are spawned, and queued PDF requests are
   bounded.
-- Commands run with the same user and environment as the terminal. Secrets
-  present in that environment remain reachable by shell commands, which is why
-  `env` and environment dumps are denied by default.
+- Without `agent_sandbox`, commands run with the same user and environment as
+  the terminal. Secrets present in that environment remain reachable by shell
+  commands, which is why `env` and environment dumps are denied by default. With
+  the sandbox enabled, the environment is cleared except for the operational
+  names listed above; secrets can still exist in workspace files.
 - The audit log records command text verbatim, so a user-approved command that
   contains a secret can leave that secret in the log. Tool audit entries contain
   paths only.

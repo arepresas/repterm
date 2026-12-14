@@ -37,7 +37,7 @@ pub struct PendingExec {
     pub pane_id: u64,
 }
 
-fn validate_exec_target(tabs: &mut Tabs, pane_id: u64) -> Result<(), String> {
+fn validate_exec_target(tabs: &mut Tabs, pane_id: u64) -> Result<String, String> {
     if !tabs.has_pane(pane_id) {
         return Err("No active pane to run the command".to_owned());
     }
@@ -46,8 +46,9 @@ fn validate_exec_target(tabs: &mut Tabs, pane_id: u64) -> Result<(), String> {
     }
     let shell = tabs
         .pane_shell(pane_id)
-        .ok_or_else(|| "No active pane to run the command".to_owned())?;
-    if !crate::shell::supports_exec_wrapper(shell) {
+        .ok_or_else(|| "No active pane to run the command".to_owned())?
+        .to_owned();
+    if !crate::shell::supports_exec_wrapper(&shell) {
         return Err("Agent execute mode requires bash or zsh with prompt hooks".to_owned());
     }
     if !tabs.pane_at_prompt(pane_id) {
@@ -56,7 +57,7 @@ fn validate_exec_target(tabs: &mut Tabs, pane_id: u64) -> Result<(), String> {
                 .to_owned(),
         );
     }
-    Ok(())
+    Ok(shell)
 }
 
 impl App {
@@ -67,7 +68,7 @@ impl App {
         pane_id: u64,
         cwd: &std::path::Path,
     ) -> Result<ExecRun, String> {
-        validate_exec_target(&mut self.tabs, pane_id)?;
+        let shell = validate_exec_target(&mut self.tabs, pane_id)?;
         if self.tabs.tab_for_pane(pane_id) != self.tabs.active() {
             return Err("The active tab changed; request the command again".to_owned());
         }
@@ -89,6 +90,13 @@ impl App {
         if shell_cwd != cwd {
             return Err("The shell directory changed; request the command again".to_owned());
         }
+        // A required sandbox is applied to the exact command line that will
+        // run, before it is written to the PTY. When Bubblewrap is unavailable
+        // this returns an error, so the command is never run unsandboxed.
+        let wrapped = self
+            .sandbox_config()
+            .wrap(command, cwd, &shell)
+            .map_err(|err| format!("Sandbox required but unavailable: {err}"))?;
         let prompt = self.tabs.pane_prompt(pane_id).unwrap_or_default();
         let tag = exec::unique_tag();
         let begin = format!("__REPTERM_EXEC_BEGIN_{tag}__");
@@ -101,7 +109,7 @@ impl App {
         // title cannot move the command elsewhere.
         let cd_prefix = format!("builtin cd -- {} && ", super::shell_quote(cwd));
         let script = format!(
-            " builtin printf '\\n{begin}\\n'\n {cd_prefix}{command}\n __repterm_status=$?\n builtin printf '\\n{end}:%s\\n' \"$__repterm_status\"\n (exit \"$__repterm_status\")\n"
+            " builtin printf '\\n{begin}\\n'\n {cd_prefix}{wrapped}\n __repterm_status=$?\n builtin printf '\\n{end}:%s\\n' \"$__repterm_status\"\n (exit \"$__repterm_status\")\n"
         );
         // Clear the readline buffer before writing. The prompt check above
         // should already have refused a partial line, but this guarantees a
@@ -117,7 +125,7 @@ impl App {
         Ok(ExecRun {
             call_id: call.id.clone(),
             pane_id,
-            command: command.to_owned(),
+            command: wrapped,
             original_command: None,
             cwd: cwd.to_path_buf(),
             tag,

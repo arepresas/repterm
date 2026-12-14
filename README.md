@@ -294,6 +294,9 @@ table, the sample, and the `Settings` struct stay in sync.
 | `palette_history` | `[]` | Recent command-palette picks, newest first |
 | `agent_exec` | `false` | Enable the opt-in agent execute mode |
 | `exec_allowlist` | `["ls"]` | Commands that run without an approval prompt in agent execute mode |
+| `agent_sandbox` | `false` | Require a Bubblewrap kernel sandbox for agent commands (Linux) |
+| `agent_sandbox_network` | `false` | Allow network access inside the agent sandbox |
+| `agent_sandbox_env` | `[]` | Extra environment variable names copied into the agent sandbox |
 | `agent_max_rounds` | `8` | Per-turn tool loop cap: `4`, `8`, or `16` |
 
 ## AI agent mode
@@ -364,8 +367,18 @@ instructions. **Cancel** sends `Ctrl+C` to the foreground process before closing
 the turn; a process that ignores `SIGINT` may keep running, so cancellation is
 best effort. Decisions are recorded in
 `$XDG_STATE_HOME/repterm/audit.jsonl` (or `~/.local/share/repterm/audit.jsonl`).
-See [docs/SECURITY-AGENT.md](docs/SECURITY-AGENT.md) for the threat model and
-limitations.
+
+On Linux, enable **Require kernel sandbox (Linux)** to wrap each agent command in
+[Bubblewrap](https://github.com/containers/bubblewrap). The command stays in the
+visible PTY and still goes through the approval card, but the kernel confines
+writes to the active tab directory, hides the home directory behind a temporary
+tmpfs, clears the environment except for documented operational variables, and
+puts the process in its own PID namespace. Network access is blocked unless
+**Allow network in the agent sandbox** is enabled. If `bwrap` is missing or
+cannot create the sandbox, a required command fails closed and is never run
+unsandboxed. The approval card shows the sandbox mode. See
+[docs/SECURITY-AGENT.md](docs/SECURITY-AGENT.md) for the guarantees, unsupported
+cases, and limitations.
 
 ## Clickable links
 

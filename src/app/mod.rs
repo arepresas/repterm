@@ -166,6 +166,14 @@ impl App {
             .map(|path| path.to_string_lossy().into_owned())
     }
 
+    fn sandbox_config(&self) -> crate::sandbox::SandboxConfig {
+        crate::sandbox::SandboxConfig {
+            required: self.settings.agent_sandbox,
+            network: self.settings.agent_sandbox_network,
+            env: self.settings.agent_sandbox_env.clone(),
+        }
+    }
+
     /// Prompt OSC 133 hooks feed command blocks, exec capture, and
     /// notifications. Command blocks are always available, so the hooks are
     /// installed even when desktop notifications and execute mode are off.

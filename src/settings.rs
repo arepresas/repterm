@@ -63,6 +63,13 @@ pub struct Settings {
     pub agent_exec: bool,
     /// Commands that run without a prompt while agent execute mode is on.
     pub exec_allowlist: Vec<String>,
+    /// Require a Linux kernel sandbox (Bubblewrap) for agent commands.
+    pub agent_sandbox: bool,
+    /// Allow the agent sandbox to use the host network namespace.
+    pub agent_sandbox_network: bool,
+    /// Extra environment variable names to copy into the agent sandbox.
+    /// Names that look like secrets or shell/loader hooks are ignored.
+    pub agent_sandbox_env: Vec<String>,
     /// Per-turn tool loop cap: 4, 8 (default), or 16.
     pub agent_max_rounds: u8,
 }
@@ -98,6 +105,9 @@ impl std::fmt::Debug for Settings {
             .field("palette_history", &self.palette_history)
             .field("agent_exec", &self.agent_exec)
             .field("exec_allowlist", &self.exec_allowlist)
+            .field("agent_sandbox", &self.agent_sandbox)
+            .field("agent_sandbox_network", &self.agent_sandbox_network)
+            .field("agent_sandbox_env", &self.agent_sandbox_env)
             .field("agent_max_rounds", &self.agent_max_rounds)
             .finish()
     }
@@ -134,6 +144,9 @@ impl Default for Settings {
                 .iter()
                 .map(|command| (*command).to_owned())
                 .collect(),
+            agent_sandbox: false,
+            agent_sandbox_network: false,
+            agent_sandbox_env: Vec::new(),
             agent_max_rounds: 8,
         }
     }
@@ -252,6 +265,9 @@ mod tests {
                 .map(|command| (*command).to_owned())
                 .collect::<Vec<_>>()
         );
+        assert!(!s.agent_sandbox);
+        assert!(!s.agent_sandbox_network);
+        assert!(s.agent_sandbox_env.is_empty());
         assert_eq!(s.agent_max_rounds, 8);
         assert_eq!(s.max_tool_rounds(), 8);
     }
@@ -310,6 +326,9 @@ mod tests {
             palette_history: vec!["command.new-tab".into(), "git.branch.main".into()],
             agent_exec: true,
             exec_allowlist: vec!["make test".into(), "git status --short".into()],
+            agent_sandbox: true,
+            agent_sandbox_network: true,
+            agent_sandbox_env: vec!["CARGO_HOME".into()],
             agent_max_rounds: 16,
         };
         s.save_to(&path).unwrap();
@@ -345,6 +364,12 @@ mod tests {
             load_from(&path).exec_allowlist,
             vec!["make test".to_owned(), "git status --short".to_owned()]
         );
+        assert!(load_from(&path).agent_sandbox);
+        assert!(load_from(&path).agent_sandbox_network);
+        assert_eq!(
+            load_from(&path).agent_sandbox_env,
+            vec!["CARGO_HOME".to_owned()]
+        );
         assert_eq!(load_from(&path).agent_max_rounds, 16);
         std::fs::remove_dir_all(&dir).ok();
     }
@@ -375,6 +400,15 @@ mod tests {
             Settings::default().history_suggestions
         );
         assert_eq!(loaded.exec_allowlist, Settings::default().exec_allowlist);
+        assert_eq!(loaded.agent_sandbox, Settings::default().agent_sandbox);
+        assert_eq!(
+            loaded.agent_sandbox_network,
+            Settings::default().agent_sandbox_network
+        );
+        assert_eq!(
+            loaded.agent_sandbox_env,
+            Settings::default().agent_sandbox_env
+        );
 
         std::fs::write(&path, "{not json").unwrap();
         assert_eq!(load_from(&path), Settings::default());

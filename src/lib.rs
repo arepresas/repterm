@@ -16,6 +16,7 @@ pub mod exec;
 pub mod notifications;
 #[cfg(not(test))]
 pub mod persistence;
+pub mod sandbox;
 #[cfg(not(test))]
 pub mod shell;
 /// SSH config parsing, command construction and the remote marker protocol.

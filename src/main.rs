@@ -18,6 +18,7 @@ mod persistence;
 mod ports;
 mod procs;
 mod safe_fs;
+mod sandbox;
 mod session;
 mod settings;
 mod shell;

@@ -1,0 +1,575 @@
+//! Opt-in kernel sandbox for agent commands.
+//!
+//! Agent commands still run as a visible foreground process in the active PTY,
+//! but when this sandbox is required they are wrapped in Bubblewrap on Linux.
+//! Bubblewrap uses kernel namespaces and bind mounts, so filesystem writes,
+//! network access, the home directory, the environment, and process visibility
+//! are enforced by the kernel instead of by the string policy.
+//!
+//! The sandbox is deliberately fail-closed: if it is required and Bubblewrap
+//! cannot be found, [`SandboxConfig::wrap`] returns an error and the caller must
+//! not run the command. There is no silent fallback to an unsandboxed run.
+
+use std::collections::HashSet;
+use std::ffi::OsStr;
+use std::path::{Component, Path, PathBuf};
+
+/// Bubblewrap executable name looked up on `PATH`.
+pub const BWRAP_BINARY: &str = "bwrap";
+
+/// Environment variable names set by the sandbox itself. A configured
+/// passthrough may not override these.
+const BASE_ENV: &[&str] = &[
+    "PATH", "HOME", "TMPDIR", "TERM", "SHELL", "PWD", "USER", "LOGNAME", "LANG", "LC_ALL",
+];
+
+/// Host values copied verbatim when present. They are operational, not
+/// credentials, and an empty value is omitted so it cannot override a locale or
+/// terminal default.
+const OPTIONAL_ENV: &[&str] = &["USER", "LOGNAME", "LANG", "LC_ALL"];
+
+/// Variables that can change how the inner shell starts or loads code. They are
+/// never passed through from the user's environment, even when configured.
+const DANGEROUS_ENV: &[&str] = &[
+    "LD_PRELOAD",
+    "LD_LIBRARY_PATH",
+    "LD_AUDIT",
+    "BASH_ENV",
+    "ENV",
+    "ZDOTDIR",
+    "PROMPT_COMMAND",
+    "PS4",
+    "SHELLOPTS",
+    "BASHOPTS",
+    "IFS",
+    "CDPATH",
+    "GLOBIGNORE",
+];
+
+/// Substrings that make an environment variable name look like a credential.
+/// Configured passthrough names are ignored instead of leaking secrets.
+const SECRET_ENV_MARKERS: &[&str] = &[
+    "SECRET",
+    "TOKEN",
+    "PASSWORD",
+    "PASSWD",
+    "CREDENTIAL",
+    "PRIVATE",
+    "API_KEY",
+    "AUTH",
+    "SESSION",
+    "COOKIE",
+];
+
+/// User-controlled sandbox configuration. Defaults are the safe ones: the
+/// sandbox is off until enabled, network is blocked, and no extra environment
+/// variables are passed through.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SandboxConfig {
+    /// Require Bubblewrap for agent commands. When false, commands run as they
+    /// did before this feature existed.
+    pub required: bool,
+    /// Allow the sandbox to share the host network namespace.
+    pub network: bool,
+    /// Extra environment variable names to copy into the sandbox. Unsafe names
+    /// are ignored; see [`is_safe_env_name`].
+    pub env: Vec<String>,
+}
+
+/// Result of checking whether the configured sandbox can be established.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SandboxStatus {
+    /// Sandboxing is not requested.
+    Disabled,
+    /// Bubblewrap was found and a command can be wrapped.
+    Ready(PathBuf),
+    /// Sandboxing is required but cannot be established.
+    Unavailable(String),
+}
+
+impl SandboxStatus {
+    /// Short, user-facing text for the approval card.
+    pub fn label(&self, network: bool) -> String {
+        match self {
+            Self::Disabled => "off (runs unsandboxed as your user)".to_owned(),
+            Self::Ready(_) if network => "bubblewrap (network allowed)".to_owned(),
+            Self::Ready(_) => "bubblewrap (network blocked)".to_owned(),
+            Self::Unavailable(reason) => {
+                format!("required but unavailable: {reason}; the command will not run")
+            }
+        }
+    }
+}
+
+/// Why a required sandbox could not be established.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SandboxError {
+    Unavailable(String),
+}
+
+impl std::fmt::Display for SandboxError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Unavailable(reason) => write!(f, "{reason}"),
+        }
+    }
+}
+
+impl std::error::Error for SandboxError {}
+
+impl SandboxConfig {
+    /// Resolves the Bubblewrap binary or reports why the sandbox is unavailable.
+    pub fn status(&self) -> SandboxStatus {
+        if !self.required {
+            return SandboxStatus::Disabled;
+        }
+        #[cfg(target_os = "linux")]
+        {
+            match find_bwrap() {
+                Some(path) => SandboxStatus::Ready(path),
+                None => SandboxStatus::Unavailable(
+                    "bubblewrap (bwrap) was not found on PATH".to_owned(),
+                ),
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            SandboxStatus::Unavailable("kernel sandboxing is only supported on Linux".to_owned())
+        }
+    }
+
+    /// Short text for the approval card, for example
+    /// `bubblewrap (network blocked)` or `off (runs unsandboxed as your user)`.
+    pub fn label(&self) -> String {
+        self.status().label(self.network)
+    }
+
+    /// Wraps a command for the PTY. With the sandbox disabled the command is
+    /// returned unchanged. With it required, a missing Bubblewrap returns an
+    /// error so the caller can fail closed.
+    pub fn wrap(&self, command: &str, cwd: &Path, shell: &str) -> Result<String, SandboxError> {
+        self.wrap_with_status(self.status(), command, cwd, shell)
+    }
+
+    /// Wraps with an already-resolved status. Callers normally use
+    /// [`Self::wrap`]; tests use this to exercise the fail-closed path without
+    /// mutating the process-wide `PATH`.
+    pub fn wrap_with_status(
+        &self,
+        status: SandboxStatus,
+        command: &str,
+        cwd: &Path,
+        shell: &str,
+    ) -> Result<String, SandboxError> {
+        match status {
+            SandboxStatus::Disabled => Ok(command.to_owned()),
+            SandboxStatus::Ready(bwrap) => Ok(self.wrap_with(&bwrap, command, cwd, shell)),
+            SandboxStatus::Unavailable(reason) => Err(SandboxError::Unavailable(reason)),
+        }
+    }
+
+    /// Builds the Bubblewrap command line. Kept separate from [`Self::wrap`] so
+    /// tests can pass a fixed binary path instead of mutating the process-wide
+    /// `PATH`.
+    pub fn wrap_with(&self, bwrap: &Path, command: &str, cwd: &Path, shell: &str) -> String {
+        let cwd = cwd.to_path_buf();
+        let cwd_text = cwd.display().to_string();
+        let shell = shell.trim();
+        let shell = if shell.is_empty() {
+            "/bin/sh".to_owned()
+        } else {
+            resolve_program(shell)
+        };
+        let shell = shell.as_str();
+        let home = std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute())
+            .map(|path| std::fs::canonicalize(&path).unwrap_or(path))
+            .filter(|path| path != Path::new("/"));
+
+        let mut args: Vec<String> = vec![
+            "--die-with-parent".to_owned(),
+            "--unshare-all".to_owned(),
+            "--cap-drop".to_owned(),
+            "ALL".to_owned(),
+            "--ro-bind".to_owned(),
+            "/".to_owned(),
+            "/".to_owned(),
+            "--tmpfs".to_owned(),
+            "/tmp".to_owned(),
+            "--dev".to_owned(),
+            "/dev".to_owned(),
+            "--proc".to_owned(),
+            "/proc".to_owned(),
+        ];
+        if self.network {
+            // `--unshare-all` includes the network namespace; restore it only
+            // when the user explicitly opted in.
+            args.push("--share-net".to_owned());
+        }
+
+        // Hide the home directory behind an empty tmpfs. A workspace inside
+        // home is re-created and bind-mounted below, so it stays writable.
+        let mut created = HashSet::new();
+        if let Some(home) = home.as_deref() {
+            if home != Path::new("/tmp") {
+                if home.starts_with("/tmp") {
+                    // /tmp is already an empty tmpfs; create the home path
+                    // inside it instead of mounting a second tmpfs over it.
+                    add_missing_dirs(&mut args, &mut created, Path::new("/tmp"), home);
+                } else {
+                    push_path_arg(&mut args, "--tmpfs", home);
+                }
+                add_missing_dirs(&mut args, &mut created, home, &cwd);
+            }
+        }
+        add_missing_dirs(&mut args, &mut created, Path::new("/tmp"), &cwd);
+
+        // The approved tab directory is the only host path that is writable.
+        push_path_arg(&mut args, "--bind", &cwd);
+        args.push(cwd_text.clone());
+        push_path_arg(&mut args, "--chdir", &cwd);
+
+        args.push("--clearenv".to_owned());
+        for (name, value) in self.environment(home.as_deref(), &cwd, shell) {
+            args.push("--setenv".to_owned());
+            args.push(name);
+            args.push(value);
+        }
+
+        args.push("--".to_owned());
+        args.push(shell.to_owned());
+        args.push("-c".to_owned());
+        args.push(command.to_owned());
+
+        let mut line = quote(&bwrap.to_string_lossy());
+        for arg in args {
+            line.push(' ');
+            line.push_str(&quote(&arg));
+        }
+        line
+    }
+
+    fn environment(&self, home: Option<&Path>, cwd: &Path, shell: &str) -> Vec<(String, String)> {
+        let home = home
+            .map(|path| path.display().to_string())
+            .unwrap_or_else(|| "/tmp".to_owned());
+        let path = std::env::var("PATH")
+            .ok()
+            .filter(|value| !value.is_empty())
+            .unwrap_or_else(|| "/usr/local/bin:/usr/bin:/bin".to_owned());
+        let term = std::env::var("TERM")
+            .ok()
+            .filter(|value| !value.is_empty())
+            .unwrap_or_else(|| "xterm-256color".to_owned());
+        let mut values: Vec<(String, String)> = vec![
+            ("PATH".to_owned(), path),
+            ("HOME".to_owned(), home),
+            ("TMPDIR".to_owned(), "/tmp".to_owned()),
+            ("TERM".to_owned(), term),
+            ("SHELL".to_owned(), shell.to_owned()),
+            ("PWD".to_owned(), cwd.display().to_string()),
+        ];
+        for name in OPTIONAL_ENV {
+            if let Ok(value) = std::env::var(name) {
+                if !value.is_empty() {
+                    values.push(((*name).to_owned(), value));
+                }
+            }
+        }
+
+        for name in &self.env {
+            if !is_safe_env_name(name) || values.iter().any(|(base, _)| base == name) {
+                continue;
+            }
+            if let Ok(value) = std::env::var(name) {
+                values.push((name.clone(), value));
+            }
+        }
+        values
+    }
+}
+
+/// Finds `bwrap` on the process `PATH`.
+pub fn find_bwrap() -> Option<PathBuf> {
+    find_bwrap_in(std::env::var_os("PATH").as_deref())
+}
+
+/// Testable variant of [`find_bwrap`] that searches an explicit `PATH` value.
+pub fn find_bwrap_in(path: Option<&OsStr>) -> Option<PathBuf> {
+    find_executable_in(BWRAP_BINARY, path)
+}
+
+fn find_executable_in(name: &str, path: Option<&OsStr>) -> Option<PathBuf> {
+    let path = path?;
+    std::env::split_paths(path).find_map(|dir| {
+        let candidate = dir.join(name);
+        is_executable(&candidate).then_some(candidate)
+    })
+}
+
+/// Resolves a bare shell name so Bubblewrap does not depend on the cleared
+/// environment to find the inner shell.
+fn resolve_program(name: &str) -> String {
+    if name.contains('/') {
+        return name.to_owned();
+    }
+    find_executable_in(name, std::env::var_os("PATH").as_deref())
+        .map(|path| path.display().to_string())
+        .unwrap_or_else(|| name.to_owned())
+}
+
+#[cfg(unix)]
+fn is_executable(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(path)
+        .map(|metadata| metadata.is_file() && metadata.permissions().mode() & 0o111 != 0)
+        .unwrap_or(false)
+}
+
+#[cfg(not(unix))]
+fn is_executable(_path: &Path) -> bool {
+    false
+}
+
+/// Whether a configured environment variable may be passed into the sandbox.
+/// The name must be a normal shell identifier and must not look like a secret
+/// or a shell/loader startup hook.
+pub fn is_safe_env_name(name: &str) -> bool {
+    let name = name.trim();
+    if name.is_empty() {
+        return false;
+    }
+    let mut chars = name.chars();
+    if !chars
+        .next()
+        .is_some_and(|ch| ch.is_ascii_alphabetic() || ch == '_')
+        || !chars.all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+    {
+        return false;
+    }
+    let upper = name.to_ascii_uppercase();
+    if BASE_ENV.contains(&upper.as_str()) || DANGEROUS_ENV.contains(&upper.as_str()) {
+        return false;
+    }
+    if upper == "KEY" || upper.ends_with("_KEY") {
+        return false;
+    }
+    !SECRET_ENV_MARKERS
+        .iter()
+        .any(|marker| upper.contains(marker))
+}
+
+fn add_missing_dirs(
+    args: &mut Vec<String>,
+    created: &mut HashSet<PathBuf>,
+    root: &Path,
+    cwd: &Path,
+) {
+    let Ok(relative) = cwd.strip_prefix(root) else {
+        return;
+    };
+    let mut current = root.to_path_buf();
+    for component in relative.components() {
+        match component {
+            Component::Normal(part) => {
+                current.push(part);
+                if created.insert(current.clone()) {
+                    push_path_arg(args, "--dir", &current);
+                }
+            }
+            Component::CurDir => {}
+            // Canonicalized workspace paths do not contain these; refusing to
+            // guess keeps the mount setup from silently changing the target.
+            _ => return,
+        }
+    }
+}
+
+fn push_path_arg(args: &mut Vec<String>, flag: &str, path: &Path) {
+    args.push(flag.to_owned());
+    args.push(path.display().to_string());
+}
+
+/// POSIX shell single-quoting. The result is safe to paste after `&&` in the
+/// outer wrapper script.
+fn quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\\''"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    fn config() -> SandboxConfig {
+        SandboxConfig {
+            required: true,
+            network: false,
+            env: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn disabled_sandbox_leaves_the_command_unchanged() {
+        let config = SandboxConfig::default();
+        assert_eq!(config.status(), SandboxStatus::Disabled);
+        assert_eq!(
+            config.wrap("cargo test", Path::new("/repo"), "/bin/bash"),
+            Ok("cargo test".to_owned())
+        );
+    }
+
+    #[test]
+    fn missing_bwrap_fails_closed() {
+        let dir =
+            std::env::temp_dir().join(format!("repterm-sandbox-empty-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        assert_eq!(find_bwrap_in(Some(dir.as_os_str())), None);
+        let error = config()
+            .wrap_with_status(
+                SandboxStatus::Unavailable("bubblewrap (bwrap) was not found on PATH".to_owned()),
+                "cargo test",
+                Path::new("/repo"),
+                "/bin/bash",
+            )
+            .unwrap_err();
+        assert!(error.to_string().contains("not found"), "{error}");
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn wrap_binds_only_the_workspace_writable_and_blocks_network() {
+        let wrapped = config().wrap_with(
+            Path::new("/usr/bin/bwrap"),
+            "cargo test",
+            Path::new("/repo/project"),
+            "/bin/bash",
+        );
+        assert!(wrapped.contains("'--ro-bind' '/' '/'"), "{wrapped}");
+        assert!(
+            wrapped.contains("'--bind' '/repo/project' '/repo/project'"),
+            "{wrapped}"
+        );
+        assert!(wrapped.contains("'--unshare-all'"), "{wrapped}");
+        assert!(!wrapped.contains("'--share-net'"), "{wrapped}");
+        assert!(wrapped.contains("'--die-with-parent'"), "{wrapped}");
+        assert!(wrapped.contains("'--clearenv'"), "{wrapped}");
+        assert!(wrapped.contains("'--chdir' '/repo/project'"), "{wrapped}");
+        assert!(
+            wrapped.contains("'/bin/bash' '-c' 'cargo test'"),
+            "{wrapped}"
+        );
+    }
+
+    #[test]
+    fn network_can_be_allowed_explicitly() {
+        let config = SandboxConfig {
+            network: true,
+            ..config()
+        };
+        let wrapped = config.wrap_with(
+            Path::new("/usr/bin/bwrap"),
+            "curl https://example.test",
+            Path::new("/repo"),
+            "/bin/bash",
+        );
+        assert!(wrapped.contains("'--share-net'"), "{wrapped}");
+        assert_eq!(
+            SandboxStatus::Ready(PathBuf::from("/usr/bin/bwrap")).label(true),
+            "bubblewrap (network allowed)"
+        );
+        assert_eq!(
+            SandboxStatus::Ready(PathBuf::from("/usr/bin/bwrap")).label(false),
+            "bubblewrap (network blocked)"
+        );
+    }
+
+    #[test]
+    fn command_is_quoted_so_single_quotes_cannot_escape() {
+        let wrapped = config().wrap_with(
+            Path::new("/usr/bin/bwrap"),
+            "git commit -m 'hello world'",
+            Path::new("/repo"),
+            "/bin/bash",
+        );
+        assert!(
+            wrapped.contains("'git commit -m '\\''hello world'\\'''"),
+            "{wrapped}"
+        );
+    }
+
+    #[test]
+    fn home_is_hidden_and_a_workspace_inside_home_is_recreated() {
+        let home = std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute())
+            .and_then(|path| std::fs::canonicalize(path).ok());
+        let Some(home) = home else {
+            return;
+        };
+        let cwd = home.join("project");
+        let wrapped = config().wrap_with(Path::new("/usr/bin/bwrap"), "ls", &cwd, "/bin/bash");
+        // When HOME is already /tmp, the /tmp tmpfs below covers it.
+        let hidden = if home == Path::new("/tmp") {
+            wrapped.contains("'--tmpfs' '/tmp'")
+        } else {
+            wrapped.contains(&format!("'--tmpfs' '{}'", home.display()))
+        };
+        assert!(hidden, "{wrapped}");
+        assert!(
+            wrapped.contains(&format!("'--dir' '{}'", cwd.display())),
+            "{wrapped}"
+        );
+        assert!(
+            wrapped.contains(&format!("'--bind' '{}' '{}'", cwd.display(), cwd.display())),
+            "{wrapped}"
+        );
+    }
+
+    #[test]
+    fn unsafe_environment_names_are_ignored() {
+        for name in [
+            "AWS_SECRET_ACCESS_KEY",
+            "GITHUB_TOKEN",
+            "DATABASE_PASSWORD",
+            "SSH_AUTH_SOCK",
+            "LD_PRELOAD",
+            "BASH_ENV",
+            "PATH",
+            "HOME",
+            "not a name",
+            "1BAD",
+        ] {
+            assert!(!is_safe_env_name(name), "{name}");
+        }
+        for name in ["CARGO_HOME", "RUSTUP_HOME", "EDITOR", "NO_COLOR"] {
+            assert!(is_safe_env_name(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn configured_safe_environment_is_passed_through() {
+        std::env::set_var("REPTERM_TEST_SANDBOX_ENV", "visible");
+        let config = SandboxConfig {
+            required: true,
+            network: false,
+            env: vec![
+                "REPTERM_TEST_SANDBOX_ENV".to_owned(),
+                "AWS_SECRET_KEY".to_owned(),
+            ],
+        };
+        let wrapped = config.wrap_with(
+            Path::new("/usr/bin/bwrap"),
+            "env",
+            Path::new("/repo"),
+            "/bin/bash",
+        );
+        assert!(
+            wrapped.contains("'REPTERM_TEST_SANDBOX_ENV' 'visible'"),
+            "{wrapped}"
+        );
+        assert!(!wrapped.contains("AWS_SECRET_KEY"), "{wrapped}");
+        std::env::remove_var("REPTERM_TEST_SANDBOX_ENV");
+    }
+}

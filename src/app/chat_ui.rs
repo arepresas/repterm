@@ -69,6 +69,7 @@ impl App {
             rows[2].1 = cwd;
         }
         let preview = request.preview.as_ref();
+        let sandbox_label = is_exec.then(|| self.sandbox_config().label());
         // Writes always prompt and `.git` needs a fresh decision, so a session
         // grant button would promise an effect it cannot have.
         let can_always_allow = is_exec
@@ -96,6 +97,12 @@ impl App {
                 ui.horizontal(|ui| {
                     ui.strong(*label);
                     ui.monospace(value);
+                });
+            }
+            if let Some(label) = &sandbox_label {
+                ui.horizontal(|ui| {
+                    ui.strong("Sandbox");
+                    ui.monospace(label);
                 });
             }
             if let Some(preview) = preview {
@@ -155,6 +162,7 @@ impl App {
         };
         let policy = ExecPolicy::from_config(&self.settings.exec_allowlist);
         let risk = policy.risk(&pending.command);
+        let sandbox_label = self.sandbox_config().label();
         let mut decision = None;
         let modal = egui::Modal::new(egui::Id::unique("repterm-exec-confirm")).show(ctx, |ui| {
             ui.set_width(420.0);
@@ -177,6 +185,7 @@ impl App {
                         .unwrap_or("requires confirmation")
                         .to_owned(),
                 ),
+                ("Sandbox", sandbox_label),
             ] {
                 ui.horizontal(|ui| {
                     ui.strong(label);
