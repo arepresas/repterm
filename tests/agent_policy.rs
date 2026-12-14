@@ -146,3 +146,37 @@ fn dangling_symlink_write_is_denied() {
 
     std::fs::remove_dir_all(&root).ok();
 }
+
+#[test]
+fn read_pdf_follows_the_same_read_only_path_policy() {
+    let root = std::env::temp_dir().join(format!("repterm-e2e-pdf-policy-{}", std::process::id()));
+    let cwd = root.join("repo");
+    std::fs::create_dir_all(cwd.join(".git")).unwrap();
+    let cwd = std::fs::canonicalize(&cwd).unwrap();
+
+    let inside = call("read_pdf", r#"{"path":"report.pdf","reason":"inspect"}"#);
+    assert_eq!(
+        classify_tool(&inside, &cwd, None).unwrap(),
+        ToolDecision::Allow
+    );
+    let outside = call("read_pdf", r#"{"path":"../report.pdf","reason":"inspect"}"#);
+    assert_eq!(
+        classify_tool(&outside, &cwd, None).unwrap(),
+        ToolDecision::Prompt
+    );
+    let git = call(
+        "read_pdf",
+        r#"{"path":".git/config.pdf","reason":"inspect"}"#,
+    );
+    assert_eq!(
+        classify_tool(&git, &cwd, None).unwrap(),
+        ToolDecision::Prompt
+    );
+    let sensitive = call("read_pdf", r#"{"path":".ssh/id.pdf","reason":"inspect"}"#);
+    assert!(matches!(
+        classify_tool(&sensitive, &cwd, None).unwrap(),
+        ToolDecision::Deny(_)
+    ));
+
+    std::fs::remove_dir_all(&root).ok();
+}

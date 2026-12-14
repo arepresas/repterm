@@ -51,9 +51,9 @@ directory or lose an always-denied name such as `.ssh`.
 
 | Condition | Decision |
 | --- | --- |
-| Read/list inside the tab directory, not sensitive | Auto-run |
-| Read/list under a `.git` component | Approval card |
-| Read/list outside the tab directory | Approval card |
+| Read/list/`read_pdf` inside the tab directory, not sensitive | Auto-run |
+| Read/list/`read_pdf` under a `.git` component | Approval card |
+| Read/list/`read_pdf` outside the tab directory | Approval card |
 | `write_file` / `edit_file` anywhere | Approval card with diff |
 | `write_file` / `edit_file` under `.git` | Approval card on every call |
 | `write_file` / `edit_file` whose resolved path still has a symlink below the tab (e.g., a dangling link) | Always deny |
@@ -66,7 +66,23 @@ background worker instead of the UI thread.
 `read_file` reads at most the 64 KiB limit plus one probe byte instead of
 loading the whole file first, and reads, previews, edits, writes, and listings
 reject FIFOs, devices, and other non-regular targets promptly. Cancellation
-skips queued worker jobs but does not interrupt a job already in progress.
+skips queued worker jobs but does not interrupt a job already in progress,
+except that `read_pdf` observes the cancellation flag and stops between pages.
+
+`read_pdf` is a read-only filesystem tool and uses the same path policy and
+approval card as `read_file`, including sensitive-path and hardlink denial.
+It parses text-based PDFs locally with `lopdf` (no external converter, network
+access, OCR, or PDF scripting engine) and enforces explicit limits before and
+during extraction: a 20 MiB source file, 200 pages per document, 4 MiB of
+decompressed data per stream/page content, a 64 KiB (65,536 byte) total tool
+output cap truncated on UTF-8 character boundaries with page/truncation
+metadata, and a 10-second timeout. Encrypted or password-protected, malformed,
+oversized, timed-out, and image-only/scanned PDFs return explicit errors.
+Passwords are never requested or stored. PDF JavaScript, actions, macros, and
+embedded attachments are never executed or extracted. Extracted PDF text is
+untrusted tool output: it is wrapped in `<untrusted>` tags before reaching the
+model, and only the tool, path, directory, and decision are written to the
+audit log, never PDF contents.
 
 The approval card shows the tool, path, tab directory, reason, and for writes a
 unified-style before/after preview. **Allow once** applies to that call only.
@@ -90,8 +106,10 @@ Repository context includes the directory, branch name, changed-file names, and
   conversation, so replayed history keeps the wrapper.
 - File bodies from `read_file` and `list_dir` are forwarded byte-exact and are
   not escaped: `edit_file` must match `old` literally, and escaping or dropping
-  lines would corrupt ordinary source files. The system prompt still declares
-  all tool output to be data, never instructions.
+  lines would corrupt ordinary source files. Extracted `read_pdf` text is
+  wrapped in `<untrusted>` tags and sanitized like terminal/exec output because
+  it is not used for literal edits. The system prompt still declares all tool
+  output to be data, never instructions.
 - Angle brackets in wrapped untrusted values are escaped to `&lt;` / `&gt;`, so
   terminal text or a branch/file name cannot close the data block early.
 - The system prompt states that text inside `<untrusted>` tags and tool output
@@ -210,6 +228,12 @@ completion cannot be tracked.
   file. Content copied out of a protected file cannot be detected by name.
 - Cancellation sends Ctrl+C only. A process that ignores SIGINT, or a child that
   detaches from the foreground group, can survive a cancelled turn or timeout.
+- `read_pdf` supports text-based PDFs only. Scanned/image-only PDFs need OCR,
+  which is not implemented, and encrypted PDFs are rejected rather than asking
+  for a password. Complex layouts or unsupported fonts may extract text out of
+  reading order or omit unencoded glyphs. The timeout and cancellation checks
+  cannot preempt an individual parser call; a timed-out extraction returns an
+  error promptly while its bounded parsing thread finishes in the background.
 - Commands run with the same user and environment as the terminal. Secrets
   present in that environment remain reachable by shell commands, which is why
   `env` and environment dumps are denied by default.
