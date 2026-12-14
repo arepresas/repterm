@@ -30,42 +30,54 @@ mod unix {
         io::Error::last_os_error()
     }
 
-    #[cfg(any(target_os = "linux", target_os = "dragonfly"))]
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "l4re",
+        target_os = "emscripten",
+        target_os = "dragonfly",
+        target_os = "hurd",
+        target_os = "redox"
+    ))]
     unsafe fn clear_errno() {
         *libc::__errno_location() = 0;
     }
 
-    #[cfg(any(
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "tvos",
-        target_os = "watchos",
-        target_os = "visionos",
-        target_os = "freebsd"
-    ))]
+    #[cfg(any(target_vendor = "apple", target_os = "freebsd"))]
     unsafe fn clear_errno() {
         *libc::__error() = 0;
     }
 
-    #[cfg(any(target_os = "android", target_os = "netbsd", target_os = "openbsd"))]
+    #[cfg(any(
+        target_os = "android",
+        target_os = "netbsd",
+        target_os = "openbsd",
+        target_os = "cygwin",
+        target_os = "nuttx",
+        target_env = "newlib"
+    ))]
     unsafe fn clear_errno() {
         *libc::__errno() = 0;
     }
 
-    #[cfg(not(any(
-        target_os = "linux",
-        target_os = "dragonfly",
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "tvos",
-        target_os = "watchos",
-        target_os = "visionos",
-        target_os = "freebsd",
-        target_os = "android",
-        target_os = "netbsd",
-        target_os = "openbsd"
-    )))]
-    unsafe fn clear_errno() {}
+    #[cfg(any(target_os = "solaris", target_os = "illumos"))]
+    unsafe fn clear_errno() {
+        *libc::___errno() = 0;
+    }
+
+    #[cfg(any(target_os = "nto", target_os = "qnx"))]
+    unsafe fn clear_errno() {
+        *libc::__get_errno_ptr() = 0;
+    }
+
+    #[cfg(target_os = "aix")]
+    unsafe fn clear_errno() {
+        *libc::_Errno() = 0;
+    }
+
+    #[cfg(target_os = "haiku")]
+    unsafe fn clear_errno() {
+        *libc::_errnop() = 0;
+    }
 
     fn open_dir_at(dir: &OwnedFd, name: &CStr, flags: i32) -> io::Result<OwnedFd> {
         let fd = unsafe { libc::openat(dir.as_raw_fd(), name.as_ptr(), flags, 0) };
