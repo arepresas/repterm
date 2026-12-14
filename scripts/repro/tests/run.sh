@@ -694,7 +694,7 @@ printf 'CONFIRMED\n' > "$RUN_DIR/verdict.txt"
 export GH_LOG="$TMP/run-no-bwrap.gh.log"
 : > "$GH_LOG"
 set +e
-BW_OUT="$(PATH="$NOBWRAP:$TMP/bin:$PATH" \
+BW_OUT="$(clean_env PATH="$NOBWRAP:$TMP/bin:$PATH" \
   GITHUB_REPOSITORY="owner/repo" \
   GH_STATUS="needs-info" \
   DISPLAY=:0 \
