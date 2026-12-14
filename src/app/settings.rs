@@ -25,9 +25,16 @@ pub(super) struct SettingsForm {
     pub remember_session: bool,
     pub history_suggestions: bool,
     pub palette_history: Vec<String>,
+    pub include_terminal_context: bool,
+    pub send_session_id: bool,
+    pub selection_requires_shift: bool,
+    pub show_footer: bool,
+    pub notify_threshold_secs: Option<u64>,
+    pub focus_on_notification_click: bool,
     pub agent_exec: bool,
     pub exec_allowlist: String,
     pub agent_max_rounds: u8,
+    pub save_error: Option<String>,
 }
 
 impl SettingsForm {
@@ -50,6 +57,12 @@ impl SettingsForm {
             remember_session: settings.remember_session,
             history_suggestions: settings.history_suggestions,
             palette_history: settings.palette_history.clone(),
+            include_terminal_context: settings.include_terminal_context,
+            send_session_id: settings.send_session_id,
+            selection_requires_shift: settings.selection_requires_shift,
+            show_footer: settings.show_footer,
+            notify_threshold_secs: settings.notify_threshold_secs,
+            focus_on_notification_click: settings.focus_on_notification_click,
             agent_exec: settings.agent_exec,
             exec_allowlist: settings.exec_allowlist.join("\n"),
             // Normalize persisted values so the combo box matches the rounds
@@ -58,6 +71,7 @@ impl SettingsForm {
                 4 | 16 => settings.agent_max_rounds,
                 _ => 8,
             },
+            save_error: None,
         }
     }
 
@@ -74,12 +88,12 @@ impl SettingsForm {
             base_url: self.base_url.trim().to_owned(),
             api_key: self.api_key.clone(),
             model: self.model.trim().to_owned(),
-            include_terminal_context: true,
-            send_session_id: false,
-            selection_requires_shift: false,
-            show_footer: true,
-            notify_threshold_secs: Some(notifications::DEFAULT_THRESHOLD_SECS),
-            focus_on_notification_click: true,
+            include_terminal_context: self.include_terminal_context,
+            send_session_id: self.send_session_id,
+            selection_requires_shift: self.selection_requires_shift,
+            show_footer: self.show_footer,
+            notify_threshold_secs: self.notify_threshold_secs,
+            focus_on_notification_click: self.focus_on_notification_click,
             theme: self.theme.clone(),
             font_family: self.font_family.clone(),
             font_size: self.font_size,
@@ -124,13 +138,6 @@ impl App {
         }
         self.themes = theme::load_all();
         self.settings_form = SettingsForm::from_settings(&self.settings);
-        self.settings_include_terminal = self.settings.include_terminal_context;
-        self.settings_send_session_id = self.settings.send_session_id;
-        self.settings_selection_shift = self.settings.selection_requires_shift;
-        self.settings_show_footer = self.settings.show_footer;
-        self.settings_notify_threshold = self.settings.notify_threshold_secs;
-        self.settings_focus_on_click = self.settings.focus_on_notification_click;
-        self.settings_save_error = None;
         self.settings_open = true;
         self.load_models(ctx);
     }
@@ -185,11 +192,6 @@ impl App {
         if let Some(saved) = self.settings_snapshot.take() {
             self.settings = saved.clone();
             self.settings_form = SettingsForm::from_settings(&saved);
-            self.settings_include_terminal = saved.include_terminal_context;
-            self.settings_send_session_id = saved.send_session_id;
-            self.settings_selection_shift = saved.selection_requires_shift;
-            self.settings_show_footer = saved.show_footer;
-            self.settings_save_error = None;
         }
         self.history.set_enabled(self.settings.history_suggestions);
         self.settings_open = false;
@@ -203,15 +205,9 @@ impl App {
         self.poll_models(ctx);
 
         let mut form = self.settings_form.clone();
-        let mut include = self.settings_include_terminal;
-        let mut send_session_id = self.settings_send_session_id;
-        let mut selection_shift = self.settings_selection_shift;
-        let mut show_footer = self.settings_show_footer;
-        let mut notify_threshold = self.settings_notify_threshold;
-        let mut focus_on_click = self.settings_focus_on_click;
         let mut clear_session = false;
         let mut action = SettingsAction::None;
-        let save_error = self.settings_save_error.clone().unwrap_or_default();
+        let save_error = form.save_error.clone().unwrap_or_default();
         let models = self.model_list.clone();
         let loading = self.models_loading;
         let model_error = self.model_error.clone();
@@ -286,16 +282,22 @@ impl App {
                     }
                 }
 
-                ui.checkbox(&mut include, "Include terminal context");
+                ui.checkbox(
+                    &mut form.include_terminal_context,
+                    "Include terminal context",
+                );
                 ui.weak("Includes the selection and latest lines. May contain secrets.");
                 ui.checkbox(
-                    &mut send_session_id,
+                    &mut form.send_session_id,
                     "Include session ID in chat requests",
                 );
                 ui.weak(
                     "Sends a random per-session identifier. No user data, and never logged.",
                 );
-                ui.checkbox(&mut selection_shift, "Selection requires Shift")
+                ui.checkbox(
+                    &mut form.selection_requires_shift,
+                    "Selection requires Shift",
+                )
                     .on_hover_text(
                         "Drag with Shift to select. Plain drag goes to apps that capture the mouse (opencode, Herdr).",
                     );
@@ -329,27 +331,30 @@ impl App {
                             }
                         });
                 });
-                ui.checkbox(&mut show_footer, "Show session footer")
+                ui.checkbox(&mut form.show_footer, "Show session footer")
                     .on_hover_text("Shows directory, shell, tab, CPU/RAM, model and clock at the bottom.");
                 ui.horizontal(|ui| {
                     ui.label("Notify on long tasks");
-                    let selected = notifications::threshold_label(notify_threshold);
+                    let selected = notifications::threshold_label(form.notify_threshold_secs);
                     egui::ComboBox::from_id_salt("notify-threshold")
                         .selected_text(selected)
                         .show_ui(ui, |ui| {
                             for &(value, label) in notifications::THRESHOLD_CHOICES {
                                 if ui
-                                    .selectable_label(notify_threshold == value, label)
+                                    .selectable_label(form.notify_threshold_secs == value, label)
                                     .clicked()
                                 {
-                                    notify_threshold = value;
+                                    form.notify_threshold_secs = value;
                                 }
                             }
                         });
                 });
 
                 ui.weak("Desktop notifications and tab badges for commands that finish in the background.");
-                ui.checkbox(&mut focus_on_click, "Focus terminal on notification click");
+                ui.checkbox(
+                    &mut form.focus_on_notification_click,
+                    "Focus terminal on notification click",
+                );
 
                 ui.checkbox(&mut form.history_suggestions, "Local history suggestions")
                     .on_hover_text(
@@ -511,13 +516,7 @@ impl App {
             });
 
         self.settings_form = form;
-        self.settings_include_terminal = include;
-        self.settings_send_session_id = send_session_id;
-        self.settings_selection_shift = selection_shift;
-        self.settings_show_footer = show_footer;
-        self.settings_notify_threshold = notify_threshold;
-        self.settings_focus_on_click = focus_on_click;
-        self.settings_save_error = if save_error.is_empty() {
+        self.settings_form.save_error = if save_error.is_empty() {
             None
         } else {
             Some(save_error)
@@ -546,28 +545,21 @@ impl App {
                         .unwrap_or_else(|| self.settings.clone());
                     to_save.remember_session = false;
                     if let Err(err) = to_save.save() {
-                        self.settings_save_error = Some(err.to_string());
+                        self.settings_form.save_error = Some(err.to_string());
                     }
                 }
-                Err(err) => self.settings_save_error = Some(err.to_string()),
+                Err(err) => self.settings_form.save_error = Some(err.to_string()),
             }
         }
 
-        let mut preview = self.settings_form.to_settings();
-        preview.include_terminal_context = self.settings_include_terminal;
-        preview.send_session_id = self.settings_send_session_id;
-        preview.selection_requires_shift = self.settings_selection_shift;
-        preview.show_footer = self.settings_show_footer;
-        preview.notify_threshold_secs = self.settings_notify_threshold;
-        preview.focus_on_notification_click = self.settings_focus_on_click;
-        self.settings = preview;
+        self.settings = self.settings_form.to_settings();
         self.history.set_enabled(self.settings.history_suggestions);
 
         match action {
             SettingsAction::Refresh => self.load_models(ctx),
             SettingsAction::Cancel => self.cancel_settings(),
             SettingsAction::Save => match self.settings_form.validate() {
-                Err(message) => self.settings_save_error = Some(message.to_owned()),
+                Err(message) => self.settings_form.save_error = Some(message.to_owned()),
                 Ok(()) => match self.settings.save() {
                     Ok(()) => {
                         let was_enabled = self
@@ -582,14 +574,12 @@ impl App {
                         }
                         self.settings_snapshot = None;
                         self.settings_open = false;
-                        self.settings_save_error = None;
-                        self.settings_notify_threshold = self.settings.notify_threshold_secs;
-                        self.settings_focus_on_click = self.settings.focus_on_notification_click;
+                        self.settings_form.save_error = None;
                         // Existing panes keep running without prompt hooks; writing
                         // the hook setup to their PTY could corrupt a foreground
                         // process's stdin. New tabs get hooks at spawn instead.
                     }
-                    Err(err) => self.settings_save_error = Some(err.to_string()),
+                    Err(err) => self.settings_form.save_error = Some(err.to_string()),
                 },
             },
             SettingsAction::None => {}
@@ -625,9 +615,16 @@ mod tests {
             remember_session: true,
             history_suggestions: false,
             palette_history: vec!["command.new-tab".into()],
+            include_terminal_context: false,
+            send_session_id: true,
+            selection_requires_shift: true,
+            show_footer: false,
+            notify_threshold_secs: None,
+            focus_on_notification_click: false,
             agent_exec: true,
             exec_allowlist: "ls\nmake test\n".into(),
             agent_max_rounds: 16,
+            save_error: None,
         };
         assert_eq!(form.validate(), Err("base_url required"));
         form.base_url = "http://localhost:4000/v1".into();
@@ -639,10 +636,54 @@ mod tests {
         assert_eq!(settings.agent_max_rounds, 16);
         assert!(!settings.history_suggestions);
         assert_eq!(settings.palette_history, vec!["command.new-tab".to_owned()]);
+        assert!(!settings.include_terminal_context);
+        assert!(settings.send_session_id);
+        assert!(settings.selection_requires_shift);
+        assert!(!settings.show_footer);
+        assert_eq!(settings.notify_threshold_secs, None);
+        assert!(!settings.focus_on_notification_click);
         assert_eq!(
             settings.exec_allowlist,
             vec!["ls".to_owned(), "make test".to_owned()]
         );
+    }
+
+    #[test]
+    fn settings_form_round_trips_form_only_fields() {
+        let settings = crate::settings::Settings {
+            include_terminal_context: false,
+            send_session_id: true,
+            selection_requires_shift: true,
+            show_footer: false,
+            notify_threshold_secs: Some(30),
+            focus_on_notification_click: false,
+            ..Default::default()
+        };
+        let mut form = SettingsForm::from_settings(&settings);
+        assert_eq!(form.save_error, None);
+        assert!(!form.include_terminal_context);
+        assert!(form.send_session_id);
+        assert!(form.selection_requires_shift);
+        assert!(!form.show_footer);
+        assert_eq!(form.notify_threshold_secs, Some(30));
+        assert!(!form.focus_on_notification_click);
+
+        form.include_terminal_context = true;
+        form.send_session_id = false;
+        form.selection_requires_shift = false;
+        form.show_footer = true;
+        form.notify_threshold_secs = None;
+        form.focus_on_notification_click = true;
+        form.save_error = Some("not persisted".into());
+
+        let updated = form.to_settings();
+        assert!(updated.include_terminal_context);
+        assert!(!updated.send_session_id);
+        assert!(!updated.selection_requires_shift);
+        assert!(updated.show_footer);
+        assert_eq!(updated.notify_threshold_secs, None);
+        assert!(updated.focus_on_notification_click);
+        assert_eq!(SettingsForm::from_settings(&updated).save_error, None);
     }
 
     #[test]

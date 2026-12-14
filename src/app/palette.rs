@@ -1,6 +1,7 @@
 use super::block_ui::BlockAction;
 use super::keymap::close_tab;
-use super::{clip_title, App};
+use super::titles::clip_title;
+use super::App;
 use crate::gitinfo::{branches, open_url, BranchInfo};
 use crate::tabs::SplitAxis;
 use crate::workflows::Workflow;
