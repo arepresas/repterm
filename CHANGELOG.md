@@ -2,6 +2,32 @@
 
 All notable changes to this project are documented here.
 
+## [0.8.0](https://github.com/arepresas/repterm/compare/v0.7.0...v0.8.0) (2026-12-14)
+
+
+### Features
+
+* **ci:** agent auto triage area duplicates needs info gate ([#79](https://github.com/arepresas/repterm/issues/79)) ([#129](https://github.com/arepresas/repterm/issues/129)) ([7eae03a](https://github.com/arepresas/repterm/commit/7eae03a5583406631697ba43e2b90ae459361935))
+* **ci:** agent docs sync controls table and settings drift fixer ([#81](https://github.com/arepresas/repterm/issues/81)) ([#133](https://github.com/arepresas/repterm/issues/133)) ([8d67c23](https://github.com/arepresas/repterm/commit/8d67c23354366f23e0c46d45a622c3deb012cf28))
+* **ci:** agent flaky test hunter with quarantine prs ([#80](https://github.com/arepresas/repterm/issues/80)) ([#128](https://github.com/arepresas/repterm/issues/128)) ([372d604](https://github.com/arepresas/repterm/commit/372d604e4f22449ed623900be4c754e02c5b7fbb))
+* **ci:** agent release readiness semver changelog deb smoke ([#85](https://github.com/arepresas/repterm/issues/85)) ([#131](https://github.com/arepresas/repterm/issues/131)) ([afa9311](https://github.com/arepresas/repterm/commit/afa9311442abeca79903ceaf04a9e278b6d1880a))
+* **ci:** agent secfix audit to tested cargo lock fix prs ([#82](https://github.com/arepresas/repterm/issues/82)) ([#132](https://github.com/arepresas/repterm/issues/132)) ([0288e65](https://github.com/arepresas/repterm/commit/0288e658ac6a8eec9b5c29ff4b388a5e1a7dad62))
+* **ci:** auto retry agent todo failures with cap no infinite loop ([#112](https://github.com/arepresas/repterm/issues/112)) ([#122](https://github.com/arepresas/repterm/issues/122)) ([1eb5065](https://github.com/arepresas/repterm/commit/1eb5065b58450e7f4aaed4ec0e414c3ad6dc0820))
+* **ci:** harden supply chain deny codeql sbom signed releases faster ci ([#64](https://github.com/arepresas/repterm/issues/64)) ([#135](https://github.com/arepresas/repterm/issues/135)) ([9e054ca](https://github.com/arepresas/repterm/commit/9e054caf1e65969ad791747ec566df24236a11a4))
+* **ci:** integration and e2e test harness headless pty gui smoke ([#110](https://github.com/arepresas/repterm/issues/110)) ([#136](https://github.com/arepresas/repterm/issues/136)) ([0552f7d](https://github.com/arepresas/repterm/commit/0552f7d9c5e5bb209534afc26595c077d4769f02))
+* **ci:** show agent review agent fix review as check runs on the pr ([#111](https://github.com/arepresas/repterm/issues/111)) ([#123](https://github.com/arepresas/repterm/issues/123)) ([5a7cc2a](https://github.com/arepresas/repterm/commit/5a7cc2a41750ce3e115108d3149acba3d2b37796))
+* **llm:** agent sandbox hardening policy engine audit log prompt injection guards ([#67](https://github.com/arepresas/repterm/issues/67)) ([#137](https://github.com/arepresas/repterm/issues/137)) ([baf9129](https://github.com/arepresas/repterm/commit/baf9129cbb57cd1a6a506ead5c876f2fd25e1f82))
+* **llm:** workflows library reusable yaml commands and ai params ([#74](https://github.com/arepresas/repterm/issues/74)) ([#134](https://github.com/arepresas/repterm/issues/134)) ([812a661](https://github.com/arepresas/repterm/commit/812a66124c5f68a061f7c73dcb5e2680247acd4c))
+* **tabs:** command palette ctrl k fuzzy actions tabs git ai ([#68](https://github.com/arepresas/repterm/issues/68)) ([#130](https://github.com/arepresas/repterm/issues/130)) ([234697c](https://github.com/arepresas/repterm/commit/234697ce4d18680b438ecdd6d49592890e5731a5))
+
+
+### Bug Fixes
+
+* **app:** rustsec 2026 0649 deserializing rawvalue from map skips json validation ([#114](https://github.com/arepresas/repterm/issues/114)) ([#127](https://github.com/arepresas/repterm/issues/127)) ([9bb5fb2](https://github.com/arepresas/repterm/commit/9bb5fb228cae4555c215a0c4be0f1875e4acbb88))
+* **app:** rustsec 2026 0650 parsing value from untrusted input can overflow stack ([#115](https://github.com/arepresas/repterm/issues/115)) ([#126](https://github.com/arepresas/repterm/issues/126)) ([67750a8](https://github.com/arepresas/repterm/commit/67750a86ec0399f6a3335382829ecdba5ceb941e))
+* **ci:** make --area optional in commit-title helper ([#124](https://github.com/arepresas/repterm/issues/124)) ([7b4ad53](https://github.com/arepresas/repterm/commit/7b4ad53f22d2cf2637546b5187fa466f94c61f5f))
+* **tools:** rename exec nonce to tag for CodeQL ([#147](https://github.com/arepresas/repterm/issues/147)) ([16ac1fb](https://github.com/arepresas/repterm/commit/16ac1fba47dfd4c739538d32cd69d650693bc34d))
+
 ## [0.7.0](https://github.com/arepresas/repterm/compare/v0.6.0...v0.7.0) (2026-12-08)
 
 
