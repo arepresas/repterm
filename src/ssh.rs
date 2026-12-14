@@ -337,7 +337,11 @@ pub fn remote_probe_command() -> &'static str {
 /// While one is visible OpenSSH is reading the answer from the tty, and a
 /// queued marker probe would be discarded or consumed as that answer.
 pub fn is_auth_prompt(line: &str) -> bool {
-    let line = line.to_ascii_lowercase();
+    // OpenSSH prompts follow the client locale, so match the password and
+    // confirmation wording of the common locales as well as English. A false
+    // positive only defers the marker probe; a miss would feed the probe to
+    // the authentication prompt as its answer.
+    let line = line.to_lowercase();
     [
         "password",
         "passphrase",
@@ -347,6 +351,25 @@ pub fn is_auth_prompt(line: &str) -> bool {
         "verification code",
         "one-time password",
         "enter pin",
+        // French
+        "mot de passe",
+        "phrase de passe",
+        "(oui/non",
+        // German
+        "passwort",
+        "ja/nein",
+        // Spanish and Portuguese
+        "contraseña",
+        "senha",
+        // Dutch and Polish
+        "wachtwoord",
+        "hasło",
+        // Russian, Chinese, Japanese and Korean
+        "пароль",
+        "(да/нет",
+        "密码",
+        "パスワード",
+        "비밀번호",
     ]
     .iter()
     .any(|needle| line.contains(needle))
@@ -593,6 +616,14 @@ Host staging backup
         assert!(is_auth_prompt(
             "The authenticity of host 'prod' can't be established."
         ));
+        // Localized OpenSSH prompts must defer the probe too.
+        assert!(is_auth_prompt("deploy@prod mot de passe : "));
+        assert!(is_auth_prompt("Passwort: "));
+        assert!(is_auth_prompt("contraseña: "));
+        assert!(is_auth_prompt("digite a senha: "));
+        assert!(is_auth_prompt("wachtwoord: "));
+        assert!(is_auth_prompt("hasło: "));
+        assert!(is_auth_prompt("пароль: "));
         assert!(!is_auth_prompt("deploy@prod:~/src$ "));
         assert!(!is_auth_prompt("Authenticated to prod."));
     }

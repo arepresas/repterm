@@ -161,7 +161,9 @@ impl App {
                             let response = ui.selectable_label(selected, label);
                             if response.clicked() {
                                 clicked = Some(row);
-                                connect = selected && response.double_clicked();
+                            }
+                            if response.double_clicked() {
+                                connect = true;
                             }
                             if let Some(identity) = &host.identity_file {
                                 ui.weak(format!("  identity: {identity}"));

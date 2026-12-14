@@ -57,10 +57,12 @@ pub(super) fn apply_action(
                                 match crate::ssh::remote_marker_setup_command(&shell) {
                                     Some(setup) => {
                                         if let Some(pane) = tabs.pane_mut(tab_id) {
-                                            pane.backend.process_command(BackendCommand::Write(
-                                                setup.into_bytes(),
-                                            ));
-                                            pane.notification_hooks = true;
+                                            if !pane.notification_hooks {
+                                                pane.backend.process_command(
+                                                    BackendCommand::Write(setup.into_bytes()),
+                                                );
+                                                pane.notification_hooks = true;
+                                            }
                                         }
                                     }
                                     None => log::warn!(
@@ -113,9 +115,10 @@ pub(super) fn apply_action(
             }
         }
         Action::ResetTitle => {
-            if let Some(remote) = tabs.pane_remote(tab_id) {
-                let label = remote.label();
-                if tabs.set_pane_title(tab_id, label) {
+            if tabs.pane_remote(tab_id).is_some() {
+                // The tab row already prefixes "ssh <label>"; putting the
+                // label in the pane title too would show the host twice.
+                if tabs.set_pane_title(tab_id, "shell".to_owned()) {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Title("repterm".to_owned()));
                 }
                 return false;
@@ -156,9 +159,7 @@ pub(super) fn apply_action(
         }
         Action::ChildExited(code) => {
             log::debug!("pane {tab_id} shell exited with code {code:?}");
-            if let Some(pane) = tabs.pane_mut(tab_id) {
-                pane.running = false;
-            }
+            tabs.mark_pane_exited(tab_id, code);
         }
         Action::Ignore => {}
     }
