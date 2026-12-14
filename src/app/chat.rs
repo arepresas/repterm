@@ -381,7 +381,7 @@ impl App {
                 );
                 if stale {
                     if let Some(turn) = self.chat.turn.as_mut() {
-                        audit_file_call(&request.call, &turn.cwd, ExecDecision::Deny);
+                        audit_file_call(&request.call, &turn.cwd, ExecDecision::Deny, Some(&request.key.path));
                         turn.stopped = true;
                     }
                     self.advance_tools(ctx);
@@ -410,8 +410,12 @@ impl App {
                 break;
             }
             match next_tool_action_with_policy(&turn, &self.allowed_tools, &policy) {
-                ToolAction::Execute { call, grant } => {
-                    turn.consume_once(&call);
+                ToolAction::Execute {
+                    call,
+                    grant,
+                    approved_path,
+                } => {
+                    turn.consume_once(&call, approved_path.as_deref());
                     if is_exec_call(&call) {
                         if !self.settings.agent_exec {
                             turn.outcomes.push(ToolOutcome {
@@ -474,11 +478,12 @@ impl App {
                             Grant::Once => ExecDecision::Approve,
                             Grant::Session => ExecDecision::SessionAllow,
                         };
-                        audit_file_call(&call, &turn.cwd, decision);
-                        let (rx, cancel) = self.chat.fs_worker.execute(
+                        audit_file_call(&call, &turn.cwd, decision, approved_path.as_deref());
+                        let (rx, cancel) = self.chat.fs_worker.execute_approved(
                             call.clone(),
                             turn.cwd.clone(),
                             std::env::var("HOME").ok(),
+                            approved_path.clone(),
                         );
                         self.chat.pending_fs = Some(PendingFs {
                             request: PendingFsRequest::Execute { call },
@@ -503,7 +508,7 @@ impl App {
                             );
                         }
                     } else {
-                        audit_file_call(&call, &turn.cwd, ExecDecision::Deny);
+                        audit_file_call(&call, &turn.cwd, ExecDecision::Deny, None);
                     }
                     turn.outcomes.push(ToolOutcome {
                         call_id: call.id.clone(),
@@ -514,13 +519,14 @@ impl App {
                 }
                 ToolAction::Ask(request) => {
                     if !is_exec_call(&request.call) {
-                        audit_file_call(&request.call, &turn.cwd, ExecDecision::Prompt);
+                        audit_file_call(&request.call, &turn.cwd, ExecDecision::Prompt, Some(&request.key.path));
                     }
                     if request.key.tool.is_write() {
-                        let (rx, cancel) = self.chat.fs_worker.preview(
+                        let (rx, cancel) = self.chat.fs_worker.preview_approved(
                             request.call.clone(),
                             turn.cwd.clone(),
                             std::env::var("HOME").ok(),
+                            Some(request.key.path.clone()),
                         );
                         self.chat.pending_fs = Some(PendingFs {
                             request: PendingFsRequest::Preview { request },
@@ -602,7 +608,7 @@ impl App {
                             );
                         }
                     } else {
-                        audit_file_call(&request.call, &turn.cwd, ExecDecision::Deny);
+                        audit_file_call(&request.call, &turn.cwd, ExecDecision::Deny, Some(&request.key.path));
                     }
                 }
             }
@@ -627,7 +633,7 @@ impl App {
                         );
                     }
                 } else {
-                    audit_file_call(&request.call, &turn.cwd, ExecDecision::Deny);
+                    audit_file_call(&request.call, &turn.cwd, ExecDecision::Deny, Some(&request.key.path));
                 }
             }
             if let Some(PendingFsRequest::Preview { request }) = self
@@ -636,7 +642,7 @@ impl App {
                 .as_ref()
                 .map(|pending| &pending.request)
             {
-                audit_file_call(&request.call, &turn.cwd, ExecDecision::Deny);
+                audit_file_call(&request.call, &turn.cwd, ExecDecision::Deny, Some(&request.key.path));
             }
         }
     }

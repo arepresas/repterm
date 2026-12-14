@@ -1,4 +1,5 @@
 use crate::gitinfo::expand_home;
+use crate::safe_fs;
 use lopdf::{Dictionary, Object, StringFormat};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -215,12 +216,15 @@ fn normalize(path: &Path) -> PathBuf {
     result
 }
 
+fn lexical_path(raw: &str, cwd: &Path, home: Option<&str>) -> PathBuf {
+    match expand_home(raw, home) {
+        Some(expanded) => normalize(Path::new(&expanded)),
+        None => normalize(&cwd.join(raw)),
+    }
+}
+
 pub fn resolve_path(raw: &str, cwd: &Path, home: Option<&str>) -> Result<PathBuf, String> {
-    let path = match expand_home(raw, home) {
-        Some(expanded) => PathBuf::from(expanded),
-        None => cwd.join(raw),
-    };
-    let path = normalize(&path);
+    let path = lexical_path(raw, cwd, home);
     let mut missing = Vec::new();
     let mut ancestor = path.as_path();
     loop {
@@ -331,11 +335,23 @@ fn hardlinked_reason(_path: &Path) -> Option<&'static str> {
 /// Applies the filesystem policy. Writes always prompt so the UI can show a
 /// diff; reads inside the tab directory run automatically; sensitive paths are
 /// denied before any permission can be granted.
+#[allow(dead_code)]
 pub fn classify_tool(
     call: &ToolCall,
     cwd: &Path,
     home: Option<&str>,
 ) -> Result<ToolDecision, String> {
+    classify_tool_with_path(call, cwd, home).map(|(decision, _)| decision)
+}
+
+/// Same policy decision as [`classify_tool`], also returning the resolved path
+/// that was evaluated. The approval/turn loop binds execution to this exact
+/// path so a later symlink swap cannot substitute a different target.
+pub fn classify_tool_with_path(
+    call: &ToolCall,
+    cwd: &Path,
+    home: Option<&str>,
+) -> Result<(ToolDecision, PathBuf), String> {
     let name =
         ToolName::from_str(&call.name).ok_or_else(|| format!("Unknown tool: {}", call.name))?;
     if name == ToolName::Exec {
@@ -348,81 +364,116 @@ pub fn classify_tool(
     // `~/.ssh -> ~/dotfiles/ssh` would otherwise lose the sensitive name after
     // canonicalization and fall back to an approval prompt.
     if let Some(reason) = sensitive_path_reason(Path::new(&raw)) {
-        return Ok(ToolDecision::Deny(reason));
+        return Ok((ToolDecision::Deny(reason), PathBuf::from(raw.clone())));
     }
     let path = resolve_path(&raw, cwd, home)?;
     if let Some(reason) = sensitive_path_reason(&path) {
-        return Ok(ToolDecision::Deny(reason));
+        return Ok((ToolDecision::Deny(reason), path));
     }
     if let Some(reason) = hardlinked_reason(&path) {
-        return Ok(ToolDecision::Deny(reason));
+        return Ok((ToolDecision::Deny(reason), path));
     }
     if name.is_write() {
         // A dangling symlink stays unresolved, so the path still looks like it
         // is inside the tab even though the write would follow it elsewhere.
         if has_symlink_component(&path, cwd) {
-            return Ok(ToolDecision::Deny(
-                "writes through symlinks are always denied",
+            return Ok((
+                ToolDecision::Deny("writes through symlinks are always denied"),
+                path,
             ));
         }
-        return Ok(ToolDecision::Prompt);
+        return Ok((ToolDecision::Prompt, path));
     }
     if requires_fresh_approval(&path) || requires_fresh_approval(Path::new(&raw)) {
-        return Ok(ToolDecision::Prompt);
+        return Ok((ToolDecision::Prompt, path));
     }
     if is_within(&path, cwd) {
-        Ok(ToolDecision::Allow)
+        Ok((ToolDecision::Allow, path))
     } else {
-        Ok(ToolDecision::Prompt)
+        Ok((ToolDecision::Prompt, path))
     }
 }
 
 /// Builds a compact before/after preview for the approval card. It is data for
 /// the human reviewer and is never written to the audit log.
+#[allow(dead_code)]
 pub fn change_preview(call: &ToolCall, cwd: &Path, home: Option<&str>) -> Result<String, String> {
-    let name =
-        ToolName::from_str(&call.name).ok_or_else(|| format!("Unknown tool: {}", call.name))?;
     let args: Value = serde_json::from_str(&call.arguments)
         .map_err(|e| format!("Invalid JSON arguments: {e}"))?;
     let raw = string_field(&args, "path")?;
     let path = resolve_path(&raw, cwd, home)?;
+    change_preview_for_path(call, cwd, &path)
+}
+
+/// Same preview as [`change_preview`], but bound to an already-resolved path
+/// from the policy decision so a swap between classification and card render
+/// cannot show a different file than the one that will be written.
+pub fn change_preview_for_path(call: &ToolCall, cwd: &Path, path: &Path) -> Result<String, String> {
+    let name =
+        ToolName::from_str(&call.name).ok_or_else(|| format!("Unknown tool: {}", call.name))?;
+    let args: Value = serde_json::from_str(&call.arguments)
+        .map_err(|e| format!("Invalid JSON arguments: {e}"))?;
     let (before, after) = match name {
         ToolName::WriteFile => {
             let content = string_field(&args, "content")?;
-            let before = read_preview_text(&path)?;
+            let before = read_preview_text(path, cwd)?;
             (before, content)
         }
         ToolName::EditFile => {
             let old = string_field(&args, "old")?;
             let new = string_field(&args, "new")?;
-            let before = read_preview_text(&path)?;
+            let before = read_preview_text(path, cwd)?;
             let after = before.replacen(&old, &new, 1);
             (before, after)
         }
         _ => return Err("Diff preview is only available for write_file and edit_file".into()),
     };
-    Ok(preview_text(&relative_path(&path, cwd), &before, &after))
+    Ok(preview_text(&relative_path(path, cwd), &before, &after))
 }
 
 /// Reads an existing file for the approval preview without following FIFOs,
 /// devices, or files large enough to stall or exhaust the UI thread. The real
 /// `write_file`/`edit_file` paths keep their own size checks.
-fn read_preview_text(path: &Path) -> Result<String, String> {
-    match std::fs::metadata(path) {
-        Ok(meta) if meta.is_file() && meta.len() <= MAX_WRITE_BYTES as u64 => {
-            match read_bounded_text(path, MAX_WRITE_BYTES) {
-                Ok(read) if !read.truncated => Ok(read.text),
-                Ok(_) => Err("Diff preview is unavailable for this file".into()),
-                Err(err) if err.contains("non-regular") => {
-                    Err("Diff preview is unavailable for this file".into())
-                }
-                Err(err) => Err(err),
+fn read_preview_text(path: &Path, cwd: &Path) -> Result<String, String> {
+    match safe_fs::open_read(path, cwd) {
+        Ok(file) => {
+            let metadata = checked_metadata(&file, "Could not read")?;
+            if metadata.len() as usize > MAX_WRITE_BYTES {
+                return Err("Diff preview is unavailable for this file".into());
             }
+            let mut bytes = Vec::new();
+            let mut bounded = file.take(MAX_WRITE_BYTES as u64 + 1);
+            bounded
+                .read_to_end(&mut bytes)
+                .map_err(|e| format!("Could not read: {e}"))?;
+            if bytes.len() > MAX_WRITE_BYTES {
+                return Err("Diff preview is unavailable for this file".into());
+            }
+            String::from_utf8(bytes).map_err(|e| format!("File is not valid UTF-8: {e}"))
         }
-        Ok(_) => Err("Diff preview is unavailable for this file".into()),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
         Err(err) => Err(format!("Could not read: {err}")),
     }
+}
+
+/// Opens, checks, and reads a regular single-link file via its descriptor.
+fn checked_metadata(file: &std::fs::File, error_prefix: &str) -> Result<std::fs::Metadata, String> {
+    let metadata = file
+        .metadata()
+        .map_err(|e| format!("{error_prefix}: {e}"))?;
+    if !metadata.is_file() {
+        return Err(format!("{error_prefix}: not a regular file"));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if metadata.nlink() > 1 {
+            return Err(
+                "hard-linked files can alias protected paths and are always denied".into(),
+            );
+        }
+    }
+    Ok(metadata)
 }
 
 fn preview_text(label: &str, before: &str, after: &str) -> String {
@@ -493,35 +544,17 @@ struct BoundedText {
 /// Opens a readable regular file without blocking on FIFOs or special files,
 /// and re-checks the type on the opened descriptor so a swap after metadata
 /// lookup still fails promptly instead of hanging the worker.
-fn open_regular_read(path: &Path) -> Result<(File, u64), String> {
-    let metadata = std::fs::metadata(path).map_err(|e| format!("Could not read: {e}"))?;
-    if !metadata.is_file() {
-        return Err("Refusing to read a non-regular file".into());
-    }
-    let mut options = OpenOptions::new();
-    options.read(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NONBLOCK);
-    }
-    let file = options
-        .open(path)
-        .map_err(|e| format!("Could not read: {e}"))?;
-    let metadata = file
-        .metadata()
-        .map_err(|e| format!("Could not read: {e}"))?;
-    if !metadata.is_file() {
-        return Err("Refusing to read a non-regular file".into());
-    }
+fn open_regular_read(path: &Path, cwd: &Path) -> Result<(File, u64), String> {
+    let file = safe_fs::open_read(path, cwd).map_err(|e| format!("Could not read: {e}"))?;
+    let metadata = checked_metadata(&file, "Could not read")?;
     Ok((file, metadata.len()))
 }
 
 /// Reads at most `limit + 1` bytes from a regular UTF-8 file. `truncated` is
 /// true when an additional byte existed, so callers never load an arbitrarily
 /// large file just to discard the tail.
-fn read_bounded_text(path: &Path, limit: usize) -> Result<BoundedText, String> {
-    let (file, file_len) = open_regular_read(path)?;
+fn read_bounded_text(path: &Path, cwd: &Path, limit: usize) -> Result<BoundedText, String> {
+    let (file, file_len) = open_regular_read(path, cwd)?;
     let capacity = file_len.min(limit as u64 + 1) as usize;
     let mut bytes = Vec::with_capacity(capacity);
     file.take(limit as u64 + 1)
@@ -556,16 +589,16 @@ fn read_bounded_text(path: &Path, limit: usize) -> Result<BoundedText, String> {
     })
 }
 
-fn read_text_limited(path: &Path, limit: usize) -> Result<String, String> {
-    let read = read_bounded_text(path, limit)?;
+fn read_text_limited(path: &Path, cwd: &Path, limit: usize) -> Result<String, String> {
+    let read = read_bounded_text(path, cwd, limit)?;
     if read.truncated {
         return Err(format!("File exceeds the limit of {limit} bytes"));
     }
     Ok(read.text)
 }
 
-fn read_file(path: &Path) -> Result<String, String> {
-    let read = read_bounded_text(path, MAX_READ_BYTES)?;
+fn read_file(path: &Path, cwd: &Path) -> Result<String, String> {
+    let read = read_bounded_text(path, cwd, MAX_READ_BYTES)?;
     if !read.truncated {
         return Ok(read.text);
     }
@@ -616,8 +649,8 @@ fn optional_page_number(args: &Value, name: &str) -> Result<Option<u32>, String>
     Ok(Some(value as u32))
 }
 
-fn read_pdf_source(path: &Path) -> Result<Vec<u8>, String> {
-    let (file, file_len) = open_regular_read(path)?;
+fn read_pdf_source(path: &Path, cwd: &Path) -> Result<Vec<u8>, String> {
+    let (file, file_len) = open_regular_read(path, cwd)?;
     if file_len > MAX_PDF_BYTES as u64 {
         return Err(format!(
             "PDF exceeds the {MAX_PDF_BYTES}-byte source file limit"
@@ -1271,6 +1304,7 @@ fn extract_pdf_bytes(
 
 struct PdfExtractionJob {
     path: PathBuf,
+    cwd: PathBuf,
     label: String,
     bounds: PdfPageBounds,
     cancel: Arc<AtomicBool>,
@@ -1301,7 +1335,7 @@ fn pdf_extraction_worker_loop(rx: Receiver<PdfExtractionJob>) {
             Err("PDF extraction timed out".into())
         } else {
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let bytes = read_pdf_source(&job.path)?;
+                let bytes = read_pdf_source(&job.path, &job.cwd)?;
                 extract_pdf_bytes(&bytes, &job.label, job.bounds, &job.cancel, job.deadline)
             }))
             .unwrap_or_else(|_| {
@@ -1314,6 +1348,7 @@ fn pdf_extraction_worker_loop(rx: Receiver<PdfExtractionJob>) {
 
 fn read_pdf_with_timeout(
     path: PathBuf,
+    cwd: PathBuf,
     label: String,
     bounds: PdfPageBounds,
     cancel: Arc<AtomicBool>,
@@ -1329,6 +1364,7 @@ fn read_pdf_with_timeout(
     let (reply, rx) = mpsc::channel();
     let job = PdfExtractionJob {
         path,
+        cwd,
         label,
         bounds,
         cancel: cancel.clone(),
@@ -1487,7 +1523,7 @@ fn atomic_write(path: &Path, content: &str) -> std::io::Result<()> {
     )
 }
 
-fn write_file(path: &Path, content: &str) -> Result<(), String> {
+fn write_file(path: &Path, content: &str, cwd: &Path) -> Result<(), String> {
     if content.len() > MAX_WRITE_BYTES {
         return Err(format!(
             "Content exceeds the limit of {} bytes",
@@ -1497,19 +1533,22 @@ fn write_file(path: &Path, content: &str) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| format!("Could not create directory: {e}"))?;
     }
-    match std::fs::symlink_metadata(path) {
-        Ok(metadata) if !metadata.file_type().is_file() => {
-            return Err("Refusing to write to a non-regular file".into());
+    // TOCTOU anchor: open the destination through safe_fs first so symlink
+    // components, hard links, and non-regular targets fail before the atomic
+    // rename below. rename(2) replaces the directory entry itself, so it
+    // never follows a final-component symlink swapped in after this check.
+    match safe_fs::open_write(path, cwd) {
+        Ok(file) => {
+            checked_metadata(&file, "Could not write")?;
         }
-        Ok(_) => {}
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
         Err(err) => return Err(format!("Could not write: {err}")),
     }
     atomic_write(path, content).map_err(|e| format!("Could not write: {e}"))
 }
 
-fn edit_file(path: &Path, old: &str, new: &str) -> Result<(), String> {
-    let text = read_text_limited(path, MAX_WRITE_BYTES)?;
+fn edit_file(path: &Path, old: &str, new: &str, cwd: &Path) -> Result<(), String> {
+    let text = read_text_limited(path, cwd, MAX_WRITE_BYTES)?;
     let updated = text.replacen(old, new, 1);
     if updated.len() > MAX_WRITE_BYTES {
         return Err(format!(
@@ -1520,29 +1559,21 @@ fn edit_file(path: &Path, old: &str, new: &str) -> Result<(), String> {
     if text.matches(old).count() != 1 {
         return Err("The text to replace must appear exactly once".into());
     }
-    let metadata = std::fs::symlink_metadata(path).map_err(|e| format!("Could not write: {e}"))?;
-    if !metadata.file_type().is_file() {
-        return Err("Refusing to write to a non-regular file".into());
-    }
+    // Same TOCTOU anchor as write_file: validate the opened inode, then the
+    // atomic rename replaces the entry without following a swapped symlink.
+    let file = safe_fs::open_edit(path, cwd).map_err(|e| format!("Could not read: {e}"))?;
+    checked_metadata(&file, "Could not write")?;
+    drop(file);
     atomic_write(path, &updated).map_err(|e| format!("Could not write: {e}"))
 }
 
-fn list_dir(path: &Path) -> Result<String, String> {
-    let metadata = std::fs::metadata(path).map_err(|e| format!("Could not list: {e}"))?;
-    if !metadata.is_dir() {
-        return Err("Refusing to list a non-directory".into());
-    }
+fn list_dir(path: &Path, cwd: &Path) -> Result<String, String> {
     let mut entries = Vec::new();
-    for entry in std::fs::read_dir(path).map_err(|e| format!("Could not list: {e}"))? {
-        let entry = entry.map_err(|e| format!("Could not list: {e}"))?;
-        let name = entry.file_name().to_string_lossy().into_owned();
-        let metadata = entry
-            .metadata()
-            .map_err(|e| format!("Could not list: {e}"))?;
-        if metadata.is_dir() {
-            entries.push(format!("{name}/"));
+    for entry in safe_fs::list_dir(path, cwd).map_err(|e| format!("Could not list: {e}"))? {
+        if entry.is_dir {
+            entries.push(format!("{}/", entry.name));
         } else {
-            entries.push(format!("{name} ({})", metadata.len()));
+            entries.push(format!("{} ({})", entry.name, entry.len));
         }
     }
     entries.sort();
@@ -1569,11 +1600,13 @@ enum ToolRequest {
         call: ToolCall,
         cwd: PathBuf,
         home: Option<String>,
+        approved_path: Option<PathBuf>,
     },
     Preview {
         call: ToolCall,
         cwd: PathBuf,
         home: Option<String>,
+        approved_path: Option<PathBuf>,
     },
 }
 
@@ -1612,21 +1645,41 @@ impl ToolWorker {
                     }
                     let cancel = job.cancel.clone();
                     let reply = match job.request {
-                        ToolRequest::Execute { call, cwd, home }
-                            if call.name == ToolName::ReadPdf.as_str() =>
-                        {
+                        ToolRequest::Execute {
+                            call,
+                            cwd,
+                            home,
+                            approved_path,
+                        } if call.name == ToolName::ReadPdf.as_str() => {
                             ToolReply::Executed(execute_with_cancel(
                                 &call,
                                 &cwd,
                                 home.as_deref(),
+                                approved_path.as_deref(),
                                 cancel,
                             ))
                         }
-                        ToolRequest::Execute { call, cwd, home } => {
-                            ToolReply::Executed(execute(&call, &cwd, home.as_deref()))
-                        }
-                        ToolRequest::Preview { call, cwd, home } => {
-                            ToolReply::Previewed(change_preview(&call, &cwd, home.as_deref()))
+                        ToolRequest::Execute {
+                            call,
+                            cwd,
+                            home,
+                            approved_path,
+                        } => ToolReply::Executed(execute_approved(
+                            &call,
+                            &cwd,
+                            home.as_deref(),
+                            approved_path.as_deref(),
+                        )),
+                        ToolRequest::Preview {
+                            call,
+                            cwd,
+                            home,
+                            approved_path,
+                        } => {
+                            ToolReply::Previewed(match &approved_path {
+                            Some(path) => change_preview_for_path(&call, &cwd, path),
+                            None => change_preview(&call, &cwd, home.as_deref()),
+                        })
                         }
                     };
                     let _ = job.reply.send(reply);
@@ -1636,22 +1689,54 @@ impl ToolWorker {
         Self { tx }
     }
 
+    #[allow(dead_code)]
     pub fn execute(
         &self,
         call: ToolCall,
         cwd: PathBuf,
         home: Option<String>,
     ) -> (Receiver<ToolReply>, Arc<AtomicBool>) {
-        self.send(ToolRequest::Execute { call, cwd, home })
+        self.execute_approved(call, cwd, home, None)
     }
 
+    pub fn execute_approved(
+        &self,
+        call: ToolCall,
+        cwd: PathBuf,
+        home: Option<String>,
+        approved_path: Option<PathBuf>,
+    ) -> (Receiver<ToolReply>, Arc<AtomicBool>) {
+        self.send(ToolRequest::Execute {
+            call,
+            cwd,
+            home,
+            approved_path,
+        })
+    }
+
+    #[allow(dead_code)]
     pub fn preview(
         &self,
         call: ToolCall,
         cwd: PathBuf,
         home: Option<String>,
     ) -> (Receiver<ToolReply>, Arc<AtomicBool>) {
-        self.send(ToolRequest::Preview { call, cwd, home })
+        self.preview_approved(call, cwd, home, None)
+    }
+
+    pub fn preview_approved(
+        &self,
+        call: ToolCall,
+        cwd: PathBuf,
+        home: Option<String>,
+        approved_path: Option<PathBuf>,
+    ) -> (Receiver<ToolReply>, Arc<AtomicBool>) {
+        self.send(ToolRequest::Preview {
+            call,
+            cwd,
+            home,
+            approved_path,
+        })
     }
 
     fn send(&self, request: ToolRequest) -> (Receiver<ToolReply>, Arc<AtomicBool>) {
@@ -1680,14 +1765,35 @@ impl ToolWorker {
     }
 }
 
+#[allow(dead_code)]
 pub fn execute(call: &ToolCall, cwd: &Path, home: Option<&str>) -> Result<ToolOutcome, String> {
-    execute_with_cancel(call, cwd, home, Arc::new(AtomicBool::new(false)))
+    execute_approved(call, cwd, home, None)
+}
+
+/// Executes a tool against an explicit approved path when the caller has one
+/// (the turn/approval loop binds the resolved path from its policy decision).
+/// Without an explicit path this resolves the raw argument once and refuses a
+/// lexical in-tab path that resolves outside the tab through a symlink.
+pub fn execute_approved(
+    call: &ToolCall,
+    cwd: &Path,
+    home: Option<&str>,
+    approved_path: Option<&Path>,
+) -> Result<ToolOutcome, String> {
+    execute_with_cancel(
+        call,
+        cwd,
+        home,
+        approved_path,
+        Arc::new(AtomicBool::new(false)),
+    )
 }
 
 fn execute_with_cancel(
     call: &ToolCall,
     cwd: &Path,
     home: Option<&str>,
+    approved_path: Option<&Path>,
     cancel: Arc<AtomicBool>,
 ) -> Result<ToolOutcome, String> {
     let args: Value = serde_json::from_str(&call.arguments)
@@ -1701,15 +1807,41 @@ fn execute_with_cancel(
         return Err("exec commands run through the active terminal".into());
     }
     let raw = string_field(&args, "path")?;
-    let path = resolve_path(&raw, cwd, home)?;
+    if let Some(reason) = sensitive_path_reason(Path::new(&raw)) {
+        return Err(reason.into());
+    }
+    let cwd_canon =
+        std::fs::canonicalize(cwd).map_err(|e| format!("Could not resolve path: {e}"))?;
+    let path = match approved_path {
+        Some(path) => {
+            if !path.is_absolute() {
+                return Err("Approved path must be absolute".into());
+            }
+            path.to_path_buf()
+        }
+        None => {
+            let lexical = lexical_path(&raw, &cwd_canon, home);
+            let resolved = resolve_path(&raw, &cwd_canon, home)?;
+            if is_within(&lexical, &cwd_canon) && !is_within(&resolved, &cwd_canon) {
+                return Err(
+                    "Refusing path that escaped the active directory through a symlink".to_owned(),
+                );
+            }
+            resolved
+        }
+    };
+    if let Some(reason) = sensitive_path_reason(&path) {
+        return Err(reason.into());
+    }
     let (content, changed_path) = match call.name.as_str() {
-        "list_dir" => (list_dir(&path)?, None),
-        "read_file" => (read_file(&path)?, None),
+        "list_dir" => (list_dir(&path, &cwd_canon)?, None),
+        "read_file" => (read_file(&path, &cwd_canon)?, None),
         "read_pdf" => {
             let bounds = PdfPageBounds::from_args(&args)?;
             (
                 read_pdf_with_timeout(
                     path.clone(),
+                    cwd_canon.clone(),
                     raw.clone(),
                     bounds,
                     cancel,
@@ -1720,19 +1852,19 @@ fn execute_with_cancel(
         }
         "write_file" => {
             let content = string_field(&args, "content")?;
-            write_file(&path, &content)?;
+            write_file(&path, &content, &cwd_canon)?;
             (
                 format!("File written: {raw}"),
-                Some(relative_path(&path, cwd)),
+                Some(relative_path(&path, &cwd_canon)),
             )
         }
         "edit_file" => {
             let old = string_field(&args, "old")?;
             let new = string_field(&args, "new")?;
-            edit_file(&path, &old, &new)?;
+            edit_file(&path, &old, &new, &cwd_canon)?;
             (
                 format!("File modified: {raw}"),
-                Some(relative_path(&path, cwd)),
+                Some(relative_path(&path, &cwd_canon)),
             )
         }
         _ => return Err(format!("Unknown tool: {}", call.name)),
@@ -2213,6 +2345,7 @@ mod tests {
                     call: cancelled_write,
                     cwd: root.clone(),
                     home: None,
+                    approved_path: None,
                 },
                 reply: reply_tx,
                 cancel: Arc::new(AtomicBool::new(true)),
@@ -2860,6 +2993,7 @@ mod tests {
         std::fs::write(root.join("doc.pdf"), test_pdf_bytes(&["hello"])).unwrap();
         let err = read_pdf_with_timeout(
             root.join("doc.pdf"),
+            root.clone(),
             "doc.pdf".into(),
             PdfPageBounds::default(),
             Arc::new(AtomicBool::new(false)),
@@ -2882,6 +3016,7 @@ mod tests {
 
         let err = read_pdf_with_timeout(
             root.join("doc.pdf"),
+            root.clone(),
             "doc.pdf".into(),
             PdfPageBounds::default(),
             Arc::new(AtomicBool::new(true)),

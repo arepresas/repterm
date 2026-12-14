@@ -264,7 +264,7 @@ fn allow_once_executes_without_joining_the_session_list() {
         next_tool_action(&turn, &allowed),
         ToolAction::Execute { .. }
     ));
-    turn.consume_once(&call);
+    turn.consume_once(&call, None);
     assert!(matches!(
         next_tool_action(&turn, &allowed),
         ToolAction::Ask(_)

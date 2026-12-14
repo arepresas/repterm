@@ -29,5 +29,6 @@ pub mod tabs;
 mod gitinfo;
 #[allow(dead_code)]
 pub mod llm;
+mod safe_fs;
 #[allow(dead_code)]
 pub mod tools;

@@ -2,8 +2,8 @@ use super::ChatState;
 use crate::exec::{self, ExecDecision, ExecPolicy};
 use crate::llm::ChatMessage;
 use crate::tools::{
-    classify_tool, requires_fresh_approval, PermissionKey, ToolCall, ToolDecision, ToolName,
-    ToolOutcome, ToolReply,
+    classify_tool_with_path, requires_fresh_approval, PermissionKey,
+    ToolCall, ToolDecision, ToolName, ToolOutcome, ToolReply,
 };
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -39,8 +39,15 @@ pub struct ToolTurn {
 impl ToolTurn {
     /// A one-shot grant is spent by the call it was granted for, not by a
     /// later identical call in the same turn.
-    pub(super) fn consume_once(&mut self, call: &ToolCall) {
-        if let Some(key) = call_permission_key(call, &self.cwd) {
+    pub(super) fn consume_once(&mut self, call: &ToolCall, approved_path: Option<&Path>) {
+        let key = match approved_path {
+            Some(path) => Some(PermissionKey {
+                tool: ToolName::from_str(&call.name).unwrap_or(ToolName::ReadFile),
+                path: path.to_path_buf(),
+            }),
+            None => call_permission_key(call, &self.cwd),
+        };
+        if let Some(key) = key {
             self.once_allowed.remove(&key);
         }
     }
@@ -80,7 +87,13 @@ pub enum Grant {
 }
 
 pub enum ToolAction {
-    Execute { call: ToolCall, grant: Grant },
+    Execute {
+        call: ToolCall,
+        grant: Grant,
+        /// Resolved path from the policy decision; filesystem execution is
+        /// anchored to this path instead of re-resolving untrusted input.
+        approved_path: Option<PathBuf>,
+    },
     Ask(PermissionRequest),
     Deny { call: ToolCall, reason: String },
     Finish,
@@ -187,6 +200,7 @@ pub(super) fn next_tool_action_with_policy(
                 return ToolAction::Execute {
                     call: call.clone(),
                     grant: Grant::None,
+                    approved_path: None,
                 }
             }
             ExecDecision::Deny => {
@@ -206,18 +220,21 @@ pub(super) fn next_tool_action_with_policy(
             return ToolAction::Execute {
                 call: call.clone(),
                 grant: Grant::None,
+                approved_path: None,
             };
         };
         if turn.once_allowed.contains(&key) {
             return ToolAction::Execute {
                 call: call.clone(),
                 grant: Grant::Once,
+                approved_path: None,
             };
         }
         if allowed.contains(&key) {
             return ToolAction::Execute {
                 call: call.clone(),
                 grant: Grant::Session,
+                approved_path: None,
             };
         }
         return ToolAction::Ask(PermissionRequest {
@@ -235,16 +252,23 @@ pub(super) fn next_tool_action_with_policy(
             reason: "Tool call is missing a valid path".to_owned(),
         };
     };
-    let decision = match classify_tool(call, &turn.cwd, std::env::var("HOME").ok().as_deref()) {
-        Ok(decision) => decision,
-        // An unknown tool or malformed arguments must not reach execute() as
-        // an implicit allow; deny it and let the model see the reason.
-        Err(reason) => {
-            return ToolAction::Deny {
-                call: call.clone(),
-                reason,
+    let (decision, decision_path) =
+        match classify_tool_with_path(call, &turn.cwd, std::env::var("HOME").ok().as_deref()) {
+            Ok(result) => result,
+            // An unknown tool or malformed arguments must not reach execute() as
+            // an implicit allow; deny it and let the model see the reason.
+            Err(reason) => {
+                return ToolAction::Deny {
+                    call: call.clone(),
+                    reason,
+                }
             }
-        }
+        };
+    // Bind approvals and execution to the same resolved path that the policy
+    // checked, rather than resolving the raw argument a second time later.
+    let key = PermissionKey {
+        tool: key.tool,
+        path: decision_path.clone(),
     };
     match decision {
         ToolDecision::Deny(reason) => ToolAction::Deny {
@@ -254,12 +278,14 @@ pub(super) fn next_tool_action_with_policy(
         ToolDecision::Allow => ToolAction::Execute {
             call: call.clone(),
             grant: Grant::None,
+            approved_path: Some(decision_path),
         },
         ToolDecision::Prompt => {
             if turn.once_allowed.contains(&key) {
                 return ToolAction::Execute {
                     call: call.clone(),
                     grant: Grant::Once,
+                    approved_path: Some(decision_path),
                 };
             }
             // A session grant is a path prefix, but writes always need a fresh
@@ -271,6 +297,7 @@ pub(super) fn next_tool_action_with_policy(
                 return ToolAction::Execute {
                     call: call.clone(),
                     grant: Grant::Session,
+                    approved_path: Some(decision_path),
                 };
             }
             ToolAction::Ask(PermissionRequest {
@@ -296,18 +323,27 @@ fn granted_path(allowed: &HashSet<PermissionKey>, key: &PermissionKey) -> bool {
 }
 
 /// Audits a filesystem tool decision with the same JSONL sink as exec.
-pub(super) fn audit_file_call(call: &ToolCall, cwd: &Path, decision: ExecDecision) {
+pub(super) fn audit_file_call(
+    call: &ToolCall,
+    cwd: &Path,
+    decision: ExecDecision,
+    bound_path: Option<&Path>,
+) {
     if is_exec_call(call) {
         return;
     }
     let tool = ToolName::from_str(&call.name)
         .map(ToolName::as_str)
         .unwrap_or(call.name.as_str());
-    // Malformed calls have no resolvable key, but the decision (a deny) must
-    // still be audited; leave the path empty in that case.
-    let path = call_permission_key(call, cwd)
-        .map(|key| key.path)
-        .unwrap_or_default();
+    // When the turn bound a resolved path, audit that exact path instead of
+    // re-resolving the raw argument after approval. Malformed calls with no
+    // resolvable key still audit with an empty path.
+    let path = match bound_path {
+        Some(path) => path.to_path_buf(),
+        None => call_permission_key(call, cwd)
+            .map(|key| key.path)
+            .unwrap_or_default(),
+    };
     exec::audit_tool(tool, &path, cwd, decision);
 }
 
