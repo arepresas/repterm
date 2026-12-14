@@ -67,14 +67,18 @@ pub(super) fn apply_action(
                                         "remote shell {shell} does not support repterm markers"
                                     ),
                                 }
+                                // The probe is answered even for unsupported
+                                // shells; retrying would only echo more input.
+                                tabs.mark_remote_probe_answered(tab_id);
                             }
                             crate::ssh::RemoteMarker::Cwd(cwd) => {
                                 tabs.set_remote_cwd(tab_id, cwd);
-                                if let Some(title) = tabs.pane_title(tab_id) {
-                                    ctx.send_viewport_cmd(egui::ViewportCommand::Title(format!(
-                                        "{} — {title}",
-                                        remote.label()
-                                    )));
+                                if tabs.active_pane_id() == Some(tab_id) {
+                                    if let Some(title) = tabs.pane_title(tab_id) {
+                                        ctx.send_viewport_cmd(egui::ViewportCommand::Title(
+                                            format!("{} — {title}", remote.label()),
+                                        ));
+                                    }
                                 }
                             }
                             marker => {
@@ -88,7 +92,7 @@ pub(super) fn apply_action(
                     tabs.set_remote_cwd(tab_id, cwd);
                 }
                 let display = tab_label(&title);
-                if tabs.set_pane_title(tab_id, display) {
+                if tabs.set_pane_title(tab_id, display) && tabs.active_pane_id() == Some(tab_id) {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Title(format!(
                         "{} — {title}",
                         remote.label()

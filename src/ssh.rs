@@ -134,9 +134,12 @@ impl std::fmt::Display for SshError {
 
 impl std::error::Error for SshError {}
 
-/// Parses `~/.ssh/config`-style text. Only concrete `Host` aliases are listed;
-/// wildcard and negated patterns are skipped because they are not selectable
-/// targets. Global options before the first `Host` block are ignored, and
+/// Parses `~/.ssh/config`-style text. Only concrete `Host` aliases declared at
+/// the top level of the file are listed; wildcard and negated patterns are
+/// skipped because they are not selectable targets. `Include` directives are
+/// not followed and global options or `Host *` defaults are not merged, so the
+/// picker shows the values declared in each host's own block. OpenSSH still
+/// resolves the real connection when the alias is passed to the system client.
 /// `Match` blocks end the current host so conditional options are not exposed
 /// as unconditional ones.
 pub fn parse_config(content: &str) -> Vec<SshHost> {
@@ -256,13 +259,22 @@ pub fn ssh_binary() -> String {
 /// Builds the argument vector for `ssh`. The target stays a separate argument,
 /// so shell metacharacters in a user-typed startup command cannot become a
 /// local command. A leading `-` is rejected to prevent option injection.
+///
+/// Without a startup command, `RemoteCommand=none` clears any value inherited
+/// from `~/.ssh/config`. Otherwise OpenSSH would run that command instead of
+/// an interactive shell, leaving the marker probe writing into its stdin.
 pub fn ssh_args(alias: &str, startup_command: Option<&str>) -> Result<Vec<String>, SshError> {
     validate_alias(alias)?;
-    let mut args = vec!["-t".to_owned(), alias.to_owned()];
-    if let Some(command) = startup_command
+    let command = startup_command
         .map(str::trim)
-        .filter(|text| !text.is_empty())
-    {
+        .filter(|text| !text.is_empty());
+    let mut args = vec!["-t".to_owned()];
+    if command.is_none() {
+        args.push("-o".to_owned());
+        args.push("RemoteCommand=none".to_owned());
+    }
+    args.push(alias.to_owned());
+    if let Some(command) = command {
         args.push(command.to_owned());
     }
     Ok(args)
@@ -288,15 +300,16 @@ pub fn validate_alias(alias: &str) -> Result<(), SshError> {
 /// Printable command line for the picker preview. Arguments are quoted so the
 /// preview never suggests that a startup command is split locally.
 pub fn command_line(alias: &str, startup_command: Option<&str>) -> String {
-    let mut parts = vec![
-        "ssh".to_owned(),
-        "-t".to_owned(),
-        shell_quote_arg(alias.trim()),
-    ];
-    if let Some(command) = startup_command
+    let command = startup_command
         .map(str::trim)
-        .filter(|text| !text.is_empty())
-    {
+        .filter(|text| !text.is_empty());
+    let mut parts = vec!["ssh".to_owned(), "-t".to_owned()];
+    if command.is_none() {
+        parts.push("-o".to_owned());
+        parts.push("RemoteCommand=none".to_owned());
+    }
+    parts.push(shell_quote_arg(alias.trim()));
+    if let Some(command) = command {
         parts.push(shell_quote_arg(command));
     }
     parts.join(" ")
@@ -313,11 +326,30 @@ pub fn shell_quote_arg(text: &str) -> String {
     format!("'{}'", text.replace('\'', "'\\''"))
 }
 
-/// Portable probe sent after the SSH client starts. It is buffered by the PTY
-/// and reaches the remote shell only after authentication, where it reports
-/// the login shell so the host can install the right marker hooks.
+/// Portable probe sent only while no authentication prompt is waiting. OpenSSH
+/// flushes queued tty input (`TCSAFLUSH`) at password, passphrase and host-key
+/// prompts, so the host waits for the prompt to clear and retries the probe.
 pub fn remote_probe_command() -> &'static str {
     " printf '\\033]2;repterm:shell;%s\\007' \"$SHELL\"\n"
+}
+
+/// Detects an OpenSSH authentication prompt on the terminal's current line.
+/// While one is visible OpenSSH is reading the answer from the tty, and a
+/// queued marker probe would be discarded or consumed as that answer.
+pub fn is_auth_prompt(line: &str) -> bool {
+    let line = line.to_ascii_lowercase();
+    [
+        "password",
+        "passphrase",
+        "yes/no",
+        "authenticity of host",
+        "are you sure you want to continue connecting",
+        "verification code",
+        "one-time password",
+        "enter pin",
+    ]
+    .iter()
+    .any(|needle| line.contains(needle))
 }
 
 /// Shell-specific hooks that emit title markers. Unsupported shells return
@@ -537,6 +569,35 @@ Host staging backup
     }
 
     #[test]
+    fn only_concrete_top_level_hosts_are_listed() {
+        let hosts = parse_config(
+            "Include config.d/*\nHost *\n User global\nHost real\n HostName real.example.com\n",
+        );
+        assert_eq!(hosts.len(), 1);
+        assert_eq!(hosts[0].alias, "real");
+        assert_eq!(hosts[0].host_name, "real.example.com");
+        // Global and `Host *` defaults are left to OpenSSH.
+        assert_eq!(hosts[0].user, None);
+        assert!(!hosts.iter().any(|host| host.alias == "*"));
+    }
+
+    #[test]
+    fn authentication_prompts_are_detected_on_the_cursor_line() {
+        assert!(is_auth_prompt("deploy@prod's password: "));
+        assert!(is_auth_prompt(
+            "Enter passphrase for key '/home/u/.ssh/id':"
+        ));
+        assert!(is_auth_prompt(
+            "Are you sure you want to continue connecting (yes/no/[fingerprint])?"
+        ));
+        assert!(is_auth_prompt(
+            "The authenticity of host 'prod' can't be established."
+        ));
+        assert!(!is_auth_prompt("deploy@prod:~/src$ "));
+        assert!(!is_auth_prompt("Authenticated to prod."));
+    }
+
+    #[test]
     fn host_options_are_case_insensitive_and_expand_placeholders() {
         let hosts = parse_config(
             "Host jump\n hOsTnAmE %h.internal\n uSeR bob\n IdentityFile '~/.ssh/id jump'\n",
@@ -571,7 +632,10 @@ Host staging backup
                 "cd /srv && sudo -n true".to_owned()
             ]
         );
-        assert_eq!(ssh_args("prod", None).unwrap(), vec!["-t", "prod"]);
+        assert_eq!(
+            ssh_args("prod", None).unwrap(),
+            vec!["-t", "-o", "RemoteCommand=none", "prod"]
+        );
         assert_eq!(ssh_args("", None), Err(SshError::Empty));
         assert_eq!(
             ssh_args("-oProxyCommand=x", None),
@@ -582,7 +646,10 @@ Host staging backup
 
     #[test]
     fn command_preview_quotes_values_without_changing_arguments() {
-        assert_eq!(command_line("prod", None), "ssh -t prod");
+        assert_eq!(
+            command_line("prod", None),
+            "ssh -t -o RemoteCommand=none prod"
+        );
         assert_eq!(
             command_line("prod", Some("echo 'hi there'")),
             "ssh -t prod 'echo '\\''hi there'\\'''"

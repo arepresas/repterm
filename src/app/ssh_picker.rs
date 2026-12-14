@@ -28,6 +28,9 @@ impl SshPickerState {
     }
 
     fn refresh_visible(&mut self) {
+        // Filtering must not overwrite a startup command the user edited for
+        // the current host; only a genuine selection change resyncs it.
+        let previous = self.current_host().map(|host| host.alias.clone());
         let query = self.query.trim().to_ascii_lowercase();
         self.visible = self
             .hosts
@@ -45,7 +48,9 @@ impl SshPickerState {
             .map(|(index, _)| index)
             .collect();
         self.selected = self.selected.min(self.visible.len().saturating_sub(1));
-        self.sync_startup();
+        if previous != self.current_host().map(|host| host.alias.clone()) {
+            self.sync_startup();
+        }
     }
 
     fn sync_startup(&mut self) {
@@ -122,7 +127,7 @@ impl App {
             ui.set_width(560.0);
             ui.heading("Connect to SSH host");
             ui.weak(format!(
-                "Hosts come from {}. Authentication stays in OpenSSH.",
+                "Concrete Host blocks from {}. Include and Host * defaults stay with OpenSSH; authentication stays in OpenSSH.",
                 ssh::config_path().display()
             ));
             ui.separator();
@@ -152,14 +157,7 @@ impl App {
                         for (row, index) in state.visible.iter().enumerate() {
                             let host = &state.hosts[*index];
                             let selected = row == state.selected;
-                            let label = format!(
-                                "{}  {}{}",
-                                host.alias,
-                                host.label(),
-                                host.port
-                                    .map(|port| format!("  port {port}"))
-                                    .unwrap_or_default()
-                            );
+                            let label = format!("{}  {}", host.alias, host.label());
                             let response = ui.selectable_label(selected, label);
                             if response.clicked() {
                                 clicked = Some(row);
@@ -171,8 +169,10 @@ impl App {
                         }
                     });
                 if let Some(row) = clicked {
-                    state.selected = row;
-                    state.sync_startup();
+                    if row != state.selected {
+                        state.selected = row;
+                        state.sync_startup();
+                    }
                 }
             }
 
@@ -191,7 +191,7 @@ impl App {
             ui.add_enabled_ui(!has_startup, |ui| {
                 ui.checkbox(&mut state.marker_channel, "Remote command markers")
                     .on_hover_text(
-                        "Command blocks, task state and directory tracking over the SSH PTY. Requires bash, zsh or fish remotely.",
+                        "Command blocks, task state and directory tracking over the SSH PTY for this connection. Requires bash, zsh or fish remotely.",
                     );
             });
             if has_startup {

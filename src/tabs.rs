@@ -21,6 +21,11 @@ mod markers;
 use markers::*;
 
 const TASK_POLL_INTERVAL: Duration = Duration::from_millis(200);
+/// Wait before the first SSH marker probe so OpenSSH can reach the remote
+/// shell. The probe is retried until the shell answers with a shell marker.
+const REMOTE_PROBE_INITIAL_DELAY: Duration = Duration::from_millis(800);
+const REMOTE_PROBE_RETRY_INTERVAL: Duration = Duration::from_millis(750);
+const REMOTE_PROBE_MAX_ATTEMPTS: u8 = 20;
 
 struct RunningTask {
     started: Instant,
@@ -75,6 +80,10 @@ pub struct Pane {
     pub remote: Option<RemoteSession>,
     /// Last directory reported by the remote prompt, kept separate from `cwd`.
     pub remote_cwd: Option<String>,
+    /// Pending post-authentication SSH marker probe and its retry state.
+    probe_pending: bool,
+    probe_attempts: u8,
+    probe_due: Option<Instant>,
     shell: String,
     pub(crate) notification_hooks: bool,
     task: Option<RunningTask>,
@@ -180,6 +189,9 @@ impl Tabs {
             cwd,
             remote: None,
             remote_cwd: None,
+            probe_pending: false,
+            probe_attempts: 0,
+            probe_due: None,
             shell: shell.clone(),
             task: None,
             prompt_line: None,
@@ -251,13 +263,16 @@ impl Tabs {
         } else {
             None
         };
-        let mut pane = Pane {
+        let pane = Pane {
             backend,
             title: host.alias.clone(),
             running: true,
             cwd: None,
             remote: Some(host.session(markers)),
             remote_cwd: None,
+            probe_pending: markers,
+            probe_attempts: 0,
+            probe_due: markers.then(|| Instant::now() + REMOTE_PROBE_INITIAL_DELAY),
             shell: "ssh".to_owned(),
             task: None,
             prompt_line: None,
@@ -277,14 +292,11 @@ impl Tabs {
             block_toolbar: None,
             block_jump_end: None,
         };
-        if markers {
-            // The probe is buffered until SSH has authenticated and the remote
-            // shell is ready. OpenSSH reads passwords and host-key prompts from
-            // the terminal, not from this stdin stream.
-            pane.backend.process_command(BackendCommand::Write(
-                ssh::remote_probe_command().as_bytes().to_vec(),
-            ));
-        }
+        // Do not write the probe here: OpenSSH flushes queued tty input with
+        // TCSAFLUSH at password, passphrase and host-key prompts, so a write at
+        // spawn is discarded or consumed as the answer. `pump_remote_probes`
+        // waits for any such prompt to clear and retries until the shell
+        // marker arrives.
         Ok(pane)
     }
 
@@ -613,9 +625,74 @@ impl Tabs {
             .is_some_and(|remote| remote.connected || code.is_some());
         if let Some(pane) = self.pane_mut(pane_id) {
             pane.running = false;
+            pane.probe_pending = false;
+            pane.probe_due = None;
         }
         if update_remote {
             self.mark_remote_disconnected(pane_id, code);
+        }
+    }
+
+    /// Writes pending SSH marker probes once authentication is no longer
+    /// waiting on input. Returns how long until the next attempt, if any, so
+    /// the app can schedule a repaint while the remote output is quiet.
+    ///
+    /// OpenSSH applies `TCSAFLUSH` at password, passphrase and host-key
+    /// prompts. Writing during one would discard the probe or feed it as the
+    /// answer, so the probe is deferred while such a prompt is on screen and
+    /// retried until the remote shell replies with a shell marker.
+    pub fn pump_remote_probes(&mut self, now: Instant) -> Option<Duration> {
+        let mut next: Option<Duration> = None;
+        let pane_ids: Vec<u64> = self
+            .entries
+            .values()
+            .flat_map(|tab| tab.panes.iter().map(|pane| pane.backend.id))
+            .collect();
+        for pane_id in pane_ids {
+            let Some(pane) = self.pane_mut(pane_id) else {
+                continue;
+            };
+            if !pane.probe_pending {
+                continue;
+            }
+            if !pane.running {
+                pane.probe_pending = false;
+                pane.probe_due = None;
+                continue;
+            }
+            if let Some(due) = pane.probe_due {
+                if now < due {
+                    let wait = due - now;
+                    next = Some(next.map_or(wait, |current| current.min(wait)));
+                    continue;
+                }
+            }
+            if ssh::is_auth_prompt(&terminal_cursor_line(pane)) {
+                pane.probe_due = Some(now + REMOTE_PROBE_RETRY_INTERVAL);
+                next = Some(REMOTE_PROBE_RETRY_INTERVAL);
+                continue;
+            }
+            pane.backend.process_command(BackendCommand::Write(
+                ssh::remote_probe_command().as_bytes().to_vec(),
+            ));
+            pane.probe_attempts = pane.probe_attempts.saturating_add(1);
+            if pane.probe_attempts >= REMOTE_PROBE_MAX_ATTEMPTS {
+                pane.probe_pending = false;
+                pane.probe_due = None;
+                log::warn!("SSH marker probe went unanswered for pane {pane_id}");
+            } else {
+                pane.probe_due = Some(now + REMOTE_PROBE_RETRY_INTERVAL);
+                next = Some(REMOTE_PROBE_RETRY_INTERVAL);
+            }
+        }
+        next
+    }
+
+    /// Stops the probe after the remote shell answered with a shell marker.
+    pub fn mark_remote_probe_answered(&mut self, pane_id: u64) {
+        if let Some(pane) = self.pane_mut(pane_id) {
+            pane.probe_pending = false;
+            pane.probe_due = None;
         }
     }
 
@@ -1789,6 +1866,20 @@ fn clean_block_output(mut lines: Vec<String>, command: &str) -> String {
         }
     }
     lines.join("\n").trim_matches('\n').to_owned()
+}
+
+/// Text on the grid line that currently holds the cursor. Authentication
+/// prompts are written without a trailing newline, so this is where OpenSSH
+/// waits for a password, passphrase or host-key answer.
+fn terminal_cursor_line(pane: &mut Pane) -> String {
+    let content = pane.backend.sync();
+    let line = content.grid.cursor.point.line;
+    let row = &content.grid[line];
+    (0..content.grid.columns())
+        .map(|column| row[Column(column)].c)
+        .collect::<String>()
+        .trim_end()
+        .to_owned()
 }
 
 fn terminal_error_line(pane: &mut Pane) -> Option<String> {

@@ -79,26 +79,34 @@ Press `Ctrl+Shift+P`, or `Ctrl+K` at an empty shell prompt, to open the command 
 
 Open the command palette and choose **Connect to SSH host…** to pick an entry
 from `~/.ssh/config`. The picker filters by `Host` alias, host name or user and
-shows the resolved host, user, port and `IdentityFile` for context. It offers
-the entry's `RemoteCommand` as an optional startup command, which you can edit
+shows the host, user, port and `IdentityFile` declared in that host's own
+block. It does not follow `Include` directives or merge global and `Host *`
+defaults; OpenSSH still resolves those when it connects. The picker offers the
+entry's `RemoteCommand` as an optional startup command, which you can edit
 before connecting. repterm opens the session in a normal tab and runs the
 system `ssh` client with the selected alias (`ssh -t <alias> [command]`), so
 OpenSSH keeps handling passwords, agents, `known_hosts`, jump hosts and private
-keys. repterm does not persist passwords or private key contents; the settings
-file only holds the marker opt-in, and saved workspaces store the host alias
-and connection metadata, never the startup command.
+keys. When the startup field is left empty, repterm passes
+`-o RemoteCommand=none`, so a config `RemoteCommand` cannot replace the
+interactive shell. repterm does not persist passwords or private key contents;
+the settings file only holds the marker opt-in, and saved workspaces store the
+host alias and connection metadata, never the startup command.
 
 Remote tabs are always labeled with `ssh <user@host>` in the tab bar and footer
 and never expose the remote path to local file, git or link actions. Remote
 directory tracking comes from prompt titles such as `user@host:~/src`. Command
 blocks, task state and precise directory updates need the opt-in **Remote
-command markers** setting (`ssh_marker_channel`). Markers are emitted by
-remote bash, zsh or fish prompt hooks as terminal title sequences inside the
-encrypted SSH PTY; repterm consumes them through the same OSC command buffer as
-local shells. No extra port, socket or network service is opened. A startup
-command replaces the interactive remote shell, so markers are disabled for that
-connection. For unsupported remote shells or disabled markers, command blocks
-and task notifications stay explicitly unavailable for that tab.
+command markers** setting (`ssh_marker_channel`), which the picker's
+per-connection checkbox defaults to and can enable for a single host. Markers
+are emitted by remote bash, zsh or fish prompt hooks as terminal title
+sequences inside the encrypted SSH PTY; repterm consumes them through the same
+OSC command buffer as local shells. The marker probe waits until no password,
+passphrase or host-key prompt is on screen and is retried after
+authentication, so those prompts keep working. No extra port, socket or network
+service is opened. A startup command replaces the interactive remote shell, so
+markers are disabled for that connection. For unsupported remote shells or
+disabled markers, command blocks and task notifications stay explicitly
+unavailable for that tab.
 
 A failed authentication, unreachable host or dropped connection leaves the tab
 open with its output and changes the title to `host (SSH connection failed)` or
@@ -214,7 +222,7 @@ CPU and resident memory are sampled once per second from `/proc/self` on Linux. 
 
 When a command takes longer than the configured threshold and finishes in a background tab, repterm sends a desktop notification and marks the tab with a red (failure) or green (success) dot until you focus it. A focused tab only notifies for failures. Choose 10, 30 or 60 seconds, or **Never** to disable notifications and badges, under **Notify on long tasks** in Settings; the value is stored as `notify_threshold_secs` (`null` means never). **Focus terminal on notification click** is stored as `focus_on_notification_click`.
 
-Prompt and command markers come from lightweight bash, zsh and fish prompt hooks stored as OSC 133 sequences in a per-tab runtime file; the user's shell and prompt are not replaced. SSH tabs publish the same markers as title sequences over the encrypted SSH PTY when `ssh_marker_channel` is enabled. Linux uses `notify-rust` over the XDG/zbus notification backend. macOS and Windows currently log a placeholder, like the non-Linux CPU/RAM placeholders.
+Prompt and command markers come from lightweight bash, zsh and fish prompt hooks stored as OSC 133 sequences in a per-tab runtime file; the user's shell and prompt are not replaced. SSH tabs publish the same markers as title sequences over the encrypted SSH PTY when `ssh_marker_channel` is enabled or the picker enables them for that connection. Linux uses `notify-rust` over the XDG/zbus notification backend. macOS and Windows currently log a placeholder, like the non-Linux CPU/RAM placeholders.
 
 ## Linux process and service panel
 
