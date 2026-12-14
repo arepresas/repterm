@@ -50,6 +50,9 @@ pub struct Settings {
     pub links_enabled: bool,
     pub editor_command: String,
     pub remember_session: bool,
+    /// Opt-in remote command-block and directory markers for SSH tabs. The
+    /// markers travel over the encrypted SSH PTY, not a separate network port.
+    pub ssh_marker_channel: bool,
     /// Local ghost suggestions and the Ctrl+R history palette.
     pub history_suggestions: bool,
     /// Recent command-palette picks, newest first. Stable entry ids keep the
@@ -90,6 +93,7 @@ impl std::fmt::Debug for Settings {
             .field("links_enabled", &self.links_enabled)
             .field("editor_command", &self.editor_command)
             .field("remember_session", &self.remember_session)
+            .field("ssh_marker_channel", &self.ssh_marker_channel)
             .field("history_suggestions", &self.history_suggestions)
             .field("palette_history", &self.palette_history)
             .field("agent_exec", &self.agent_exec)
@@ -122,6 +126,7 @@ impl Default for Settings {
             links_enabled: false,
             editor_command: String::new(),
             remember_session: false,
+            ssh_marker_channel: false,
             history_suggestions: true,
             palette_history: Vec::new(),
             agent_exec: false,
@@ -236,6 +241,7 @@ mod tests {
         assert!(!s.links_enabled);
         assert!(s.editor_command.is_empty());
         assert!(!s.remember_session);
+        assert!(!s.ssh_marker_channel);
         assert!(s.history_suggestions);
         assert!(s.palette_history.is_empty());
         assert!(!s.agent_exec);
@@ -299,6 +305,7 @@ mod tests {
             links_enabled: false,
             editor_command: "code --goto {file}:{line}:{col}".into(),
             remember_session: false,
+            ssh_marker_channel: true,
             history_suggestions: false,
             palette_history: vec!["command.new-tab".into(), "git.branch.main".into()],
             agent_exec: true,
@@ -327,6 +334,7 @@ mod tests {
             "code --goto {file}:{line}:{col}"
         );
         assert!(!load_from(&path).remember_session);
+        assert!(load_from(&path).ssh_marker_channel);
         assert!(!load_from(&path).history_suggestions);
         assert_eq!(
             load_from(&path).palette_history,

@@ -11,12 +11,25 @@ impl App {
     /// labels, so it never takes focus away from the PTY.
     pub(super) fn show_footer(&self, ui: &mut egui::Ui) {
         let home = std::env::var("HOME").ok();
-        let cwd = self
-            .active_cwd()
-            .map(|path| abbreviate_home(&path, home.as_deref()))
-            .unwrap_or_else(|| "no directory".to_owned());
-        let shell = crate::shell::resolve_shell(std::env::var("SHELL").ok().as_deref());
-        let shell = crate::shell::shell_name(&shell);
+        let remote = self
+            .tabs
+            .active()
+            .and_then(|id| self.tabs.tab_remote_cwd(id));
+        let cwd = if let Some((host, cwd)) = &remote {
+            cwd.as_ref()
+                .map(|cwd| format!("{host}:{cwd}"))
+                .unwrap_or_else(|| host.clone())
+        } else {
+            self.active_cwd()
+                .map(|path| abbreviate_home(&path, home.as_deref()))
+                .unwrap_or_else(|| "no directory".to_owned())
+        };
+        let shell = if remote.is_some() {
+            "ssh".to_owned()
+        } else {
+            let shell = crate::shell::resolve_shell(std::env::var("SHELL").ok().as_deref());
+            crate::shell::shell_name(&shell).to_owned()
+        };
         let ids = self.tabs.ids();
         let tab = self
             .tabs
@@ -52,7 +65,7 @@ impl App {
                 ui.horizontal_centered(|ui| {
                     ui.spacing_mut().item_spacing.x = 8.0;
                     footer_text(ui, &cwd);
-                    footer_text(ui, shell);
+                    footer_text(ui, &shell);
                     footer_text(ui, &tab);
                     footer_text(ui, &cpu);
                     footer_text(ui, &ram);

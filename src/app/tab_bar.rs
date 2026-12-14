@@ -15,7 +15,13 @@ impl App {
                     let title = clip_title(self.tabs.title(id).unwrap_or("shell"), TAB_TITLE_CHARS);
                     let tab = ui.selectable_label(
                         self.tabs.active() == Some(id),
-                        tab_row(ui, &title, self.tabs.badge(id), &self.theme),
+                        tab_row(
+                            ui,
+                            &title,
+                            self.tabs.badge(id),
+                            self.tabs.tab_remote(id),
+                            &self.theme,
+                        ),
                     );
                     if tab.clicked() {
                         self.tabs.set_active(id);
@@ -47,6 +53,7 @@ fn tab_row(
     ui: &egui::Ui,
     title: &str,
     badge: Option<TaskBadge>,
+    remote: Option<&crate::ssh::RemoteSession>,
     theme: &Theme,
 ) -> egui::text::LayoutJob {
     let mut job = egui::text::LayoutJob::default();
@@ -57,6 +64,18 @@ fn tab_row(
             theme.add()
         };
         job.append("● ", 0.0, text_format(ui, color));
+    }
+    if let Some(remote) = remote {
+        let color = if remote.connected {
+            theme.accent()
+        } else {
+            theme.warn()
+        };
+        job.append(
+            &format!("ssh {} ", remote.label()),
+            0.0,
+            text_format(ui, color),
+        );
     }
     job.append(title, 0.0, text_format(ui, ui.visuals().text_color()));
     job

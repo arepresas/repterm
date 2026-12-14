@@ -11,7 +11,35 @@ use std::time::{Duration, Instant};
 
 #[cfg(unix)]
 use egui_term::BackendCommand;
+#[cfg(unix)]
+use repterm::ssh::SshHost;
 use repterm::tabs::{PaneTree, SplitAxis, Tabs};
+
+/// Restores a process-wide environment variable on drop, including on panic.
+#[cfg(unix)]
+struct EnvGuard {
+    key: &'static str,
+    previous: Option<std::ffi::OsString>,
+}
+
+#[cfg(unix)]
+impl EnvGuard {
+    fn set(key: &'static str, value: impl AsRef<std::ffi::OsStr>) -> Self {
+        let previous = std::env::var_os(key);
+        std::env::set_var(key, value);
+        Self { key, previous }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for EnvGuard {
+    fn drop(&mut self) {
+        match self.previous.take() {
+            Some(value) => std::env::set_var(self.key, value),
+            None => std::env::remove_var(self.key),
+        }
+    }
+}
 
 /// Flattens the backend grid into text so a test can assert on shell output
 /// just like the app does when it builds terminal context.
@@ -196,4 +224,71 @@ fn tab_pty_round_trips_shell_output() {
         std::thread::sleep(Duration::from_millis(50));
     }
     panic!("PTY never rendered the expected output; grid was:\n{text}");
+}
+
+#[cfg(unix)]
+#[test]
+fn ssh_tab_passes_the_config_alias_and_marks_connection_failure() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let args_path = dir.path().join("ssh-args");
+    let fake_ssh = dir.path().join("ssh");
+    std::fs::write(
+        &fake_ssh,
+        format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\nprintf 'Permission denied (publickey).\\n'\nexit 255\n",
+            args_path.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake_ssh, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let _guard = EnvGuard::set("REPTERM_SSH", &fake_ssh);
+
+    let ctx = egui::Context::default();
+    let mut tabs = Tabs::new();
+    let host = SshHost {
+        alias: "prod".to_owned(),
+        host_name: "prod.example.com".to_owned(),
+        user: Some("deploy".to_owned()),
+        port: Some(2222),
+        ..SshHost::default()
+    };
+    let id = tabs
+        .add_ssh(&ctx, &host, false, false)
+        .expect("spawn the SSH-backed tab");
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut args = String::new();
+    while Instant::now() < deadline {
+        args = std::fs::read_to_string(&args_path).unwrap_or_default();
+        if !args.is_empty() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(args.lines().collect::<Vec<_>>(), vec!["-t", "prod"]);
+
+    // The app applies the backend child exit; simulate that decision here so
+    // the failure path is covered without a display or a real SSH server.
+    tabs.mark_pane_exited(id, Some(255));
+    assert!(!tabs.pane_running(id));
+    assert_eq!(
+        tabs.pane_title(id),
+        Some("deploy@prod.example.com:2222 (SSH connection failed)")
+    );
+    assert!(!tabs.pane_remote(id).unwrap().connected);
+    assert_eq!(tabs.tab_remote(id).unwrap().alias, "prod");
+
+    // The backend may report Exit after ChildExit; the specific failure label
+    // must survive the second event.
+    tabs.mark_pane_exited(id, None);
+    assert_eq!(
+        tabs.pane_title(id),
+        Some("deploy@prod.example.com:2222 (SSH connection failed)")
+    );
+    assert!(
+        tabs.tab(id).is_some(),
+        "remote tab stays open on disconnect"
+    );
 }

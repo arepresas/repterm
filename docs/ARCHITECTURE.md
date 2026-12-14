@@ -28,6 +28,7 @@ independent; the UI state and `eframe` integration live under `src/app/`.
 | `src/app/keymap.rs` | Shortcuts, clipboard translation, PTY `events::Action` dispatch | A keyboard shortcut or PTY event response is added |
 | `src/app/palette.rs` | Command palette for workspaces, tabs, git, AI and settings | Palette selection changes workspace, tab, branch or app state |
 | `src/app/settings.rs` | Settings dialog/form (`SettingsForm` owns form-only state), model loading, save/cancel flow | Settings fields or validation change |
+| `src/app/ssh_picker.rs` | SSH host picker, startup command, remote marker opt-in | SSH selection or connection UI changes |
 
 Supporting modules outside `src/app/` keep their existing responsibilities:
 
@@ -45,6 +46,8 @@ Supporting modules outside `src/app/` keep their existing responsibilities:
 - `src/persistence.rs` owns session snapshots, workspaces, secret filtering and crash detection.
 - `src/session.rs` owns CPU/RAM/clock sampling.
 - `src/settings.rs` owns settings persistence.
+- `src/ssh.rs` owns `~/.ssh/config` parsing, SSH argument construction and the
+  opt-in remote marker protocol carried over the encrypted SSH PTY.
 
 Types moved out of the old `app.rs` are re-exported from `src/app/mod.rs`, so
 `crate::app::{ChatState, PermissionDecision, PermissionRequest, ToolTurn}` keeps

@@ -78,6 +78,24 @@ else
 fi
 cp "$TMP/README.good" "$FIXTURE/README.md"
 
+sed_i '/### SSH connections/d' "$FIXTURE/README.md"
+run_check
+if [ "$RC" -ne 0 ] && contains "$OUTPUT" "missing the '### SSH connections' section"; then
+  pass "missing SSH section is reported"
+else
+  fail "missing SSH section is reported (rc=$RC): $OUTPUT"
+fi
+cp "$TMP/README.good" "$FIXTURE/README.md"
+
+sed_i '/ssh_marker_channel/d' "$FIXTURE/README.md"
+run_check
+if [ "$RC" -ne 0 ] && contains "$OUTPUT" "SSH docs are missing: ssh_marker_channel"; then
+  pass "missing SSH marker doc is reported"
+else
+  fail "missing SSH marker doc is reported (rc=$RC): $OUTPUT"
+fi
+cp "$TMP/README.good" "$FIXTURE/README.md"
+
 sed_i '/font_size/ s/14\.0/13.0/' "$FIXTURE/README.md"
 run_check
 if [ "$RC" -ne 0 ] && contains "$OUTPUT" "Settings file defaults"; then

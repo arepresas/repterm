@@ -12,6 +12,8 @@
 #   - the footer minimum width in README.md matches FOOTER_MIN_WIDTH;
 #   - README.md documents mouse divider resizing and persisted split layout
 #     trees in the pane and session sections.
+#   - SSH connection docs exist and cover the config source, marker setting and
+#     system-client credential boundary.
 #
 # Run locally before opening a PR:
 #
@@ -359,6 +361,20 @@ if [ -f "$readme" ]; then
     grep -Eiq 'split tree'; then
     fail "README.md Sessions and workspaces section must document persisted split trees"
   fi
+fi
+
+# 6. SSH workflow docs: host picker, marker opt-in and credential boundary.
+if [ -f "$readme" ]; then
+  if ! grep -Fq '### SSH connections' "$readme"; then
+    fail "README.md is missing the '### SSH connections' section"
+  fi
+  for needle in '.ssh/config' 'ssh_marker_channel' 'does not persist passwords or private key contents'; do
+    if ! grep -Fq -- "$needle" "$readme"; then
+      fail "README.md SSH docs are missing: $needle"
+    fi
+  done
+else
+  fail "missing $readme"
 fi
 
 if [ "$status" -ne 0 ]; then

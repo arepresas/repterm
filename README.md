@@ -10,6 +10,7 @@ A fast, simple terminal emulator built with Rust, egui, and egui_term.
 - Multiple tabs with keyboard and mouse controls
 - Up to four split panes per tab with independent PTYs and optional broadcast input
 - Session restore with named workspaces, autosave every 10 seconds and crash recovery
+- SSH tabs from `~/.ssh/config` with a host indicator, optional startup command and opt-in remote command markers
 - Built-in Dark, Light, Solarized, Dracula, Catppuccin and Warp themes, plus custom JSON themes
 - Font family/size, line height, ligatures, cursor style and terminal opacity controls with live preview
 - A compact bottom footer with the active directory, shell, tab/pane, CPU/RAM, model, clock and shortcut hints
@@ -73,6 +74,37 @@ A fast, simple terminal emulator built with Rust, egui, and egui_term.
 ### Command palette
 
 Press `Ctrl+Shift+P`, or `Ctrl+K` at an empty shell prompt, to open the command palette. Type to filter actions by fuzzy subsequence, use `↑`/`↓` to move, `Enter` to run and `Esc` to close. Entries are grouped into Commands, Workflows, Workspaces, Tabs, Git, AI and Settings, and each row shows the matching shortcut or UI location. The palette matches tab titles and directories, current and local/remote git branches, and the listed actions. Recent picks are ranked first within each section and stored as `palette_history` in `settings.json`. Every entry calls the same handler as its shortcut, button or menu action, and closing the palette returns focus to the active terminal.
+
+### SSH connections
+
+Open the command palette and choose **Connect to SSH host…** to pick an entry
+from `~/.ssh/config`. The picker filters by `Host` alias, host name or user and
+shows the resolved host, user, port and `IdentityFile` for context. It offers
+the entry's `RemoteCommand` as an optional startup command, which you can edit
+before connecting. repterm opens the session in a normal tab and runs the
+system `ssh` client with the selected alias (`ssh -t <alias> [command]`), so
+OpenSSH keeps handling passwords, agents, `known_hosts`, jump hosts and private
+keys. repterm does not persist passwords or private key contents; the settings
+file only holds the marker opt-in, and saved workspaces store the host alias
+and connection metadata, never the startup command.
+
+Remote tabs are always labeled with `ssh <user@host>` in the tab bar and footer
+and never expose the remote path to local file, git or link actions. Remote
+directory tracking comes from prompt titles such as `user@host:~/src`. Command
+blocks, task state and precise directory updates need the opt-in **Remote
+command markers** setting (`ssh_marker_channel`). Markers are emitted by
+remote bash, zsh or fish prompt hooks as terminal title sequences inside the
+encrypted SSH PTY; repterm consumes them through the same OSC command buffer as
+local shells. No extra port, socket or network service is opened. A startup
+command replaces the interactive remote shell, so markers are disabled for that
+connection. For unsupported remote shells or disabled markers, command blocks
+and task notifications stay explicitly unavailable for that tab.
+
+A failed authentication, unreachable host or dropped connection leaves the tab
+open with its output and changes the title to `host (SSH connection failed)` or
+`host (disconnected, exit N)`. Pick the host again to reconnect in a new tab;
+existing remote tabs are restored as remote tabs when **Remember session** is
+on, but their startup command is not replayed.
 
 ### Workflows
 
@@ -139,7 +171,9 @@ every supported shell (bash, zsh and fish) even when notifications and execute
 mode are off, because command blocks use them too. With Oh My Zsh and the default
 `robbyrussell` theme, the existing prompt hooks provide exact block boundaries;
 a prompt-line fallback also recognizes that theme for output cleanup when
-markers are unavailable.
+markers are unavailable. SSH tabs use the opt-in remote marker channel described
+in [SSH connections](#ssh-connections); without it, remote blocks stay disabled
+instead of pretending the local marker file describes a remote shell.
 
 ## Structured diagnostics
 
@@ -180,7 +214,7 @@ CPU and resident memory are sampled once per second from `/proc/self` on Linux. 
 
 When a command takes longer than the configured threshold and finishes in a background tab, repterm sends a desktop notification and marks the tab with a red (failure) or green (success) dot until you focus it. A focused tab only notifies for failures. Choose 10, 30 or 60 seconds, or **Never** to disable notifications and badges, under **Notify on long tasks** in Settings; the value is stored as `notify_threshold_secs` (`null` means never). **Focus terminal on notification click** is stored as `focus_on_notification_click`.
 
-Prompt and command markers come from lightweight bash, zsh and fish prompt hooks stored as OSC 133 sequences in a per-tab runtime file; the user's shell and prompt are not replaced. Linux uses `notify-rust` over the XDG/zbus notification backend. macOS and Windows currently log a placeholder, like the non-Linux CPU/RAM placeholders.
+Prompt and command markers come from lightweight bash, zsh and fish prompt hooks stored as OSC 133 sequences in a per-tab runtime file; the user's shell and prompt are not replaced. SSH tabs publish the same markers as title sequences over the encrypted SSH PTY when `ssh_marker_channel` is enabled. Linux uses `notify-rust` over the XDG/zbus notification backend. macOS and Windows currently log a placeholder, like the non-Linux CPU/RAM placeholders.
 
 ## Linux process and service panel
 
@@ -236,6 +270,7 @@ table, the sample, and the `Settings` struct stay in sync.
 | `links_enabled` | `false` | Enable `Ctrl`/`Cmd`+Click links |
 | `editor_command` | `""` | Editor command using `{file}`, `{line}`, and `{col}`; empty uses `$VISUAL`/`$EDITOR` |
 | `remember_session` | `false` | Autosave and restore tabs, panes, and directories |
+| `ssh_marker_channel` | `false` | Opt-in remote command markers for SSH tabs over the encrypted SSH PTY |
 | `history_suggestions` | `true` | Local ghost suggestions and the `Ctrl+R` history palette |
 | `palette_history` | `[]` | Recent command-palette picks, newest first |
 | `agent_exec` | `false` | Enable the opt-in agent execute mode |

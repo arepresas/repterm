@@ -47,6 +47,7 @@ impl PaletteSection {
 #[derive(Clone, Debug)]
 enum PaletteAction {
     NewTab,
+    ConnectSsh,
     CloseTab,
     SplitVertical,
     SplitHorizontal,
@@ -100,6 +101,7 @@ impl App {
             self.search.close();
         }
         self.picker = None;
+        self.ssh_picker = None;
         self.history.palette.open = false;
         self.palette.open = true;
         self.palette.query.clear();
@@ -150,6 +152,14 @@ impl App {
             "Ctrl+T",
             "new tab terminal shell",
             PaletteAction::NewTab,
+        );
+        add(
+            "command.ssh-connect",
+            PaletteSection::Commands,
+            "Connect to SSH host…".to_owned(),
+            "~/.ssh/config",
+            "ssh remote server host connection",
+            PaletteAction::ConnectSsh,
         );
         add(
             "command.close-tab",
@@ -409,6 +419,7 @@ impl App {
     fn apply_palette_action(&mut self, action: PaletteAction, ctx: &egui::Context) {
         match action {
             PaletteAction::NewTab => self.add_tab(ctx),
+            PaletteAction::ConnectSsh => self.open_ssh_picker(ctx),
             PaletteAction::CloseTab => {
                 if let Some(id) = self.tabs.active() {
                     close_tab(ctx, &mut self.tabs, id);
@@ -473,7 +484,11 @@ impl App {
         if !self.palette.open {
             return;
         }
-        if self.crash_snapshot.is_some() || self.settings_open || self.picker.is_some() {
+        if self.crash_snapshot.is_some()
+            || self.settings_open
+            || self.picker.is_some()
+            || self.ssh_picker.is_some()
+        {
             self.palette.open = false;
             return;
         }
