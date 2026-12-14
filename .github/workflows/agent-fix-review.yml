@@ -131,7 +131,7 @@ jobs:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       AGENT_PAT_CONFIGURED: ${{ secrets.AGENT_PAT != '' }}
       OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
-      MODEL_SELECTOR: opencode-go/deepseek-v4.1-flash
+      MODEL_SELECTOR: ${{ vars.OPENCODE_MODEL_SELECTOR }}
       HOME: /tmp
       XDG_CONFIG_HOME: /tmp/opencode-config
       OPENCODE_DISABLE_PROJECT_CONFIG: "1"
@@ -155,6 +155,10 @@ jobs:
           set -euo pipefail
           npm install --global @opencode/cli@2.4.2
           opencode --version
+          if [ -z "${MODEL_SELECTOR:-}" ]; then
+            echo "::error::OPENCODE_MODEL_SELECTOR repository variable is unset"
+            exit 1
+          fi
           opencode --standalone models | grep -Fq "$MODEL_SELECTOR"
 
       - name: Setup Rust toolchain
@@ -282,9 +286,9 @@ jobs:
             fi
           fi
 
-          OPENCODE_CONFIG_CONTENT="$(jq -nc --arg sid "ses_agent_fix_${PR_NUMBER}_${NEXT_ATTEMPT}" '{
+          OPENCODE_CONFIG_CONTENT="$(jq -nc --arg sid "ses_agent_fix_${PR_NUMBER}_${NEXT_ATTEMPT}" --arg model "$MODEL_SELECTOR" '{
             "$schema": "https://opencode.ai/config.json",
-            "model": "opencode-go/deepseek-v4.1-flash",
+            "model": $model,
             "providers": {
               "opencode-go": {
                 "headers": {

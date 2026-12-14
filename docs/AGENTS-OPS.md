@@ -132,7 +132,7 @@ jobs:
     env:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
-      MODEL_SELECTOR: opencode-go/deepseek-v4.1-flash
+      MODEL_SELECTOR: ${{ vars.OPENCODE_MODEL_SELECTOR }}
       TRIAGE_LOOKUP_SEVERITY: '1'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -142,14 +142,24 @@ jobs:
       # Install the pinned OpenCode CLI the same way agent-todo does.
       - name: Setup OpenCode CLI
         run: |
+          if [ -z "${MODEL_SELECTOR:-}" ]; then
+            echo "::error::OPENCODE_MODEL_SELECTOR repository variable is unset"
+            exit 1
+          fi
           npm install --global @opencode/cli@2.4.2
           opencode --version
       - run: scripts/agent/triage.sh run --issue "${{ github.event.issue.number || inputs.issue }}"
 ```
 
-Create the `needs-info` status option before enabling the workflow, as the
-repro gate also requires. A failed status update stops the triage run before it
-posts the comment, so the issue never shows a checklist that was not applied.
+Create the `OPENCODE_MODEL_SELECTOR` repository variable before enabling the
+workflow, as the other agent workflows require; the Setup OpenCode CLI step
+fails fast when it is unset. Set it to a model under the `opencode-go` provider,
+such as `opencode-go/deepseek-v4.1-flash`; the embedded configs keep the
+`opencode-go` provider block and use the variable only for the `model` field.
+Create the `needs-info` status option before
+enabling the workflow, as the repro gate also requires. A failed status update
+stops the triage run before it posts the comment, so the issue never shows a
+checklist that was not applied.
 
 Run the helper directly while tuning a decision:
 

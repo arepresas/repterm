@@ -50,7 +50,7 @@ jobs:
       run:
         shell: bash
     env:
-      MODEL_SELECTOR: opencode-go/deepseek-v4.1-flash
+      MODEL_SELECTOR: ${{ vars.OPENCODE_MODEL_SELECTOR }}
       HOME: /tmp
       XDG_CONFIG_HOME: /tmp/opencode-config
       OPENCODE_DISABLE_PROJECT_CONFIG: "1"
@@ -85,6 +85,10 @@ jobs:
           OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
         run: |
           set -euo pipefail
+          if [ -z "${MODEL_SELECTOR:-}" ]; then
+            echo "::error::OPENCODE_MODEL_SELECTOR repository variable is unset"
+            exit 1
+          fi
           opencode --standalone models | grep -Fq "$MODEL_SELECTOR"
 
       - name: Resolve PR number
@@ -143,7 +147,7 @@ jobs:
           gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER" --jq .head.sha > "$RESULT_DIR/reviewed_sha"
           wc -l "$RESULT_DIR/pr_number" "$RESULT_DIR/reviewed_sha"
 
-      - name: Review PR with DeepSeek V4.1 Flash
+      - name: Review PR
         id: review
         if: steps.pr.outputs.resolved == 'true'
         env:
@@ -260,9 +264,9 @@ jobs:
           unset TINYFISH_API_KEY
           unset GH_TOKEN
 
-          OPENCODE_CONFIG_CONTENT="$(jq -nc --arg sid "ses_agent_review_${PR_NUMBER}" '{
+          OPENCODE_CONFIG_CONTENT="$(jq -nc --arg sid "ses_agent_review_${PR_NUMBER}" --arg model "$MODEL_SELECTOR" '{
             "$schema": "https://opencode.ai/config.json",
-            "model": "opencode-go/deepseek-v4.1-flash",
+            "model": $model,
             "websearch": false,
             "mcp": {
               "servers": {
