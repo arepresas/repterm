@@ -3,9 +3,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::ffi::OsString;
 use std::fs::{File, OpenOptions, Permissions};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{self, Receiver, SyncSender};
 
 static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
@@ -369,7 +370,16 @@ pub fn change_preview(call: &ToolCall, cwd: &Path, home: Option<&str>) -> Result
 /// `write_file`/`edit_file` paths keep their own size checks.
 fn read_preview_text(path: &Path) -> Result<String, String> {
     match std::fs::metadata(path) {
-        Ok(meta) if meta.is_file() && meta.len() as usize <= MAX_WRITE_BYTES => read_text(path),
+        Ok(meta) if meta.is_file() && meta.len() <= MAX_WRITE_BYTES as u64 => {
+            match read_bounded_text(path, MAX_WRITE_BYTES) {
+                Ok(read) if !read.truncated => Ok(read.text),
+                Ok(_) => Err("Diff preview is unavailable for this file".into()),
+                Err(err) if err.contains("non-regular") => {
+                    Err("Diff preview is unavailable for this file".into())
+                }
+                Err(err) => Err(err),
+            }
+        }
         Ok(_) => Err("Diff preview is unavailable for this file".into()),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
         Err(err) => Err(format!("Could not read: {err}")),
@@ -435,25 +445,94 @@ fn string_field(args: &Value, name: &str) -> Result<String, String> {
         .ok_or_else(|| format!("Missing argument '{name}'"))
 }
 
-fn read_text(path: &Path) -> Result<String, String> {
-    let bytes = std::fs::read(path).map_err(|e| format!("Could not read: {e}"))?;
-    String::from_utf8(bytes).map_err(|e| format!("File is not valid UTF-8: {e}"))
+struct BoundedText {
+    text: String,
+    truncated: bool,
+    total_len: u64,
+}
+
+/// Opens a readable regular file without blocking on FIFOs or special files,
+/// and re-checks the type on the opened descriptor so a swap after metadata
+/// lookup still fails promptly instead of hanging the worker.
+fn open_regular_read(path: &Path) -> Result<(File, u64), String> {
+    let metadata = std::fs::metadata(path).map_err(|e| format!("Could not read: {e}"))?;
+    if !metadata.is_file() {
+        return Err("Refusing to read a non-regular file".into());
+    }
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NONBLOCK);
+    }
+    let file = options
+        .open(path)
+        .map_err(|e| format!("Could not read: {e}"))?;
+    let metadata = file
+        .metadata()
+        .map_err(|e| format!("Could not read: {e}"))?;
+    if !metadata.is_file() {
+        return Err("Refusing to read a non-regular file".into());
+    }
+    Ok((file, metadata.len()))
+}
+
+/// Reads at most `limit + 1` bytes from a regular UTF-8 file. `truncated` is
+/// true when an additional byte existed, so callers never load an arbitrarily
+/// large file just to discard the tail.
+fn read_bounded_text(path: &Path, limit: usize) -> Result<BoundedText, String> {
+    let (file, file_len) = open_regular_read(path)?;
+    let capacity = file_len.min(limit as u64 + 1) as usize;
+    let mut bytes = Vec::with_capacity(capacity);
+    file.take(limit as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("Could not read: {e}"))?;
+    if bytes.len() <= limit {
+        let text = String::from_utf8(bytes).map_err(|e| format!("File is not valid UTF-8: {e}"))?;
+        return Ok(BoundedText {
+            text,
+            truncated: false,
+            total_len: file_len,
+        });
+    }
+    let total_len = file_len.max(bytes.len() as u64);
+    let valid_end = match std::str::from_utf8(&bytes) {
+        Ok(text) => text.len(),
+        // A multibyte character cut by the limit is fine: the file is truncated
+        // at the last complete character before the limit below.
+        Err(err) if err.error_len().is_none() => err.valid_up_to(),
+        Err(err) => return Err(format!("File is not valid UTF-8: {err}")),
+    };
+    let valid = std::str::from_utf8(&bytes[..valid_end])
+        .map_err(|e| format!("File is not valid UTF-8: {e}"))?;
+    let mut end = valid.len().min(limit);
+    while !valid.is_char_boundary(end) {
+        end -= 1;
+    }
+    Ok(BoundedText {
+        text: valid[..end].to_owned(),
+        truncated: true,
+        total_len,
+    })
+}
+
+fn read_text_limited(path: &Path, limit: usize) -> Result<String, String> {
+    let read = read_bounded_text(path, limit)?;
+    if read.truncated {
+        return Err(format!("File exceeds the limit of {limit} bytes"));
+    }
+    Ok(read.text)
 }
 
 fn read_file(path: &Path) -> Result<String, String> {
-    let text = read_text(path)?;
-    if text.len() <= MAX_READ_BYTES {
-        return Ok(text);
-    }
-    let mut end = MAX_READ_BYTES;
-    while !text.is_char_boundary(end) {
-        end -= 1;
+    let read = read_bounded_text(path, MAX_READ_BYTES)?;
+    if !read.truncated {
+        return Ok(read.text);
     }
     Ok(format!(
         "{}\n[truncated to {} bytes of {}]",
-        &text[..end],
-        MAX_READ_BYTES,
-        text.len()
+        read.text, MAX_READ_BYTES, read.total_len
     ))
 }
 
@@ -589,18 +668,19 @@ fn write_file(path: &Path, content: &str) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| format!("Could not create directory: {e}"))?;
     }
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) if !metadata.file_type().is_file() => {
+            return Err("Refusing to write to a non-regular file".into());
+        }
+        Ok(_) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => return Err(format!("Could not write: {err}")),
+    }
     atomic_write(path, content).map_err(|e| format!("Could not write: {e}"))
 }
 
 fn edit_file(path: &Path, old: &str, new: &str) -> Result<(), String> {
-    let metadata = std::fs::metadata(path).map_err(|e| format!("Could not read: {e}"))?;
-    if metadata.len() as usize > MAX_WRITE_BYTES {
-        return Err(format!(
-            "File exceeds the limit of {} bytes",
-            MAX_WRITE_BYTES
-        ));
-    }
-    let text = read_text(path)?;
+    let text = read_text_limited(path, MAX_WRITE_BYTES)?;
     let updated = text.replacen(old, new, 1);
     if updated.len() > MAX_WRITE_BYTES {
         return Err(format!(
@@ -611,10 +691,18 @@ fn edit_file(path: &Path, old: &str, new: &str) -> Result<(), String> {
     if text.matches(old).count() != 1 {
         return Err("The text to replace must appear exactly once".into());
     }
+    let metadata = std::fs::symlink_metadata(path).map_err(|e| format!("Could not write: {e}"))?;
+    if !metadata.file_type().is_file() {
+        return Err("Refusing to write to a non-regular file".into());
+    }
     atomic_write(path, &updated).map_err(|e| format!("Could not write: {e}"))
 }
 
 fn list_dir(path: &Path) -> Result<String, String> {
+    let metadata = std::fs::metadata(path).map_err(|e| format!("Could not list: {e}"))?;
+    if !metadata.is_dir() {
+        return Err("Refusing to list a non-directory".into());
+    }
     let mut entries = Vec::new();
     for entry in std::fs::read_dir(path).map_err(|e| format!("Could not list: {e}"))? {
         let entry = entry.map_err(|e| format!("Could not list: {e}"))?;
@@ -638,6 +726,105 @@ fn list_dir(path: &Path) -> Result<String, String> {
         ));
     }
     Ok(content)
+}
+
+/// Result sent back from the bounded filesystem worker.
+#[derive(Debug)]
+pub enum ToolReply {
+    Executed(Result<ToolOutcome, String>),
+    Previewed(Result<String, String>),
+}
+
+enum ToolRequest {
+    Execute {
+        call: ToolCall,
+        cwd: PathBuf,
+        home: Option<String>,
+    },
+    Preview {
+        call: ToolCall,
+        cwd: PathBuf,
+        home: Option<String>,
+    },
+}
+
+struct ToolJob {
+    request: ToolRequest,
+    reply: mpsc::Sender<ToolReply>,
+}
+
+/// A single background worker for filesystem tool execution and write-preview
+/// generation. The bounded queue and single worker keep slow disks or network
+/// mounts off the egui thread without spawning one unbounded thread per call.
+pub struct ToolWorker {
+    tx: SyncSender<ToolJob>,
+}
+
+impl Default for ToolWorker {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ToolWorker {
+    pub fn new() -> Self {
+        let (tx, rx) = mpsc::sync_channel::<ToolJob>(1);
+        std::thread::Builder::new()
+            .name("repterm-fs-tools".to_owned())
+            .spawn(move || {
+                while let Ok(job) = rx.recv() {
+                    let reply = match job.request {
+                        ToolRequest::Execute { call, cwd, home } => {
+                            ToolReply::Executed(execute(&call, &cwd, home.as_deref()))
+                        }
+                        ToolRequest::Preview { call, cwd, home } => {
+                            ToolReply::Previewed(change_preview(&call, &cwd, home.as_deref()))
+                        }
+                    };
+                    let _ = job.reply.send(reply);
+                }
+            })
+            .expect("spawn filesystem tool worker");
+        Self { tx }
+    }
+
+    pub fn execute(
+        &self,
+        call: ToolCall,
+        cwd: PathBuf,
+        home: Option<String>,
+    ) -> Receiver<ToolReply> {
+        self.send(ToolRequest::Execute { call, cwd, home })
+    }
+
+    pub fn preview(
+        &self,
+        call: ToolCall,
+        cwd: PathBuf,
+        home: Option<String>,
+    ) -> Receiver<ToolReply> {
+        self.send(ToolRequest::Preview { call, cwd, home })
+    }
+
+    fn send(&self, request: ToolRequest) -> Receiver<ToolReply> {
+        let (reply, rx) = mpsc::channel();
+        match self.tx.send(ToolJob { request, reply }) {
+            Ok(()) => {}
+            Err(err) => {
+                let job = err.0;
+                let reply = match job.request {
+                    ToolRequest::Execute { .. } => {
+                        ToolReply::Executed(Err("Filesystem worker is unavailable".to_owned()))
+                    }
+                    ToolRequest::Preview { .. } => {
+                        ToolReply::Previewed(Err("Filesystem worker is unavailable".to_owned()))
+                    }
+                };
+                let _ = job.reply.send(reply);
+            }
+        }
+        rx
+    }
 }
 
 pub fn execute(call: &ToolCall, cwd: &Path, home: Option<&str>) -> Result<ToolOutcome, String> {
@@ -993,6 +1180,151 @@ mod tests {
                 ),
                 "{name} on a hardlink must be denied"
             );
+        }
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn read_file_is_bounded_at_the_io_limit() {
+        let root = std::env::temp_dir().join(format!("repterm-bounded-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let root = std::fs::canonicalize(&root).unwrap();
+        let total = MAX_READ_BYTES + 10_000;
+        std::fs::write(root.join("big.txt"), "a".repeat(total)).unwrap();
+        let big = call("read_file", r#"{"path":"big.txt","reason":"inspect"}"#);
+        let outcome = execute(&big, &root, None).unwrap();
+        assert!(outcome.content.starts_with(&"a".repeat(MAX_READ_BYTES)));
+        assert!(outcome
+            .content
+            .ends_with(&format!("[truncado a {MAX_READ_BYTES} bytes de {total}]")));
+        assert!(outcome.content.len() < total);
+
+        // A multibyte character split by the limit is trimmed cleanly.
+        std::fs::write(root.join("utf8.txt"), "é".repeat(MAX_READ_BYTES / 2 + 1)).unwrap();
+        let utf8 = call("read_file", r#"{"path":"utf8.txt","reason":"inspect"}"#);
+        let outcome = execute(&utf8, &root, None).unwrap();
+        assert!(outcome.content.starts_with('é'));
+        assert!(outcome.content.len() <= MAX_READ_BYTES + 100);
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn special_files_fail_promptly_without_blocking() {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        let root = std::env::temp_dir().join(format!("repterm-fifo-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let root = std::fs::canonicalize(&root).unwrap();
+        let fifo = root.join("pipe");
+        let path = CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        let created = unsafe { libc::mkfifo(path.as_ptr(), 0o600) };
+        assert_eq!(
+            created,
+            0,
+            "mkfifo failed: {}",
+            std::io::Error::last_os_error()
+        );
+
+        let read = call("read_file", r#"{"path":"pipe","reason":"inspect"}"#);
+        assert!(execute(&read, &root, None).is_err());
+        let list = call("list_dir", r#"{"path":"pipe","reason":"inspect"}"#);
+        assert!(execute(&list, &root, None).is_err());
+        let write = call(
+            "write_file",
+            r#"{"path":"pipe","content":"x","reason":"edit"}"#,
+        );
+        assert!(execute(&write, &root, None).is_err());
+        let preview = change_preview(&write, &root, None);
+        assert!(preview.is_err());
+        let edit = call(
+            "edit_file",
+            r#"{"path":"pipe","old":"a","new":"b","reason":"edit"}"#,
+        );
+        assert!(execute(&edit, &root, None).is_err());
+
+        let device = call("read_file", r#"{"path":"/dev/null","reason":"inspect"}"#);
+        assert!(execute(&device, &root, None).is_err());
+        let device_write = call(
+            "write_file",
+            r#"{"path":"/dev/null","content":"x","reason":"edit"}"#,
+        );
+        assert!(execute(&device_write, &root, None).is_err());
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn tool_worker_returns_success_failure_and_survives_disconnected_receivers() {
+        let root = std::env::temp_dir().join(format!("repterm-worker-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let root = std::fs::canonicalize(&root).unwrap();
+        std::fs::write(root.join("a.txt"), "hello").unwrap();
+        let worker = ToolWorker::new();
+
+        let read = call("read_file", r#"{"path":"a.txt","reason":"inspect"}"#);
+        let reply = worker
+            .execute(read, root.clone(), None)
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+        match reply {
+            ToolReply::Executed(Ok(outcome)) => assert_eq!(outcome.content, "hello"),
+            other => panic!("unexpected reply: {other:?}"),
+        }
+
+        let missing = call("read_file", r#"{"path":"missing","reason":"inspect"}"#);
+        let reply = worker
+            .execute(missing, root.clone(), None)
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+        assert!(matches!(reply, ToolReply::Executed(Err(_))));
+
+        let preview = call(
+            "write_file",
+            r#"{"path":"a.txt","content":"bye","reason":"edit"}"#,
+        );
+        let reply = worker
+            .preview(preview, root.clone(), None)
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+        match reply {
+            ToolReply::Previewed(Ok(text)) => assert!(text.contains("+bye")),
+            other => panic!("unexpected reply: {other:?}"),
+        }
+
+        // Cancellation drops the receiver; a late reply is ignored and the
+        // worker remains usable for the next call.
+        let dropped = worker.execute(
+            call("list_dir", r#"{"path":".","reason":"inspect"}"#),
+            root.clone(),
+            None,
+        );
+        drop(dropped);
+        let reply = worker
+            .execute(
+                call("read_file", r#"{"path":"a.txt","reason":"inspect"}"#),
+                root.clone(),
+                None,
+            )
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+        assert!(matches!(reply, ToolReply::Executed(Ok(_))));
+
+        // A disconnected worker reports an error instead of leaving a pending
+        // operation waiting forever.
+        let (tx, dead_rx) = mpsc::sync_channel(1);
+        drop(dead_rx);
+        let dead = ToolWorker { tx };
+        let reply = dead
+            .execute(
+                call("read_file", r#"{"path":"a.txt","reason":"inspect"}"#),
+                root.clone(),
+                None,
+            )
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+        match reply {
+            ToolReply::Executed(Err(err)) => assert!(err.contains("unavailable")),
+            other => panic!("unexpected reply: {other:?}"),
         }
         std::fs::remove_dir_all(&root).ok();
     }

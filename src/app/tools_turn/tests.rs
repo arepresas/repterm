@@ -1,7 +1,8 @@
 use super::{
     apply_permission, call_permission_key, clear_tool_turn, new_tool_turn, next_tool_action,
-    next_tool_action_with_policy, permission_pending, permission_rows, push_tool_results, Grant,
-    PermissionDecision, PermissionRequest, ToolAction, ToolTurn,
+    next_tool_action_with_policy, permission_pending, permission_rows, push_tool_results,
+    settle_tool_turn, Grant, PendingFs, PendingFsRequest, PermissionDecision, PermissionRequest,
+    ToolAction, ToolTurn,
 };
 use crate::app::ChatState;
 use crate::exec::ExecPolicy;
@@ -352,6 +353,52 @@ fn cancel_turn_clears_permission() {
     std::fs::remove_dir_all(&root).ok();
 }
 
+#[test]
+fn settling_or_clearing_a_turn_drops_pending_fs_work() {
+    let (_tx, rx) = std::sync::mpsc::channel::<crate::tools::ToolReply>();
+    let mut chat = ChatState::new();
+    chat.pending_fs = Some(PendingFs {
+        request: PendingFsRequest::Execute {
+            call: ToolCall {
+                id: "c1".into(),
+                name: "read_file".into(),
+                arguments: "{}".into(),
+            },
+        },
+        rx,
+        tab_id: 1,
+        cwd: PathBuf::from("/tmp"),
+    });
+    clear_tool_turn(&mut chat);
+    assert!(chat.pending_fs.is_none());
+
+    let (_tx, rx) = std::sync::mpsc::channel::<crate::tools::ToolReply>();
+    chat.pending_fs = Some(PendingFs {
+        request: PendingFsRequest::Preview {
+            request: PermissionRequest {
+                call: ToolCall {
+                    id: "c1".into(),
+                    name: "write_file".into(),
+                    arguments: "{}".into(),
+                },
+                key: PermissionKey {
+                    tool: ToolName::WriteFile,
+                    path: PathBuf::from("/tmp/a"),
+                },
+                reason: "r".into(),
+                index: 1,
+                total: 1,
+                preview: None,
+            },
+        },
+        rx,
+        tab_id: 1,
+        cwd: PathBuf::from("/tmp"),
+    });
+    settle_tool_turn(&mut chat, "cancelled");
+    assert!(chat.pending_fs.is_none());
+}
+
 fn sample_turn() -> (ToolTurn, Vec<ToolCall>) {
     let calls = (1..=3)
         .map(|n| ToolCall {
@@ -548,6 +595,35 @@ fn exec_policy_rejects_process_substitution_and_globs() {
             ),
             "{command} must not auto-execute"
         );
+    }
+    std::fs::remove_dir_all(&root).ok();
+}
+
+#[test]
+fn write_approval_defers_preview_generation_to_the_worker() {
+    let root = std::env::temp_dir().join(format!("repterm-deferred-{}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    let cwd = std::fs::canonicalize(&root).unwrap();
+    let call = ToolCall {
+        id: "w1".into(),
+        name: "write_file".into(),
+        arguments: r#"{"path":"notes.txt","content":"hello","reason":"test"}"#.into(),
+    };
+    let turn = ToolTurn {
+        tab_id: 1,
+        pane_id: 1,
+        cwd,
+        round: 1,
+        calls: vec![call],
+        outcomes: vec![],
+        next: 0,
+        permission: None,
+        once_allowed: HashSet::new(),
+        stopped: false,
+    };
+    match next_tool_action(&turn, &HashSet::new()) {
+        ToolAction::Ask(request) => assert!(request.preview.is_none()),
+        _ => panic!("write must ask for approval"),
     }
     std::fs::remove_dir_all(&root).ok();
 }

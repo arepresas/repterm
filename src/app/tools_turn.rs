@@ -2,11 +2,12 @@ use super::ChatState;
 use crate::exec::{self, ExecDecision, ExecPolicy};
 use crate::llm::ChatMessage;
 use crate::tools::{
-    change_preview, classify_tool, requires_fresh_approval, PermissionKey, ToolCall, ToolDecision,
-    ToolName, ToolOutcome,
+    classify_tool, requires_fresh_approval, PermissionKey, ToolCall, ToolDecision, ToolName,
+    ToolOutcome, ToolReply,
 };
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::Receiver;
 
 #[derive(Clone)]
 pub struct PermissionRequest {
@@ -41,6 +42,18 @@ impl ToolTurn {
             self.once_allowed.remove(&key);
         }
     }
+}
+
+pub(crate) enum PendingFsRequest {
+    Execute { call: ToolCall },
+    Preview { request: PermissionRequest },
+}
+
+pub(crate) struct PendingFs {
+    pub request: PendingFsRequest,
+    pub rx: Receiver<ToolReply>,
+    pub tab_id: u64,
+    pub cwd: PathBuf,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -253,15 +266,10 @@ pub(super) fn next_tool_action_with_policy(
                 reason: call_reason(call),
                 index: turn.next + 1,
                 total: turn.calls.len(),
-                preview: write_preview(call, &turn.cwd),
+                preview: None,
             })
         }
     }
-}
-
-fn write_preview(call: &ToolCall, cwd: &Path) -> Option<Result<String, String>> {
-    matches!(call.name.as_str(), "write_file" | "edit_file")
-        .then(|| change_preview(call, cwd, std::env::var("HOME").ok().as_deref()))
 }
 
 fn granted_path(allowed: &HashSet<PermissionKey>, key: &PermissionKey) -> bool {
@@ -314,6 +322,7 @@ pub(super) fn apply_permission(
 
 pub(super) fn clear_tool_turn(chat: &mut ChatState) {
     chat.turn = None;
+    chat.pending_fs = None;
     chat.pending_advance = false;
     chat.pending_advance_since = None;
 }
@@ -349,6 +358,7 @@ pub(super) fn push_tool_results(chat: &mut ChatState, turn: &ToolTurn, pending: 
 }
 
 pub(super) fn settle_tool_turn(chat: &mut ChatState, pending: &str) {
+    chat.pending_fs = None;
     if let Some(turn) = chat.turn.take() {
         push_tool_results(chat, &turn, pending);
     }

@@ -1,6 +1,6 @@
 use super::{
-    bang_command, command_target, grants_expired, is_bare_bang, permission_is_stale,
-    should_commit_agent_output,
+    bang_command, command_target, grants_expired, is_bare_bang, pending_context_is_stale,
+    permission_is_stale, should_commit_agent_output,
 };
 use crate::app::exec_run::extract_exec_output;
 use std::path::Path;
@@ -70,6 +70,52 @@ fn approvals_are_stale_after_a_tab_or_directory_change() {
         Some(other)
     ));
     assert!(permission_is_stale(None, None, Some(1), Some(repo)));
+}
+
+#[test]
+fn pending_fs_results_are_stale_after_tab_or_directory_changes() {
+    let repo = Path::new("/repo");
+    let other = Path::new("/other");
+    assert!(!pending_context_is_stale(
+        1,
+        repo,
+        Some(1),
+        Some(repo),
+        Some(1),
+        Some(repo)
+    ));
+    assert!(pending_context_is_stale(
+        1,
+        repo,
+        Some(1),
+        Some(repo),
+        Some(2),
+        Some(repo)
+    ));
+    assert!(pending_context_is_stale(
+        1,
+        repo,
+        Some(1),
+        Some(repo),
+        Some(1),
+        Some(other)
+    ));
+    assert!(pending_context_is_stale(
+        1,
+        repo,
+        None,
+        Some(repo),
+        Some(1),
+        Some(repo)
+    ));
+    assert!(pending_context_is_stale(
+        1,
+        repo,
+        Some(1),
+        Some(other),
+        Some(1),
+        Some(repo)
+    ));
 }
 
 #[test]

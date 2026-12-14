@@ -1,14 +1,16 @@
 use super::exec_run::{ExecRun, PendingExec};
 use super::tools_turn::{
     apply_permission, audit_file_call, call_command, clear_tool_turn, is_exec_call, new_tool_turn,
-    next_tool_action_with_policy, push_tool_results, settle_tool_turn, Grant, PermissionDecision,
-    ToolAction, ToolTurn,
+    next_tool_action_with_policy, push_tool_results, settle_tool_turn, Grant, PendingFs,
+    PendingFsRequest, PermissionDecision, ToolAction, ToolTurn,
 };
 use super::App;
 use crate::exec::{self, ExecDecision, ExecPolicy};
 use crate::llm::{build_messages_with_exec, ChatMessage, LlmClient, Role, StreamUpdate};
 use crate::shell::history_entry_text;
-use crate::tools::{exec_tool_definition, execute, tool_definitions, ToolCall, ToolOutcome};
+use crate::tools::{
+    exec_tool_definition, tool_definitions, ToolCall, ToolOutcome, ToolReply, ToolWorker,
+};
 use egui_term::BackendCommand;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -24,6 +26,8 @@ pub struct ChatState {
     pub cancel: Arc<AtomicBool>,
     pub rx: Option<Receiver<StreamUpdate>>,
     pub turn: Option<ToolTurn>,
+    pub pending_fs: Option<PendingFs>,
+    pub fs_worker: ToolWorker,
     pub running_exec: Option<ExecRun>,
     pub pending_exec: Option<PendingExec>,
     pub pending_advance: bool,
@@ -43,6 +47,8 @@ impl ChatState {
             cancel: Arc::new(AtomicBool::new(false)),
             rx: None,
             turn: None,
+            pending_fs: None,
+            fs_worker: ToolWorker::new(),
             running_exec: None,
             pending_exec: None,
             pending_advance: false,
@@ -75,6 +81,21 @@ fn permission_is_stale(
         (Some(tab), Some(cwd)) => active_tab != Some(tab) || active_cwd != Some(cwd),
         _ => true,
     }
+}
+
+/// A background preview or execution result may only be applied to the same
+/// turn and active tab/directory that requested it.
+fn pending_context_is_stale(
+    pending_tab: u64,
+    pending_cwd: &Path,
+    turn_tab: Option<u64>,
+    turn_cwd: Option<&Path>,
+    active_tab: Option<u64>,
+    active_cwd: Option<&Path>,
+) -> bool {
+    turn_tab != Some(pending_tab)
+        || turn_cwd != Some(pending_cwd)
+        || permission_is_stale(Some(pending_tab), Some(pending_cwd), active_tab, active_cwd)
 }
 
 impl App {
@@ -210,6 +231,7 @@ impl App {
     }
 
     pub(super) fn poll_chat(&mut self, ctx: &egui::Context) {
+        self.poll_fs_tools(ctx);
         let Some(rx) = self.chat.rx.take() else {
             return;
         };
@@ -289,8 +311,75 @@ impl App {
         }
     }
 
+    pub(super) fn poll_fs_tools(&mut self, ctx: &egui::Context) {
+        let Some(pending) = self.chat.pending_fs.as_ref() else {
+            return;
+        };
+        let received = match pending.rx.try_recv() {
+            Ok(reply) => Some(reply),
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                ctx.request_repaint_after(std::time::Duration::from_millis(10));
+                return;
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => None,
+        };
+        let pending = self.chat.pending_fs.take().expect("pending fs checked");
+        match pending.request {
+            PendingFsRequest::Execute { call } => {
+                let result = match received {
+                    Some(ToolReply::Executed(result)) => result,
+                    Some(_) => Err("Filesystem worker returned an unexpected reply".to_owned()),
+                    None => Err("Filesystem worker is unavailable".to_owned()),
+                };
+                let outcome = result.unwrap_or_else(|err| ToolOutcome {
+                    call_id: call.id.clone(),
+                    content: format!("Error: {err}"),
+                    changed_path: None,
+                });
+                if let Some(turn) = self.chat.turn.as_mut() {
+                    turn.outcomes.push(outcome);
+                    turn.next += 1;
+                }
+                self.advance_tools(ctx);
+            }
+            PendingFsRequest::Preview { mut request } => {
+                let result = match received {
+                    Some(ToolReply::Previewed(result)) => result,
+                    Some(_) => Err("Filesystem worker returned an unexpected reply".to_owned()),
+                    None => Err("Filesystem worker is unavailable".to_owned()),
+                };
+                let active_tab = self.tabs.active();
+                let active_cwd = self
+                    .active_cwd()
+                    .and_then(|cwd| std::fs::canonicalize(cwd).ok());
+                let stale = pending_context_is_stale(
+                    pending.tab_id,
+                    &pending.cwd,
+                    self.chat.turn.as_ref().map(|turn| turn.tab_id),
+                    self.chat.turn.as_ref().map(|turn| turn.cwd.as_path()),
+                    active_tab,
+                    active_cwd.as_deref(),
+                );
+                if stale {
+                    if let Some(turn) = self.chat.turn.as_mut() {
+                        audit_file_call(&request.call, &turn.cwd, ExecDecision::Deny);
+                        turn.stopped = true;
+                    }
+                    self.advance_tools(ctx);
+                    return;
+                }
+                request.preview = Some(result);
+                let Some(turn) = self.chat.turn.as_mut() else {
+                    return;
+                };
+                turn.permission = Some(request);
+                ctx.request_repaint();
+            }
+        }
+    }
+
     pub(super) fn advance_tools(&mut self, ctx: &egui::Context) {
-        if self.chat.running_exec.is_some() {
+        if self.chat.running_exec.is_some() || self.chat.pending_fs.is_some() {
             return;
         }
         let Some(mut turn) = self.chat.turn.take() else {
@@ -367,15 +456,20 @@ impl App {
                             Grant::Session => ExecDecision::SessionAllow,
                         };
                         audit_file_call(&call, &turn.cwd, decision);
-                        let outcome =
-                            execute(&call, &turn.cwd, std::env::var("HOME").ok().as_deref())
-                                .unwrap_or_else(|err| ToolOutcome {
-                                    call_id: call.id.clone(),
-                                    content: format!("Error: {err}"),
-                                    changed_path: None,
-                                });
-                        turn.outcomes.push(outcome);
-                        turn.next += 1;
+                        let rx = self.chat.fs_worker.execute(
+                            call.clone(),
+                            turn.cwd.clone(),
+                            std::env::var("HOME").ok(),
+                        );
+                        self.chat.pending_fs = Some(PendingFs {
+                            request: PendingFsRequest::Execute { call },
+                            rx,
+                            tab_id: turn.tab_id,
+                            cwd: turn.cwd.clone(),
+                        });
+                        self.chat.turn = Some(turn);
+                        ctx.request_repaint();
+                        return;
                     }
                 }
                 ToolAction::Deny { call, reason } => {
@@ -401,6 +495,22 @@ impl App {
                 ToolAction::Ask(request) => {
                     if !is_exec_call(&request.call) {
                         audit_file_call(&request.call, &turn.cwd, ExecDecision::Prompt);
+                    }
+                    if request.key.tool.is_write() {
+                        let rx = self.chat.fs_worker.preview(
+                            request.call.clone(),
+                            turn.cwd.clone(),
+                            std::env::var("HOME").ok(),
+                        );
+                        self.chat.pending_fs = Some(PendingFs {
+                            request: PendingFsRequest::Preview { request },
+                            rx,
+                            tab_id: turn.tab_id,
+                            cwd: turn.cwd.clone(),
+                        });
+                        self.chat.turn = Some(turn);
+                        ctx.request_repaint();
+                        return;
                     }
                     turn.permission = Some(request);
                     self.chat.turn = Some(turn);
@@ -499,6 +609,14 @@ impl App {
                     audit_file_call(&request.call, &turn.cwd, ExecDecision::Deny);
                 }
             }
+            if let Some(PendingFsRequest::Preview { request }) = self
+                .chat
+                .pending_fs
+                .as_ref()
+                .map(|pending| &pending.request)
+            {
+                audit_file_call(&request.call, &turn.cwd, ExecDecision::Deny);
+            }
         }
     }
 
@@ -507,6 +625,7 @@ impl App {
         self.chat.pending_advance_since = None;
         self.chat.pending_workflow = None;
         self.audit_pending_approval();
+        self.chat.pending_fs = None;
         if let Some(pending) = self.chat.pending_exec.take() {
             let policy = ExecPolicy::from_config(&self.settings.exec_allowlist);
             exec::audit(

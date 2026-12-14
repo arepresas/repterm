@@ -61,6 +61,12 @@ directory or lose an always-denied name such as `.ssh`.
 | `.ssh`, `.aws`, `.kube`, `.netrc`, `.git-credentials`, `.npmrc`, `.pypirc`, `*.pem`, `*.key`, `.env*`, `id_rsa*`, `id_ed25519*` | Always deny |
 | Regular file with more than one hard link | Always deny |
 
+Filesystem tool execution and diff-preview generation run on a bounded
+background worker so slow disks or network mounts do not block the UI thread.
+`read_file` reads at most the 64 KiB limit plus one probe byte instead of
+loading the whole file first, and reads, previews, edits, writes, and listings
+reject FIFOs, devices, and other non-regular targets promptly.
+
 The approval card shows the tool, path, tab directory, reason, and for writes a
 unified-style before/after preview. **Allow once** applies to that call only.
 **Always allow this path** is session-only, uses the approved path as a prefix,
