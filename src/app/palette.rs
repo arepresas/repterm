@@ -61,6 +61,7 @@ enum PaletteAction {
     ExplainLastError,
     GenerateCommitMessage,
     OpenSettings,
+    OpenSystemPanel,
     OpenWorkflow(Workflow),
 }
 
@@ -187,6 +188,14 @@ impl App {
             "Ctrl+Shift+Enter",
             "toggle ai chat assistant terminal",
             PaletteAction::ToggleChat,
+        );
+        add(
+            "command.system-panel",
+            PaletteSection::Commands,
+            "Linux processes and services…".to_owned(),
+            "System panel",
+            "linux process service systemd journal log monitor panel kill restart",
+            PaletteAction::OpenSystemPanel,
         );
         add(
             "command.api-key",
@@ -431,6 +440,7 @@ impl App {
                 }
             }
             PaletteAction::OpenSettings => self.open_settings(ctx),
+            PaletteAction::OpenSystemPanel => self.open_system_panel(ctx),
             PaletteAction::OpenWorkflow(workflow) => {
                 self.open_workflow_preview(workflow, None, ctx)
             }

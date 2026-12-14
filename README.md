@@ -26,6 +26,7 @@ A fast, simple terminal emulator built with Rust, egui, and egui_term.
 - Desktop notifications and red/green tab badges for long-running background commands
 - Command blocks with grouped output, copy, re-run, failure explanations, and bookmarks
 - Local structured compiler, test-runner and linter diagnostics in a problems panel
+- Linux process, systemd service and journal panel with explicit confirmation for mutating actions
 - Configurable shell via the `SHELL` environment variable (Oh My Zsh recommended — see [Shell setup](#shell-setup-oh-my-zsh))
 
 ## Controls
@@ -178,6 +179,18 @@ CPU and resident memory are sampled once per second from `/proc/self` on Linux. 
 When a command takes longer than the configured threshold and finishes in a background tab, repterm sends a desktop notification and marks the tab with a red (failure) or green (success) dot until you focus it. A focused tab only notifies for failures. Choose 10, 30 or 60 seconds, or **Never** to disable notifications and badges, under **Notify on long tasks** in Settings; the value is stored as `notify_threshold_secs` (`null` means never). **Focus terminal on notification click** is stored as `focus_on_notification_click`.
 
 Prompt and command markers come from lightweight bash, zsh and fish prompt hooks stored as OSC 133 sequences in a per-tab runtime file; the user's shell and prompt are not replaced. Linux uses `notify-rust` over the XDG/zbus notification backend. macOS and Windows currently log a placeholder, like the non-Linux CPU/RAM placeholders.
+
+## Linux process and service panel
+
+Open the command palette and choose **Linux processes and services…** to inspect processes, systemd units and journal output without leaving repterm. The panel has three tabs:
+
+- **Processes** lists `ps` output with PID, parent/child depth, user, CPU, memory and state. Use the filter for a PID, user, name or command fragment. Select a process, hover its row to see the full command, and choose **Terminate (SIGTERM)** or **Force kill (SIGKILL)**.
+- **Services** lists systemd service units. Filter the list, enter or select a unit, and choose **Show status** (read-only) or **Restart service**. Restarting asks for confirmation first.
+- **Journal** reads `journalctl` for all units or one unit. Choose a priority, a `--since` time filter such as `1 hour ago`, and the number of lines, then choose **Load journal**.
+
+Read-only inspection runs immediately. Every mutating action opens a confirmation card that shows the exact command before anything runs; opening the panel, changing tabs and refreshing lists never executes a mutating command implicitly. The panel uses the standard Linux `ps`, `systemctl`, `journalctl` and `kill` executables.
+
+The panel requires Linux. Systemd actions and the journal need a host booted with systemd (`/run/systemd/system`); containers and other systems still get process inspection while service and journal tabs explain that systemd is unavailable. Process metrics and signals are subject to the permissions of the user running repterm. The process list shows names and indentation; hover a row to see the full command line.
 
 ## Themes and appearance
 
