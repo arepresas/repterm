@@ -23,7 +23,7 @@ pub struct ExecRun {
     pub command: String,
     pub original_command: Option<String>,
     pub cwd: std::path::PathBuf,
-    pub nonce: String,
+    pub tag: String,
     pub prompt: String,
     pub started: Instant,
     pub from_tool_call: bool,
@@ -90,9 +90,9 @@ impl App {
             return Err("The shell directory changed; request the command again".to_owned());
         }
         let prompt = self.tabs.pane_prompt(pane_id).unwrap_or_default();
-        let nonce = exec::unique_nonce();
-        let begin = format!("__REPTERM_EXEC_BEGIN_{nonce}__");
-        let end = format!("__REPTERM_EXEC_END_{nonce}__");
+        let tag = exec::unique_tag();
+        let begin = format!("__REPTERM_EXEC_BEGIN_{tag}__");
+        let end = format!("__REPTERM_EXEC_END_{tag}__");
         // The markers are visible terminal lines so the UI can recover exactly
         // the output of this command while it remains a real foreground PTY
         // process, not a hidden subshell. Every injected line starts with a
@@ -120,7 +120,7 @@ impl App {
             command: command.to_owned(),
             original_command: None,
             cwd: cwd.to_path_buf(),
-            nonce,
+            tag,
             prompt,
             started: Instant::now(),
             from_tool_call: true,
@@ -156,7 +156,7 @@ impl App {
             return Err("The active pane changed; request the command again".to_owned());
         }
         let call = ToolCall {
-            id: format!("code-block-{}", exec::unique_nonce()),
+            id: format!("code-block-{}", exec::unique_tag()),
             name: "exec".to_owned(),
             arguments: serde_json::json!({
                 "cmd": &pending.command,
@@ -200,7 +200,7 @@ impl App {
         };
         match poll_state(
             &lines,
-            &run.nonce,
+            &run.tag,
             &run.prompt,
             &run.command,
             run.started.elapsed(),
@@ -332,12 +332,12 @@ enum ExecPoll {
 
 fn poll_state(
     lines: &[String],
-    nonce: &str,
+    tag: &str,
     prompt: &str,
     command: &str,
     elapsed: Duration,
 ) -> ExecPoll {
-    if let Some((output, code)) = extract_exec_output(lines, nonce, prompt, command) {
+    if let Some((output, code)) = extract_exec_output(lines, tag, prompt, command) {
         ExecPoll::Finished { output, code }
     } else if elapsed >= EXEC_TIMEOUT {
         ExecPoll::Timeout
@@ -366,12 +366,12 @@ fn collect_terminal_lines(content: &RenderableContent) -> Vec<String> {
 /// end marker are returned instead of waiting forever.
 pub(super) fn extract_exec_output(
     lines: &[String],
-    nonce: &str,
+    tag: &str,
     prompt: &str,
     command: &str,
 ) -> Option<(String, Option<i32>)> {
-    let begin = format!("__REPTERM_EXEC_BEGIN_{nonce}__");
-    let end = format!("__REPTERM_EXEC_END_{nonce}__:");
+    let begin = format!("__REPTERM_EXEC_BEGIN_{tag}__");
+    let end = format!("__REPTERM_EXEC_END_{tag}__:");
     let (end_index, code) = find_end_marker(lines, &end)?;
     let start_index = (0..end_index)
         .rev()
