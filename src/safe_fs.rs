@@ -30,6 +30,43 @@ mod unix {
         io::Error::last_os_error()
     }
 
+    #[cfg(any(target_os = "linux", target_os = "dragonfly"))]
+    unsafe fn clear_errno() {
+        *libc::__errno_location() = 0;
+    }
+
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "tvos",
+        target_os = "watchos",
+        target_os = "visionos",
+        target_os = "freebsd"
+    ))]
+    unsafe fn clear_errno() {
+        *libc::__error() = 0;
+    }
+
+    #[cfg(any(target_os = "android", target_os = "netbsd", target_os = "openbsd"))]
+    unsafe fn clear_errno() {
+        *libc::__errno() = 0;
+    }
+
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "dragonfly",
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "tvos",
+        target_os = "watchos",
+        target_os = "visionos",
+        target_os = "freebsd",
+        target_os = "android",
+        target_os = "netbsd",
+        target_os = "openbsd"
+    )))]
+    unsafe fn clear_errno() {}
+
     fn open_dir_at(dir: &OwnedFd, name: &CStr, flags: i32) -> io::Result<OwnedFd> {
         let fd = unsafe { libc::openat(dir.as_raw_fd(), name.as_ptr(), flags, 0) };
         if fd < 0 {
@@ -337,8 +374,15 @@ mod unix {
         let handle = DirHandle(handle);
         let mut entries = Vec::new();
         loop {
+            unsafe {
+                clear_errno();
+            }
             let entry = unsafe { libc::readdir(handle.0) };
             if entry.is_null() {
+                let error = errno();
+                if error.raw_os_error().unwrap_or(0) != 0 {
+                    return Err(error);
+                }
                 break;
             }
             let name = unsafe { CStr::from_ptr((*entry).d_name.as_ptr()) };
