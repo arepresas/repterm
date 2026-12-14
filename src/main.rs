@@ -13,6 +13,7 @@ mod links;
 mod llm;
 mod notifications;
 mod persistence;
+mod ports;
 mod procs;
 mod session;
 mod settings;

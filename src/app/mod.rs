@@ -11,6 +11,7 @@ mod init;
 mod keymap;
 mod palette;
 mod pane_actions;
+mod ports_panel;
 mod problems;
 mod search;
 mod search_ui;
@@ -115,6 +116,7 @@ pub struct App {
     workflows: Vec<Workflow>,
     workflow_preview: Option<workflow_ui::WorkflowPreview>,
     system: system_panel::SystemState,
+    ports: ports_panel::PortsState,
 }
 impl App {
     fn add_tab(&mut self, ctx: &egui::Context) {
@@ -236,7 +238,7 @@ impl eframe::App for App {
         let permission_pending = permission_pending(self.chat.turn.as_ref()) || pending_exec;
         let pending_close = self.pending_close_pane.is_some();
         let workflow_preview_open = self.workflow_preview.is_some();
-        let system_open = self.system.open;
+        let system_open = self.system.open || self.ports.open;
 
         let search_can_open = !self.tabs.chat_open()
             && !self.settings_open
@@ -303,6 +305,7 @@ impl eframe::App for App {
         self.poll_notifications(ctx);
         self.poll_exec(ctx);
         self.poll_system(ctx);
+        self.poll_ports(ctx);
 
         let events: Vec<_> = self.tabs.try_iter().take(256).collect();
         let theme = self.theme.clone();
@@ -383,6 +386,7 @@ impl eframe::App for App {
         self.show_permission(ctx);
         self.show_pending_exec(ctx);
         self.show_system_panel(ctx);
+        self.show_ports_panel(ctx);
         if self.tabs.chat_open() {
             self.show_chat(ui);
         } else {

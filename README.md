@@ -27,6 +27,7 @@ A fast, simple terminal emulator built with Rust, egui, and egui_term.
 - Command blocks with grouped output, copy, re-run, failure explanations, and bookmarks
 - Local structured compiler, test-runner and linter diagnostics in a problems panel
 - Linux process, systemd service and journal panel with explicit confirmation for mutating actions
+- Linux listening-ports view with process, pane/project association, URL opening and confirmed termination
 - Configurable shell via the `SHELL` environment variable (Oh My Zsh recommended — see [Shell setup](#shell-setup-oh-my-zsh))
 
 ## Controls
@@ -191,6 +192,14 @@ Open the command palette and choose **Linux processes and services…** to inspe
 Read-only inspection runs immediately. Every mutating action opens a confirmation card that shows the exact command before anything runs; opening the panel, changing tabs and refreshing lists never executes a mutating command implicitly. The panel uses the standard Linux `ps`, `systemctl`, `journalctl` and `kill` executables.
 
 The panel requires Linux. Systemd actions and the journal need a host booted with systemd (`/run/systemd/system`); containers and other systems still get process inspection while service and journal tabs explain that systemd is unavailable. Process metrics and signals are subject to the permissions of the user running repterm. The process list shows names and indentation; hover a row to see the full command line.
+
+## Linux listening ports panel
+
+Open the command palette and choose **Listening ports…** to inspect listening TCP and UDP sockets without leaving repterm. The view shows protocol, local address, port, process name and PID, plus the matching repterm pane and project directory when the process working directory is readable. Use the filter for a port, address, protocol, process or directory. Select a socket to open its local HTTP URL or terminate the process.
+
+Opening a URL validates the listener address first, maps wildcard addresses such as `0.0.0.0`, `::` and `*` to `localhost`, formats IPv6 hosts with brackets, and then uses repterm's existing desktop browser opener (`xdg-open`). UDP sockets, invalid or scoped IPv6 addresses, and port zero do not offer a URL. Terminating a listener shows a confirmation card with the process name, PID, socket and exact `kill -TERM <pid>` command before anything runs. PID 0 and PID 1 are protected.
+
+The panel requires Linux and prefers `ss` from iproute2, falling back to `lsof` when `ss` is missing or fails. Install one of them (`iproute2` or `lsof`) to use the panel; if neither is available it shows an explicit error. Process ownership is subject to the permissions of the user running repterm: `ss` still lists sockets owned by other users but marks their process as unknown with a partial-results warning, while `lsof` may omit those sockets. Pane/project association reads `/proc/<pid>/cwd` and stays blank when that link is not readable.
 
 ## Themes and appearance
 
