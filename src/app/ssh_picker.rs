@@ -107,10 +107,11 @@ impl App {
         };
         let mut cancel =
             ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+        let startup_focused = ctx.memory(|m| m.has_focus(egui::Id::unique("repterm-ssh-startup")));
         let (up, down, enter) = ctx.input_mut(|input| {
             (
-                input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp),
-                input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown),
+                !startup_focused && input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp),
+                !startup_focused && input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown),
                 input.consume_key(egui::Modifiers::NONE, egui::Key::Enter),
             )
         });
@@ -182,6 +183,7 @@ impl App {
             ui.label("Optional startup command");
             ui.add(
                 egui::TextEdit::singleline(&mut state.startup_command)
+                    .id(egui::Id::unique("repterm-ssh-startup"))
                     .hint_text("Example: tmux attach")
                     .desired_width(f32::INFINITY),
             );

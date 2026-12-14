@@ -260,19 +260,20 @@ pub fn ssh_binary() -> String {
 /// so shell metacharacters in a user-typed startup command cannot become a
 /// local command. A leading `-` is rejected to prevent option injection.
 ///
-/// Without a startup command, `RemoteCommand=none` clears any value inherited
-/// from `~/.ssh/config`. Otherwise OpenSSH would run that command instead of
-/// an interactive shell, leaving the marker probe writing into its stdin.
+/// `RemoteCommand=none` always clears any value inherited from
+/// `~/.ssh/config`. Without a startup command, OpenSSH would run that command
+/// instead of an interactive shell; with one, OpenSSH would reject passing
+/// both a config RemoteCommand and the positional command line.
 pub fn ssh_args(alias: &str, startup_command: Option<&str>) -> Result<Vec<String>, SshError> {
     validate_alias(alias)?;
     let command = startup_command
         .map(str::trim)
         .filter(|text| !text.is_empty());
-    let mut args = vec!["-t".to_owned()];
-    if command.is_none() {
-        args.push("-o".to_owned());
-        args.push("RemoteCommand=none".to_owned());
-    }
+    let mut args = vec![
+        "-t".to_owned(),
+        "-o".to_owned(),
+        "RemoteCommand=none".to_owned(),
+    ];
     args.push(alias.to_owned());
     if let Some(command) = command {
         args.push(command.to_owned());
@@ -303,11 +304,12 @@ pub fn command_line(alias: &str, startup_command: Option<&str>) -> String {
     let command = startup_command
         .map(str::trim)
         .filter(|text| !text.is_empty());
-    let mut parts = vec!["ssh".to_owned(), "-t".to_owned()];
-    if command.is_none() {
-        parts.push("-o".to_owned());
-        parts.push("RemoteCommand=none".to_owned());
-    }
+    let mut parts = vec![
+        "ssh".to_owned(),
+        "-t".to_owned(),
+        "-o".to_owned(),
+        "RemoteCommand=none".to_owned(),
+    ];
     parts.push(shell_quote_arg(alias.trim()));
     if let Some(command) = command {
         parts.push(shell_quote_arg(command));
@@ -659,6 +661,8 @@ Host staging backup
             args,
             vec![
                 "-t".to_owned(),
+                "-o".to_owned(),
+                "RemoteCommand=none".to_owned(),
                 "prod".to_owned(),
                 "cd /srv && sudo -n true".to_owned()
             ]
@@ -683,7 +687,7 @@ Host staging backup
         );
         assert_eq!(
             command_line("prod", Some("echo 'hi there'")),
-            "ssh -t prod 'echo '\\''hi there'\\'''"
+            "ssh -t -o RemoteCommand=none prod 'echo '\\''hi there'\\'''"
         );
         assert_eq!(shell_quote_arg("safe/path"), "safe/path");
         assert_eq!(shell_quote_arg("two words"), "'two words'");

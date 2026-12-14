@@ -84,11 +84,10 @@ block. It does not follow `Include` directives or merge global and `Host *`
 defaults; OpenSSH still resolves those when it connects. The picker offers the
 entry's `RemoteCommand` as an optional startup command, which you can edit
 before connecting. repterm opens the session in a normal tab and runs the
-system `ssh` client with the selected alias (`ssh -t <alias> [command]`), so
+system `ssh` client with the selected alias (`ssh -t -o RemoteCommand=none <alias> [command]`), so
 OpenSSH keeps handling passwords, agents, `known_hosts`, jump hosts and private
-keys. When the startup field is left empty, repterm passes
-`-o RemoteCommand=none`, so a config `RemoteCommand` cannot replace the
-interactive shell. repterm does not persist passwords or private key contents;
+keys. Always passing `-o RemoteCommand=none` keeps a config `RemoteCommand`
+from replacing the interactive shell or conflicting with a startup command. repterm does not persist passwords or private key contents;
 the settings file only holds the marker opt-in, and saved workspaces store the
 host alias and connection metadata, never the startup command.
 
