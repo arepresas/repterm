@@ -1238,31 +1238,43 @@ mod tests {
             std::io::Error::last_os_error()
         );
 
-        let read = call("read_file", r#"{"path":"pipe","reason":"inspect"}"#);
-        assert!(execute(&read, &root, None).is_err());
-        let list = call("list_dir", r#"{"path":"pipe","reason":"inspect"}"#);
-        assert!(execute(&list, &root, None).is_err());
-        let write = call(
-            "write_file",
-            r#"{"path":"pipe","content":"x","reason":"edit"}"#,
-        );
-        assert!(execute(&write, &root, None).is_err());
-        let preview = change_preview(&write, &root, None);
-        assert!(preview.is_err());
-        let edit = call(
-            "edit_file",
-            r#"{"path":"pipe","old":"a","new":"b","reason":"edit"}"#,
-        );
-        assert!(execute(&edit, &root, None).is_err());
+        let (done_tx, done_rx) = mpsc::channel();
+        let worker_root = root.clone();
+        std::thread::spawn(move || {
+            let read = call("read_file", r#"{"path":"pipe","reason":"inspect"}"#);
+            assert!(execute(&read, &worker_root, None).is_err());
+            let list = call("list_dir", r#"{"path":"pipe","reason":"inspect"}"#);
+            assert!(execute(&list, &worker_root, None).is_err());
+            let write = call(
+                "write_file",
+                r#"{"path":"pipe","content":"x","reason":"edit"}"#,
+            );
+            assert!(execute(&write, &worker_root, None).is_err());
+            let preview = change_preview(&write, &worker_root, None);
+            assert!(preview.is_err());
+            let edit = call(
+                "edit_file",
+                r#"{"path":"pipe","old":"a","new":"b","reason":"edit"}"#,
+            );
+            assert!(execute(&edit, &worker_root, None).is_err());
 
-        let device = call("read_file", r#"{"path":"/dev/null","reason":"inspect"}"#);
-        assert!(execute(&device, &root, None).is_err());
-        let device_write = call(
-            "write_file",
-            r#"{"path":"/dev/null","content":"x","reason":"edit"}"#,
-        );
-        assert!(execute(&device_write, &root, None).is_err());
+            let device = call("read_file", r#"{"path":"/dev/null","reason":"inspect"}"#);
+            assert!(execute(&device, &worker_root, None).is_err());
+            let device_write = call(
+                "write_file",
+                r#"{"path":"/dev/null","content":"x","reason":"edit"}"#,
+            );
+            assert!(execute(&device_write, &worker_root, None).is_err());
+            let _ = done_tx.send(());
+        });
+        let completed = done_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .is_ok();
         std::fs::remove_dir_all(&root).ok();
+        assert!(
+            completed,
+            "special files must fail promptly without blocking"
+        );
     }
 
     #[test]

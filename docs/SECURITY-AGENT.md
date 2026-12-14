@@ -62,7 +62,7 @@ directory or lose an always-denied name such as `.ssh`.
 | Regular file with more than one hard link | Always deny |
 
 Filesystem tool execution and diff-preview generation run on a bounded
-background worker so slow disks or network mounts do not block the UI thread.
+background worker instead of the UI thread.
 `read_file` reads at most the 64 KiB limit plus one probe byte instead of
 loading the whole file first, and reads, previews, edits, writes, and listings
 reject FIFOs, devices, and other non-regular targets promptly. Cancellation
