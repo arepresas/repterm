@@ -33,10 +33,12 @@ that parent descriptor with `O_NOFOLLOW`.
    (`cwd`) for targets inside it, or `/` for explicitly approved outside paths.
    The target is then traversed and opened relative to that descriptor with
    no-follow semantics.
-5. Immediately before reading or mutating, the opened descriptor is checked to
-   be a regular file with a link count of one on Unix. Sensitive path checks are
-   re-run on both the raw and resolved paths. Writes and edits use the same
-   opened descriptor they revalidated, never reopening by name.
+5. Immediately before reading or mutating a file, the opened descriptor is
+   checked to be a regular file with a link count of one on Unix. Directory
+   listings open the target directory with the same no-follow traversal and
+   inspect entries with `fstatat(..., AT_SYMLINK_NOFOLLOW)`. Sensitive path
+   checks are re-run on both the raw and resolved paths. Writes and edits use
+   the same opened descriptor they revalidated, never reopening by name.
 
 The existing policy behavior is unchanged: sensitive paths remain always-denied,
 `.git` writes and reads still need fresh approval, writes still always show a
@@ -80,7 +82,7 @@ Tested on Linux 7.0.0-1018-aws (x86_64):
 
 - `tests/agent_policy.rs` deterministic race harness passes:
   - swapping an approved parent directory for a symlink outside the tab makes
-    `execute` fail and leaves the outside target absent;
+    bound-path execution fail and leaves the outside target absent;
   - swapping the final file for a dangling symlink to an outside path leaves the
     outside target absent;
   - swapping a read target for an outside symlink does not return outside

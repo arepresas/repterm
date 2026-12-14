@@ -252,7 +252,14 @@ mod unix {
         }
         let c_name = CString::new(bytes)
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "path contains NUL"))?;
-        let fd = unsafe { libc::openat(parent.as_raw_fd(), c_name.as_ptr(), flags, mode) };
+        let fd = unsafe {
+            libc::openat(
+                parent.as_raw_fd(),
+                c_name.as_ptr(),
+                flags,
+                mode as libc::c_uint,
+            )
+        };
         if fd < 0 {
             Err(errno())
         } else {

@@ -1952,6 +1952,7 @@ mod tests {
         std::fs::remove_dir_all(&root).ok();
     }
 
+    #[cfg(unix)]
     #[test]
     fn valid_write_and_read_roundtrip() {
         let root = std::env::temp_dir().join(format!("repterm-round-{}", std::process::id()));
@@ -2128,6 +2129,7 @@ mod tests {
         std::fs::remove_dir_all(&root).ok();
     }
 
+    #[cfg(unix)]
     #[test]
     fn change_preview_shows_removed_and_added_lines() {
         let root = std::env::temp_dir().join(format!("repterm-preview-{}", std::process::id()));
@@ -2145,6 +2147,7 @@ mod tests {
         std::fs::remove_dir_all(&root).ok();
     }
 
+    #[cfg(unix)]
     #[test]
     fn change_preview_shows_edit_file_change() {
         let root =

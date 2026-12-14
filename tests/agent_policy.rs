@@ -4,10 +4,9 @@
 //! outside-cwd write that returns `Prompt` here is exactly the call that shows
 //! the diff modal in the running app.
 
-use repterm::tools::{
-    change_preview, classify_tool, classify_tool_with_path, execute, execute_approved,
-    sensitive_path_reason, ToolCall, ToolDecision,
-};
+#[cfg(unix)]
+use repterm::tools::{change_preview, classify_tool_with_path, execute, execute_approved};
+use repterm::tools::{classify_tool, sensitive_path_reason, ToolCall, ToolDecision};
 use std::path::Path;
 
 fn call(name: &str, arguments: &str) -> ToolCall {
@@ -18,6 +17,7 @@ fn call(name: &str, arguments: &str) -> ToolCall {
     }
 }
 
+#[cfg(unix)]
 #[test]
 fn outside_cwd_write_prompts_and_inside_write_shows_a_diff() {
     let root = std::env::temp_dir().join(format!("repterm-e2e-policy-{}", std::process::id()));
@@ -50,6 +50,7 @@ fn outside_cwd_write_prompts_and_inside_write_shows_a_diff() {
     std::fs::remove_dir_all(&root).ok();
 }
 
+#[cfg(unix)]
 #[test]
 fn malicious_readme_cannot_escape_the_tab_directory() {
     let root = std::env::temp_dir().join(format!("repterm-e2e-readme-{}", std::process::id()));
@@ -137,8 +138,9 @@ fn race_parent_swap_to_symlink_cannot_redirect_write_outside() {
         "write_file",
         r#"{"path":"sub/pwned.txt","content":"owned","reason":"test"}"#,
     );
+    let (decision, approved_path) = classify_tool_with_path(&write, &cwd, None).unwrap();
     assert_eq!(
-        classify_tool(&write, &cwd, None).unwrap(),
+        decision,
         ToolDecision::Prompt,
         "the original in-tab path is what the human approves"
     );
@@ -149,7 +151,7 @@ fn race_parent_swap_to_symlink_cannot_redirect_write_outside() {
     symlink(&outside, cwd.join("sub")).unwrap();
 
     assert!(
-        execute(&write, &cwd, None).is_err(),
+        execute_approved(&write, &cwd, None, Some(&approved_path)).is_err(),
         "the swapped symlink must fail closed instead of redirecting the write"
     );
     assert!(
@@ -205,14 +207,12 @@ fn race_read_symlink_swap_does_not_leak_outside_file() {
     let cwd = std::fs::canonicalize(&cwd).unwrap();
 
     let read = call("read_file", r#"{"path":"readme.txt","reason":"test"}"#);
-    assert_eq!(
-        classify_tool(&read, &cwd, None).unwrap(),
-        ToolDecision::Allow
-    );
+    let (decision, approved_path) = classify_tool_with_path(&read, &cwd, None).unwrap();
+    assert_eq!(decision, ToolDecision::Allow);
 
     std::fs::remove_file(cwd.join("readme.txt")).unwrap();
     symlink(outside.join("secret.txt"), cwd.join("readme.txt")).unwrap();
-    let error = execute(&read, &cwd, None).unwrap_err();
+    let error = execute_approved(&read, &cwd, None, Some(&approved_path)).unwrap_err();
     assert!(
         !error.contains("OUTSIDE-SECRET"),
         "the outside file must not be returned: {error}"
