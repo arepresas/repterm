@@ -560,8 +560,8 @@ where
     write(&mut file, content.as_bytes())?;
     if let Some(permissions) = existing {
         file.set_permissions(permissions)?;
-        file.sync_all()?;
     }
+    file.sync_all()?;
     // Close the handle before rename so Windows does not reject replacement
     // or deletion while the temporary file is still open.
     drop(file);
@@ -574,10 +574,7 @@ fn atomic_write(path: &Path, content: &str) -> std::io::Result<()> {
     atomic_write_with(
         path,
         content,
-        |file, bytes| {
-            file.write_all(bytes)?;
-            file.sync_all()
-        },
+        |file, bytes| file.write_all(bytes),
         |from, to| std::fs::rename(from, to),
     )
 }
