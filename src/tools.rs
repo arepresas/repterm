@@ -9,6 +9,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
+/// Keep temporary names well below the common 255-byte NAME_MAX limit so
+/// writing a file with a near-limit basename still succeeds.
+const MAX_TEMP_BASENAME_BYTES: usize = 128;
+
 pub const MAX_READ_BYTES: usize = 65_536;
 pub const MAX_WRITE_BYTES: usize = 262_144;
 pub const MAX_LIST_ENTRIES: usize = 200;
@@ -468,6 +472,24 @@ impl Drop for TempFileGuard {
     }
 }
 
+fn temp_file_stem(file_name: &std::ffi::OsStr) -> OsString {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::{OsStrExt, OsStringExt};
+        let bytes = file_name.as_bytes();
+        OsString::from_vec(bytes[..bytes.len().min(MAX_TEMP_BASENAME_BYTES)].to_vec())
+    }
+    #[cfg(not(unix))]
+    {
+        let text = file_name.to_string_lossy();
+        let mut end = text.len().min(MAX_TEMP_BASENAME_BYTES);
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        OsString::from(&text[..end])
+    }
+}
+
 fn unique_temp_path(path: &Path) -> PathBuf {
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
     let file_name = path
@@ -475,7 +497,7 @@ fn unique_temp_path(path: &Path) -> PathBuf {
         .unwrap_or_else(|| std::ffi::OsStr::new("file"));
     let sequence = TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
     let mut name = OsString::from(".");
-    name.push(file_name);
+    name.push(temp_file_stem(file_name));
     name.push(format!(".tmp.{}.{}", std::process::id(), sequence));
     parent.join(name)
 }
@@ -1124,6 +1146,23 @@ mod tests {
         );
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "edited");
         assert_eq!(dir_names(&root), vec!["notes.txt"]);
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_file_handles_near_limit_file_names() {
+        let root = std::env::temp_dir().join(format!("repterm-atomic-long-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let name = "a".repeat(250);
+        let request = call(
+            "write_file",
+            &format!(r#"{{"path":"{name}","content":"ok","reason":"test"}}"#),
+        );
+
+        execute(&request, &root, None).unwrap();
+        assert_eq!(std::fs::read_to_string(root.join(&name)).unwrap(), "ok");
+        assert_eq!(dir_names(&root), vec![name]);
         std::fs::remove_dir_all(&root).ok();
     }
 
