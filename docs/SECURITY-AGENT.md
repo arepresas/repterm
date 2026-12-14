@@ -202,7 +202,7 @@ approval card; allowlisted commands still run without one. The card gains a
 | Filesystem writes | `/` is a read-only bind mount. Only the canonical active tab directory is a writable bind mount. `/tmp`, `/run`, and `$HOME` are fresh, size-bounded tmpfs mounts, so writes there never reach the host. When the workspace bind would cover one of those paths (for example a `/` workspace), the masks are re-applied after the bind. Workspaces equal to `/tmp`, `/run`, or `/var/run`, and workspaces inside `/dev`, `/proc`, or `/sys`, are rejected. Hiding `/run` also disconnects systemd/D-Bus, Docker, and Podman host sockets. |
 | Network | `--unshare-all` creates a new network namespace. `agent_sandbox_network = true` adds `--share-net` and shares the host network. |
 | Home directory | `$HOME` is replaced by an empty tmpfs. A workspace inside home is re-created and bind-mounted, so only that subtree is visible. If the workspace is an ancestor of home, the home tmpfs is mounted again after the workspace bind so the host home stays hidden. If the workspace is exactly `$HOME`, that directory is the approved writable workspace. |
-| Environment | `--clearenv` starts empty. `PATH`, `HOME`, `TMPDIR`, `TERM`, `SHELL`, `PWD`, `USER`, `LOGNAME`, `LANG`, and `LC_ALL` are set explicitly. `agent_sandbox_env` can add names, but secret-looking names (markers such as `SECRET`, `TOKEN`, `PASSWORD`, `API_KEY`, and `ACCESS_KEY`, plus exact `KEY`/`*_KEY` names) and shell/loader hooks (`LD_PRELOAD`, `BASH_ENV`, and similar) are ignored. |
+| Environment | `--clearenv` starts empty. `PATH`, `HOME`, `TMPDIR`, `TERM`, `SHELL`, and `PWD` are set explicitly; `USER`, `LOGNAME`, `LANG`, and `LC_ALL` are copied only when present and non-empty. `agent_sandbox_env` can add names, but secret-looking names (markers such as `SECRET`, `TOKEN`, `PASSWORD`, `PASS`, `CREDS`, `API_KEY`, and `ACCESS_KEY`, plus exact `KEY` and `*_KEY`/`*_PAT` names) and shell/loader hooks (`LD_PRELOAD`, `BASH_ENV`, and similar) are ignored. |
 | Terminal injection | `--new-session` detaches the sandbox from the controlling terminal, so a command cannot use `TIOCSTI` to inject keystrokes into the parent shell. |
 | Process visibility | `--unshare-all` includes a PID namespace and `--proc /proc`, so the command cannot see host processes. Host tools can still see the sandboxed process. `--die-with-parent` ties it to repterm. |
 | Privileges | `--cap-drop ALL` removes capabilities from the sandboxed process. `--unshare-user` and `--disable-userns` prevent it from creating a nested user namespace and remounting tmpfs or overlays inside the sandbox. |
@@ -239,8 +239,9 @@ the single mechanism so the guarantees above are consistent and testable.
   configuration. Do not put secrets in world-readable paths.
 - If the active tab directory is `/`, that entire tree becomes the approved
   writable workspace; the runtime masks above are re-applied after the bind.
-- `agent_sandbox_env` is a passthrough, not a secret store. Values still live in
-  the process environment and are visible to the sandboxed command.
+- `agent_sandbox_env` is a passthrough, not a secret store. Values are passed as
+  `--setenv` arguments, so they also appear in the host process table
+  (`/proc/<pid>/cmdline`) and in the terminal echo. Do not pass credentials.
 
 ## Approval and session scope
 

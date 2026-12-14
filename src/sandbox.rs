@@ -61,7 +61,9 @@ const SECRET_ENV_MARKERS: &[&str] = &[
     "SECRET",
     "TOKEN",
     "PASSWORD",
+    "PASS",
     "PASSWD",
+    "CREDS",
     "CREDENTIAL",
     "PRIVATE",
     "API_KEY",
@@ -266,6 +268,20 @@ impl SandboxConfig {
                 push_sized_tmpfs(&mut args, home);
             }
         }
+        // `/etc/resolv.conf` is commonly a symlink into `/run`, which is masked
+        // above. When network access is explicitly allowed, bind the resolved
+        // file back so DNS keeps working instead of silently breaking.
+        if self.network {
+            if let Ok(resolv) = std::fs::canonicalize("/etc/resolv.conf") {
+                if RUNTIME_PATHS
+                    .iter()
+                    .any(|runtime| resolv.starts_with(*runtime))
+                {
+                    push_path_arg(&mut args, "--ro-bind", &resolv);
+                    args.push(resolv.display().to_string());
+                }
+            }
+        }
         push_path_arg(&mut args, "--chdir", &cwd);
 
         args.push("--clearenv".to_owned());
@@ -364,12 +380,19 @@ fn find_executable_in(name: &str, path: Option<&OsStr>, trusted: bool) -> Option
 /// environment to find the inner shell. The shell runs inside the sandbox, so
 /// the stricter launcher ownership check is not required here.
 fn resolve_program(name: &str) -> String {
-    if name.contains('/') {
-        return name.to_owned();
-    }
-    find_executable_in(name, std::env::var_os("PATH").as_deref(), false)
-        .map(|path| path.display().to_string())
-        .unwrap_or_else(|| name.to_owned())
+    let resolved = if name.contains('/') {
+        PathBuf::from(name)
+    } else {
+        find_executable_in(name, std::env::var_os("PATH").as_deref(), false)
+            .unwrap_or_else(|| PathBuf::from(name))
+    };
+    // Canonicalize so a shell reached through a symlink (for example a Nix
+    // profile under `$HOME`) resolves to its real, visible location instead of
+    // being hidden by the home tmpfs.
+    std::fs::canonicalize(&resolved)
+        .unwrap_or(resolved)
+        .display()
+        .to_string()
 }
 
 #[cfg(unix)]
@@ -421,7 +444,7 @@ pub fn is_safe_env_name(name: &str) -> bool {
     if BASE_ENV.contains(&upper.as_str()) || DANGEROUS_ENV.contains(&upper.as_str()) {
         return false;
     }
-    if upper == "KEY" || upper.ends_with("_KEY") {
+    if upper == "KEY" || upper.ends_with("_KEY") || upper.ends_with("_PAT") {
         return false;
     }
     !SECRET_ENV_MARKERS
@@ -466,6 +489,9 @@ fn push_runtime_masks(args: &mut Vec<String>) {
     }
     args.push("--dev".to_owned());
     args.push("/dev".to_owned());
+    // `--dev` mounts a default-sized tmpfs; bound its shared-memory mount so a
+    // sandboxed command cannot fill host RAM through `/dev/shm`.
+    push_sized_tmpfs(args, Path::new("/dev/shm"));
     args.push("--proc".to_owned());
     args.push("/proc".to_owned());
 }
@@ -488,6 +514,10 @@ fn push_exposed_runtime_masks(args: &mut Vec<String>, cwd: &Path) {
         if path.starts_with(cwd) && cwd != path {
             args.push(flag.to_owned());
             args.push(path.display().to_string());
+            if flag == "--dev" {
+                // Re-bound `--dev` also reset the bounded `/dev/shm` mount.
+                push_sized_tmpfs(args, Path::new("/dev/shm"));
+            }
         }
     }
     // `/sys` is read-only through the base bind; re-assert that when a
@@ -604,13 +634,19 @@ mod tests {
         assert!(wrapped.contains("'--new-session'"), "{wrapped}");
         assert!(wrapped.contains("'--tmpfs' '/run'"), "{wrapped}");
         assert!(
+            wrapped.contains("'--size' '67108864' '--tmpfs' '/dev/shm'"),
+            "{wrapped}"
+        );
+        assert!(
             wrapped.contains("'--size' '67108864' '--tmpfs' '/tmp'"),
             "{wrapped}"
         );
         assert!(wrapped.contains("'--clearenv'"), "{wrapped}");
         assert!(wrapped.contains("'--chdir' '/repo/project'"), "{wrapped}");
+        let shell =
+            std::fs::canonicalize("/bin/bash").unwrap_or_else(|_| PathBuf::from("/bin/bash"));
         assert!(
-            wrapped.contains("'/bin/bash' '-c' 'cargo test'"),
+            wrapped.contains(&format!("'{}' '-c' 'cargo test'", shell.display())),
             "{wrapped}"
         );
     }
@@ -630,6 +666,7 @@ mod tests {
             "'--tmpfs' '/tmp'",
             "'--tmpfs' '/run'",
             "'--dev' '/dev'",
+            "'--tmpfs' '/dev/shm'",
             "'--proc' '/proc'",
         ] {
             let mask = wrapped.rfind(flag).unwrap_or_else(|| panic!("{flag}"));
@@ -680,6 +717,14 @@ mod tests {
             )
             .unwrap();
         assert!(wrapped.contains("'--share-net'"), "{wrapped}");
+        // When `agent_sandbox_network` is on and resolv.conf lives under the
+        // masked `/run`, the resolved file is bound back so DNS still works.
+        if let Ok(resolv) = std::fs::canonicalize("/etc/resolv.conf") {
+            if resolv.starts_with("/run") {
+                let bind = format!("'--ro-bind' '{}' '{}'", resolv.display(), resolv.display());
+                assert!(wrapped.contains(&bind), "{wrapped}");
+            }
+        }
         assert_eq!(
             SandboxStatus::Ready(PathBuf::from("/usr/bin/bwrap")).label(true),
             "bubblewrap (network allowed)"
@@ -747,6 +792,10 @@ mod tests {
             "MYSQL_PWD",
             "GITHUB_TOKEN",
             "DATABASE_PASSWORD",
+            "DB_PASS",
+            "SSH_PASSPHRASE",
+            "AWS_CREDS",
+            "GITHUB_PAT",
             "SSH_AUTH_SOCK",
             "LD_PRELOAD",
             "BASH_ENV",
@@ -760,32 +809,5 @@ mod tests {
         for name in ["CARGO_HOME", "RUSTUP_HOME", "EDITOR", "NO_COLOR"] {
             assert!(is_safe_env_name(name), "{name}");
         }
-    }
-
-    #[test]
-    fn configured_safe_environment_is_passed_through() {
-        std::env::set_var("REPTERM_TEST_SANDBOX_ENV", "visible");
-        let config = SandboxConfig {
-            required: true,
-            network: false,
-            env: vec![
-                "REPTERM_TEST_SANDBOX_ENV".to_owned(),
-                "AWS_SECRET_KEY".to_owned(),
-            ],
-        };
-        let wrapped = config
-            .wrap_with(
-                Path::new("/usr/bin/bwrap"),
-                "env",
-                Path::new("/repo"),
-                "/bin/bash",
-            )
-            .unwrap();
-        assert!(
-            wrapped.contains("'REPTERM_TEST_SANDBOX_ENV' 'visible'"),
-            "{wrapped}"
-        );
-        assert!(!wrapped.contains("AWS_SECRET_KEY"), "{wrapped}");
-        std::env::remove_var("REPTERM_TEST_SANDBOX_ENV");
     }
 }

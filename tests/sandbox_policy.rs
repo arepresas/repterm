@@ -27,6 +27,10 @@ fn is_known_host_limitation(output: &std::process::Output) -> bool {
         "setting up uid map",
         "unprivileged user namespaces",
         "user namespaces are not allowed",
+        // An older/unsupported bwrap rejects flags such as --disable-userns
+        // before it even tries to create a namespace.
+        "unknown option",
+        "invalid option",
     ]
     .iter()
     .any(|marker| stderr.contains(marker))
@@ -170,6 +174,14 @@ fn network_is_shared_only_when_explicitly_allowed() {
     )
     .unwrap();
     assert!(wrapped.contains("'--share-net'"), "{wrapped}");
+    // The masked `/run` usually holds the resolved `/etc/resolv.conf`; when
+    // network access is allowed the file is bound back so DNS keeps working.
+    if let Ok(resolv) = std::fs::canonicalize("/etc/resolv.conf") {
+        if resolv.starts_with("/run") {
+            let bind = format!("'--ro-bind' '{}' '{}'", resolv.display(), resolv.display());
+            assert!(wrapped.contains(&bind), "{wrapped}");
+        }
+    }
 }
 
 #[test]
@@ -181,6 +193,10 @@ fn secret_like_environment_names_are_never_passed_through() {
         "GITHUB_TOKEN",
         "SSH_AUTH_SOCK",
         "DATABASE_PASSWORD",
+        "DB_PASS",
+        "SSH_PASSPHRASE",
+        "AWS_CREDS",
+        "GITHUB_PAT",
         "MY_API_KEY",
         "LD_PRELOAD",
         "BASH_ENV",
@@ -281,8 +297,8 @@ fn bubblewrap_confines_writes_when_the_host_supports_it() {
     std::fs::create_dir_all(&workspace).unwrap();
 
     // The workspace is writable; its parent is outside the approved directory
-    // and must stay read-only even though both are owned by the test user.
-    std::env::set_var("REPTERM_SANDBOX_SENTINEL", "must-not-leak");
+    // and must stay read-only even though both are owned by the test user. The
+    // sentinel is set only on the child process so it does not race other tests.
     let command = "touch inside.txt; \
                    if touch ../outside.txt 2>/dev/null; then echo outside-writable; else echo outside-blocked; fi; \
                    printf '%s' \"${REPTERM_SANDBOX_SENTINEL:-missing}\" > env.txt; echo finished";
@@ -292,10 +308,9 @@ fn bubblewrap_confines_writes_when_the_host_supports_it() {
     let output = std::process::Command::new("/bin/sh")
         .arg("-c")
         .arg(&line)
+        .env("REPTERM_SANDBOX_SENTINEL", "must-not-leak")
         .output()
         .expect("could not start the sandbox");
-
-    std::env::remove_var("REPTERM_SANDBOX_SENTINEL");
 
     if !output.status.success() {
         if !is_known_host_limitation(&output) {
