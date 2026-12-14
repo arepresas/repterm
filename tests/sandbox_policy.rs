@@ -59,12 +59,14 @@ fn required_sandbox_fails_closed_when_unavailable() {
 
 #[test]
 fn sandbox_restricts_writes_network_home_environment_and_pids() {
-    let wrapped = required().wrap_with(
-        Path::new("/usr/bin/bwrap"),
-        "cargo test",
-        Path::new("/workspace/repo"),
-        "/bin/bash",
-    );
+    let wrapped = required()
+        .wrap_with(
+            Path::new("/usr/bin/bwrap"),
+            "cargo test",
+            Path::new("/workspace/repo"),
+            "/bin/bash",
+        )
+        .unwrap();
 
     // Only the approved workspace is writable; the rest of the host tree is
     // read-only.
@@ -76,12 +78,18 @@ fn sandbox_restricts_writes_network_home_environment_and_pids() {
     // The command cannot see host processes, reach the network, or inject
     // keystrokes into the parent terminal by default.
     assert!(wrapped.contains("'--unshare-all'"), "{wrapped}");
+    assert!(wrapped.contains("'--unshare-user'"), "{wrapped}");
+    assert!(wrapped.contains("'--disable-userns'"), "{wrapped}");
     assert!(!wrapped.contains("'--share-net'"), "{wrapped}");
     assert!(wrapped.contains("'--new-session'"), "{wrapped}");
     assert!(wrapped.contains("'--proc' '/proc'"), "{wrapped}");
     assert!(wrapped.contains("'--cap-drop' 'ALL'"), "{wrapped}");
-    // Host runtime sockets under /run are hidden.
+    // Host runtime sockets under /run are hidden with a bounded tmpfs.
     assert!(wrapped.contains("'--tmpfs' '/run'"), "{wrapped}");
+    assert!(
+        wrapped.contains("'--size' '67108864' '--tmpfs' '/tmp'"),
+        "{wrapped}"
+    );
     // The environment starts empty and the home directory is a tmpfs.
     assert!(wrapped.contains("'--clearenv'"), "{wrapped}");
     if let Some(home) = std::env::var_os("HOME").map(std::path::PathBuf::from) {
@@ -99,6 +107,56 @@ fn sandbox_restricts_writes_network_home_environment_and_pids() {
 }
 
 #[test]
+fn workspace_bind_does_not_re_expose_masked_runtime_paths() {
+    let wrapped = required()
+        .wrap_with(
+            Path::new("/usr/bin/bwrap"),
+            "ls",
+            Path::new("/"),
+            "/bin/bash",
+        )
+        .unwrap();
+    let bind = wrapped.find("'--bind' '/' '/'").expect("workspace bind");
+    for flag in [
+        "'--tmpfs' '/tmp'",
+        "'--tmpfs' '/run'",
+        "'--dev' '/dev'",
+        "'--proc' '/proc'",
+    ] {
+        let mask = wrapped.rfind(flag).unwrap_or_else(|| panic!("{flag}"));
+        assert!(
+            mask > bind,
+            "{flag} must follow the workspace bind: {wrapped}"
+        );
+    }
+}
+
+#[test]
+fn runtime_paths_are_rejected_as_workspaces() {
+    for path in [
+        "/tmp",
+        "/run",
+        "/var/run",
+        "/dev",
+        "/dev/shm",
+        "/proc",
+        "/proc/self",
+        "/sys",
+        "/sys/kernel",
+    ] {
+        let error = required()
+            .wrap_with(
+                Path::new("/usr/bin/bwrap"),
+                "ls",
+                Path::new(path),
+                "/bin/bash",
+            )
+            .unwrap_err();
+        assert!(error.to_string().contains("workspace"), "{path}: {error}");
+    }
+}
+
+#[test]
 fn network_is_shared_only_when_explicitly_allowed() {
     let wrapped = SandboxConfig {
         network: true,
@@ -109,7 +167,8 @@ fn network_is_shared_only_when_explicitly_allowed() {
         "curl https://example.test",
         Path::new("/workspace/repo"),
         "/bin/bash",
-    );
+    )
+    .unwrap();
     assert!(wrapped.contains("'--share-net'"), "{wrapped}");
 }
 
@@ -136,17 +195,19 @@ fn secret_like_environment_names_are_never_passed_through() {
         env: vec!["AWS_SECRET_ACCESS_KEY".to_owned(), "CARGO_HOME".to_owned()],
         ..required()
     };
-    let wrapped = config.wrap_with(
-        Path::new("/usr/bin/bwrap"),
-        "cargo test",
-        Path::new("/workspace/repo"),
-        "/bin/bash",
-    );
+    let wrapped = config
+        .wrap_with(
+            Path::new("/usr/bin/bwrap"),
+            "cargo test",
+            Path::new("/workspace/repo"),
+            "/bin/bash",
+        )
+        .unwrap();
     assert!(!wrapped.contains("AWS_SECRET_ACCESS_KEY"), "{wrapped}");
 }
 
 #[test]
-fn bwrap_lookup_requires_an_executable_file() {
+fn bwrap_lookup_requires_a_trusted_executable() {
     let dir = std::env::temp_dir().join(format!("repterm-sandbox-bin-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let bwrap = dir.join("bwrap");
@@ -157,9 +218,21 @@ fn bwrap_lookup_requires_an_executable_file() {
 
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        // A group/world-writable launcher can be replaced by a sandboxed
+        // command, so it is never trusted, even when the test runs as root.
+        std::fs::set_permissions(&bwrap, std::fs::Permissions::from_mode(0o777)).unwrap();
+        assert_eq!(find_bwrap_in(Some(dir.as_os_str())), None);
+
         std::fs::set_permissions(&bwrap, std::fs::Permissions::from_mode(0o755)).unwrap();
-        assert_eq!(find_bwrap_in(Some(dir.as_os_str())), Some(bwrap));
+        let root_owned = std::fs::metadata(&bwrap).unwrap().uid() == 0;
+        let found = find_bwrap_in(Some(dir.as_os_str()));
+        if root_owned {
+            assert_eq!(found, Some(bwrap));
+        } else {
+            // A user-owned `bwrap` is writable by the agent command itself.
+            assert_eq!(found, None);
+        }
     }
 
     std::fs::remove_dir_all(&dir).ok();
@@ -194,8 +267,15 @@ fn bubblewrap_confines_writes_when_the_host_supports_it() {
         // above still pin the command line and fail-closed behavior.
         return;
     };
-    let base = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
-        .join(format!("repterm-sandbox-e2e-{}", std::process::id()));
+    // Use a writable host path outside $HOME, /tmp, /run, /dev, /proc and
+    // /sys. A path under CARGO_TARGET_TMPDIR may sit under $HOME, whose tmpfs
+    // would absorb the write and hide a re-exposed workspace bind.
+    let base =
+        PathBuf::from("/var/tmp").join(format!("repterm-sandbox-e2e-{}", std::process::id()));
+    if std::fs::create_dir_all(&base).is_err() {
+        eprintln!("skipping live sandbox assertion: /var/tmp is not writable");
+        return;
+    }
     let workspace = base.join("workspace");
     let outside = base.join("outside.txt");
     std::fs::create_dir_all(&workspace).unwrap();
@@ -203,9 +283,12 @@ fn bubblewrap_confines_writes_when_the_host_supports_it() {
     // The workspace is writable; its parent is outside the approved directory
     // and must stay read-only even though both are owned by the test user.
     std::env::set_var("REPTERM_SANDBOX_SENTINEL", "must-not-leak");
-    let command = "touch inside.txt; touch ../outside.txt 2>/dev/null; \
+    let command = "touch inside.txt; \
+                   if touch ../outside.txt 2>/dev/null; then echo outside-writable; else echo outside-blocked; fi; \
                    printf '%s' \"${REPTERM_SANDBOX_SENTINEL:-missing}\" > env.txt; echo finished";
-    let line = required().wrap_with(&bwrap, command, &workspace, "/bin/sh");
+    let line = required()
+        .wrap_with(&bwrap, command, &workspace, "/bin/sh")
+        .unwrap();
     let output = std::process::Command::new("/bin/sh")
         .arg("-c")
         .arg(&line)
@@ -230,6 +313,11 @@ fn bubblewrap_confines_writes_when_the_host_supports_it() {
     }
 
     assert!(workspace.join("inside.txt").exists());
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains("outside-blocked"),
+        "the in-sandbox write to the read-only parent must fail: {}",
+        String::from_utf8_lossy(&output.stdout)
+    );
     assert!(!outside.exists(), "a write escaped the approved workspace");
     assert_eq!(
         std::fs::read_to_string(workspace.join("env.txt")).unwrap(),

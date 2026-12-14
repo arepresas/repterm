@@ -17,6 +17,15 @@ use std::path::{Component, Path, PathBuf};
 /// Bubblewrap executable name looked up on `PATH`.
 pub const BWRAP_BINARY: &str = "bwrap";
 
+/// Upper bound for each fresh tmpfs mount. Without a limit a sandboxed
+/// command could fill host RAM through `/tmp` or the masked home directory.
+const TMPFS_SIZE_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Paths that must stay masked after the writable workspace bind. Bubblewrap
+/// applies mounts in argument order, so binding an ancestor of one of these
+/// paths would re-expose host runtime state.
+const RUNTIME_PATHS: &[&str] = &["/tmp", "/run", "/var/run"];
+
 /// Environment variable names set by the sandbox itself. A configured
 /// passthrough may not override these.
 const BASE_ENV: &[&str] = &[
@@ -107,12 +116,15 @@ impl SandboxStatus {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SandboxError {
     Unavailable(String),
+    /// The active tab directory is a runtime path that cannot be both the
+    /// writable workspace and safely masked.
+    UnsupportedWorkspace(String),
 }
 
 impl std::fmt::Display for SandboxError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Unavailable(reason) => write!(f, "{reason}"),
+            Self::Unavailable(reason) | Self::UnsupportedWorkspace(reason) => write!(f, "{reason}"),
         }
     }
 }
@@ -165,7 +177,7 @@ impl SandboxConfig {
     ) -> Result<String, SandboxError> {
         match status {
             SandboxStatus::Disabled => Ok(command.to_owned()),
-            SandboxStatus::Ready(bwrap) => Ok(self.wrap_with(&bwrap, command, cwd, shell)),
+            SandboxStatus::Ready(bwrap) => self.wrap_with(&bwrap, command, cwd, shell),
             SandboxStatus::Unavailable(reason) => Err(SandboxError::Unavailable(reason)),
         }
     }
@@ -173,7 +185,14 @@ impl SandboxConfig {
     /// Builds the Bubblewrap command line. Kept separate from [`Self::wrap`] so
     /// tests can pass a fixed binary path instead of mutating the process-wide
     /// `PATH`.
-    pub fn wrap_with(&self, bwrap: &Path, command: &str, cwd: &Path, shell: &str) -> String {
+    pub fn wrap_with(
+        &self,
+        bwrap: &Path,
+        command: &str,
+        cwd: &Path,
+        shell: &str,
+    ) -> Result<String, SandboxError> {
+        validate_workspace(cwd)?;
         let cwd = cwd.to_path_buf();
         let cwd_text = cwd.display().to_string();
         let shell = shell.trim();
@@ -197,26 +216,17 @@ impl SandboxConfig {
             // because the foreground `bwrap` process still receives SIGINT.
             "--new-session".to_owned(),
             "--unshare-all".to_owned(),
+            // Match the repro baseline: a nested user namespace could remount
+            // tmpfs/overlays inside the sandbox, so block it explicitly.
+            "--unshare-user".to_owned(),
+            "--disable-userns".to_owned(),
             "--cap-drop".to_owned(),
             "ALL".to_owned(),
             "--ro-bind".to_owned(),
             "/".to_owned(),
             "/".to_owned(),
-            "--tmpfs".to_owned(),
-            "/tmp".to_owned(),
         ];
-        // Host runtime sockets (systemd/D-Bus, Docker, Podman) live under
-        // /run. Hide them so a sandboxed command cannot delegate a write to a
-        // host service. /var/run is usually a symlink to /run and follows the
-        // mask; only mount it separately when the host has a real directory.
-        push_path_arg(&mut args, "--tmpfs", Path::new("/run"));
-        if std::fs::symlink_metadata("/var/run").is_ok_and(|meta| meta.is_dir()) {
-            push_path_arg(&mut args, "--tmpfs", Path::new("/var/run"));
-        }
-        args.push("--dev".to_owned());
-        args.push("/dev".to_owned());
-        args.push("--proc".to_owned());
-        args.push("/proc".to_owned());
+        push_runtime_masks(&mut args);
         if self.network {
             // `--unshare-all` includes the network namespace; restore it only
             // when the user explicitly opted in.
@@ -233,7 +243,7 @@ impl SandboxConfig {
                     // inside it instead of mounting a second tmpfs over it.
                     add_missing_dirs(&mut args, &mut created, Path::new("/tmp"), home);
                 } else {
-                    push_path_arg(&mut args, "--tmpfs", home);
+                    push_sized_tmpfs(&mut args, home);
                 }
                 add_missing_dirs(&mut args, &mut created, home, &cwd);
             }
@@ -243,12 +253,17 @@ impl SandboxConfig {
         // The approved tab directory is the only host path that is writable.
         push_path_arg(&mut args, "--bind", &cwd);
         args.push(cwd_text.clone());
+        // bwrap applies mounts in argument order, so a workspace bind of `/`
+        // (or another ancestor of a runtime path) overmounts the masks above
+        // and re-exposes host runtime sockets and `/proc`. Re-apply every mask
+        // that the bind covered.
+        push_exposed_runtime_masks(&mut args, &cwd);
         // If the workspace is an ancestor of home (for example /home or /),
         // the bind above re-exposed the host home tree. Hide it again so the
         // temporary home tmpfs survives the workspace bind.
         if let Some(home) = home.as_deref() {
             if home.starts_with(&cwd) && home != cwd.as_path() {
-                push_path_arg(&mut args, "--tmpfs", home);
+                push_sized_tmpfs(&mut args, home);
             }
         }
         push_path_arg(&mut args, "--chdir", &cwd);
@@ -270,7 +285,7 @@ impl SandboxConfig {
             line.push(' ');
             line.push_str(&quote(&arg));
         }
-        line
+        Ok(line)
     }
 
     fn environment(&self, home: Option<&Path>, cwd: &Path, shell: &str) -> Vec<(String, String)> {
@@ -319,11 +334,14 @@ pub fn find_bwrap() -> Option<PathBuf> {
 }
 
 /// Testable variant of [`find_bwrap`] that searches an explicit `PATH` value.
+/// Only root-owned, non-group/world-writable executables are accepted: a
+/// user-writable `bwrap` would let a sandboxed command replace the launcher and
+/// escape the sandbox.
 pub fn find_bwrap_in(path: Option<&OsStr>) -> Option<PathBuf> {
-    find_executable_in(BWRAP_BINARY, path)
+    find_executable_in(BWRAP_BINARY, path, true)
 }
 
-fn find_executable_in(name: &str, path: Option<&OsStr>) -> Option<PathBuf> {
+fn find_executable_in(name: &str, path: Option<&OsStr>, trusted: bool) -> Option<PathBuf> {
     let path = path?;
     std::env::split_paths(path).find_map(|dir| {
         // A relative PATH entry resolves against the caller's directory and can
@@ -333,17 +351,23 @@ fn find_executable_in(name: &str, path: Option<&OsStr>) -> Option<PathBuf> {
             return None;
         }
         let candidate = dir.join(name);
-        is_executable(&candidate).then_some(candidate)
+        let usable = if trusted {
+            is_trusted_executable(&candidate)
+        } else {
+            is_executable(&candidate)
+        };
+        usable.then_some(candidate)
     })
 }
 
 /// Resolves a bare shell name so Bubblewrap does not depend on the cleared
-/// environment to find the inner shell.
+/// environment to find the inner shell. The shell runs inside the sandbox, so
+/// the stricter launcher ownership check is not required here.
 fn resolve_program(name: &str) -> String {
     if name.contains('/') {
         return name.to_owned();
     }
-    find_executable_in(name, std::env::var_os("PATH").as_deref())
+    find_executable_in(name, std::env::var_os("PATH").as_deref(), false)
         .map(|path| path.display().to_string())
         .unwrap_or_else(|| name.to_owned())
 }
@@ -358,6 +382,22 @@ fn is_executable(path: &Path) -> bool {
 
 #[cfg(not(unix))]
 fn is_executable(_path: &Path) -> bool {
+    false
+}
+
+#[cfg(unix)]
+fn is_trusted_executable(path: &Path) -> bool {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    std::fs::metadata(path)
+        .map(|metadata| {
+            let mode = metadata.permissions().mode();
+            metadata.is_file() && mode & 0o111 != 0 && metadata.uid() == 0 && mode & 0o022 == 0
+        })
+        .unwrap_or(false)
+}
+
+#[cfg(not(unix))]
+fn is_trusted_executable(_path: &Path) -> bool {
     false
 }
 
@@ -387,6 +427,80 @@ pub fn is_safe_env_name(name: &str) -> bool {
     !SECRET_ENV_MARKERS
         .iter()
         .any(|marker| upper.contains(marker))
+}
+
+/// Rejects workspaces that cannot be both the approved writable directory and
+/// safely masked runtime state. A workspace below `/dev`, `/proc`, or `/sys`
+/// cannot be recreated inside the sandbox, and a workspace equal to a masked
+/// runtime path would be hidden by its own mask.
+fn validate_workspace(cwd: &Path) -> Result<(), SandboxError> {
+    for path in ["/dev", "/proc", "/sys"] {
+        if cwd.starts_with(path) {
+            return Err(SandboxError::UnsupportedWorkspace(format!(
+                "the workspace {} is inside {path}, which the sandbox does not recreate",
+                cwd.display()
+            )));
+        }
+    }
+    for path in RUNTIME_PATHS {
+        if cwd == Path::new(path) {
+            return Err(SandboxError::UnsupportedWorkspace(format!(
+                "the workspace {path} is a sandbox runtime path and cannot be approved as writable"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn push_sized_tmpfs(args: &mut Vec<String>, path: &Path) {
+    args.push("--size".to_owned());
+    args.push(TMPFS_SIZE_BYTES.to_string());
+    push_path_arg(args, "--tmpfs", path);
+}
+
+fn push_runtime_masks(args: &mut Vec<String>) {
+    push_sized_tmpfs(args, Path::new("/tmp"));
+    push_sized_tmpfs(args, Path::new("/run"));
+    if is_real_dir(Path::new("/var/run")) {
+        push_sized_tmpfs(args, Path::new("/var/run"));
+    }
+    args.push("--dev".to_owned());
+    args.push("/dev".to_owned());
+    args.push("--proc".to_owned());
+    args.push("/proc".to_owned());
+}
+
+/// Re-applies the runtime masks that the writable workspace bind covered.
+/// `/var/run` is usually a symlink to `/run` and follows that mask, so it is
+/// only re-mounted when the host has a real directory.
+fn push_exposed_runtime_masks(args: &mut Vec<String>, cwd: &Path) {
+    for path in RUNTIME_PATHS {
+        let path = Path::new(path);
+        if path.starts_with(cwd)
+            && cwd != path
+            && (path != Path::new("/var/run") || is_real_dir(path))
+        {
+            push_sized_tmpfs(args, path);
+        }
+    }
+    for (path, flag) in [("/dev", "--dev"), ("/proc", "--proc")] {
+        let path = Path::new(path);
+        if path.starts_with(cwd) && cwd != path {
+            args.push(flag.to_owned());
+            args.push(path.display().to_string());
+        }
+    }
+    // `/sys` is read-only through the base bind; re-assert that when a
+    // writable root workspace would cover it.
+    let sys = Path::new("/sys");
+    if sys.exists() && sys.starts_with(cwd) && cwd != sys {
+        push_path_arg(args, "--ro-bind", sys);
+        args.push(sys.display().to_string());
+    }
+}
+
+fn is_real_dir(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|meta| meta.is_dir())
 }
 
 fn add_missing_dirs(
@@ -469,22 +583,30 @@ mod tests {
 
     #[test]
     fn wrap_binds_only_the_workspace_writable_and_blocks_network() {
-        let wrapped = config().wrap_with(
-            Path::new("/usr/bin/bwrap"),
-            "cargo test",
-            Path::new("/repo/project"),
-            "/bin/bash",
-        );
+        let wrapped = config()
+            .wrap_with(
+                Path::new("/usr/bin/bwrap"),
+                "cargo test",
+                Path::new("/repo/project"),
+                "/bin/bash",
+            )
+            .unwrap();
         assert!(wrapped.contains("'--ro-bind' '/' '/'"), "{wrapped}");
         assert!(
             wrapped.contains("'--bind' '/repo/project' '/repo/project'"),
             "{wrapped}"
         );
         assert!(wrapped.contains("'--unshare-all'"), "{wrapped}");
+        assert!(wrapped.contains("'--unshare-user'"), "{wrapped}");
+        assert!(wrapped.contains("'--disable-userns'"), "{wrapped}");
         assert!(!wrapped.contains("'--share-net'"), "{wrapped}");
         assert!(wrapped.contains("'--die-with-parent'"), "{wrapped}");
         assert!(wrapped.contains("'--new-session'"), "{wrapped}");
         assert!(wrapped.contains("'--tmpfs' '/run'"), "{wrapped}");
+        assert!(
+            wrapped.contains("'--size' '67108864' '--tmpfs' '/tmp'"),
+            "{wrapped}"
+        );
         assert!(wrapped.contains("'--clearenv'"), "{wrapped}");
         assert!(wrapped.contains("'--chdir' '/repo/project'"), "{wrapped}");
         assert!(
@@ -494,17 +616,69 @@ mod tests {
     }
 
     #[test]
+    fn workspace_bind_does_not_re_expose_masked_runtime_paths() {
+        let wrapped = config()
+            .wrap_with(
+                Path::new("/usr/bin/bwrap"),
+                "ls",
+                Path::new("/"),
+                "/bin/bash",
+            )
+            .unwrap();
+        let bind = wrapped.find("'--bind' '/' '/'").expect("workspace bind");
+        for flag in [
+            "'--tmpfs' '/tmp'",
+            "'--tmpfs' '/run'",
+            "'--dev' '/dev'",
+            "'--proc' '/proc'",
+        ] {
+            let mask = wrapped.rfind(flag).unwrap_or_else(|| panic!("{flag}"));
+            assert!(
+                mask > bind,
+                "{flag} must follow the workspace bind: {wrapped}"
+            );
+        }
+    }
+
+    #[test]
+    fn runtime_paths_cannot_be_the_workspace() {
+        for path in [
+            "/tmp",
+            "/run",
+            "/var/run",
+            "/dev",
+            "/dev/shm",
+            "/proc",
+            "/proc/self",
+            "/sys",
+            "/sys/kernel",
+        ] {
+            let error = config()
+                .wrap_with(
+                    Path::new("/usr/bin/bwrap"),
+                    "ls",
+                    Path::new(path),
+                    "/bin/bash",
+                )
+                .unwrap_err();
+            assert!(error.to_string().contains("workspace"), "{path}: {error}");
+        }
+    }
+
+    #[test]
     fn network_can_be_allowed_explicitly() {
         let config = SandboxConfig {
             network: true,
             ..config()
         };
-        let wrapped = config.wrap_with(
-            Path::new("/usr/bin/bwrap"),
-            "curl https://example.test",
-            Path::new("/repo"),
-            "/bin/bash",
-        );
+        let wrapped = config
+            .wrap_with(
+                Path::new("/usr/bin/bwrap"),
+                "curl https://example.test",
+                Path::new("/repo"),
+                "/bin/bash",
+            )
+            .unwrap();
         assert!(wrapped.contains("'--share-net'"), "{wrapped}");
         assert_eq!(
             SandboxStatus::Ready(PathBuf::from("/usr/bin/bwrap")).label(true),
@@ -518,12 +692,14 @@ mod tests {
 
     #[test]
     fn command_is_quoted_so_single_quotes_cannot_escape() {
-        let wrapped = config().wrap_with(
-            Path::new("/usr/bin/bwrap"),
-            "git commit -m 'hello world'",
-            Path::new("/repo"),
-            "/bin/bash",
-        );
+        let wrapped = config()
+            .wrap_with(
+                Path::new("/usr/bin/bwrap"),
+                "git commit -m 'hello world'",
+                Path::new("/repo"),
+                "/bin/bash",
+            )
+            .unwrap();
         assert!(
             wrapped.contains("'git commit -m '\\''hello world'\\'''"),
             "{wrapped}"
@@ -543,7 +719,9 @@ mod tests {
             return;
         }
         let cwd = home.join("project");
-        let wrapped = config().wrap_with(Path::new("/usr/bin/bwrap"), "ls", &cwd, "/bin/bash");
+        let wrapped = config()
+            .wrap_with(Path::new("/usr/bin/bwrap"), "ls", &cwd, "/bin/bash")
+            .unwrap();
         // When HOME is under /tmp, the /tmp tmpfs below covers it.
         let hidden = if home.starts_with("/tmp") {
             wrapped.contains("'--tmpfs' '/tmp'")
@@ -595,12 +773,14 @@ mod tests {
                 "AWS_SECRET_KEY".to_owned(),
             ],
         };
-        let wrapped = config.wrap_with(
-            Path::new("/usr/bin/bwrap"),
-            "env",
-            Path::new("/repo"),
-            "/bin/bash",
-        );
+        let wrapped = config
+            .wrap_with(
+                Path::new("/usr/bin/bwrap"),
+                "env",
+                Path::new("/repo"),
+                "/bin/bash",
+            )
+            .unwrap();
         assert!(
             wrapped.contains("'REPTERM_TEST_SANDBOX_ENV' 'visible'"),
             "{wrapped}"

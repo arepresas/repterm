@@ -96,11 +96,12 @@ impl App {
         }
         // A required sandbox is applied to the exact command line that will
         // run, before it is written to the PTY. When Bubblewrap is unavailable
-        // this returns an error, so the command is never run unsandboxed.
+        // or the workspace cannot be sandboxed, this returns an error, so the
+        // command is never run unsandboxed.
         let wrapped = self
             .sandbox_config()
             .wrap(command, cwd, &shell)
-            .map_err(|err| format!("Sandbox required but unavailable: {err}"))?;
+            .map_err(|err| format!("Sandbox error: {err}"))?;
         let prompt = self.tabs.pane_prompt(pane_id).unwrap_or_default();
         let tag = exec::unique_tag();
         let begin = format!("__REPTERM_EXEC_BEGIN_{tag}__");

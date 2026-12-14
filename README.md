@@ -372,10 +372,10 @@ On Linux, enable **Require kernel sandbox (Linux)** to wrap each agent command i
 [Bubblewrap](https://github.com/containers/bubblewrap). The command stays in the
 visible PTY and approved commands still go through the approval card
 (allowlisted commands still run without one), but the kernel confines writes to
-the active tab directory, hides the home directory and host runtime sockets
-behind temporary tmpfs mounts, clears the environment except for documented
-operational variables, and puts the process in its own PID namespace. Network
-access is blocked unless
+the active tab directory, hides the home directory (unless it is the active tab
+directory) and host runtime sockets behind bounded temporary tmpfs mounts,
+clears the environment except for documented operational variables, and puts the
+process in its own PID namespace. Network access is blocked unless
 **Allow network in the agent sandbox** is enabled. If `bwrap` is missing or
 cannot create the sandbox, a required command fails closed and is never run
 unsandboxed. The approval card shows the sandbox mode. See

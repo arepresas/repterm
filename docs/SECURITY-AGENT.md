@@ -199,13 +199,13 @@ approval card; allowlisted commands still run without one. The card gains a
 
 | Surface | Enforcement |
 | --- | --- |
-| Filesystem writes | `/` is a read-only bind mount. Only the canonical active tab directory is a writable bind mount. `/tmp`, `/run`, and `$HOME` are fresh tmpfs mounts, so writes there never reach the host. Hiding `/run` also disconnects systemd/D-Bus, Docker, and Podman host sockets. |
+| Filesystem writes | `/` is a read-only bind mount. Only the canonical active tab directory is a writable bind mount. `/tmp`, `/run`, and `$HOME` are fresh, size-bounded tmpfs mounts, so writes there never reach the host. When the workspace bind would cover one of those paths (for example a `/` workspace), the masks are re-applied after the bind. Workspaces equal to `/tmp`, `/run`, or `/var/run`, and workspaces inside `/dev`, `/proc`, or `/sys`, are rejected. Hiding `/run` also disconnects systemd/D-Bus, Docker, and Podman host sockets. |
 | Network | `--unshare-all` creates a new network namespace. `agent_sandbox_network = true` adds `--share-net` and shares the host network. |
-| Home directory | `$HOME` is replaced by an empty tmpfs. A workspace inside home is re-created and bind-mounted, so only that subtree is visible. If the workspace is an ancestor of home, the home tmpfs is mounted again after the workspace bind so the host home stays hidden. |
-| Environment | `--clearenv` starts empty. `PATH`, `HOME`, `TMPDIR`, `TERM`, `SHELL`, `PWD`, `USER`, `LOGNAME`, `LANG`, and `LC_ALL` are set explicitly. `agent_sandbox_env` can add names, but secret-looking names and shell/loader hooks (`*SECRET*`, `*TOKEN*`, `*PASSWORD*`, `*KEY*`, `LD_PRELOAD`, `BASH_ENV`, and similar) are ignored. |
+| Home directory | `$HOME` is replaced by an empty tmpfs. A workspace inside home is re-created and bind-mounted, so only that subtree is visible. If the workspace is an ancestor of home, the home tmpfs is mounted again after the workspace bind so the host home stays hidden. If the workspace is exactly `$HOME`, that directory is the approved writable workspace. |
+| Environment | `--clearenv` starts empty. `PATH`, `HOME`, `TMPDIR`, `TERM`, `SHELL`, `PWD`, `USER`, `LOGNAME`, `LANG`, and `LC_ALL` are set explicitly. `agent_sandbox_env` can add names, but secret-looking names (markers such as `SECRET`, `TOKEN`, `PASSWORD`, `API_KEY`, and `ACCESS_KEY`, plus exact `KEY`/`*_KEY` names) and shell/loader hooks (`LD_PRELOAD`, `BASH_ENV`, and similar) are ignored. |
 | Terminal injection | `--new-session` detaches the sandbox from the controlling terminal, so a command cannot use `TIOCSTI` to inject keystrokes into the parent shell. |
 | Process visibility | `--unshare-all` includes a PID namespace and `--proc /proc`, so the command cannot see host processes. Host tools can still see the sandboxed process. `--die-with-parent` ties it to repterm. |
-| Privileges | `--cap-drop ALL` removes capabilities from the sandboxed process. |
+| Privileges | `--cap-drop ALL` removes capabilities from the sandboxed process. `--unshare-user` and `--disable-userns` prevent it from creating a nested user namespace and remounting tmpfs or overlays inside the sandbox. |
 
 The wrapper uses the pane's bash/zsh executable with `-c` inside the sandbox.
 Markers and Ctrl+C still work because the foreground `bwrap` process receives
@@ -221,11 +221,15 @@ the single mechanism so the guarantees above are consistent and testable.
 
 - Non-Linux hosts, or Linux without Bubblewrap on `PATH`: a required command
   returns an error before it is written to the PTY. There is no automatic
-  unsandboxed fallback.
+  unsandboxed fallback. `PATH` is searched only for a root-owned `bwrap` that is
+  not group/world-writable, because a user-writable launcher could be replaced
+  by the command it is supposed to contain.
 - A kernel that denies the required namespaces makes `bwrap` exit nonzero; the
   command does not run. This is the fail-closed path.
-- Workspaces inside `/dev`, `/proc`, or `/sys` are not supported. The mount
-  setup does not recreate those paths, so the sandbox fails closed.
+- Workspaces inside `/dev`, `/proc`, or `/sys` are not supported, and a
+  workspace equal to `/tmp`, `/run`, or `/var/run` is rejected. The sandbox does
+  not recreate those paths, and a runtime path cannot be both writable and
+  masked, so a required command fails closed instead of running.
 - Commands that need tools or caches under `$HOME` (for example a Cargo
   registry in `~/.cargo`) cannot use them unless the workspace itself contains
   them or the command runs with the sandbox off. The home tmpfs is intentional;
@@ -234,7 +238,7 @@ the single mechanism so the guarantees above are consistent and testable.
   so the command can still read world-readable host files and system
   configuration. Do not put secrets in world-readable paths.
 - If the active tab directory is `/`, that entire tree becomes the approved
-  writable workspace.
+  writable workspace; the runtime masks above are re-applied after the bind.
 - `agent_sandbox_env` is a passthrough, not a secret store. Values still live in
   the process environment and are visible to the sandboxed command.
 
@@ -297,10 +301,10 @@ completion cannot be tracked.
   remain the final human gate. With `agent_sandbox` enabled, Bubblewrap wraps
   each command and the kernel enforces the limits above; the string policy and
   approval card still run first, so the sandbox does not remove the human gate.
-- Bubblewrap must be installed and the host must allow the namespaces it needs.
-  A required command fails closed when it cannot establish the sandbox, so a
-  missing `bwrap` blocks agent execute mode rather than silently running
-  unsandboxed.
+<- Bubblewrap must be installed and the host must allow the namespaces it needs,
+  including `--disable-userns`. A required command fails closed when it cannot
+  establish the sandbox, so a missing or too-old `bwrap` blocks agent execute
+  mode rather than silently running unsandboxed.
 - The symlink approval TOCTOU gap is closed on Unix: approved operations are
   bound to the resolved path and executed with descriptor-relative no-follow
   primitives (`openat2` with `RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS` on Linux
