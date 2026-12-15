@@ -81,8 +81,10 @@ impl App {
                     });
                 });
             });
-        ui.ctx()
-            .request_repaint_after(crate::session::SAMPLE_INTERVAL);
+        if super::window_active(ui.ctx()) {
+            ui.ctx()
+                .request_repaint_after(crate::session::SAMPLE_INTERVAL);
+        }
     }
 }
 

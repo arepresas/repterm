@@ -10,6 +10,7 @@
 /.agent-prompt.*
 /perf/
 /perf.json
+/idle.json
 /base-perf.json
 /benchmark.json
 /perf-comment.md

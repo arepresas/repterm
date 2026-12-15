@@ -335,7 +335,8 @@ impl App {
             }
         }
 
-        if self.system.open && self.system.tab == SystemTab::Processes {
+        if self.system.open && self.system.tab == SystemTab::Processes && super::window_active(ctx)
+        {
             let due = self
                 .system
                 .last_refresh

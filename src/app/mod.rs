@@ -120,7 +120,33 @@ pub struct App {
     ssh_picker: Option<ssh_picker::SshPickerState>,
     system: system_panel::SystemState,
     ports: ports_panel::PortsState,
-    containers: container_panel::ContainerState,
+<    containers: container_panel::ContainerState,
+    frame_trace: Option<FrameTrace>,
+}
+
+/// Optional per-frame timestamp trace used by `scripts/perf/idle.sh` to
+/// measure frame cadence in a live window. Disabled unless the environment
+/// variable is set.
+struct FrameTrace {
+    file: std::fs::File,
+    start: std::time::Instant,
+}
+
+impl FrameTrace {
+    fn from_env() -> Option<Self> {
+        let path = std::env::var_os("REPTERM_FRAME_TRACE")?;
+        let file = std::fs::File::create(path).ok()?;
+        Some(Self {
+            file,
+            start: std::time::Instant::now(),
+        })
+    }
+
+    fn tick(&self) {
+        use std::io::Write;
+        let mut file = &self.file;
+        let _ = writeln!(file, "{}", self.start.elapsed().as_micros());
+    }
 }
 impl App {
     fn add_tab(&mut self, ctx: &egui::Context) {
@@ -205,6 +231,9 @@ impl eframe::App for App {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        if let Some(trace) = &self.frame_trace {
+            trace.tick();
+        }
         let ctx = ui.ctx().clone();
         let ctx = &ctx;
         self.apply_appearance(ctx);
@@ -429,6 +458,16 @@ impl eframe::App for App {
 }
 fn agent_pane_is_active(active: Option<u64>, agent_pane: Option<u64>) -> bool {
     active.is_some() && active == agent_pane
+}
+
+/// True when the native window is focused and visible. Background pollers use
+/// this to stop scheduling repaints while the app is hidden or unfocused;
+/// event-driven PTY output and notifications still request a repaint.
+pub(super) fn window_active(ctx: &egui::Context) -> bool {
+    ctx.input(|input| {
+        let viewport = input.viewport();
+        viewport.focused.unwrap_or(true) && viewport.visible().unwrap_or(true)
+    })
 }
 
 /// Any terminal key, text, paste, or cut invalidates the idle prompt snapshot.

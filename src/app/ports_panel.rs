@@ -161,7 +161,7 @@ impl App {
             }
         }
 
-        if cfg!(target_os = "linux") && self.ports.open {
+        if cfg!(target_os = "linux") && self.ports.open && super::window_active(ctx) {
             let due = self
                 .ports
                 .last_refresh
