@@ -144,7 +144,7 @@ impl App {
             ssh_picker: None,
             system: system_panel::SystemState::new(),
             ports: ports_panel::PortsState::new(),
-<            containers: container_panel::ContainerState::new(),
+            containers: container_panel::ContainerState::new(),
             frame_trace: super::FrameTrace::from_env(),
         };
         app.apply_appearance(&cc.egui_ctx);

@@ -120,7 +120,7 @@ pub struct App {
     ssh_picker: Option<ssh_picker::SshPickerState>,
     system: system_panel::SystemState,
     ports: ports_panel::PortsState,
-<    containers: container_panel::ContainerState,
+    containers: container_panel::ContainerState,
     frame_trace: Option<FrameTrace>,
 }
 
