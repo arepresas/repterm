@@ -253,7 +253,14 @@ impl App {
         if let Some(line) = jump_line {
             pane.backend.scroll_to_line(line);
         }
-        ctx.request_repaint();
+        if toggle_pause
+            || clear
+            || toggle_bookmark.is_some()
+            || filter_changed
+            || jump_stream.is_some()
+        {
+            ctx.request_repaint();
+        }
     }
 }
 

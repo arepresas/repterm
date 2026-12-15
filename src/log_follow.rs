@@ -398,6 +398,7 @@ impl LogFollow {
         self.paused = false;
         self.started = Some(Instant::now());
         self.capture = CaptureState::default();
+        self.last_stream_line = None;
         self.clear();
     }
 
@@ -423,7 +424,6 @@ impl LogFollow {
         self.total_bytes = 0;
         self.bookmarks = 0;
         self.next_id = 0;
-        self.last_stream_line = None;
     }
 
     pub fn set_filter(&mut self, filter: LogFilter) {
@@ -551,7 +551,9 @@ impl LogFollow {
                         return;
                     }
                 }
-                self.push_ingested(stream_line, text, offset_ms);
+                if !self.lines.is_empty() {
+                    self.push_ingested(stream_line, text, offset_ms);
+                }
             }
             _ => {
                 self.push_ingested(stream_line, text, offset_ms);
@@ -741,9 +743,9 @@ fn scroll_delta(prev_history: usize, prev_rows: &[u64], history: usize, rows: &[
         let by_screen = screen_scroll_delta(prev_rows, rows) as i64;
         return by_history.max(by_screen);
     }
-    if history < prev_history {
-        return history as i64 - prev_history as i64;
-    }
+    // History can shrink without the visible rows moving (for example CSI 3J
+    // clears scrollback). Never move stream coordinates backwards; otherwise
+    // subsequent output falls below `last_stream_line` and is dropped.
     screen_scroll_delta(prev_rows, rows) as i64
 }
 
@@ -1070,6 +1072,45 @@ mod tests {
         assert_eq!(format_relative_ms(12_345), "+12.3s");
         assert_eq!(format_relative_ms(62_000), "+1m02s");
         assert_eq!(format_relative_ms(3_661_000), "+1h01m01s");
+    }
+
+    #[test]
+    fn shrinking_history_does_not_drop_subsequent_output() {
+        let mut term = terminal(24, 3);
+        write(
+            &mut term,
+            "INFO first\r\nINFO second\r\nINFO third\r\nINFO fourth\r\n",
+        );
+        let mut log = LogFollow::new();
+        log.start();
+        log.ingest_content(&renderable(&mut term), 0);
+        assert!(texts(&log).contains(&"INFO fourth"));
+
+        write(&mut term, "\x1b[3J");
+        assert_eq!(term.grid().history_size(), 0);
+        log.ingest_content(&renderable(&mut term), 10);
+        write(&mut term, "ERROR after shrink\r\n");
+        log.ingest_content(&renderable(&mut term), 20);
+        assert!(texts(&log).contains(&"ERROR after shrink"));
+    }
+
+    #[test]
+    fn clear_does_not_reingest_current_cursor_line() {
+        let mut term = terminal(24, 3);
+        write(&mut term, "INFO keep\r\nWARN current");
+        let mut log = LogFollow::new();
+        log.start();
+        log.ingest_content(&renderable(&mut term), 0);
+        assert_eq!(texts(&log), vec!["INFO keep", "WARN current"]);
+
+        log.clear();
+        assert_eq!(log.total_count(), 0);
+        log.ingest_content(&renderable(&mut term), 10);
+        assert_eq!(log.total_count(), 0);
+
+        write(&mut term, "\r\nERROR next\r\n");
+        log.ingest_content(&renderable(&mut term), 20);
+        assert_eq!(texts(&log), vec!["ERROR next"]);
     }
 
     #[test]
