@@ -302,7 +302,7 @@ completion cannot be tracked.
   remain the final human gate. With `agent_sandbox` enabled, Bubblewrap wraps
   each command and the kernel enforces the limits above; the string policy and
   approval card still run first, so the sandbox does not remove the human gate.
-<- Bubblewrap must be installed and the host must allow the namespaces it needs,
+- Bubblewrap must be installed and the host must allow the namespaces it needs,
   including `--disable-userns`. A required command fails closed when it cannot
   establish the sandbox, so a missing or too-old `bwrap` blocks agent execute
   mode rather than silently running unsandboxed.

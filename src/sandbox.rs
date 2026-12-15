@@ -592,6 +592,11 @@ fn push_runtime_masks(args: &mut Vec<String>) {
     }
     args.push("--dev".to_owned());
     args.push("/dev".to_owned());
+    // `--dev` creates a default-sized, user-writable tmpfs: lock it down so a
+    // sandboxed command cannot fill host RAM directly under /dev.
+    args.push("--chmod".to_owned());
+    args.push("0555".to_owned());
+    args.push("/dev".to_owned());
     // `--dev` mounts a default-sized tmpfs; bound its shared-memory mount so a
     // sandboxed command cannot fill host RAM through `/dev/shm`.
     push_sized_tmpfs(args, Path::new("/dev/shm"));
@@ -618,7 +623,11 @@ fn push_exposed_runtime_masks(args: &mut Vec<String>, cwd: &Path) {
             args.push(flag.to_owned());
             args.push(path.display().to_string());
             if flag == "--dev" {
-                // Re-bound `--dev` also reset the bounded `/dev/shm` mount.
+                // Re-bound `--dev` also reset the bounded `/dev/shm` mount and
+                // the read-only mode, so re-apply both.
+                args.push("--chmod".to_owned());
+                args.push("0555".to_owned());
+                args.push("/dev".to_owned());
                 push_sized_tmpfs(args, Path::new("/dev/shm"));
             }
         }
