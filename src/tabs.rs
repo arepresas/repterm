@@ -14,6 +14,8 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant, SystemTime};
 
+mod layout;
+pub use layout::{PaneTree, PANE_GAP};
 mod markers;
 use markers::*;
 
@@ -46,9 +48,8 @@ struct BlockStart {
     scroll: i64,
 }
 
-/// v1 keeps one split direction per tab and divides it into equal panes.
-/// Mixed vertical/horizontal trees and drag-resizing are deferred; the
-/// direction and pane count are persisted by session restore.
+/// Up to four panes per tab. Each tab stores a mixed-orientation split tree
+/// with independently resizable dividers.
 pub const MAX_PANES: usize = 4;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -96,8 +97,8 @@ pub struct Pane {
 
 pub struct Tab {
     pub panes: Vec<Pane>,
+    pub layout: PaneTree,
     pub active_pane: usize,
-    pub split: SplitAxis,
     pub broadcast: bool,
     pub chat_open: bool,
 }
@@ -225,8 +226,8 @@ impl Tabs {
             id,
             Tab {
                 panes: vec![pane],
+                layout: PaneTree::pane(0),
                 active_pane: 0,
-                split: SplitAxis::Vertical,
                 broadcast: false,
                 chat_open: false,
             },
@@ -268,9 +269,10 @@ impl Tabs {
         if !can_add_pane(tab.panes.len()) {
             return Ok(false);
         }
+        let active = tab.active_pane.min(tab.panes.len().saturating_sub(1));
         let title = tab
             .panes
-            .get(tab.active_pane)
+            .get(active)
             .map(|pane| pane.title.clone())
             .unwrap_or_else(|| format!("shell {}", self.next_id));
 
@@ -279,9 +281,12 @@ impl Tabs {
         let Some(tab) = self.entries.get_mut(&tab_id) else {
             return Ok(false);
         };
+        let new_index = tab.panes.len();
         tab.panes.push(pane);
-        tab.active_pane = tab.panes.len() - 1;
-        tab.split = axis;
+        if !tab.layout.split_pane(active, new_index, axis) {
+            tab.layout = PaneTree::even_split(axis, tab.panes.len());
+        }
+        tab.active_pane = new_index;
         Ok(true)
     }
 
@@ -317,6 +322,9 @@ impl Tabs {
                 let pane = tab.panes.remove(index);
                 if let Some(path) = pane.event_path.as_deref() {
                     remove_event_file(path);
+                }
+                if !tab.layout.remove_pane(index) {
+                    tab.layout = PaneTree::even_split(SplitAxis::Vertical, tab.panes.len());
                 }
                 tab.active_pane =
                     active_pane_after_removal(tab.active_pane, index, tab.panes.len());
@@ -399,9 +407,18 @@ impl Tabs {
         let Some(tab) = self.entries.get_mut(&tab_id) else {
             return;
         };
-        if let Some(index) = select_pane_index(tab.panes.len(), tab.active_pane, delta) {
-            tab.active_pane = index;
-            tab.panes[index].badge = None;
+        let order = tab.layout.pane_indices();
+        if order.is_empty() {
+            return;
+        }
+        let current = order
+            .iter()
+            .position(|index| *index == tab.active_pane)
+            .unwrap_or(0);
+        let next = order[(current as isize + delta).rem_euclid(order.len() as isize) as usize];
+        if let Some(pane) = tab.panes.get_mut(next) {
+            tab.active_pane = next;
+            pane.badge = None;
         }
     }
 
@@ -997,7 +1014,13 @@ impl Tabs {
 
     pub fn pane_position(&self) -> Option<(usize, usize)> {
         let tab = self.active_tab()?;
-        Some((tab.active_pane + 1, tab.panes.len()))
+        let position = tab
+            .layout
+            .pane_indices()
+            .iter()
+            .position(|index| *index == tab.active_pane)
+            .unwrap_or(tab.active_pane);
+        Some((position + 1, tab.panes.len()))
     }
 
     pub fn toggle_broadcast(&mut self) -> bool {
@@ -1069,10 +1092,10 @@ struct RestoredPane {
     bookmarks: Vec<CommandBlock>,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq)]
 struct RestoredTab {
     panes: Vec<RestoredPane>,
-    split: SplitAxis,
+    layout: PaneTree,
     active_pane: usize,
 }
 
@@ -1102,9 +1125,14 @@ fn restore_plan(workspace: &Workspace) -> Vec<RestoredTab> {
                 bookmarks: pane_snapshot.bookmarks.clone(),
             });
         }
+        let pane_count = panes.len();
+        let layout = snapshot
+            .layout
+            .sanitized(pane_count)
+            .unwrap_or_else(|| PaneTree::even_split(SplitAxis::Vertical, pane_count));
         tabs.push(RestoredTab {
-            active_pane: restored_active_pane(snapshot.active_pane, panes.len()),
-            split: snapshot.split,
+            active_pane: restored_active_pane(snapshot.active_pane, pane_count),
+            layout,
             panes,
         });
     }
@@ -1140,8 +1168,8 @@ fn restore_transactional(
             pane.blocks.restore_bookmarks(first.bookmarks);
             let mut tab = Tab {
                 panes: vec![pane],
+                layout: restored.layout,
                 active_pane: 0,
-                split: restored.split,
                 broadcast: false,
                 chat_open: false,
             };
@@ -1170,8 +1198,8 @@ fn restore_transactional(
                 id,
                 Tab {
                     panes: vec![pane],
+                    layout: PaneTree::pane(0),
                     active_pane: 0,
-                    split: SplitAxis::Vertical,
                     broadcast: false,
                     chat_open: false,
                 },
@@ -1584,14 +1612,6 @@ pub fn select_relative(ids: &[u64], current: Option<u64>, delta: isize) -> Optio
         .unwrap_or(0);
     let next = (index as isize + delta).rem_euclid(ids.len() as isize) as usize;
     ids.get(next).copied()
-}
-
-pub fn select_pane_index(count: usize, current: usize, delta: isize) -> Option<usize> {
-    if count == 0 {
-        return None;
-    }
-    let current = current.min(count - 1);
-    Some((current as isize + delta).rem_euclid(count as isize) as usize)
 }
 
 fn active_pane_after_removal(active: usize, removed: usize, remaining: usize) -> usize {

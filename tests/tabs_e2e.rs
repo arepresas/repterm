@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 #[cfg(unix)]
 use egui_term::BackendCommand;
-use repterm::tabs::{SplitAxis, Tabs};
+use repterm::tabs::{PaneTree, SplitAxis, Tabs};
 
 /// Flattens the backend grid into text so a test can assert on shell output
 /// just like the app does when it builds terminal context.
@@ -64,6 +64,10 @@ fn splitting_and_closing_panes_keeps_the_tab_alive_until_the_last_pane() {
     assert!(tabs
         .split(&ctx, SplitAxis::Vertical, None, false)
         .expect("split the active tab"));
+    // Split the new pane on the other axis to create a mixed tree.
+    assert!(tabs
+        .split(&ctx, SplitAxis::Horizontal, None, false)
+        .expect("split the active pane horizontally"));
     let pane_ids: Vec<u64> = tabs
         .tab(id)
         .unwrap()
@@ -71,15 +75,95 @@ fn splitting_and_closing_panes_keeps_the_tab_alive_until_the_last_pane() {
         .iter()
         .map(|pane| pane.backend.id)
         .collect();
-    assert_eq!(pane_ids.len(), 2);
+    assert_eq!(pane_ids.len(), 3);
+    let expected_layout = PaneTree::split(
+        SplitAxis::Vertical,
+        0.5,
+        PaneTree::pane(0),
+        PaneTree::split(
+            SplitAxis::Horizontal,
+            0.5,
+            PaneTree::pane(1),
+            PaneTree::pane(2),
+        ),
+    );
+    assert_eq!(tabs.tab(id).unwrap().layout, expected_layout);
+    assert_eq!(tabs.active_pane_id(), Some(pane_ids[2]));
 
+    // Mouse focus uses the pane id and clears the previous active pane.
+    tabs.focus_pane(pane_ids[0]);
+    assert_eq!(tabs.tab(id).unwrap().active_pane, 0);
+    assert_eq!(tabs.active_pane_id(), Some(pane_ids[0]));
+    tabs.select_pane_relative(1);
+    assert_eq!(tabs.tab(id).unwrap().active_pane, 1);
+    assert_eq!(tabs.active_pane_id(), Some(pane_ids[1]));
+
+    // Closing the active pane collapses its split and keeps a valid tree.
     tabs.close_pane(pane_ids[1]);
     assert!(tabs.tab(id).is_some());
-    assert_eq!(tabs.tab(id).unwrap().panes.len(), 1);
+    assert_eq!(tabs.tab(id).unwrap().panes.len(), 2);
+    assert_eq!(tabs.tab(id).unwrap().active_pane, 1);
+    assert!(tabs.tab(id).unwrap().layout.sanitized(2).is_some());
 
-    tabs.close_pane(pane_ids[0]);
+    // The four-pane limit still stops further splits.
+    assert!(tabs
+        .split(&ctx, SplitAxis::Vertical, None, false)
+        .expect("split a third time"));
+    assert!(tabs
+        .split(&ctx, SplitAxis::Vertical, None, false)
+        .expect("split a fourth time"));
+    assert!(!tabs
+        .split(&ctx, SplitAxis::Vertical, None, false)
+        .expect("pane limit returns false"));
+
+    // Closing panes down to the last removes the tab.
+    let remaining: Vec<u64> = tabs
+        .tab(id)
+        .unwrap()
+        .panes
+        .iter()
+        .map(|pane| pane.backend.id)
+        .collect();
+    for pane_id in remaining.iter().skip(1) {
+        tabs.close_pane(*pane_id);
+    }
+    assert!(tabs.tab(id).is_some());
+    assert_eq!(tabs.tab(id).unwrap().panes.len(), 1);
+    tabs.close_pane(remaining[0]);
     assert!(tabs.is_empty());
     assert_eq!(tabs.active(), None);
+}
+
+#[test]
+fn pane_navigation_follows_visual_tree_order() {
+    let ctx = egui::Context::default();
+    let cwd = tempfile::tempdir().unwrap();
+    let mut tabs = Tabs::new();
+    let id = tabs
+        .add_at(&ctx, Some(cwd.path().to_path_buf()), false)
+        .unwrap();
+    assert!(tabs
+        .split(&ctx, SplitAxis::Vertical, None, false)
+        .expect("split the active pane"));
+    tabs.focus_pane(tabs.tab(id).unwrap().panes[0].backend.id);
+    assert!(tabs
+        .split(&ctx, SplitAxis::Vertical, None, false)
+        .expect("split the first pane again"));
+
+    let tab = tabs.tab(id).unwrap();
+    assert_eq!(tab.panes.len(), 3);
+    // Flat pane order is [0, 1, 2], while visual leaf order is [0, 2, 1].
+    assert_eq!(tab.layout.pane_indices(), vec![0, 2, 1]);
+    assert_eq!(tab.active_pane, 2);
+    assert_eq!(tabs.pane_position(), Some((2, 3)));
+
+    tabs.select_pane_relative(1);
+    assert_eq!(tabs.tab(id).unwrap().active_pane, 1);
+    assert_eq!(tabs.pane_position(), Some((3, 3)));
+    tabs.focus_pane(tabs.tab(id).unwrap().panes[2].backend.id);
+    tabs.select_pane_relative(-1);
+    assert_eq!(tabs.tab(id).unwrap().active_pane, 0);
+    assert_eq!(tabs.pane_position(), Some((1, 3)));
 }
 
 #[cfg(unix)]

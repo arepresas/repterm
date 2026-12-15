@@ -6,16 +6,16 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
-use crate::tabs::SplitAxis;
+use crate::tabs::{PaneTree, SplitAxis, MAX_PANES};
 
 pub const DEFAULT_WORKSPACE: &str = "default";
-pub const SESSION_VERSION: u32 = 1;
+pub const SESSION_VERSION: u32 = 2;
 
 /// In-memory view of the saved workspaces. Each workspace is stored in its own
 /// file so two instances started with different `--workspace` names never
 /// overwrite each other. `clean` records the per-workspace normal-exit marker
 /// used for crash detection.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct SessionState {
     pub version: u32,
     pub active_workspace: String,
@@ -40,7 +40,7 @@ impl SessionState {
     }
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct Workspace {
     pub tabs: Vec<TabSnapshot>,
@@ -78,13 +78,15 @@ impl Workspace {
     }
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct TabSnapshot {
     pub cwd: Option<String>,
     pub title: Option<String>,
     pub panes: Vec<PaneSnapshot>,
-    pub split: SplitAxis,
+    /// Split tree referencing indices into `panes`. Version 1 snapshots had
+    /// only `split`; they are migrated on load before reaching this struct.
+    pub layout: PaneTree,
     pub active_pane: usize,
 }
 
@@ -99,13 +101,66 @@ pub struct PaneSnapshot {
 
 /// On-disk format for a single workspace. The name is stored next to the
 /// layout so the encoded file name never has to be decoded.
-#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 struct WorkspaceFile {
     version: u32,
     name: String,
     clean_exit: bool,
     workspace: Workspace,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+struct StoredWorkspaceFile {
+    version: u32,
+    name: String,
+    clean_exit: bool,
+    workspace: serde_json::Value,
+}
+
+/// Version 1 tab snapshot before mixed split trees. Kept read-only so older
+/// workspace files migrate to the v2 `layout` tree on load.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+struct LegacyTabSnapshot {
+    cwd: Option<String>,
+    title: Option<String>,
+    panes: Vec<PaneSnapshot>,
+    split: SplitAxis,
+    active_pane: usize,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
+struct LegacyWorkspace {
+    tabs: Vec<LegacyTabSnapshot>,
+    active_tab: usize,
+}
+
+impl LegacyWorkspace {
+    fn migrate(self) -> Workspace {
+        let tabs = self
+            .tabs
+            .into_iter()
+            .map(|tab| {
+                let mut panes = tab.panes;
+                panes.truncate(MAX_PANES);
+                let layout = PaneTree::even_split(tab.split, panes.len());
+                TabSnapshot {
+                    cwd: tab.cwd,
+                    title: tab.title,
+                    active_pane: tab.active_pane.min(panes.len().saturating_sub(1)),
+                    panes,
+                    layout,
+                }
+            })
+            .collect();
+        Workspace {
+            tabs,
+            active_tab: self.active_tab,
+        }
+    }
 }
 
 /// `$XDG_DATA_HOME/repterm`, falling back to `~/.local/share/repterm`.
@@ -184,15 +239,26 @@ fn load_in(dir: &Path) -> Option<SessionState> {
         let Ok(file) = File::open(&path) else {
             continue;
         };
-        let Ok(stored) = serde_json::from_reader::<_, WorkspaceFile>(file) else {
+        let Ok(stored) = serde_json::from_reader::<_, StoredWorkspaceFile>(file) else {
             continue;
         };
         let name = stored.name.trim();
         if name.is_empty() {
             continue;
         }
+        let workspace = if stored.version < SESSION_VERSION {
+            let Ok(legacy) = serde_json::from_value::<LegacyWorkspace>(stored.workspace) else {
+                continue;
+            };
+            legacy.migrate()
+        } else {
+            let Ok(workspace) = serde_json::from_value::<Workspace>(stored.workspace) else {
+                continue;
+            };
+            workspace
+        };
         clean.insert(name.to_owned(), stored.clean_exit);
-        workspaces.insert(name.to_owned(), stored.workspace);
+        workspaces.insert(name.to_owned(), workspace);
     }
     if workspaces.is_empty() {
         return None;
@@ -495,7 +561,7 @@ mod tests {
                     title: Some("~/backend".to_owned()),
                     ..PaneSnapshot::default()
                 }],
-                split: SplitAxis::Horizontal,
+                layout: PaneTree::pane(0),
                 active_pane: 0,
             }],
             active_tab: 0,
@@ -507,6 +573,88 @@ mod tests {
         assert_eq!(loaded.active_workspace, "backend");
         assert_eq!(loaded.clean.get("backend"), Some(&true));
         assert_eq!(loaded.workspaces["backend"], workspace);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn mixed_split_tree_roundtrips_in_version_two_snapshot() {
+        let dir = temp_path("mixed-tree");
+        let layout = PaneTree::split(
+            SplitAxis::Vertical,
+            0.6,
+            PaneTree::pane(0),
+            PaneTree::split(
+                SplitAxis::Horizontal,
+                0.35,
+                PaneTree::pane(1),
+                PaneTree::pane(2),
+            ),
+        );
+        let workspace = Workspace {
+            tabs: vec![TabSnapshot {
+                panes: vec![
+                    PaneSnapshot::default(),
+                    PaneSnapshot::default(),
+                    PaneSnapshot::default(),
+                ],
+                layout: layout.clone(),
+                active_pane: 1,
+                ..TabSnapshot::default()
+            }],
+            active_tab: 0,
+        };
+        save_workspace_in(&dir, "mixed", &workspace, true).unwrap();
+        let path = workspace_file_in(&dir, "mixed");
+        let json = std::fs::read_to_string(&path).unwrap();
+        assert!(json.contains("\"version\": 2"));
+        assert!(json.contains("\"horizontal\""));
+        assert!(json.contains("\"vertical\""));
+        assert!(!json.contains("\"split\":"));
+
+        let loaded = load_in(&dir).unwrap();
+        assert_eq!(loaded.version, SESSION_VERSION);
+        assert_eq!(loaded.workspaces["mixed"], workspace);
+        assert_eq!(loaded.workspaces["mixed"].tabs[0].layout, layout);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn legacy_single_axis_sessions_migrate_to_split_tree() {
+        let dir = temp_path("legacy-migrate");
+        let workspaces = workspaces_dir_in(&dir);
+        std::fs::create_dir_all(&workspaces).unwrap();
+        let legacy = serde_json::json!({
+            "version": 1,
+            "name": "legacy",
+            "clean_exit": true,
+            "workspace": {
+                "active_tab": 0,
+                "tabs": [{
+                    "cwd": "/tmp",
+                    "title": "legacy",
+                    "split": "horizontal",
+                    "active_pane": 2,
+                    "panes": [
+                        {"title": "one"},
+                        {"title": "two"},
+                        {"title": "three"}
+                    ]
+                }]
+            }
+        });
+        std::fs::write(
+            workspace_file_in(&dir, "legacy"),
+            serde_json::to_string_pretty(&legacy).unwrap(),
+        )
+        .unwrap();
+
+        let loaded = load_in(&dir).unwrap();
+        let workspace = &loaded.workspaces["legacy"];
+        let tab = &workspace.tabs[0];
+        assert_eq!(tab.panes.len(), 3);
+        assert_eq!(tab.active_pane, 2);
+        assert_eq!(tab.layout, PaneTree::even_split(SplitAxis::Horizontal, 3));
+        assert!(tab.layout.sanitized(tab.panes.len()).is_some());
         std::fs::remove_dir_all(&dir).ok();
     }
 

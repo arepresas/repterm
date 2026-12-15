@@ -123,6 +123,7 @@ fn restore_clamps_saved_tab_and_pane_indices() {
 fn restore_plan_keeps_saved_layout() {
     let cwd = std::env::temp_dir();
     let cwd_text = cwd.to_string_lossy().into_owned();
+    let layout = PaneTree::even_split(SplitAxis::Horizontal, 2);
     let workspace = Workspace {
         tabs: vec![crate::persistence::TabSnapshot {
             cwd: Some(cwd_text.clone()),
@@ -139,7 +140,7 @@ fn restore_plan_keeps_saved_layout() {
                     ..crate::persistence::PaneSnapshot::default()
                 },
             ],
-            split: SplitAxis::Horizontal,
+            layout: layout.clone(),
             active_pane: 9,
         }],
         active_tab: 4,
@@ -152,11 +153,61 @@ fn restore_plan_keeps_saved_layout() {
     assert_eq!(plan[0].panes[0].title.as_deref(), Some("editor"));
     assert_eq!(plan[0].panes[1].cwd.as_ref(), Some(&cwd));
     assert_eq!(plan[0].active_pane, 1);
-    assert_eq!(plan[0].split, SplitAxis::Horizontal);
+    assert_eq!(plan[0].layout, layout);
     assert_eq!(
         restored_active_tab(workspace.active_tab, plan.len()),
         Some(0)
     );
+}
+
+#[test]
+fn restore_plan_repairs_invalid_tree_with_balanced_fallback() {
+    let workspace = Workspace {
+        tabs: vec![crate::persistence::TabSnapshot {
+            panes: vec![
+                crate::persistence::PaneSnapshot::default(),
+                crate::persistence::PaneSnapshot::default(),
+            ],
+            layout: PaneTree::split(
+                SplitAxis::Vertical,
+                0.5,
+                PaneTree::pane(0),
+                PaneTree::pane(0),
+            ),
+            active_pane: 0,
+            ..crate::persistence::TabSnapshot::default()
+        }],
+        active_tab: 0,
+    };
+    let plan = restore_plan(&workspace);
+    assert_eq!(plan[0].layout, PaneTree::even_split(SplitAxis::Vertical, 2));
+}
+
+#[test]
+fn restore_plan_keeps_mixed_tree_and_caps_panes() {
+    let mut tree = PaneTree::pane(0);
+    assert!(tree.split_pane(0, 1, SplitAxis::Vertical));
+    assert!(tree.split_pane(1, 2, SplitAxis::Horizontal));
+    assert!(tree.split_pane(2, 3, SplitAxis::Vertical));
+    let workspace = Workspace {
+        tabs: vec![crate::persistence::TabSnapshot {
+            panes: vec![
+                crate::persistence::PaneSnapshot::default(),
+                crate::persistence::PaneSnapshot::default(),
+                crate::persistence::PaneSnapshot::default(),
+                crate::persistence::PaneSnapshot::default(),
+                crate::persistence::PaneSnapshot::default(),
+            ],
+            layout: tree.clone(),
+            active_pane: 2,
+            ..crate::persistence::TabSnapshot::default()
+        }],
+        active_tab: 0,
+    };
+    let plan = restore_plan(&workspace);
+    assert_eq!(plan[0].panes.len(), MAX_PANES);
+    assert_eq!(plan[0].layout, tree);
+    assert_eq!(plan[0].active_pane, 2);
 }
 
 #[test]
@@ -166,8 +217,8 @@ fn failed_restore_keeps_the_existing_tabs() {
         7,
         Tab {
             panes: Vec::new(),
+            layout: PaneTree::default(),
             active_pane: 0,
-            split: SplitAxis::Vertical,
             broadcast: false,
             chat_open: false,
         },
@@ -245,15 +296,6 @@ fn relative_selection_with_missing_current_starts_at_zero() {
 }
 
 #[test]
-fn pane_selection_wraps_in_both_directions() {
-    assert_eq!(select_pane_index(3, 0, 1), Some(1));
-    assert_eq!(select_pane_index(3, 0, -1), Some(2));
-    assert_eq!(select_pane_index(3, 2, 1), Some(0));
-    assert_eq!(select_pane_index(1, 0, 1), Some(0));
-    assert_eq!(select_pane_index(0, 0, 1), None);
-}
-
-#[test]
 fn closing_a_pane_keeps_the_surviving_pane_active() {
     assert_eq!(active_pane_after_removal(2, 0, 2), 1);
     assert_eq!(active_pane_after_removal(1, 1, 2), 1);
@@ -282,8 +324,8 @@ fn broadcast_toggles_only_the_active_tab() {
         7,
         Tab {
             panes: Vec::new(),
+            layout: PaneTree::default(),
             active_pane: 0,
-            split: SplitAxis::Vertical,
             broadcast: false,
             chat_open: false,
         },
@@ -300,8 +342,8 @@ fn broadcast_toggles_only_the_active_tab() {
 fn chat_visibility_is_scoped_to_its_tab() {
     let tab = |chat_open| Tab {
         panes: Vec::new(),
+        layout: PaneTree::default(),
         active_pane: 0,
-        split: SplitAxis::Vertical,
         broadcast: false,
         chat_open,
     };

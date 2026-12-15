@@ -4,7 +4,7 @@
 //! spawns real shells in temporary directories. No display server is needed.
 
 use repterm::persistence::{self, PaneSnapshot, TabSnapshot, Workspace};
-use repterm::tabs::{SplitAxis, Tabs};
+use repterm::tabs::{PaneTree, SplitAxis, Tabs};
 
 /// Restores a process-wide environment variable on drop, including on panic.
 struct EnvGuard {
@@ -39,6 +39,17 @@ fn saved_workspace_round_trips_and_restores_tabs() {
 
     let first_cwd = tempfile::tempdir().unwrap();
     let second_cwd = tempfile::tempdir().unwrap();
+    let mixed_layout = PaneTree::split(
+        SplitAxis::Vertical,
+        0.6,
+        PaneTree::pane(0),
+        PaneTree::split(
+            SplitAxis::Horizontal,
+            0.5,
+            PaneTree::pane(1),
+            PaneTree::pane(2),
+        ),
+    );
     let workspace = Workspace {
         tabs: vec![
             TabSnapshot {
@@ -55,8 +66,13 @@ fn saved_workspace_round_trips_and_restores_tabs() {
                         title: Some("first-active".to_owned()),
                         ..PaneSnapshot::default()
                     },
+                    PaneSnapshot {
+                        cwd: Some(first_cwd.path().to_string_lossy().into_owned()),
+                        title: Some("first-third".to_owned()),
+                        ..PaneSnapshot::default()
+                    },
                 ],
-                split: SplitAxis::Horizontal,
+                layout: mixed_layout.clone(),
                 active_pane: 1,
             },
             TabSnapshot {
@@ -67,7 +83,7 @@ fn saved_workspace_round_trips_and_restores_tabs() {
                     title: Some("second-only".to_owned()),
                     ..PaneSnapshot::default()
                 }],
-                split: SplitAxis::Vertical,
+                layout: PaneTree::pane(0),
                 active_pane: 0,
             },
         ],
@@ -90,8 +106,8 @@ fn saved_workspace_round_trips_and_restores_tabs() {
     let ids = tabs.ids();
     assert_eq!(ids.len(), 2);
     assert_eq!(tabs.active(), Some(ids[1]));
-    assert_eq!(tabs.tab(ids[0]).unwrap().panes.len(), 2);
-    assert_eq!(tabs.tab(ids[0]).unwrap().split, SplitAxis::Horizontal);
+    assert_eq!(tabs.tab(ids[0]).unwrap().panes.len(), 3);
+    assert_eq!(tabs.tab(ids[0]).unwrap().layout, mixed_layout);
     assert_eq!(tabs.tab(ids[0]).unwrap().active_pane, 1);
     assert_eq!(tabs.title(ids[0]), Some("first-active"));
     assert_eq!(tabs.tab_cwd(ids[0]), Some(first_cwd.path()));

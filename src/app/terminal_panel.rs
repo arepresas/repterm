@@ -4,7 +4,7 @@ use super::keymap::ctrl_backspace_bindings;
 use super::search;
 use super::titles::pane_cwd_from_title;
 use super::App;
-use crate::tabs::SplitAxis;
+use crate::tabs::{SplitAxis, PANE_GAP};
 use egui_term::TerminalView;
 
 impl App {
@@ -53,6 +53,7 @@ impl App {
             let fg = self.theme.foreground();
             egui::Color32::from_rgba_unmultiplied(fg.r(), fg.g(), fg.b(), 96)
         };
+        let active_tab_id = self.tabs.active().unwrap_or(0);
         egui::CentralPanel::no_frame().show(ui, |ui| {
             let Some(tab) = self.tabs.active_tab_mut() else {
                 ui.centered_and_justified(|ui| {
@@ -66,12 +67,20 @@ impl App {
                 return;
             }
             let active = tab.active_pane.min(count - 1);
-            let split = tab.split;
             let broadcast = tab.broadcast;
+            let mut pane_rects = vec![None; count];
+            for (index, rect) in tab.layout.rects(area, PANE_GAP) {
+                if let Some(slot) = pane_rects.get_mut(index) {
+                    *slot = Some(rect);
+                }
+            }
+            let dividers = tab.layout.dividers(area, PANE_GAP);
             let mut clicked_pane = None;
             let mut active_pane_rect = None;
             for index in 0..count {
-                let rect = pane_rect(area, split, index, count);
+                let Some(rect) = pane_rects.get(index).copied().flatten() else {
+                    continue;
+                };
                 let focused = index == active;
                 if focused {
                     active_pane_rect = Some(rect);
@@ -225,6 +234,55 @@ impl App {
                     }
                 });
             }
+            for divider in &dividers {
+                let response = ui.interact(
+                    divider.hit_rect(),
+                    egui::Id::unique(("repterm-pane-divider", active_tab_id, &divider.path)),
+                    egui::Sense::drag(),
+                );
+                let dragging = response.dragged();
+                let highlighted = dragging || response.hovered();
+                if highlighted {
+                    ui.ctx().set_cursor_icon(match divider.axis {
+                        SplitAxis::Vertical => egui::CursorIcon::ResizeHorizontal,
+                        SplitAxis::Horizontal => egui::CursorIcon::ResizeVertical,
+                    });
+                }
+                if dragging {
+                    if let Some(pointer) = response.interact_pointer_pos() {
+                        let ratio = divider.ratio_at(pointer, PANE_GAP);
+                        tab.layout
+                            .set_ratio_at(&divider.path, ratio, area, PANE_GAP);
+                    }
+                }
+                let stroke = if highlighted {
+                    egui::Stroke::new(1.0, link_color)
+                } else {
+                    egui::Stroke::new(1.0, ui.visuals().widgets.noninteractive.bg_stroke.color)
+                };
+                match divider.axis {
+                    SplitAxis::Vertical => {
+                        let x = divider.divider.center().x;
+                        ui.painter().line_segment(
+                            [
+                                egui::pos2(x, divider.divider.top()),
+                                egui::pos2(x, divider.divider.bottom()),
+                            ],
+                            stroke,
+                        );
+                    }
+                    SplitAxis::Horizontal => {
+                        let y = divider.divider.center().y;
+                        ui.painter().line_segment(
+                            [
+                                egui::pos2(divider.divider.left(), y),
+                                egui::pos2(divider.divider.right(), y),
+                            ],
+                            stroke,
+                        );
+                    }
+                }
+            }
             if let Some(index) = clicked_pane {
                 tab.active_pane = index;
             }
@@ -318,32 +376,6 @@ fn link_under_pointer(
         .find(|link| link.start <= column && column < link.end)?;
     let (start, end) = (link.start, link.end);
     Some((link, point.row, start, end))
-}
-
-fn pane_rect(area: egui::Rect, split: SplitAxis, index: usize, count: usize) -> egui::Rect {
-    if count <= 1 {
-        return area;
-    }
-    let gap = 2.0;
-    let total_gap = gap * (count - 1) as f32;
-    match split {
-        SplitAxis::Vertical => {
-            let width = ((area.width() - total_gap) / count as f32).max(1.0);
-            let left = area.left() + index as f32 * (width + gap);
-            egui::Rect::from_min_size(
-                egui::pos2(left, area.top()),
-                egui::vec2(width, area.height()),
-            )
-        }
-        SplitAxis::Horizontal => {
-            let height = ((area.height() - total_gap) / count as f32).max(1.0);
-            let top = area.top() + index as f32 * (height + gap);
-            egui::Rect::from_min_size(
-                egui::pos2(area.left(), top),
-                egui::vec2(area.width(), height),
-            )
-        }
-    }
 }
 
 #[cfg(test)]

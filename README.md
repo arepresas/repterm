@@ -43,6 +43,7 @@ A fast, simple terminal emulator built with Rust, egui, and egui_term.
 | Split horizontally (stacked) | `Ctrl+D`, `H` |
 | Close pane | `Ctrl+D`, `X` |
 | Focus previous / next pane | `Ctrl+D`, `←`/`↑` / `→`/`↓` |
+| Resize panes | Drag the divider between panes |
 | Toggle broadcast input | `Ctrl+D`, `B` |
 | Command palette | `Ctrl+K` at an empty prompt, or `Ctrl+Shift+P` |
 | Toggle problems panel | `Ctrl+Shift+D` |
@@ -97,11 +98,11 @@ example pack ships at [`workflows/rust.json`](workflows/rust.json). See
 
 ### Split panes
 
-Split panes are equal-sized and share the tab's directory and git bar; switching focus updates both to the focused pane. A new pane starts in the active pane's directory. Up to four panes are supported per tab. Broadcast mode sends keyboard input to every pane in the tab and is shown in the tab bar and footer; press `Esc` or `Ctrl+D`, `B` to leave it. Closing a pane whose process is still running asks for confirmation. `Ctrl+D` is the pane prefix, so run `exit` in the shell instead of using it as end-of-file.
+Panes form a mixed-orientation split tree: `Ctrl+D`, `V` splits the focused pane side by side and `Ctrl+D`, `H` stacks it below the focused pane, without changing the other splits. Drag a divider between panes with the mouse to resize them; each pane keeps a minimum width or height, and nested splits preserve their own sizes. Panes share the tab's directory and git bar; switching focus updates both to the focused pane. A new pane starts in the active pane's directory. Up to four panes are supported per tab. Broadcast mode sends keyboard input to every pane in the tab and is shown in the tab bar and footer; press `Esc` or `Ctrl+D`, `B` to leave it. Closing a pane whose process is still running asks for confirmation. `Ctrl+D` is the pane prefix, so run `exit` in the shell instead of using it as end-of-file.
 
 ## Sessions and workspaces
 
-repterm autosaves the open tabs, pane splits, directories and titles every 10 seconds and on a normal exit to per-workspace files under `$XDG_DATA_HOME/repterm/workspaces/` (or `~/.local/share/repterm/workspaces/`). Each workspace has its own file and a process lock, so instances started with different `--workspace` names never overwrite each other. The next launch restores the layout and starts each shell in its saved directory when the shell reports a path-shaped title. Session persistence never saves or replays shell command history; the optional local history feature only reads the shell's own history and keeps current-session commands in memory. Titles or paths containing common credential names or token prefixes such as `AWS_SECRET`, `*_TOKEN`, `*_KEY`, `ghp_*`, `github_pat_*`, `sk-*` and `DATABASE_URL` are filtered before anything is written.
+repterm autosaves the open tabs, pane split tree (mixed orientations and divider sizes), active pane, directories and titles every 10 seconds and on a normal exit to per-workspace files under `$XDG_DATA_HOME/repterm/workspaces/` (or `~/.local/share/repterm/workspaces/`). Each workspace has its own file and a process lock, so instances started with different `--workspace` names never overwrite each other. The next launch restores the layout and starts each shell in its saved directory when the shell reports a path-shaped title. Older single-axis session files are migrated to the split tree on load. Session persistence never saves or replays shell command history; the optional local history feature only reads the shell's own history and keeps current-session commands in memory. Titles or paths containing common credential names or token prefixes such as `AWS_SECRET`, `*_TOKEN`, `*_KEY`, `ghp_*`, `github_pat_*`, `sk-*` and `DATABASE_URL` are filtered before anything is written.
 
 Named workspaces keep separate tab sets. Press `Ctrl+Shift+P` to open the palette, type a name to create it or select an existing one, or start directly with `repterm --workspace backend`. If repterm exits unexpectedly, the next launch shows a **Previous session crashed** banner with **Restore** and **Discard** buttons. Enable persistence with **Settings → Session → Remember session**, and delete the saved workspaces immediately with **Clear session** (which also disables **Remember session**).
 
