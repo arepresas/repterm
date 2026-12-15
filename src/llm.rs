@@ -315,7 +315,12 @@ impl LlmClient {
         if !self.api_key.is_empty() {
             request = request.header("Authorization", &self.auth_header());
         }
-        let request = request.config().timeout_global(Some(timeout)).build();
+        let request = request
+            .config()
+            .timeout_global(Some(timeout))
+            .timeout_recv_response(Some(timeout))
+            .timeout_per_read(Some(timeout))
+            .build();
 
         let mut response = request
             .call()
@@ -983,6 +988,45 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(1));
         assert!(
             err.contains(&format!("GET http://{addr}/v1/models failed")),
+            "error: {err}"
+        );
+        assert!(!err.contains("sk-secret"), "error: {err}");
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn models_times_out_while_reading_body() {
+        use std::io::{Read, Write};
+        use std::net::{TcpListener, TcpStream};
+        use std::time::Instant;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut conn, _) = listener.accept().unwrap();
+            let mut request = [0u8; 4096];
+            let _ = conn.read(&mut request).unwrap();
+            TcpStream::write_all(
+                &mut conn,
+                b"HTTP/1.1 200 OK\r\nContent-Length: 64\r\nConnection: close\r\n\r\n",
+            )
+            .unwrap();
+            std::thread::sleep(Duration::from_millis(250));
+        });
+
+        let client = LlmClient {
+            base_url: format!("http://{addr}/v1"),
+            api_key: "sk-secret".into(),
+            session_id: None,
+            cancel: Arc::new(AtomicBool::new(false)),
+        };
+        let started = Instant::now();
+        let err = client
+            .models_with_timeout(Duration::from_millis(50))
+            .unwrap_err();
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert!(
+            err.contains(&format!("GET http://{addr}/v1/models")),
             "error: {err}"
         );
         assert!(!err.contains("sk-secret"), "error: {err}");
