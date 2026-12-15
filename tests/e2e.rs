@@ -12,8 +12,8 @@
 //!
 //! Dev dependencies used here:
 //! - `assert_cmd` + `predicates`: locate the built binary and assert CLI output.
-//! - `expectrl`: drive an interactive shell through a PTY, including repterm's
-//!   OSC 133 prompt hooks from `src/shell.rs`.
+//! - `libc` (Unix): drive an interactive shell through a PTY, including
+//!   repterm's OSC 133 prompt hooks from `src/shell.rs`.
 //! - `tempfile`: throwaway workspace, cwd, and data directories.
 
 use std::path::{Path, PathBuf};
@@ -60,13 +60,140 @@ fn binary_help_smoke() {
 }
 
 #[cfg(unix)]
+mod pty_session {
+    use std::io;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::unix::process::CommandExt;
+    use std::process::Command;
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    /// Minimal PTY session for the ignored E2E shell test. This replaces
+    /// `expectrl`/`ptyprocess`, whose transitive `nix 0.26` dependency pulled in
+    /// the unmaintained `pin-utils` crate (RUSTSEC-2026-0441).
+    pub struct PtySession {
+        master: OwnedFd,
+        child: libc::pid_t,
+        output: Vec<u8>,
+    }
+
+    impl PtySession {
+        pub fn spawn(shell: &str) -> io::Result<Self> {
+            let mut master: libc::c_int = -1;
+            let pid = unsafe {
+                libc::forkpty(
+                    &mut master,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                )
+            };
+            if pid < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            if pid == 0 {
+                let _ = Command::new(shell)
+                    .args(["--noprofile", "--norc", "-i"])
+                    .exec();
+                unsafe { libc::_exit(127) };
+            }
+            let flags = unsafe { libc::fcntl(master, libc::F_GETFL) };
+            if flags < 0
+                || unsafe { libc::fcntl(master, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0
+            {
+                let err = io::Error::last_os_error();
+                unsafe {
+                    libc::kill(pid, libc::SIGKILL);
+                    libc::close(master);
+                    libc::waitpid(pid, std::ptr::null_mut(), 0);
+                }
+                return Err(err);
+            }
+            Ok(Self {
+                master: unsafe { OwnedFd::from_raw_fd(master) },
+                child: pid,
+                output: Vec::new(),
+            })
+        }
+
+        pub fn send_line(&mut self, line: &str) -> io::Result<()> {
+            let data = format!("{line}\n");
+            let mut bytes = data.as_bytes();
+            while !bytes.is_empty() {
+                let written = unsafe {
+                    libc::write(self.master.as_raw_fd(), bytes.as_ptr().cast(), bytes.len())
+                };
+                if written > 0 {
+                    bytes = &bytes[written as usize..];
+                    continue;
+                }
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                if err.kind() == io::ErrorKind::WouldBlock {
+                    thread::sleep(Duration::from_millis(10));
+                    continue;
+                }
+                return Err(err);
+            }
+            Ok(())
+        }
+
+        pub fn expect(&mut self, needle: &str) {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let mut buf = [0u8; 4096];
+            loop {
+                if String::from_utf8_lossy(&self.output).contains(needle) {
+                    return;
+                }
+                let read = unsafe {
+                    libc::read(self.master.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len())
+                };
+                if read > 0 {
+                    self.output.extend_from_slice(&buf[..read as usize]);
+                    continue;
+                }
+                if read == 0 {
+                    panic!(
+                        "PTY closed before {needle:?}; output: {}",
+                        String::from_utf8_lossy(&self.output)
+                    );
+                }
+                let err = io::Error::last_os_error();
+                if err.kind() != io::ErrorKind::WouldBlock
+                    && err.kind() != io::ErrorKind::Interrupted
+                {
+                    panic!("read PTY failed: {err}");
+                }
+                if Instant::now() >= deadline {
+                    panic!(
+                        "timed out waiting for {needle:?}; output: {}",
+                        String::from_utf8_lossy(&self.output)
+                    );
+                }
+                thread::sleep(Duration::from_millis(20));
+            }
+        }
+    }
+
+    impl Drop for PtySession {
+        fn drop(&mut self) {
+            unsafe {
+                libc::kill(self.child, libc::SIGKILL);
+                libc::waitpid(self.child, std::ptr::null_mut(), 0);
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
 #[test]
 #[ignore]
 fn shell_echo_roundtrip_and_osc_hooks() {
     if !e2e_enabled() {
         return;
     }
-    use expectrl::Expect;
 
     let events_dir = tempfile::tempdir().unwrap();
     let events = events_dir.path().join("osc-events");
@@ -74,9 +201,9 @@ fn shell_echo_roundtrip_and_osc_hooks() {
     let setup = repterm::shell::notification_setup_command(&shell, &events)
         .expect("bash has OSC 133 prompt hooks");
 
-    let mut session = expectrl::spawn(format!("{shell} --noprofile --norc -i"))
-        .expect("spawn an interactive bash under a PTY");
-    session.send_line(setup).expect("install prompt hooks");
+    let mut session =
+        pty_session::PtySession::spawn(&shell).expect("spawn an interactive bash under a PTY");
+    session.send_line(&setup).expect("install prompt hooks");
     // The setup line itself completes through the freshly installed hooks.
     // Drop its markers so the assertions below only cover the tested command.
     assert!(
@@ -90,9 +217,7 @@ fn shell_echo_roundtrip_and_osc_hooks() {
     session
         .send_line("printf 'repterm-e2e-%s\\n' ok")
         .expect("send echo command");
-    session
-        .expect("repterm-e2e-ok")
-        .expect("read the command output from the PTY");
+    session.expect("repterm-e2e-ok");
 
     assert!(
         wait_for_text(&events, "133;C;"),
