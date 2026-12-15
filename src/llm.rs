@@ -1,7 +1,8 @@
 use std::io::Read;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
@@ -26,6 +27,27 @@ Be concise and direct; avoid long explanations unless asked. \
 Respond in the user's language.";
 
 const HISTORY_LIMIT: usize = 20;
+
+/// Response-header and per-read timeout shared by all LLM requests.
+pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Total wall-clock bound for model discovery, including reading the body.
+pub const MODEL_DISCOVERY_TIMEOUT: Duration = REQUEST_TIMEOUT;
+
+/// Returns the process-wide HTTP agent. Cloning/reusing the same `ureq::Agent`
+/// keeps its connection pool shared without any mutable global state, while
+/// per-request auth and session headers stay on each request.
+fn shared_agent() -> &'static ureq::Agent {
+    static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
+    AGENT.get_or_init(|| {
+        ureq::Agent::config_builder()
+            .http_status_as_error(false)
+            .timeout_recv_response(Some(REQUEST_TIMEOUT))
+            .timeout_per_read(Some(REQUEST_TIMEOUT))
+            .build()
+            .into()
+    })
+}
 
 const INJECTION_MARKERS: &[&str] = &[
     "ignore previous",
@@ -273,21 +295,53 @@ impl LlmClient {
         format!("Bearer {}", self.api_key)
     }
 
+    /// Redacts the API key from error text before it reaches callers/logs.
+    fn redact(&self, message: String) -> String {
+        if self.api_key.is_empty() {
+            message
+        } else {
+            message.replace(&self.api_key, "<redacted>")
+        }
+    }
+
     /// Lists the model ids served by the proxy (`GET {base_url}/models`).
     pub fn models(&self) -> Result<Vec<String>, String> {
+        self.models_with_timeout(MODEL_DISCOVERY_TIMEOUT)
+    }
+
+    fn models_with_timeout(&self, timeout: Duration) -> Result<Vec<String>, String> {
         let url = self.endpoint("models");
-        let mut request = ureq::get(&url);
+        let mut request = shared_agent().get(&url);
         if !self.api_key.is_empty() {
             request = request.header("Authorization", &self.auth_header());
         }
+        let request = request
+            .config()
+            .timeout_global(Some(timeout))
+            .timeout_recv_response(Some(timeout))
+            .timeout_per_read(Some(timeout))
+            .build();
 
         let mut response = request
             .call()
-            .map_err(|err| format!("GET {url} failed: {err}"))?;
+            .map_err(|err| self.redact(format!("GET {url} failed: {err}")))?;
+        let status = response.status();
+        if !status.is_success() {
+            let body = response.body_mut().read_to_string().unwrap_or_default();
+            let body = self.redact(body);
+            let body = body.trim();
+            let detail = if body.is_empty() {
+                format!("GET {url} failed: {status}")
+            } else {
+                let body: String = body.chars().take(500).collect();
+                format!("GET {url} failed: {status}: {body}")
+            };
+            return Err(self.redact(detail));
+        }
         let body: serde_json::Value = response
             .body_mut()
             .read_json()
-            .map_err(|err| format!("GET {url}: invalid JSON: {err}"))?;
+            .map_err(|err| self.redact(format!("GET {url}: {err}")))?;
 
         let ids = body
             .get("data")
@@ -318,13 +372,7 @@ impl LlmClient {
         let url = self.endpoint("chat/completions");
         let payload = completion_payload(model, messages, tools);
 
-        let agent: ureq::Agent = ureq::Agent::config_builder()
-            .http_status_as_error(false)
-            .timeout_recv_response(Some(std::time::Duration::from_secs(30)))
-            .timeout_per_read(Some(std::time::Duration::from_secs(30)))
-            .build()
-            .into();
-        let mut request = agent
+        let mut request = shared_agent()
             .post(&url)
             .header("Authorization", &self.auth_header());
         if let Some(session_id) = self.session_id.as_deref() {
@@ -332,10 +380,11 @@ impl LlmClient {
         }
         let mut response = request
             .send_json(payload)
-            .map_err(|err| format!("POST {url} failed: {err}"))?;
+            .map_err(|err| self.redact(format!("POST {url} failed: {err}")))?;
         if !response.status().is_success() {
             let status = response.status();
             let body = response.body_mut().read_to_string().unwrap_or_default();
+            let body = self.redact(body);
             let body = body.trim();
             let detail = if body.is_empty() {
                 format!("POST {url} failed: {status}")
@@ -343,7 +392,7 @@ impl LlmClient {
                 let body: String = body.chars().take(500).collect();
                 format!("POST {url} failed: {status}: {body}")
             };
-            return fail(tx, detail);
+            return fail(tx, self.redact(detail));
         }
 
         let mut reader = response.into_body().into_reader();
@@ -365,7 +414,7 @@ impl LlmClient {
                 {
                     continue;
                 }
-                Err(err) => return fail(tx, format!("read error: {err}")),
+                Err(err) => return fail(tx, self.redact(format!("read error: {err}"))),
             };
             if read == 0 {
                 break;
@@ -401,14 +450,14 @@ impl LlmClient {
                 }
                 match parse_tool_call_delta(&frame) {
                     Ok(fragments) => tool_fragments.extend(fragments),
-                    Err(err) => return fail(tx, err),
+                    Err(err) => return fail(tx, self.redact(err)),
                 }
                 match parse_delta(&frame) {
                     Ok(Some(delta)) => {
                         let _ = tx.send(StreamUpdate::Delta(delta));
                     }
                     Ok(None) => {}
-                    Err(err) => return fail(tx, err),
+                    Err(err) => return fail(tx, self.redact(err)),
                 }
             }
         }
@@ -865,5 +914,161 @@ mod tests {
         assert_eq!(wrapped.matches("</untrusted>").count(), 1, "{wrapped}");
         assert!(wrapped.contains("&lt;/untrusted&gt;"), "{wrapped}");
         assert!(wrapped.contains("&lt;untrusted&gt;"), "{wrapped}");
+    }
+
+    #[test]
+    fn shared_agent_has_explicit_timeouts() {
+        let agent = shared_agent();
+        let config = agent.config();
+        assert_eq!(config.timeout_per_read(), Some(REQUEST_TIMEOUT));
+        assert_eq!(config.timeouts().recv_response, Some(REQUEST_TIMEOUT));
+        assert_eq!(config.timeouts().global, None);
+        assert!(!config.http_status_as_error());
+    }
+
+    #[test]
+    fn stream_error_redacts_api_key() {
+        use std::io::{Read, Write};
+        use std::net::{TcpListener, TcpStream};
+        use std::sync::mpsc;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut conn, _) = listener.accept().unwrap();
+            let mut request = [0u8; 4096];
+            let _ = conn.read(&mut request).unwrap();
+            let body = "invalid key sk-secret-1234567890";
+            let response = format!(
+                "HTTP/1.1 401 Unauthorized\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            TcpStream::write_all(&mut conn, response.as_bytes()).unwrap();
+        });
+
+        let client = LlmClient {
+            base_url: format!("http://{addr}/v1"),
+            api_key: "sk-secret-1234567890".into(),
+            session_id: None,
+            cancel: Arc::new(AtomicBool::new(false)),
+        };
+        let (tx, _rx) = mpsc::channel();
+        let err = client
+            .stream("model", &[ChatMessage::user("hello")], &tx, &[])
+            .unwrap_err();
+        server.join().unwrap();
+        assert!(err.contains("<redacted>"), "error: {err}");
+        assert!(!err.contains("sk-secret-1234567890"), "error: {err}");
+    }
+
+    #[test]
+    fn models_times_out_with_useful_error() {
+        use std::io::Read;
+        use std::net::TcpListener;
+        use std::time::Instant;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let server = std::thread::spawn(move || {
+            let (mut conn, _) = listener.accept().unwrap();
+            let mut request = [0u8; 4096];
+            let _ = conn.read(&mut request).unwrap();
+            let _ = release_rx.recv_timeout(Duration::from_secs(2));
+        });
+
+        let client = LlmClient {
+            base_url: format!("http://{addr}/v1"),
+            api_key: "sk-secret".into(),
+            session_id: None,
+            cancel: Arc::new(AtomicBool::new(false)),
+        };
+        let started = Instant::now();
+        let err = client
+            .models_with_timeout(Duration::from_millis(50))
+            .unwrap_err();
+        drop(release_tx);
+        server.join().unwrap();
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert!(
+            err.contains(&format!("GET http://{addr}/v1/models failed")),
+            "error: {err}"
+        );
+        assert!(err.to_lowercase().contains("timeout"), "error: {err}");
+        assert!(!err.contains("sk-secret"), "error: {err}");
+    }
+
+    #[test]
+    fn models_times_out_while_reading_body() {
+        use std::io::{Read, Write};
+        use std::net::{TcpListener, TcpStream};
+        use std::time::Instant;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let server = std::thread::spawn(move || {
+            let (mut conn, _) = listener.accept().unwrap();
+            let mut request = [0u8; 4096];
+            let _ = conn.read(&mut request).unwrap();
+            TcpStream::write_all(
+                &mut conn,
+                b"HTTP/1.1 200 OK\r\nContent-Length: 64\r\nConnection: close\r\n\r\n",
+            )
+            .unwrap();
+            let _ = release_rx.recv_timeout(Duration::from_secs(2));
+        });
+
+        let client = LlmClient {
+            base_url: format!("http://{addr}/v1"),
+            api_key: "sk-secret".into(),
+            session_id: None,
+            cancel: Arc::new(AtomicBool::new(false)),
+        };
+        let started = Instant::now();
+        let err = client
+            .models_with_timeout(Duration::from_millis(50))
+            .unwrap_err();
+        drop(release_tx);
+        server.join().unwrap();
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert!(
+            err.contains(&format!("GET http://{addr}/v1/models")),
+            "error: {err}"
+        );
+        assert!(err.to_lowercase().contains("timeout"), "error: {err}");
+        assert!(!err.contains("sk-secret"), "error: {err}");
+    }
+
+    #[test]
+    fn models_returns_error_on_non_success_status() {
+        use std::io::{Read, Write};
+        use std::net::{TcpListener, TcpStream};
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut conn, _) = listener.accept().unwrap();
+            let mut request = [0u8; 4096];
+            let _ = conn.read(&mut request).unwrap();
+            let body = r#"{"error":{"message":"invalid key sk-secret"}}"#;
+            let response = format!(
+                "HTTP/1.1 401 Unauthorized\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            TcpStream::write_all(&mut conn, response.as_bytes()).unwrap();
+        });
+
+        let client = LlmClient {
+            base_url: format!("http://{addr}/v1"),
+            api_key: "sk-secret".into(),
+            session_id: None,
+            cancel: Arc::new(AtomicBool::new(false)),
+        };
+        let err = client.models().unwrap_err();
+        server.join().unwrap();
+        assert!(err.contains("401"), "error: {err}");
+        assert!(err.contains("<redacted>"), "error: {err}");
+        assert!(!err.contains("sk-secret"), "error: {err}");
     }
 }
