@@ -18,6 +18,9 @@ pub mod notifications;
 pub mod persistence;
 #[cfg(not(test))]
 pub mod shell;
+/// SSH config parsing, command construction and the remote marker protocol.
+/// Exported so headless tests can exercise them without a window.
+pub mod ssh;
 // The GUI app reads the pane fields; the library only needs the public tab
 // API, so `Pane` carries a targeted dead-code allow for its main-only fields.
 #[cfg(not(test))]

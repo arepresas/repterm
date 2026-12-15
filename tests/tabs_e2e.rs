@@ -11,7 +11,39 @@ use std::time::{Duration, Instant};
 
 #[cfg(unix)]
 use egui_term::BackendCommand;
+#[cfg(unix)]
+use repterm::ssh::SshHost;
 use repterm::tabs::{PaneTree, SplitAxis, Tabs};
+
+/// `REPTERM_SSH` is process-wide, so SSH tests must not run concurrently.
+#[cfg(unix)]
+static SSH_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Restores a process-wide environment variable on drop, including on panic.
+#[cfg(unix)]
+struct EnvGuard {
+    key: &'static str,
+    previous: Option<std::ffi::OsString>,
+}
+
+#[cfg(unix)]
+impl EnvGuard {
+    fn set(key: &'static str, value: impl AsRef<std::ffi::OsStr>) -> Self {
+        let previous = std::env::var_os(key);
+        std::env::set_var(key, value);
+        Self { key, previous }
+    }
+}
+
+#[cfg(unix)]
+impl Drop for EnvGuard {
+    fn drop(&mut self) {
+        match self.previous.take() {
+            Some(value) => std::env::set_var(self.key, value),
+            None => std::env::remove_var(self.key),
+        }
+    }
+}
 
 /// Flattens the backend grid into text so a test can assert on shell output
 /// just like the app does when it builds terminal context.
@@ -196,4 +228,174 @@ fn tab_pty_round_trips_shell_output() {
         std::thread::sleep(Duration::from_millis(50));
     }
     panic!("PTY never rendered the expected output; grid was:\n{text}");
+}
+
+#[cfg(unix)]
+#[test]
+fn ssh_tab_passes_the_config_alias_and_marks_connection_failure() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let _lock = SSH_ENV_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let dir = tempfile::tempdir().unwrap();
+    let args_path = dir.path().join("ssh-args");
+    let fake_ssh = dir.path().join("ssh");
+    std::fs::write(
+        &fake_ssh,
+        format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{}'\nprintf 'Permission denied (publickey).\\n'\nexit 255\n",
+            args_path.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake_ssh, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let _guard = EnvGuard::set("REPTERM_SSH", &fake_ssh);
+
+    let ctx = egui::Context::default();
+    let mut tabs = Tabs::new();
+    let host = SshHost {
+        alias: "prod".to_owned(),
+        host_name: "prod.example.com".to_owned(),
+        user: Some("deploy".to_owned()),
+        port: Some(2222),
+        ..SshHost::default()
+    };
+    let id = tabs
+        .add_ssh(&ctx, &host, false, false)
+        .expect("spawn the SSH-backed tab");
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut args = String::new();
+    while Instant::now() < deadline {
+        args = std::fs::read_to_string(&args_path).unwrap_or_default();
+        if !args.is_empty() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(
+        args.lines().collect::<Vec<_>>(),
+        vec!["-t", "-o", "RemoteCommand=none", "prod"]
+    );
+
+    // The app applies the backend child exit; simulate that decision here so
+    // the failure path is covered without a display or a real SSH server.
+    tabs.mark_pane_exited(id, Some(255));
+    assert!(!tabs.pane_running(id));
+    assert_eq!(
+        tabs.pane_title(id),
+        Some("deploy@prod.example.com:2222 (SSH connection failed)")
+    );
+    assert!(!tabs.pane_remote(id).unwrap().connected);
+    assert_eq!(tabs.tab_remote(id).unwrap().alias, "prod");
+
+    // The backend may report Exit after ChildExit; the specific failure label
+    // must survive the second event.
+    tabs.mark_pane_exited(id, None);
+    assert_eq!(
+        tabs.pane_title(id),
+        Some("deploy@prod.example.com:2222 (SSH connection failed)")
+    );
+    assert!(
+        tabs.tab(id).is_some(),
+        "remote tab stays open on disconnect"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn ssh_marker_probe_waits_for_authentication() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let _lock = SSH_ENV_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let dir = tempfile::tempdir().unwrap();
+    let args_path = dir.path().join("ssh-args");
+    let password_path = dir.path().join("ssh-password");
+    let probe_path = dir.path().join("ssh-probe");
+    let fake_ssh = dir.path().join("ssh");
+    // The fake client waits for a password the same way OpenSSH's
+    // readpassphrase does. If the probe is written at spawn, it becomes the
+    // recorded password instead of reaching the remote shell.
+    std::fs::write(
+        &fake_ssh,
+        format!(
+            "#!/bin/sh\n\
+             printf '%s\\n' \"$@\" > '{args}'\n\
+             printf 'demo password: '\n\
+             IFS= read -r password\n\
+             printf '%s' \"$password\" > '{password}'\n\
+             printf 'Authenticated.\\n'\n\
+             IFS= read -r probe\n\
+             printf '%s\\n' \"$probe\" > '{probe}'\n\
+             printf '\\033]2;repterm:shell;%s\\007' '/bin/bash'\n",
+            args = args_path.display(),
+            password = password_path.display(),
+            probe = probe_path.display(),
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake_ssh, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let _guard = EnvGuard::set("REPTERM_SSH", &fake_ssh);
+
+    let ctx = egui::Context::default();
+    let mut tabs = Tabs::new();
+    let host = SshHost {
+        alias: "demo".to_owned(),
+        host_name: "demo.example.com".to_owned(),
+        ..SshHost::default()
+    };
+    let id = tabs
+        .add_ssh(&ctx, &host, true, true)
+        .expect("spawn the SSH-backed tab");
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let text = grid_text(&mut tabs, id);
+        if text.contains("demo password:") {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "fake ssh never showed a password prompt; grid:\n{text}"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    // Past the initial probe delay the prompt is still waiting. The probe must
+    // stay queued instead of being swallowed by the authentication read.
+    let quiet_until = Instant::now() + Duration::from_millis(1600);
+    while Instant::now() < quiet_until {
+        tabs.pump_remote_probes(Instant::now());
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        !password_path.exists(),
+        "the marker probe was written before authentication"
+    );
+    assert!(!probe_path.exists());
+
+    tabs.pane_mut(id)
+        .unwrap()
+        .backend
+        .process_command(BackendCommand::Write(b"s3cret\n".to_vec()));
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        tabs.pump_remote_probes(Instant::now());
+        if probe_path.exists() {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the marker probe was never sent after authentication"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(std::fs::read_to_string(&password_path).unwrap(), "s3cret");
+    assert!(std::fs::read_to_string(&probe_path)
+        .unwrap()
+        .contains("repterm:shell"));
 }

@@ -38,11 +38,70 @@ pub(super) fn apply_action(
 ) -> bool {
     match action {
         Action::Close => {
+            // A remote tab stays open when SSH exits so the failure output and
+            // disconnect label remain visible; the user closes it explicitly.
+            if tabs.pane_remote(tab_id).is_some() {
+                tabs.mark_pane_exited(tab_id, None);
+                return false;
+            }
             if close_pane(ctx, tabs, tab_id) {
                 return true;
             }
         }
         Action::SetTitle(title) => {
+            if let Some(remote) = tabs.pane_remote(tab_id).cloned() {
+                if remote.marker_channel {
+                    if let Some(marker) = crate::ssh::parse_title_marker(&title) {
+                        match marker {
+                            crate::ssh::RemoteMarker::Shell(shell) => {
+                                match crate::ssh::remote_marker_setup_command(&shell) {
+                                    Some(setup) => {
+                                        if let Some(pane) = tabs.pane_mut(tab_id) {
+                                            if !pane.notification_hooks {
+                                                pane.backend.process_command(
+                                                    BackendCommand::Write(setup.into_bytes()),
+                                                );
+                                                pane.notification_hooks = true;
+                                            }
+                                        }
+                                    }
+                                    None => log::warn!(
+                                        "remote shell {shell} does not support repterm markers"
+                                    ),
+                                }
+                                // The probe is answered even for unsupported
+                                // shells; retrying would only echo more input.
+                                tabs.mark_remote_probe_answered(tab_id);
+                            }
+                            crate::ssh::RemoteMarker::Cwd(cwd) => {
+                                tabs.set_remote_cwd(tab_id, cwd);
+                                if tabs.active_pane_id() == Some(tab_id) {
+                                    if let Some(title) = tabs.pane_title(tab_id) {
+                                        ctx.send_viewport_cmd(egui::ViewportCommand::Title(
+                                            format!("{} — {title}", remote.label()),
+                                        ));
+                                    }
+                                }
+                            }
+                            marker => {
+                                tabs.append_remote_marker(tab_id, &marker);
+                            }
+                        }
+                        return false;
+                    }
+                }
+                if let Some(cwd) = crate::ssh::remote_cwd_from_title(&title) {
+                    tabs.set_remote_cwd(tab_id, cwd);
+                }
+                let display = tab_label(&title);
+                if tabs.set_pane_title(tab_id, display) && tabs.active_pane_id() == Some(tab_id) {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Title(format!(
+                        "{} — {title}",
+                        remote.label()
+                    )));
+                }
+                return false;
+            }
             let home = std::env::var("HOME").ok();
             if let Some(cwd) = super::titles::pane_cwd_from_title(&title, home.as_deref())
                 .filter(|path| path.is_dir())
@@ -56,6 +115,14 @@ pub(super) fn apply_action(
             }
         }
         Action::ResetTitle => {
+            if tabs.pane_remote(tab_id).is_some() {
+                // The tab row already prefixes "ssh <label>"; putting the
+                // label in the pane title too would show the host twice.
+                if tabs.set_pane_title(tab_id, "shell".to_owned()) {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Title("repterm".to_owned()));
+                }
+                return false;
+            }
             if tabs.set_pane_title(tab_id, "shell".to_owned()) {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Title("repterm".to_owned()));
             }
@@ -92,9 +159,7 @@ pub(super) fn apply_action(
         }
         Action::ChildExited(code) => {
             log::debug!("pane {tab_id} shell exited with code {code:?}");
-            if let Some(pane) = tabs.pane_mut(tab_id) {
-                pane.running = false;
-            }
+            tabs.mark_pane_exited(tab_id, code);
         }
         Action::Ignore => {}
     }

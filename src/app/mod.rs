@@ -18,6 +18,7 @@ mod search_ui;
 mod session;
 mod settings;
 mod shortcuts;
+mod ssh_picker;
 mod system_panel;
 mod tab_bar;
 mod terminal_panel;
@@ -115,6 +116,7 @@ pub struct App {
     history: HistoryState,
     workflows: Vec<Workflow>,
     workflow_preview: Option<workflow_ui::WorkflowPreview>,
+    ssh_picker: Option<ssh_picker::SshPickerState>,
     system: system_panel::SystemState,
     ports: ports_panel::PortsState,
 }
@@ -127,6 +129,10 @@ impl App {
     }
     fn active_cwd(&self) -> Option<String> {
         let id = self.tabs.active()?;
+        // A remote path must never reach a local file, git or link operation.
+        if self.tabs.tab_remote(id).is_some() {
+            return None;
+        }
         let title = self.tabs.title(id)?;
         titles::pane_cwd_from_title(title, std::env::var("HOME").ok().as_deref())
             .map(|path| path.to_string_lossy().into_owned())
@@ -149,8 +155,14 @@ impl App {
             .settings
             .notify_threshold_secs
             .map(std::time::Duration::from_secs);
-        for task in self.tabs.poll_tasks(threshold, std::time::Instant::now()) {
+        let now = std::time::Instant::now();
+        for task in self.tabs.poll_tasks(threshold, now) {
             self.notify_task(task);
+        }
+        // Marker probes wait for OpenSSH to finish any authentication prompt;
+        // keep repainting until the next attempt while remote output is quiet.
+        if let Some(delay) = self.tabs.pump_remote_probes(now) {
+            ctx.request_repaint_after(delay);
         }
         for command in self.tabs.take_recent_commands() {
             if self.settings.history_suggestions {
@@ -238,11 +250,13 @@ impl eframe::App for App {
         let permission_pending = permission_pending(self.chat.turn.as_ref()) || pending_exec;
         let pending_close = self.pending_close_pane.is_some();
         let workflow_preview_open = self.workflow_preview.is_some();
+        let ssh_picker_open = self.ssh_picker.is_some();
         let system_open = self.system.open || self.ports.open;
 
         let search_can_open = !self.tabs.chat_open()
             && !self.settings_open
             && self.picker.is_none()
+            && !ssh_picker_open
             && !self.palette.open
             && !self.history.palette.open
             && !workflow_preview_open
@@ -254,6 +268,7 @@ impl eframe::App for App {
             && (self.tabs.chat_open()
                 || self.settings_open
                 || self.picker.is_some()
+                || ssh_picker_open
                 || self.palette.open
                 || self.history.palette.open
                 || workflow_preview_open
@@ -274,12 +289,14 @@ impl eframe::App for App {
             permission_pending,
             pending_close,
             workflow_preview_open,
+            ssh_picker_open,
             system_open,
         );
 
         let terminal_focused = !self.tabs.chat_open()
             && !self.settings_open
             && self.picker.is_none()
+            && !ssh_picker_open
             && !permission_pending
             && !pending_close
             && !search_open
@@ -295,6 +312,7 @@ impl eframe::App for App {
             permission_pending,
             pending_close,
             workflow_preview_open,
+            ssh_picker_open,
             system_open,
         );
         if shortcut.close_window {
@@ -321,9 +339,7 @@ impl eframe::App for App {
                 // exit status as the terminal-side fallback when no OSC marker
                 // reached the event file.
                 Action::ChildExited(code) => {
-                    if let Some(pane) = self.tabs.pane_mut(id) {
-                        pane.running = false;
-                    }
+                    self.tabs.mark_pane_exited(id, code);
                     let threshold = self
                         .settings
                         .notify_threshold_secs
@@ -368,6 +384,7 @@ impl eframe::App for App {
             self.show_changes(ui);
         }
         self.show_picker(ctx);
+        self.show_ssh_picker(ctx);
         self.show_palette(ctx);
         self.show_history_palette(ctx);
         self.show_workflow_preview(ctx);

@@ -4,6 +4,7 @@ use crate::notifications::{
 };
 use crate::persistence::Workspace;
 use crate::shell::{history_setup_command, notification_setup_command, resolve_shell, shell_args};
+use crate::ssh::{self, RemoteMarker, RemoteSession, SshHost};
 use alacritty_terminal::grid::Dimensions;
 use alacritty_terminal::index::{Column, Line, Point};
 use alacritty_terminal::term::cell::Flags;
@@ -20,6 +21,11 @@ mod markers;
 use markers::*;
 
 const TASK_POLL_INTERVAL: Duration = Duration::from_millis(200);
+/// Wait before the first SSH marker probe so OpenSSH can reach the remote
+/// shell. The probe is retried until the shell answers with a shell marker.
+const REMOTE_PROBE_INITIAL_DELAY: Duration = Duration::from_millis(800);
+const REMOTE_PROBE_RETRY_INTERVAL: Duration = Duration::from_millis(750);
+const REMOTE_PROBE_MAX_ATTEMPTS: u8 = 20;
 
 struct RunningTask {
     started: Instant,
@@ -70,8 +76,16 @@ pub struct Pane {
     /// Last known shell directory: the spawn directory, refreshed whenever a
     /// path-shaped OSC title arrives. Used by session snapshots and blocks.
     pub cwd: Option<PathBuf>,
+    /// Set for SSH panes. Their directory is remote text, never a local path.
+    pub remote: Option<RemoteSession>,
+    /// Last directory reported by the remote prompt, kept separate from `cwd`.
+    pub remote_cwd: Option<String>,
+    /// Pending post-authentication SSH marker probe and its retry state.
+    probe_pending: bool,
+    probe_attempts: u8,
+    probe_due: Option<Instant>,
     shell: String,
-    notification_hooks: bool,
+    pub(crate) notification_hooks: bool,
     task: Option<RunningTask>,
     prompt_line: Option<PromptLine>,
     input_since_finish: bool,
@@ -173,6 +187,11 @@ impl Tabs {
             title: format!("shell {id}"),
             running: true,
             cwd,
+            remote: None,
+            remote_cwd: None,
+            probe_pending: false,
+            probe_attempts: 0,
+            probe_due: None,
             shell: shell.clone(),
             task: None,
             prompt_line: None,
@@ -206,12 +225,110 @@ impl Tabs {
         Ok(pane)
     }
 
+    /// Opens a tab backed by the system SSH client. Authentication, host keys
+    /// and identities stay in OpenSSH; repterm only passes the selected alias.
+    fn spawn_remote_pane(
+        &mut self,
+        ctx: &egui::Context,
+        host: &SshHost,
+        prompt_hooks: bool,
+        marker_channel: bool,
+    ) -> Result<Pane, Box<dyn std::error::Error + Send + Sync>> {
+        let id = self.next_id;
+        let args = ssh::ssh_args(&host.alias, host.remote_command.as_deref())
+            .map_err(|err| Box::new(err) as Box<dyn std::error::Error + Send + Sync>)?;
+        let backend = TerminalBackend::new(
+            id,
+            ctx.clone(),
+            self.sender.clone(),
+            BackendSettings {
+                args,
+                shell: ssh::ssh_binary(),
+                working_directory: None,
+            },
+        )
+        .map_err(|err| {
+            Box::new(std::io::Error::new(
+                err.kind(),
+                format!("failed to spawn SSH backend: {err}"),
+            )) as Box<dyn std::error::Error + Send + Sync>
+        })?;
+
+        self.next_id += 1;
+        // Startup commands replace the remote shell, so there is no prompt to
+        // install hooks in. Keep the channel explicitly off in that case.
+        let markers = marker_channel && host.remote_command.is_none();
+        let event_path = if prompt_hooks && markers {
+            prepare_event_file(id)
+        } else {
+            None
+        };
+        let pane = Pane {
+            backend,
+            title: host.alias.clone(),
+            running: true,
+            cwd: None,
+            remote: Some(host.session(markers)),
+            remote_cwd: None,
+            probe_pending: markers,
+            probe_attempts: 0,
+            probe_due: markers.then(|| Instant::now() + REMOTE_PROBE_INITIAL_DELAY),
+            shell: "ssh".to_owned(),
+            task: None,
+            prompt_line: None,
+            input_since_finish: true,
+            last_input: None,
+            badge: None,
+            notification_hooks: false,
+            event_path,
+            event_offset: 0,
+            event_buffer: MarkerBuffer::default(),
+            blocks: BlockStore::default(),
+            active_block: None,
+            block_history: 0,
+            block_scroll: 0,
+            block_rows: Vec::new(),
+            block_hover: None,
+            block_toolbar: None,
+            block_jump_end: None,
+        };
+        // Do not write the probe here: OpenSSH flushes queued tty input with
+        // TCSAFLUSH at password, passphrase and host-key prompts, so a write at
+        // spawn is discarded or consumed as the answer. `pump_remote_probes`
+        // waits for any such prompt to clear and retries until the shell
+        // marker arrives.
+        Ok(pane)
+    }
+
     pub fn add(
         &mut self,
         ctx: &egui::Context,
         prompt_hooks: bool,
     ) -> Result<u64, Box<dyn std::error::Error + Send + Sync>> {
         self.add_at(ctx, None, prompt_hooks)
+    }
+
+    pub fn add_ssh(
+        &mut self,
+        ctx: &egui::Context,
+        host: &SshHost,
+        prompt_hooks: bool,
+        marker_channel: bool,
+    ) -> Result<u64, Box<dyn std::error::Error + Send + Sync>> {
+        let pane = self.spawn_remote_pane(ctx, host, prompt_hooks, marker_channel)?;
+        let id = pane.backend.id;
+        self.entries.insert(
+            id,
+            Tab {
+                panes: vec![pane],
+                layout: PaneTree::pane(0),
+                active_pane: 0,
+                broadcast: false,
+                chat_open: false,
+            },
+        );
+        self.active = Some(id);
+        Ok(id)
     }
 
     pub fn add_at(
@@ -246,9 +363,18 @@ impl Tabs {
         workspace: &Workspace,
         prompt_hooks: bool,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        restore_transactional(self, workspace, prompt_hooks, |tabs, cwd, notify| {
-            tabs.spawn_pane(ctx, cwd, notify)
-        })
+        restore_transactional(
+            self,
+            workspace,
+            prompt_hooks,
+            |tabs, cwd, remote, notify| match remote {
+                Some(session) => {
+                    let host = SshHost::from_session(&session);
+                    tabs.spawn_remote_pane(ctx, &host, notify, session.marker_channel)
+                }
+                None => tabs.spawn_pane(ctx, cwd, notify),
+            },
+        )
     }
 
     /// Adds a pane to the active tab. The new pane starts in the active pane's
@@ -275,8 +401,18 @@ impl Tabs {
             .get(active)
             .map(|pane| pane.title.clone())
             .unwrap_or_else(|| format!("shell {}", self.next_id));
+        let remote = tab
+            .panes
+            .get(tab.active_pane)
+            .and_then(|pane| pane.remote.clone());
 
-        let mut pane = self.spawn_pane(ctx, working_directory, prompt_hooks)?;
+        let mut pane = match remote {
+            Some(session) => {
+                let host = SshHost::from_session(&session);
+                self.spawn_remote_pane(ctx, &host, prompt_hooks, session.marker_channel)?
+            }
+            None => self.spawn_pane(ctx, working_directory, prompt_hooks)?,
+        };
         pane.title = title;
         let Some(tab) = self.entries.get_mut(&tab_id) else {
             return Ok(false);
@@ -433,6 +569,155 @@ impl Tabs {
         tab.panes
             .get(tab.active_pane.min(tab.panes.len().saturating_sub(1)))
             .and_then(|pane| pane.cwd.as_deref())
+    }
+
+    /// SSH metadata for the tab's active pane, if it is remote.
+    pub fn tab_remote(&self, id: u64) -> Option<&RemoteSession> {
+        let tab = self.entries.get(&id)?;
+        tab.panes
+            .get(tab.active_pane.min(tab.panes.len().saturating_sub(1)))
+            .and_then(|pane| pane.remote.as_ref())
+    }
+
+    pub fn pane_remote(&self, pane_id: u64) -> Option<&RemoteSession> {
+        self.pane(pane_id).and_then(|pane| pane.remote.as_ref())
+    }
+
+    /// Directory shown by a remote prompt, paired with the host label. Kept
+    /// separate from [`Self::tab_cwd`] so nothing treats it as a local path.
+    pub fn tab_remote_cwd(&self, id: u64) -> Option<(String, Option<String>)> {
+        let tab = self.entries.get(&id)?;
+        let pane = tab
+            .panes
+            .get(tab.active_pane.min(tab.panes.len().saturating_sub(1)))?;
+        let remote = pane.remote.as_ref()?;
+        Some((remote.label(), pane.remote_cwd.clone()))
+    }
+
+    pub fn set_remote_cwd(&mut self, pane_id: u64, cwd: String) {
+        if let Some(pane) = self.pane_mut(pane_id) {
+            if pane.remote.is_some() {
+                pane.remote_cwd = Some(cwd.clone());
+                if !cwd.trim().is_empty() {
+                    pane.title = cwd;
+                }
+            }
+        }
+    }
+
+    pub fn mark_remote_disconnected(&mut self, pane_id: u64, code: Option<i32>) {
+        if let Some(pane) = self.pane_mut(pane_id) {
+            let Some(remote) = pane.remote.as_mut() else {
+                return;
+            };
+            remote.connected = false;
+            pane.title = ssh::disconnect_label(&remote.label(), code);
+        }
+    }
+
+    /// Applies a backend child exit. Remote panes keep their tab, change their
+    /// title to an explicit disconnect state, and never fall back to a local
+    /// shell in the remote directory.
+    pub fn mark_pane_exited(&mut self, pane_id: u64, code: Option<i32>) {
+        let update_remote = self
+            .pane(pane_id)
+            .and_then(|pane| pane.remote.as_ref())
+            .is_some_and(|remote| remote.connected || code.is_some());
+        if let Some(pane) = self.pane_mut(pane_id) {
+            pane.running = false;
+            pane.probe_pending = false;
+            pane.probe_due = None;
+        }
+        if update_remote {
+            self.mark_remote_disconnected(pane_id, code);
+        }
+    }
+
+    /// Writes pending SSH marker probes once authentication is no longer
+    /// waiting on input. Returns how long until the next attempt, if any, so
+    /// the app can schedule a repaint while the remote output is quiet.
+    ///
+    /// OpenSSH applies `TCSAFLUSH` at password, passphrase and host-key
+    /// prompts. Writing during one would discard the probe or feed it as the
+    /// answer, so the probe is deferred while such a prompt is on screen and
+    /// retried until the remote shell replies with a shell marker.
+    pub fn pump_remote_probes(&mut self, now: Instant) -> Option<Duration> {
+        let mut next: Option<Duration> = None;
+        let pane_ids: Vec<u64> = self
+            .entries
+            .values()
+            .flat_map(|tab| tab.panes.iter().map(|pane| pane.backend.id))
+            .collect();
+        for pane_id in pane_ids {
+            let Some(pane) = self.pane_mut(pane_id) else {
+                continue;
+            };
+            if !pane.probe_pending {
+                continue;
+            }
+            if !pane.running {
+                pane.probe_pending = false;
+                pane.probe_due = None;
+                continue;
+            }
+            if let Some(due) = pane.probe_due {
+                if now < due {
+                    let wait = due - now;
+                    next = Some(next.map_or(wait, |current| current.min(wait)));
+                    continue;
+                }
+            }
+            if ssh::is_auth_prompt(&terminal_cursor_line(pane)) {
+                pane.probe_due = Some(now + REMOTE_PROBE_RETRY_INTERVAL);
+                next = Some(REMOTE_PROBE_RETRY_INTERVAL);
+                continue;
+            }
+            pane.backend.process_command(BackendCommand::Write(
+                ssh::remote_probe_command().as_bytes().to_vec(),
+            ));
+            pane.probe_attempts = pane.probe_attempts.saturating_add(1);
+            if pane.probe_attempts >= REMOTE_PROBE_MAX_ATTEMPTS {
+                pane.probe_pending = false;
+                pane.probe_due = None;
+                log::warn!("SSH marker probe went unanswered for pane {pane_id}");
+            } else {
+                pane.probe_due = Some(now + REMOTE_PROBE_RETRY_INTERVAL);
+                next = Some(REMOTE_PROBE_RETRY_INTERVAL);
+            }
+        }
+        next
+    }
+
+    /// Stops the probe after the remote shell answered with a shell marker.
+    pub fn mark_remote_probe_answered(&mut self, pane_id: u64) {
+        if let Some(pane) = self.pane_mut(pane_id) {
+            pane.probe_pending = false;
+            pane.probe_due = None;
+        }
+    }
+
+    /// Feeds a title-marker command into the same OSC buffer local shell hooks
+    /// write, so block capture and task state stay on one code path.
+    pub fn append_remote_marker(&mut self, pane_id: u64, marker: &RemoteMarker) -> bool {
+        let Some(bytes) = ssh::marker_osc_bytes(marker) else {
+            return false;
+        };
+        let Some(pane) = self.pane_mut(pane_id) else {
+            return false;
+        };
+        let Some(path) = pane.event_path.as_deref() else {
+            return false;
+        };
+        match std::fs::OpenOptions::new().append(true).open(path) {
+            Ok(mut file) => {
+                use std::io::Write;
+                file.write_all(&bytes).is_ok()
+            }
+            Err(err) => {
+                log::warn!("failed to buffer remote command marker: {err}");
+                false
+            }
+        }
     }
 
     /// Tab badge aggregates its panes: a failed pane wins over a successful
@@ -1088,6 +1373,7 @@ type BoxError = Box<dyn std::error::Error + Send + Sync>;
 #[derive(Debug, PartialEq, Eq)]
 struct RestoredPane {
     cwd: Option<PathBuf>,
+    remote: Option<RemoteSession>,
     title: Option<String>,
     bookmarks: Vec<CommandBlock>,
 }
@@ -1110,14 +1396,23 @@ fn restore_plan(workspace: &Workspace) -> Vec<RestoredTab> {
         };
         let mut panes = vec![RestoredPane {
             // Older snapshots may only have the tab-level directory.
-            cwd: snapshot_cwd(first.cwd.as_deref())
-                .or_else(|| snapshot_cwd(snapshot.cwd.as_deref())),
+            cwd: if first.remote.is_none() {
+                snapshot_cwd(first.cwd.as_deref()).or_else(|| snapshot_cwd(snapshot.cwd.as_deref()))
+            } else {
+                None
+            },
+            remote: first.remote.clone(),
             title: first.title.clone().filter(|title| !title.is_empty()),
             bookmarks: first.bookmarks.clone(),
         }];
         for pane_snapshot in snapshot.panes.iter().skip(1).take(MAX_PANES - 1) {
             panes.push(RestoredPane {
-                cwd: snapshot_cwd(pane_snapshot.cwd.as_deref()),
+                cwd: if pane_snapshot.remote.is_none() {
+                    snapshot_cwd(pane_snapshot.cwd.as_deref())
+                } else {
+                    None
+                },
+                remote: pane_snapshot.remote.clone(),
                 title: pane_snapshot
                     .title
                     .clone()
@@ -1146,7 +1441,12 @@ fn restore_transactional(
     tabs: &mut Tabs,
     workspace: &Workspace,
     prompt_hooks: bool,
-    mut spawn: impl FnMut(&mut Tabs, Option<PathBuf>, bool) -> Result<Pane, BoxError>,
+    mut spawn: impl FnMut(
+        &mut Tabs,
+        Option<PathBuf>,
+        Option<RemoteSession>,
+        bool,
+    ) -> Result<Pane, BoxError>,
 ) -> Result<(), BoxError> {
     let mut pending: Vec<(u64, Tab)> = Vec::new();
     // Every pane spawned during staging, including panes of a tab that is
@@ -1158,11 +1458,11 @@ fn restore_transactional(
             let Some(first) = panes.next() else {
                 continue;
             };
-            let mut pane = spawn(tabs, first.cwd, prompt_hooks)?;
+            let mut pane = spawn(tabs, first.cwd, first.remote, prompt_hooks)?;
             if let Some(path) = pane.event_path.clone() {
                 staged_events.push(path);
             }
-            if let Some(title) = first.title {
+            if let Some(title) = first.title.filter(|_| pane.remote.is_none()) {
                 pane.title = title;
             }
             pane.blocks.restore_bookmarks(first.bookmarks);
@@ -1174,11 +1474,11 @@ fn restore_transactional(
                 chat_open: false,
             };
             for restored_pane in panes {
-                let mut pane = spawn(tabs, restored_pane.cwd, prompt_hooks)?;
+                let mut pane = spawn(tabs, restored_pane.cwd, restored_pane.remote, prompt_hooks)?;
                 if let Some(path) = pane.event_path.clone() {
                     staged_events.push(path);
                 }
-                if let Some(title) = restored_pane.title {
+                if let Some(title) = restored_pane.title.filter(|_| pane.remote.is_none()) {
                     pane.title = title;
                 }
                 pane.blocks.restore_bookmarks(restored_pane.bookmarks);
@@ -1189,7 +1489,7 @@ fn restore_transactional(
             pending.push((id, tab));
         }
         if pending.is_empty() {
-            let pane = spawn(tabs, None, prompt_hooks)?;
+            let pane = spawn(tabs, None, None, prompt_hooks)?;
             if let Some(path) = pane.event_path.clone() {
                 staged_events.push(path);
             }
@@ -1566,6 +1866,20 @@ fn clean_block_output(mut lines: Vec<String>, command: &str) -> String {
         }
     }
     lines.join("\n").trim_matches('\n').to_owned()
+}
+
+/// Text on the grid line that currently holds the cursor. Authentication
+/// prompts are written without a trailing newline, so this is where OpenSSH
+/// waits for a password, passphrase or host-key answer.
+fn terminal_cursor_line(pane: &mut Pane) -> String {
+    let content = pane.backend.sync();
+    let line = content.grid.cursor.point.line;
+    let row = &content.grid[line];
+    (0..content.grid.columns())
+        .map(|column| row[Column(column)].c)
+        .collect::<String>()
+        .trim_end()
+        .to_owned()
 }
 
 fn terminal_error_line(pane: &mut Pane) -> Option<String> {

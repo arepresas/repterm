@@ -141,6 +141,7 @@ impl App {
             history: HistoryState::new(settings.history_suggestions),
             workflows: crate::workflows::load_all(),
             workflow_preview: None,
+            ssh_picker: None,
             system: system_panel::SystemState::new(),
             ports: ports_panel::PortsState::new(),
         };

@@ -24,16 +24,21 @@ impl App {
                 let safe = |path: &std::path::PathBuf| {
                     path.is_dir() && !persistence::contains_secret(&path.to_string_lossy())
                 };
-                let cwd = pane_cwd_from_title(&pane.title, home.as_deref())
-                    .filter(safe)
-                    .or_else(|| pane.cwd.clone().filter(safe))
-                    .map(|path| path.to_string_lossy().into_owned());
+                let cwd = if pane.remote.is_some() {
+                    None
+                } else {
+                    pane_cwd_from_title(&pane.title, home.as_deref())
+                        .filter(safe)
+                        .or_else(|| pane.cwd.clone().filter(safe))
+                        .map(|path| path.to_string_lossy().into_owned())
+                };
                 if index == tab.active_pane {
                     primary_cwd = cwd.clone();
                 }
                 panes.push(PaneSnapshot {
                     cwd,
                     title: safe_title(&pane.title),
+                    remote: pane.remote.clone(),
                     bookmarks: pane.blocks.bookmarks().cloned().collect(),
                 });
             }

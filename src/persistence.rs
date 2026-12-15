@@ -95,6 +95,9 @@ pub struct TabSnapshot {
 pub struct PaneSnapshot {
     pub cwd: Option<String>,
     pub title: Option<String>,
+    /// SSH host metadata so a remote pane is restored as remote, never as a
+    /// local shell in the remote path. Startup commands are not persisted.
+    pub remote: Option<crate::ssh::RemoteSession>,
     /// Command blocks are intentionally not persisted; only bookmarks are.
     pub bookmarks: Vec<crate::blocks::CommandBlock>,
 }

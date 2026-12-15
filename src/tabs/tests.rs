@@ -211,6 +211,42 @@ fn restore_plan_keeps_mixed_tree_and_caps_panes() {
 }
 
 #[test]
+fn restore_plan_keeps_remote_panes_remote() {
+    let workspace = Workspace {
+        tabs: vec![crate::persistence::TabSnapshot {
+            cwd: Some("/srv/app".to_owned()),
+            title: Some("srv".to_owned()),
+            panes: vec![crate::persistence::PaneSnapshot {
+                cwd: Some("/srv/app".to_owned()),
+                title: Some("srv".to_owned()),
+                remote: Some(RemoteSession {
+                    alias: "prod".to_owned(),
+                    host_name: "prod.example.com".to_owned(),
+                    marker_channel: true,
+                    connected: true,
+                    ..RemoteSession::default()
+                }),
+                ..crate::persistence::PaneSnapshot::default()
+            }],
+            layout: PaneTree::pane(0),
+            active_pane: 0,
+        }],
+        active_tab: 0,
+    };
+
+    let plan = restore_plan(&workspace);
+    assert_eq!(plan.len(), 1);
+    assert_eq!(plan[0].panes[0].cwd, None);
+    assert_eq!(
+        plan[0].panes[0]
+            .remote
+            .as_ref()
+            .map(|remote| remote.alias.as_str()),
+        Some("prod")
+    );
+}
+
+#[test]
 fn failed_restore_keeps_the_existing_tabs() {
     let mut tabs = Tabs::new();
     tabs.entries.insert(
@@ -236,7 +272,7 @@ fn failed_restore_keeps_the_existing_tabs() {
         }],
         active_tab: 0,
     };
-    let result = restore_transactional(&mut tabs, &workspace, false, |_, _, _| {
+    let result = restore_transactional(&mut tabs, &workspace, false, |_, _, _, _| {
         Err("spawn failed".into())
     });
 

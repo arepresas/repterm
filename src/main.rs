@@ -20,6 +20,7 @@ mod safe_fs;
 mod session;
 mod settings;
 mod shell;
+mod ssh;
 mod tabs;
 mod theme;
 mod tools;

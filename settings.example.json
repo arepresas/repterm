@@ -19,6 +19,7 @@
   "links_enabled": false,
   "editor_command": "",
   "remember_session": false,
+  "ssh_marker_channel": false,
   "history_suggestions": true,
   "palette_history": [],
   "agent_exec": false,

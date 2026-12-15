@@ -23,6 +23,7 @@ pub(super) struct SettingsForm {
     pub links_enabled: bool,
     pub editor_command: String,
     pub remember_session: bool,
+    pub ssh_marker_channel: bool,
     pub history_suggestions: bool,
     pub palette_history: Vec<String>,
     pub include_terminal_context: bool,
@@ -55,6 +56,7 @@ impl SettingsForm {
             links_enabled: settings.links_enabled,
             editor_command: settings.editor_command.clone(),
             remember_session: settings.remember_session,
+            ssh_marker_channel: settings.ssh_marker_channel,
             history_suggestions: settings.history_suggestions,
             palette_history: settings.palette_history.clone(),
             include_terminal_context: settings.include_terminal_context,
@@ -105,6 +107,7 @@ impl SettingsForm {
             links_enabled: self.links_enabled,
             editor_command: self.editor_command.clone(),
             remember_session: self.remember_session,
+            ssh_marker_channel: self.ssh_marker_channel,
             history_suggestions: self.history_suggestions,
             palette_history: self.palette_history.clone(),
             agent_exec: self.agent_exec,
@@ -131,6 +134,7 @@ enum SettingsAction {
 impl App {
     pub(super) fn open_settings(&mut self, ctx: &egui::Context) {
         self.picker = None;
+        self.ssh_picker = None;
         self.palette.open = false;
         self.history.palette.open = false;
         if self.settings_snapshot.is_none() {
@@ -379,6 +383,19 @@ impl App {
                 }
 
                 ui.separator();
+                ui.label("SSH");
+                ui.checkbox(
+                    &mut form.ssh_marker_channel,
+                    "Remote command markers for SSH tabs",
+                )
+                .on_hover_text(
+                    "Opt-in command blocks, task state and directory tracking over the SSH PTY. Requires bash, zsh or fish on the remote host.",
+                );
+                ui.weak(
+                    "Off by default. Authentication stays in your SSH config; repterm never stores passwords or private keys.",
+                );
+
+                ui.separator();
                 ui.label("Clickable links");
                 ui.checkbox(&mut form.links_enabled, "Enable Ctrl/Cmd+Click links")
                     .on_hover_text(
@@ -613,6 +630,7 @@ mod tests {
             links_enabled: true,
             editor_command: String::new(),
             remember_session: true,
+            ssh_marker_channel: true,
             history_suggestions: false,
             palette_history: vec!["command.new-tab".into()],
             include_terminal_context: false,

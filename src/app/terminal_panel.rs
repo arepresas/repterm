@@ -40,6 +40,7 @@ impl App {
         let chat_open = self.tabs.chat_open();
         let settings_open = self.settings_open;
         let picker_open = self.picker.is_some();
+        let ssh_picker_open = self.ssh_picker.is_some();
         let palette_open = self.palette.open;
         let history_palette_open = self.history.palette.open;
         let workflow_preview_open = self.workflow_preview.is_some();
@@ -88,7 +89,11 @@ impl App {
                 let (before, rest) = tab.panes.split_at_mut(index);
                 let (pane, after) = rest.split_at_mut(1);
                 let pane = &mut pane[0];
-                let pane_cwd = pane_cwd_from_title(&pane.title, home.as_deref());
+                let pane_cwd = if pane.remote.is_some() {
+                    None
+                } else {
+                    pane_cwd_from_title(&pane.title, home.as_deref())
+                };
                 let targets = if focused && broadcast {
                     before
                         .iter_mut()
@@ -105,6 +110,7 @@ impl App {
                                 && !chat_open
                                 && !settings_open
                                 && !picker_open
+                                && !ssh_picker_open
                                 && !palette_open
                                 && !history_palette_open
                                 && !workflow_preview_open
@@ -119,7 +125,7 @@ impl App {
                         .set_opacity(self.settings.opacity)
                         .set_cursor_style(cursor_style, cursor_blink)
                         .set_selection_requires_shift(selection_requires_shift)
-                        .set_links_enabled(links_enabled)
+                        .set_links_enabled(links_enabled || pane.remote.is_some())
                         .add_bindings(ctrl_backspace_bindings());
                     if focused {
                         terminal = terminal
@@ -136,6 +142,7 @@ impl App {
                     let modals_open = chat_open
                         || settings_open
                         || picker_open
+                        || ssh_picker_open
                         || palette_open
                         || workflow_preview_open
                         || system_open
@@ -158,6 +165,7 @@ impl App {
                         && !system_open
                         && !settings_open
                         && !picker_open
+                        && !ssh_picker_open
                         && !permission_pending
                         && !pending_close
                     {
@@ -178,11 +186,13 @@ impl App {
                         search::paint(&painter, rect, pane.backend.last_content(), &self.search);
                     }
                     let links_active = links_enabled
+                        && pane.remote.is_none()
                         && (focused || response.clicked())
                         && !search_open
                         && !chat_open
                         && !settings_open
                         && !picker_open
+                        && !ssh_picker_open
                         && !workflow_preview_open
                         && !system_open
                         && !permission_pending
