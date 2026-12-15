@@ -91,7 +91,8 @@ impl LogSeverity {
         let bytes = line.as_bytes();
         if bytes.len() >= 2 && bytes[1] == b'/' {
             match bytes[0].to_ascii_lowercase() {
-                b'f' | b'e' => return Self::Error,
+                b'f' => return Self::Critical,
+                b'e' => return Self::Error,
                 b'w' => return Self::Warn,
                 b'i' => return Self::Info,
                 b'd' => return Self::Debug,
@@ -826,6 +827,10 @@ mod tests {
         assert_eq!(
             LogSeverity::parse("E/ActivityManager: died"),
             LogSeverity::Error
+        );
+        assert_eq!(
+            LogSeverity::parse("F/libc: fatal crash"),
+            LogSeverity::Critical
         );
         assert_eq!(
             LogSeverity::parse("plain output line"),
