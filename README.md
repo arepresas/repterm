@@ -26,6 +26,7 @@ A fast, simple terminal emulator built with Rust, egui, and egui_term.
 - Reusable YAML/JSON workflows with preview, parameters, per-step Run and import/export
 - Desktop notifications and red/green tab badges for long-running background commands
 - Command blocks with grouped output, copy, re-run, failure explanations, and bookmarks
+- View-only log follow mode with severity/regex filters, pause/resume, relative timestamps, and line bookmarks
 - Local structured compiler, test-runner and linter diagnostics in a problems panel
 - Linux process, systemd service and journal panel with explicit confirmation for mutating actions
 - Linux listening-ports view with process, pane/project association, URL opening and confirmed termination
@@ -182,6 +183,19 @@ a prompt-line fallback also recognizes that theme for output cleanup when
 markers are unavailable. SSH tabs use the opt-in remote marker channel described
 in [SSH connections](#ssh-connections); without it, remote blocks stay disabled
 instead of pretending the local marker file describes a remote shell.
+
+## Log follow
+
+Open the command palette and choose **Log follow filters…** while a streaming command such as `tail -f`, `journalctl -f`, `docker logs --follow` or `kubectl logs -f` is running in the active pane. Follow mode reads the pane's rendered terminal grid into a bounded, in-memory view and opens a filter panel over the terminal; the shell, PTY process and command output are never modified or restarted. Capture is opt-in per pane, starts from the current scrollback, and stops with the panel's close button or the same palette action.
+
+The panel provides:
+
+- **Severity filters** for Trace, Debug, Info, Warn, Error, Crit and Other. Severity is detected best-effort from common line tokens such as `ERROR`, `WARN`, `INFO`, `DEBUG`, `TRACE`, `FATAL`, `level=...`, JSON level values, syslog `<N>` priorities and Android-style `E/` prefixes; lines without a recognizable level are Other.
+- **Regex include and exclude** fields. Exclude wins over include, matching is case-insensitive by default, and the `Aa` toggle makes it case-sensitive. An invalid pattern is shown as an error and ignored rather than blanking the view.
+- **Pause / Resume** to freeze the view while the process keeps writing. Resume catches up on output still present in the terminal scrollback. **Clear** only drops the captured view.
+- **Relative timestamps** measured from when follow mode started, and **bookmarks** (`☆`/`★`) attached to whole logical lines. Long lines are joined across terminal soft wraps into one entry, so filtering and bookmarks apply to the complete line. Click a row to jump back to its position in the pane's terminal scrollback; **★ only** shows bookmarked lines.
+
+Filtering is view-only: it never writes files, alters scrollback, or sends input to the command. Memory and rendering are bounded per pane at 5,000 lines, 1 MiB of text, and 4 KiB per line; oldest lines (and any bookmarks on them) are dropped first. Bookmarks and captured lines are in memory only and are not persisted across restarts. The initial capture includes existing scrollback up to the cursor, so prompt or earlier command lines may appear until hidden by the filters. High-volume output that scrolls past the terminal's own scrollback between updates, and full-screen alternate-screen apps, may not be captured completely.
 
 ## Structured diagnostics
 

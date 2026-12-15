@@ -33,6 +33,7 @@ pub mod tabs;
 mod gitinfo;
 #[allow(dead_code)]
 pub mod llm;
+pub mod log_follow;
 mod safe_fs;
 #[allow(dead_code)]
 pub mod tools;

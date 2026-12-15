@@ -10,6 +10,7 @@ mod git_panel;
 mod history_palette;
 mod init;
 mod keymap;
+mod log_follow_ui;
 mod palette;
 mod pane_actions;
 mod ports_panel;
@@ -292,6 +293,7 @@ impl eframe::App for App {
         let ssh_picker_open = self.ssh_picker.is_some();
         let system_open = self.system.open || self.ports.open || self.containers.open;
 
+        let log_follow_open = self.tabs.active_log_follow_active();
         let search_can_open = !self.tabs.chat_open()
             && !self.settings_open
             && self.picker.is_none()
@@ -302,6 +304,7 @@ impl eframe::App for App {
             && !system_open
             && !permission_pending
             && !pending_close
+            && !log_follow_open
             && self.tabs.active().is_some();
         if self.search.open
             && (self.tabs.chat_open()
@@ -312,6 +315,7 @@ impl eframe::App for App {
                 || self.history.palette.open
                 || workflow_preview_open
                 || system_open
+                || log_follow_open
                 || permission_pending
                 || pending_close)
         {
@@ -343,6 +347,7 @@ impl eframe::App for App {
             && !self.history.palette.open
             && !workflow_preview_open
             && !system_open
+            && !log_follow_open
             && self.tabs.active().is_some();
         let shortcut = self.handle_terminal_shortcuts(
             ctx,
@@ -364,6 +369,7 @@ impl eframe::App for App {
         self.poll_system(ctx);
         self.poll_ports(ctx);
         self.poll_containers(ctx);
+        self.poll_log_follow(ctx);
 
         let events: Vec<_> = self.tabs.try_iter().take(256).collect();
         let theme = self.theme.clone();
@@ -456,8 +462,10 @@ impl eframe::App for App {
                 permission_pending,
                 pending_close,
                 search_open,
+                log_follow_open,
             );
         }
+        self.show_log_follow_panel(ctx);
         self.show_search_bar(ctx);
         self.show_copy_toast(ctx);
         self.autosave_session(ctx);

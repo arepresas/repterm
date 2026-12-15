@@ -95,6 +95,8 @@ pub struct Pane {
     event_offset: u64,
     event_buffer: MarkerBuffer,
     pub blocks: BlockStore,
+    /// View-only log follow state and bounded captured lines for this pane.
+    pub log_follow: crate::log_follow::LogFollow,
     active_block: Option<BlockStart>,
     /// History size observed when block coordinates were last adjusted.
     block_history: usize,
@@ -203,6 +205,7 @@ impl Tabs {
             event_offset: 0,
             event_buffer: MarkerBuffer::default(),
             blocks: BlockStore::default(),
+            log_follow: crate::log_follow::LogFollow::new(),
             active_block: None,
             block_history: 0,
             block_scroll: 0,
@@ -284,6 +287,7 @@ impl Tabs {
             event_offset: 0,
             event_buffer: MarkerBuffer::default(),
             blocks: BlockStore::default(),
+            log_follow: crate::log_follow::LogFollow::new(),
             active_block: None,
             block_history: 0,
             block_scroll: 0,
@@ -1295,6 +1299,12 @@ impl Tabs {
     pub fn active_pane_id(&self) -> Option<u64> {
         let tab = self.active_tab()?;
         tab.panes.get(tab.active_pane).map(|pane| pane.backend.id)
+    }
+
+    pub fn active_log_follow_active(&self) -> bool {
+        self.active_pane_id()
+            .and_then(|id| self.pane(id))
+            .is_some_and(|pane| pane.log_follow.is_active())
     }
 
     pub fn pane_position(&self) -> Option<(usize, usize)> {
