@@ -364,6 +364,17 @@ impl LlmClient {
     /// channel, so callers can rely on the channel alone. `progress` is called
     /// once per received batch of updates and on terminal errors so the UI can
     /// repaint event-driven instead of polling while waiting for the next token.
+    #[allow(dead_code)]
+    pub fn stream(
+        &self,
+        model: &str,
+        messages: &[ChatMessage],
+        tx: &Sender<StreamUpdate>,
+        tools: &[serde_json::Value],
+    ) -> Result<(), String> {
+        self.stream_with_progress(model, messages, tx, tools, || {})
+    }
+
     pub fn stream_with_progress<F>(
         &self,
         model: &str,

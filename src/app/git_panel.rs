@@ -84,11 +84,16 @@ impl App {
         // An in-flight probe repaints from its worker when it finishes, so only
         // schedule the next poll when one is not already running.
         if !self.probing {
-            if let Some(last) = self.last_probe {
-                let elapsed = last.elapsed();
-                if elapsed < PROBE_INTERVAL {
-                    ctx.request_repaint_after(PROBE_INTERVAL - elapsed);
+            match self.last_probe {
+                Some(last) => {
+                    let elapsed = last.elapsed();
+                    if elapsed < PROBE_INTERVAL {
+                        ctx.request_repaint_after(PROBE_INTERVAL - elapsed);
+                    }
                 }
+                // No probe has run yet (no cwd when the window became active):
+                // retry on the normal interval instead of stalling the poll.
+                None => ctx.request_repaint_after(PROBE_INTERVAL),
             }
         }
     }

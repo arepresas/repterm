@@ -42,7 +42,7 @@ upstream and add new ones in the same PR that introduces them.
 | Idle cursor-blink scheduling | The cursor blink timer only schedules repaints for the focused pane while the window is visible and sleeps until the next blink phase instead of polling every 250 ms unconditionally. | `src/view.rs` |
 
 Tests for every patch live in the same files (`prompt_preservation_tests`,
-`ctrl_u_sends_ctrl_u_byte`, `pointer_route_tests`, `bang_edit_tests`,
+`ctrl_u_sends_ctrl_u_byte`, `pointer_route_tests`, `bang_edit_tests`, `blink_tests` (in `src/view.rs`),
 `agent_indicator_tests`). The scrollback-search tests live in the repository
 root at `tests/search.rs` so the root `cargo test` runs them; they use the
 doc-hidden `search_term_for_tests` and `scroll_to_line_for_tests` helpers.
