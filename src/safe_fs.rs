@@ -391,7 +391,7 @@ mod unix {
         let parent_relative = anchor.relative.parent().unwrap_or_else(|| Path::new(""));
         let parent = open_dir_relative(&anchor.base, parent_relative, true)?;
         // Preserve existing permissions; refuse non-regular/hard-linked targets.
-        let mut permissions: Option<u32> = None;
+        let mut permissions: Option<std::fs::Permissions> = None;
         match open_file_at(
             &parent,
             name,
@@ -416,7 +416,7 @@ mod unix {
                         ));
                     }
                 }
-                permissions = Some(meta.permissions().mode() as u32);
+                permissions = Some(meta.permissions());
                 // Respect the target's write permission/ACL before replacing
                 // it: opening for write fails on a read-only target (EACCES).
                 drop(open_file_at(
@@ -429,7 +429,6 @@ mod unix {
             Err(err) if err.kind() == io::ErrorKind::NotFound => {}
             Err(err) => return Err(err),
         }
-        use std::os::unix::fs::PermissionsExt;
         let tmp_name = temp_name_for(name)?;
         let tmp_fd = unsafe {
             libc::openat(
@@ -448,8 +447,8 @@ mod unix {
         };
         let write_result = (|| -> io::Result<()> {
             tmp_file.write_all(bytes)?;
-            if let Some(mode) = permissions {
-                tmp_file.set_permissions(std::fs::Permissions::from_mode(mode))?;
+            if let Some(perms) = permissions {
+                tmp_file.set_permissions(perms)?;
             }
             tmp_file.sync_all()?;
             Ok(())
