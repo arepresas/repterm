@@ -3,7 +3,7 @@ use super::history_palette::HistoryState;
 use super::palette::PaletteState;
 use super::search::SearchState;
 use super::settings::SettingsForm;
-use super::{problems, system_panel, App};
+use super::{ports_panel, problems, system_panel, App};
 use crate::fonts::FontCatalog;
 use crate::llm::new_session_id;
 use crate::persistence::{self, SessionState};
@@ -142,6 +142,7 @@ impl App {
             workflows: crate::workflows::load_all(),
             workflow_preview: None,
             system: system_panel::SystemState::new(),
+            ports: ports_panel::PortsState::new(),
         };
         app.apply_appearance(&cc.egui_ctx);
         Ok(app)

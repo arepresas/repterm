@@ -63,6 +63,7 @@ enum PaletteAction {
     GenerateCommitMessage,
     OpenSettings,
     OpenSystemPanel,
+    OpenPortsPanel,
     OpenWorkflow(Workflow),
 }
 
@@ -197,6 +198,14 @@ impl App {
             "System panel",
             "linux process service systemd journal log monitor panel kill restart",
             PaletteAction::OpenSystemPanel,
+        );
+        add(
+            "command.ports-panel",
+            PaletteSection::Commands,
+            "Listening ports…".to_owned(),
+            "Ports panel",
+            "linux listening ports sockets ss lsof network bind address url terminate process",
+            PaletteAction::OpenPortsPanel,
         );
         add(
             "command.api-key",
@@ -442,6 +451,7 @@ impl App {
             }
             PaletteAction::OpenSettings => self.open_settings(ctx),
             PaletteAction::OpenSystemPanel => self.open_system_panel(ctx),
+            PaletteAction::OpenPortsPanel => self.open_ports_panel(ctx),
             PaletteAction::OpenWorkflow(workflow) => {
                 self.open_workflow_preview(workflow, None, ctx)
             }

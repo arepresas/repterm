@@ -143,6 +143,7 @@ impl App {
         if self.search.open {
             self.search.close();
         }
+        self.ports.open = false;
         self.system.open = true;
         self.system.systemd = procs::systemd_available();
         if self.system.processes.is_empty() && !self.system.process_loading {
