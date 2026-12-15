@@ -407,9 +407,18 @@ impl Tabs {
         let Some(tab) = self.entries.get_mut(&tab_id) else {
             return;
         };
-        if let Some(index) = select_pane_index(tab.panes.len(), tab.active_pane, delta) {
-            tab.active_pane = index;
-            tab.panes[index].badge = None;
+        let order = tab.layout.pane_indices();
+        if order.is_empty() {
+            return;
+        }
+        let current = order
+            .iter()
+            .position(|index| *index == tab.active_pane)
+            .unwrap_or(0);
+        let next = order[(current as isize + delta).rem_euclid(order.len() as isize) as usize];
+        if let Some(pane) = tab.panes.get_mut(next) {
+            tab.active_pane = next;
+            pane.badge = None;
         }
     }
 
@@ -1597,14 +1606,6 @@ pub fn select_relative(ids: &[u64], current: Option<u64>, delta: isize) -> Optio
         .unwrap_or(0);
     let next = (index as isize + delta).rem_euclid(ids.len() as isize) as usize;
     ids.get(next).copied()
-}
-
-pub fn select_pane_index(count: usize, current: usize, delta: isize) -> Option<usize> {
-    if count == 0 {
-        return None;
-    }
-    let current = current.min(count - 1);
-    Some((current as isize + delta).rem_euclid(count as isize) as usize)
 }
 
 fn active_pane_after_removal(active: usize, removed: usize, remaining: usize) -> usize {

@@ -292,15 +292,6 @@ fn relative_selection_with_missing_current_starts_at_zero() {
 }
 
 #[test]
-fn pane_selection_wraps_in_both_directions() {
-    assert_eq!(select_pane_index(3, 0, 1), Some(1));
-    assert_eq!(select_pane_index(3, 0, -1), Some(2));
-    assert_eq!(select_pane_index(3, 2, 1), Some(0));
-    assert_eq!(select_pane_index(1, 0, 1), Some(0));
-    assert_eq!(select_pane_index(0, 0, 1), None);
-}
-
-#[test]
 fn closing_a_pane_keeps_the_surviving_pane_active() {
     assert_eq!(active_pane_after_removal(2, 0, 2), 1);
     assert_eq!(active_pane_after_removal(1, 1, 2), 1);

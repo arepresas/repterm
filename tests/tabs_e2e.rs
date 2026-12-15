@@ -134,6 +134,35 @@ fn splitting_and_closing_panes_keeps_the_tab_alive_until_the_last_pane() {
     assert_eq!(tabs.active(), None);
 }
 
+#[test]
+fn pane_navigation_follows_visual_tree_order() {
+    let ctx = egui::Context::default();
+    let cwd = tempfile::tempdir().unwrap();
+    let mut tabs = Tabs::new();
+    let id = tabs
+        .add_at(&ctx, Some(cwd.path().to_path_buf()), false)
+        .unwrap();
+    assert!(tabs
+        .split(&ctx, SplitAxis::Vertical, None, false)
+        .expect("split the active pane"));
+    tabs.focus_pane(tabs.tab(id).unwrap().panes[0].backend.id);
+    assert!(tabs
+        .split(&ctx, SplitAxis::Vertical, None, false)
+        .expect("split the first pane again"));
+
+    let tab = tabs.tab(id).unwrap();
+    assert_eq!(tab.panes.len(), 3);
+    // Flat pane order is [0, 1, 2], while visual leaf order is [0, 2, 1].
+    assert_eq!(tab.layout.pane_indices(), vec![0, 2, 1]);
+    assert_eq!(tab.active_pane, 2);
+
+    tabs.select_pane_relative(1);
+    assert_eq!(tabs.tab(id).unwrap().active_pane, 1);
+    tabs.focus_pane(tabs.tab(id).unwrap().panes[2].backend.id);
+    tabs.select_pane_relative(-1);
+    assert_eq!(tabs.tab(id).unwrap().active_pane, 0);
+}
+
 #[cfg(unix)]
 #[test]
 fn tab_pty_round_trips_shell_output() {

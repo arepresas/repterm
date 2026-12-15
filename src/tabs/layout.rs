@@ -317,19 +317,16 @@ impl PaneTree {
             },
             Self::Split {
                 axis: split_axis,
-                ratio,
                 first,
                 second,
+                ..
             } => {
                 let first = first.min_extent(axis, gap);
                 let second = second.min_extent(axis, gap);
                 if *split_axis == axis {
-                    let ratio = if ratio.is_finite() {
-                        ratio.clamp(f32::EPSILON, 1.0 - f32::EPSILON)
-                    } else {
-                        0.5
-                    };
-                    gap + (first / ratio).max(second / (1.0 - ratio))
+                    // Same-axis children can adjust their ratios during rendering,
+                    // so only their flexible minimum footprint must fit here.
+                    gap + first + second
                 } else {
                     first.max(second)
                 }
@@ -609,6 +606,28 @@ mod tests {
         assert!(tree.set_ratio_at(&[1], 0.8, wide, PANE_GAP));
         assert!(tree.set_ratio_at(&[], 0.9, wide, PANE_GAP));
         let rects = tree.rects(wide, PANE_GAP);
+        for (_, rect) in rects {
+            assert!(rect.width() >= MIN_PANE_WIDTH - 0.01);
+        }
+    }
+
+    #[test]
+    fn nested_same_axis_layout_does_not_inflate_child_minimum() {
+        let mut tree = PaneTree::split(
+            SplitAxis::Vertical,
+            0.5,
+            PaneTree::pane(0),
+            PaneTree::split(
+                SplitAxis::Vertical,
+                0.9,
+                PaneTree::pane(1),
+                PaneTree::pane(2),
+            ),
+        );
+        let narrow = Rect::from_min_size(pos2(0.0, 0.0), vec2(500.0, 200.0));
+        assert!(tree.set_ratio_at(&[], 0.9, narrow, PANE_GAP));
+        let rects = tree.rects(narrow, PANE_GAP);
+        assert_eq!(rects.len(), 3);
         for (_, rect) in rects {
             assert!(rect.width() >= MIN_PANE_WIDTH - 0.01);
         }
