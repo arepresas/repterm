@@ -675,6 +675,8 @@ pub fn sensitive_env_key(key: &str) -> bool {
         return true;
     }
     if upper == "DIRENV_DIFF"
+        || upper.contains("PASSWORD")
+        || upper.ends_with("_PWD")
         || upper.contains("DATABASE_URL")
         || upper.contains("CONNECTION_STRING")
         || upper.contains("PRIVATE_KEY")
@@ -767,6 +769,8 @@ fn contains_secret_pattern(text: &str) -> bool {
         || upper.contains("KEY=")
         || upper.contains("_PASSWORD")
         || upper.contains("PASSWORD=")
+        || upper.contains("PASSWORD")
+        || upper.contains("_PWD")
         || upper.contains("_PASS")
         || upper.contains("PASS=")
         || upper.contains("_PASSWD")
@@ -1240,6 +1244,17 @@ mod tests {
         );
         assert!(!redact_sensitive_text("PASSPHRASE=hunter2").contains("hunter2"));
         assert!(!redact_sensitive_text("SERVICE_CREDS=hunter2").contains("hunter2"));
+        assert!(sensitive_env_key("PGPASSWORD"));
+        assert!(sensitive_env_key("DBPASSWORD"));
+        assert!(sensitive_env_key("MYSQL_PWD"));
+        for key in ["PGPASSWORD", "DBPASSWORD", "MYSQL_PWD"] {
+            let change = redacted_change(key, Some("hunter2"));
+            assert!(change.redacted, "{key}");
+            assert_eq!(change.value.as_deref(), Some("<redacted>"));
+        }
+        assert!(!redact_sensitive_text("PGPASSWORD=hunter2").contains("hunter2"));
+        assert!(!redact_sensitive_text("MYSQL_PWD").contains("MYSQL_PWD"));
+        assert!(!redact_sensitive_text("MYSQL_PWD=secret").contains("secret"));
         assert!(
             !redact_env_value("HTTP_HEADERS", "Authorization: Basic dXNlcjpwYXNz")
                 .contains("dXNlcjpwYXNz")

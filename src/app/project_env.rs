@@ -100,11 +100,13 @@ impl App {
                         "Loaded {changes} environment change(s). Secrets stay in memory for the new tab only."
                     ));
                 }
+                Err(EnvError::Cancelled) => {
+                    self.project_env.error = None;
+                    self.project_env.notice = Some("Environment load cancelled.".to_owned());
+                }
                 Err(err) => {
-                    let cancelled = matches!(&err, EnvError::Cancelled);
                     self.project_env.error = Some(err.to_string());
-                    self.project_env.notice =
-                        cancelled.then(|| "Environment load cancelled.".to_owned());
+                    self.project_env.notice = None;
                 }
             }
             ctx.request_repaint();
@@ -205,9 +207,7 @@ impl App {
             return;
         };
         let cwd = self
-            .active_cwd()
-            .map(PathBuf::from)
-            .filter(|path| path.is_dir())
+            .project_env_cwd()
             .or_else(|| Some(loaded.root.clone()).filter(|path| path.is_dir()));
         match self
             .tabs
@@ -334,7 +334,10 @@ impl App {
         let cancelling = self.project_env.loading.is_some() && self.project_env.cancel.is_none();
         let error = self.project_env.error.clone();
         let notice = self.project_env.notice.clone();
-        let cwd = self.active_cwd();
+        let cwd = self.active_cwd().or_else(|| {
+            self.project_env_cwd()
+                .map(|path| path.to_string_lossy().into_owned())
+        });
         let mut close = false;
         let mut select = None;
         let mut load = None;
@@ -411,7 +414,10 @@ impl App {
                     ui.weak(
                         "This can execute project-controlled configuration (for example .envrc or flake.nix). Only load repositories you trust.",
                     );
-                    if let Some((_, label)) = &loading {
+                    let loading_this = loading
+                        .as_ref()
+                        .is_some_and(|(file, _)| *file == source.file);
+                    if let Some((_, label)) = loading.as_ref().filter(|_| loading_this) {
                         ui.horizontal(|ui| {
                             ui.spinner();
                             ui.label(if cancelling {
@@ -424,11 +430,16 @@ impl App {
                             }
                         });
                     } else {
-                        if ui
-                            .button("Load environment")
-                            .on_hover_text("Runs the command shown above once")
-                            .clicked()
-                        {
+                        let button = ui.add_enabled(
+                            loading.is_none(),
+                            egui::Button::new("Load environment"),
+                        );
+                        let response = button.on_hover_text(if loading.is_some() {
+                            "Wait for the running environment load to finish or cancel it"
+                        } else {
+                            "Runs the command shown above once"
+                        });
+                        if response.clicked() {
                             load = Some(source.clone());
                         }
                     }
