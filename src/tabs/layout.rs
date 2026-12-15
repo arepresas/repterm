@@ -217,7 +217,8 @@ impl PaneTree {
                 first,
                 second,
             } => {
-                let geometry = split_geometry(rect, *axis, *ratio, gap);
+                let ratio = effective_ratio(first, second, *axis, rect, gap, *ratio);
+                let geometry = split_geometry(rect, *axis, ratio, gap);
                 first.collect_rects(geometry.first, gap, rects);
                 second.collect_rects(geometry.second, gap, rects);
             }
@@ -247,14 +248,15 @@ impl PaneTree {
         else {
             return;
         };
-        let geometry = split_geometry(rect, *axis, *ratio, gap);
         let (min_ratio, max_ratio) = ratio_bounds(first, second, *axis, rect, gap);
+        let ratio = effective_ratio(first, second, *axis, rect, gap, *ratio);
+        let geometry = split_geometry(rect, *axis, ratio, gap);
         dividers.push(SplitDivider {
             path: path.clone(),
             axis: *axis,
             rect,
             divider: geometry.divider,
-            ratio: *ratio,
+            ratio,
             min_ratio,
             max_ratio,
         });
@@ -293,12 +295,13 @@ impl PaneTree {
             let next = if requested.is_finite() {
                 requested.clamp(min_ratio, max_ratio)
             } else {
-                *ratio
+                effective_ratio(first, second, *axis, rect, gap, *ratio)
             };
             *ratio = next;
             return Some(next);
         }
-        let geometry = split_geometry(rect, *axis, *ratio, gap);
+        let ratio = effective_ratio(first, second, *axis, rect, gap, *ratio);
+        let geometry = split_geometry(rect, *axis, ratio, gap);
         match path[0] {
             0 => first.set_ratio_rec(&path[1..], requested, geometry.first, gap),
             1 => second.set_ratio_rec(&path[1..], requested, geometry.second, gap),
@@ -314,14 +317,19 @@ impl PaneTree {
             },
             Self::Split {
                 axis: split_axis,
+                ratio,
                 first,
                 second,
-                ..
             } => {
                 let first = first.min_extent(axis, gap);
                 let second = second.min_extent(axis, gap);
                 if *split_axis == axis {
-                    first + gap + second
+                    let ratio = if ratio.is_finite() {
+                        ratio.clamp(f32::EPSILON, 1.0 - f32::EPSILON)
+                    } else {
+                        0.5
+                    };
+                    gap + (first / ratio).max(second / (1.0 - ratio))
                 } else {
                     first.max(second)
                 }
@@ -387,6 +395,22 @@ fn split_geometry(rect: Rect, axis: SplitAxis, ratio: f32, gap: f32) -> SplitGeo
                 ),
             }
         }
+    }
+}
+
+fn effective_ratio(
+    first: &PaneTree,
+    second: &PaneTree,
+    axis: SplitAxis,
+    rect: Rect,
+    gap: f32,
+    ratio: f32,
+) -> f32 {
+    let (min_ratio, max_ratio) = ratio_bounds(first, second, axis, rect, gap);
+    if ratio.is_finite() {
+        ratio.clamp(min_ratio, max_ratio)
+    } else {
+        0.5_f32.clamp(min_ratio, max_ratio)
     }
 }
 
@@ -566,6 +590,47 @@ mod tests {
         let before = current_ratio(&tree);
         assert!(tree.set_ratio_at(&[], f32::NAN, area(), PANE_GAP));
         assert_eq!(current_ratio(&tree), before);
+    }
+
+    #[test]
+    fn nested_same_axis_resize_preserves_fixed_ratio_minimums() {
+        let mut tree = PaneTree::split(
+            SplitAxis::Vertical,
+            0.5,
+            PaneTree::pane(0),
+            PaneTree::split(
+                SplitAxis::Vertical,
+                0.5,
+                PaneTree::pane(1),
+                PaneTree::pane(2),
+            ),
+        );
+        let wide = Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 200.0));
+        assert!(tree.set_ratio_at(&[1], 0.8, wide, PANE_GAP));
+        assert!(tree.set_ratio_at(&[], 0.9, wide, PANE_GAP));
+        let rects = tree.rects(wide, PANE_GAP);
+        for (_, rect) in rects {
+            assert!(rect.width() >= MIN_PANE_WIDTH - 0.01);
+        }
+    }
+
+    #[test]
+    fn rendering_clamps_stored_ratio_for_narrow_windows() {
+        let tree = PaneTree::split(
+            SplitAxis::Vertical,
+            0.95,
+            PaneTree::pane(0),
+            PaneTree::pane(1),
+        );
+        let narrow = Rect::from_min_size(pos2(0.0, 0.0), vec2(200.0, 200.0));
+        let rects = tree.rects(narrow, PANE_GAP);
+        assert!(rects[0].1.width() >= MIN_PANE_WIDTH - 0.01);
+        assert!(rects[1].1.width() >= MIN_PANE_WIDTH - 0.01);
+
+        let divider = &tree.dividers(narrow, PANE_GAP)[0];
+        assert!(divider.ratio < 0.95);
+        assert_eq!(divider.divider.left(), rects[0].1.right());
+        assert_eq!(divider.divider.right(), rects[1].1.left());
     }
 
     #[test]
