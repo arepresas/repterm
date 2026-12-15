@@ -10,10 +10,10 @@
 //! The harness deliberately keeps the coverage gate unchanged: E2E stays out
 //! of `scripts/coverage.sh` and out of the default local test run.
 //!
-//! Dev dependencies used here:
-//! - `assert_cmd` + `predicates`: locate the built binary and assert CLI output.
-//! - `libc` (Unix): drive an interactive shell through a PTY, including
-//!   repterm's OSC 133 prompt hooks from `src/shell.rs`.
+//! Dependencies used here:
+//! - `assert_cmd` + `predicates` (dev): locate the built binary and assert CLI output.
+//! - `libc` (target-specific Unix dependency): drive an interactive shell
+//!   through a PTY, including repterm's OSC 133 prompt hooks from `src/shell.rs`.
 //! - `tempfile`: throwaway workspace, cwd, and data directories.
 
 use std::path::{Path, PathBuf};

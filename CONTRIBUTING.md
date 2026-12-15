@@ -82,7 +82,7 @@ display-free. Run them explicitly with a virtual display:
 REPTERM_E2E=1 xvfb-run -a cargo test --test e2e -- --ignored
 ```
 
-They use `assert_cmd` + `predicates` for the built binary/CLI, `expectrl` for
+They use `assert_cmd` + `predicates` for the built binary/CLI, `libc` for
 the interactive PTY round-trip, and `tempfile` for throwaway directories. The
 coverage gate intentionally does not include these tests. CI runs this suite in a non-required `e2e` job (xvfb + `REPTERM_E2E=1`);
 the GUI smoke may skip when the runner cannot create a wgpu surface.
