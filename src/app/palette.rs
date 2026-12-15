@@ -65,6 +65,7 @@ enum PaletteAction {
     OpenSettings,
     OpenSystemPanel,
     OpenPortsPanel,
+    OpenContainerPanel,
     OpenWorkflow(Workflow),
 }
 
@@ -216,6 +217,14 @@ impl App {
             "Ports panel",
             "linux listening ports sockets ss lsof network bind address url terminate process",
             PaletteAction::OpenPortsPanel,
+        );
+        add(
+            "command.container-panel",
+            PaletteSection::Commands,
+            "Containers and Kubernetes…".to_owned(),
+            "Workflow panel",
+            "linux container docker podman kubernetes kube pod exec logs shell cluster namespace",
+            PaletteAction::OpenContainerPanel,
         );
         add(
             "command.api-key",
@@ -463,6 +472,7 @@ impl App {
             PaletteAction::OpenSettings => self.open_settings(ctx),
             PaletteAction::OpenSystemPanel => self.open_system_panel(ctx),
             PaletteAction::OpenPortsPanel => self.open_ports_panel(ctx),
+            PaletteAction::OpenContainerPanel => self.open_container_panel(ctx),
             PaletteAction::OpenWorkflow(workflow) => {
                 self.open_workflow_preview(workflow, None, ctx)
             }

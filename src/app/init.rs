@@ -3,7 +3,7 @@ use super::history_palette::HistoryState;
 use super::palette::PaletteState;
 use super::search::SearchState;
 use super::settings::SettingsForm;
-use super::{ports_panel, problems, system_panel, App};
+use super::{container_panel, ports_panel, problems, system_panel, App};
 use crate::fonts::FontCatalog;
 use crate::llm::new_session_id;
 use crate::persistence::{self, SessionState};
@@ -144,6 +144,7 @@ impl App {
             ssh_picker: None,
             system: system_panel::SystemState::new(),
             ports: ports_panel::PortsState::new(),
+            containers: container_panel::ContainerState::new(),
         };
         app.apply_appearance(&cc.egui_ctx);
         Ok(app)

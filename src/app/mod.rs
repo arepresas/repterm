@@ -2,6 +2,7 @@ mod appearance;
 mod block_ui;
 mod chat;
 mod chat_ui;
+mod container_panel;
 mod context;
 mod exec_run;
 mod footer;
@@ -119,6 +120,7 @@ pub struct App {
     ssh_picker: Option<ssh_picker::SshPickerState>,
     system: system_panel::SystemState,
     ports: ports_panel::PortsState,
+    containers: container_panel::ContainerState,
 }
 impl App {
     fn add_tab(&mut self, ctx: &egui::Context) {
@@ -251,7 +253,7 @@ impl eframe::App for App {
         let pending_close = self.pending_close_pane.is_some();
         let workflow_preview_open = self.workflow_preview.is_some();
         let ssh_picker_open = self.ssh_picker.is_some();
-        let system_open = self.system.open || self.ports.open;
+        let system_open = self.system.open || self.ports.open || self.containers.open;
 
         let search_can_open = !self.tabs.chat_open()
             && !self.settings_open
@@ -324,6 +326,7 @@ impl eframe::App for App {
         self.poll_exec(ctx);
         self.poll_system(ctx);
         self.poll_ports(ctx);
+        self.poll_containers(ctx);
 
         let events: Vec<_> = self.tabs.try_iter().take(256).collect();
         let theme = self.theme.clone();
@@ -404,6 +407,7 @@ impl eframe::App for App {
         self.show_pending_exec(ctx);
         self.show_system_panel(ctx);
         self.show_ports_panel(ctx);
+        self.show_container_panel(ctx);
         if self.tabs.chat_open() {
             self.show_chat(ui);
         } else {

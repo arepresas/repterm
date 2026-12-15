@@ -29,6 +29,7 @@ independent; the UI state and `eframe` integration live under `src/app/`.
 | `src/app/palette.rs` | Command palette for workspaces, tabs, git, AI and settings | Palette selection changes workspace, tab, branch or app state |
 | `src/app/settings.rs` | Settings dialog/form (`SettingsForm` owns form-only state), model loading, save/cancel flow | Settings fields or validation change |
 | `src/app/ssh_picker.rs` | SSH host picker, startup command, remote marker opt-in | SSH selection or connection UI changes |
+| `src/app/container_panel/` | Container and Kubernetes panel state, tabs, confirmations, and command-tab opening | Container/kubectl workflow changes |
 
 Supporting modules outside `src/app/` keep their existing responsibilities:
 
@@ -48,6 +49,7 @@ Supporting modules outside `src/app/` keep their existing responsibilities:
 - `src/settings.rs` owns settings persistence.
 - `src/ssh.rs` owns `~/.ssh/config` parsing, SSH argument construction and the
   opt-in remote marker protocol carried over the encrypted SSH PTY.
+- `src/containers.rs` owns Docker/Podman/kubectl detection, output parsing, target validation, and command construction for the container panel.
 
 Types moved out of the old `app.rs` are re-exported from `src/app/mod.rs`, so
 `crate::app::{ChatState, PermissionDecision, PermissionRequest, ToolTurn}` keeps

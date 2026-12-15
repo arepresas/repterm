@@ -44,7 +44,7 @@ impl App {
         let palette_open = self.palette.open;
         let history_palette_open = self.history.palette.open;
         let workflow_preview_open = self.workflow_preview.is_some();
-        let system_open = self.system.open || self.ports.open;
+        let system_open = self.system.open || self.ports.open || self.containers.open;
         let links_enabled = self.settings.links_enabled;
         let editor_command = self.settings.editor_command.clone();
         let home = std::env::var("HOME").ok();
