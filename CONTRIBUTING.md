@@ -143,14 +143,31 @@ scripts/coverage.sh
 ```
 
 It runs `NEXTEST_PROFILE=ci cargo llvm-cov nextest --workspace --lcov --output-path lcov.info`
-and fails when line coverage for the initial target modules (`src/tools.rs`,
-`src/llm.rs`, `src/gitinfo.rs`) is below the current threshold (70% at 0.5.0).
+and fails when line coverage for the critical domain modules (`src/tools.rs`,
+`src/llm.rs`, `src/gitinfo.rs`, `src/exec.rs`, `src/persistence.rs`,
+`src/workflows.rs`, and `src/blocks.rs`) is below the current threshold.
 (Do not pass `--profile ci` to `cargo llvm-cov`: it selects the Cargo profile,
 not the nextest one.)
-The threshold ratchets by +2% per minor release until it reaches 85%; override
-it locally with `COVERAGE_THRESHOLD=...`. Override `COVERAGE_SCOPE` to widen the
-gate to other files. The full workspace report is written to `lcov.info` for
-browsing and future expansion.
+The threshold starts at 70% at 0.5.0 and ratchets by +2% per minor release
+until it reaches 85% (76% at 0.8.0). Add targeted policy, persistence, parsing,
+or bookmark tests when a release raises the bar; do not weaken the gate for
+GUI-only or E2E code. Coverage is still collected for the whole workspace, but
+display-dependent GUI modules and the ignored E2E suite stay outside the gate.
+
+Line coverage recorded when the scope was expanded in #156 (0.8.0):
+
+| Module | Line coverage |
+| --- | --- |
+| `src/exec.rs` | 95.7% (786/821) |
+| `src/persistence.rs` | 96.3% (591/614) |
+| `src/workflows.rs` | 88.9% (1118/1258) |
+| `src/blocks.rs` | 99.3% (602/606) |
+| Enforced scope (seven modules) | 89.1% (6018/6754) |
+
+Override the threshold locally with `COVERAGE_THRESHOLD=...`. Override
+`COVERAGE_SCOPE` to inspect a narrower or wider set of files. The full workspace
+report is written to `lcov.info` for browsing and future expansion, and the
+script prints a per-module breakdown for the enforced scope.
 To browse the report interactively:
 
 ```bash

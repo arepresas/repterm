@@ -10,6 +10,7 @@ fn ci_helper_scripts() {
     for runner in [
         "scripts/ci/tests/run.sh",
         "scripts/ci/tests/audit-report.sh",
+        "scripts/ci/tests/coverage.sh",
     ] {
         let status = Command::new("bash")
             .arg(root.join(runner))
