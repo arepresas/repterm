@@ -432,10 +432,15 @@ mod unix {
             Err(err) if err.kind() == io::ErrorKind::NotFound => {}
             Err(err) => return Err(err),
         }
-        let tmp_mode: libc::mode_t = permissions.as_ref().map_or(0o666, |perms| {
-            use std::os::unix::fs::PermissionsExt;
-            perms.mode() & 0o7777
-        });
+        #[allow(clippy::useless_conversion)] // mode_t is u32 on Linux, u16 on macOS
+        let tmp_mode: libc::mode_t = permissions
+            .as_ref()
+            .map_or(0o666, |perms| {
+                use std::os::unix::fs::PermissionsExt;
+                perms.mode() & 0o7777
+            })
+            .try_into()
+            .unwrap_or(0o666);
         let mut tmp_name = temp_name_for(name)?;
         let tmp_fd = loop {
             let fd = unsafe {
@@ -447,7 +452,7 @@ mod unix {
                         | libc::O_EXCL
                         | libc::O_NOFOLLOW
                         | libc::O_CLOEXEC,
-                    tmp_mode as libc::c_uint,
+                    tmp_mode,
                 )
             };
             if fd >= 0 {
