@@ -73,6 +73,10 @@ pub struct CommandBlock {
     /// output. Kept in memory only, like the raw output copy.
     #[serde(skip)]
     pub diagnostics: Vec<crate::diagnostics::Diagnostic>,
+    /// Structured test-runner summary parsed from the captured output. Also
+    /// in memory only, and refreshed while a test command is still running.
+    #[serde(skip)]
+    pub test_results: Option<crate::test_results::TestSummary>,
 }
 
 impl CommandBlock {
@@ -159,6 +163,7 @@ impl BlockStore {
             bookmarked: false,
             collapsed: false,
             diagnostics: Vec::new(),
+            test_results: None,
         });
         self.trim();
         id
@@ -186,10 +191,28 @@ impl BlockStore {
         block.output_lines = output_lines;
         block.displayed_lines = displayed_lines;
         block.diagnostics = crate::diagnostics::parse(&output);
+        block.test_results = crate::test_results::parse(&output);
         block.output = output;
         block.end_line = end_line;
         block.collapsed = displayed_lines > AUTO_COLLAPSE_LINES;
         true
+    }
+
+    /// Refreshes a still-running block with the output captured so far. The
+    /// stored copy stays bounded to the tail and only the test summary is
+    /// parsed live so long-running test commands show progress before they end.
+    pub fn update_streaming(&mut self, id: u64, output: impl Into<String>) {
+        let output = truncate_output(output.into());
+        let output_lines = output.lines().count();
+        let Some(block) = self.blocks.iter_mut().find(|block| block.id == id) else {
+            return;
+        };
+        if block.ended_ms.is_some() {
+            return;
+        }
+        block.output_lines = output_lines;
+        block.test_results = crate::test_results::parse(&output);
+        block.output = output;
     }
 
     fn finish_active(&mut self, code: Option<i32>, now_ms: u64) {
@@ -474,6 +497,7 @@ mod tests {
             bookmarked: false,
             collapsed: false,
             diagnostics: Vec::new(),
+            test_results: None,
         }
     }
 
@@ -510,6 +534,59 @@ mod tests {
         assert_eq!(
             block.diagnostics[0].location().as_deref(),
             Some("src/main.rs:12:5")
+        );
+    }
+
+    #[test]
+    fn finishing_a_block_parses_structured_test_results() {
+        let mut store = BlockStore::default();
+        let id = store.begin("cargo test", Some("/repo".to_owned()), None, 1_000);
+        let output = "\
+running 2 tests
+test tests::adds ... ok
+test tests::fails ... FAILED
+
+failures:
+    tests::fails
+
+test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+";
+        assert!(store.finish(id, Some(101), output, None, 1_500));
+        let results = store
+            .block(id)
+            .unwrap()
+            .test_results
+            .as_ref()
+            .expect("test summary should be attached");
+        assert_eq!(results.passed, 1);
+        assert_eq!(results.failed, 1);
+        assert_eq!(results.failures[0].name, "tests::fails");
+    }
+
+    #[test]
+    fn streaming_updates_show_partial_test_results_before_finish() {
+        let mut store = BlockStore::default();
+        let id = store.begin("cargo test", Some("/repo".to_owned()), None, 1_000);
+        store.update_streaming(id, "running 2 tests\ntest tests::adds ... ok\n");
+        let block = store.block(id).unwrap();
+        assert_eq!(block.status(), BlockStatus::Running);
+        let partial = block.test_results.as_ref().unwrap();
+        assert_eq!(partial.passed, 1);
+        assert_eq!(partial.failed, 0);
+        assert!(store.finish(id, Some(1), "test tests::adds ... FAILED", None, 1_500));
+        let block = store.block(id).unwrap();
+        assert_eq!(block.test_results.as_ref().unwrap().failed, 1);
+        // A late streaming sample must not overwrite the finished block.
+        store.update_streaming(id, "running 0 tests");
+        assert_eq!(
+            store
+                .block(id)
+                .unwrap()
+                .test_results
+                .as_ref()
+                .unwrap()
+                .failed,
+            1
         );
     }
 

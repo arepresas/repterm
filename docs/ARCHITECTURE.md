@@ -49,6 +49,8 @@ Supporting modules outside `src/app/` keep their existing responsibilities:
 - `src/settings.rs` owns settings persistence.
 - `src/ssh.rs` owns `~/.ssh/config` parsing, SSH argument construction and the
   opt-in remote marker protocol carried over the encrypted SSH PTY.
+- `src/test_results.rs` owns local test-result parsing, structured summaries, and
+  quoted targeted rerun command generation for command blocks.
 - `src/containers.rs` owns Docker/Podman/kubectl detection, output parsing, target validation, and command construction for the container panel.
 
 Types moved out of the old `app.rs` are re-exported from `src/app/mod.rs`, so

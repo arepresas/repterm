@@ -1,8 +1,11 @@
 //! Thin command-block gutter and hover toolbar.
 
+use super::exec_run::PendingExec;
 use super::App;
 use crate::blocks::{explain_prompt, now_millis, BlockStatus, CommandBlock, AUTO_COLLAPSE_LINES};
+use crate::exec::{self, ExecDecision, ExecPolicy};
 use crate::tabs::Pane;
+use crate::test_results::RerunTarget;
 use crate::theme::Theme;
 use alacritty_terminal::grid::Dimensions;
 use egui_term::BackendCommand;
@@ -16,6 +19,11 @@ pub(super) enum BlockAction {
     Bookmark(u64),
     Jump(u64),
     ToggleCollapsed(u64),
+    RerunTest {
+        id: u64,
+        failure: usize,
+        target: RerunTarget,
+    },
 }
 
 /// Draws the gutter dots and a toolbar for the hovered block. The terminal
@@ -30,7 +38,14 @@ pub(super) fn show(
     if pane.blocks.is_empty() {
         pane.block_hover = None;
         pane.block_toolbar = None;
+        pane.block_failures_open = None;
         return None;
+    }
+    if pane
+        .block_failures_open
+        .is_some_and(|id| pane.blocks.block(id).is_none())
+    {
+        pane.block_failures_open = None;
     }
 
     let (cell_height, display_offset, screen_lines) = {
@@ -206,6 +221,12 @@ pub(super) fn show(
     }
 
     let pos = egui::pos2(rect.left() + 16.0, rect.top() + 4.0);
+    let failures_expanded = pane.block_failures_open == Some(hovered)
+        && block
+            .test_results
+            .as_ref()
+            .is_some_and(|summary| !summary.failures.is_empty());
+    let mut toggle_failures = false;
     let mut clicked = None;
     let area = egui::Area::new(egui::Id::unique((
         "repterm-block-toolbar",
@@ -217,6 +238,7 @@ pub(super) fn show(
     .constrain_to(rect)
     .show(&ctx, |ui| {
         egui::Frame::popup(ui.style()).show(ui, |ui| {
+            ui.set_max_width((rect.width() - 32.0).max(250.0));
             ui.horizontal(|ui| {
                 ui.label(format!(
                     "{} {}",
@@ -224,6 +246,27 @@ pub(super) fn show(
                     clip(&block.command, 34)
                 ));
                 ui.weak(block_summary(&block));
+                if let Some(summary) = &block.test_results {
+                    ui.separator();
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "{} · {}",
+                            summary.runner.label(),
+                            summary.label()
+                        ))
+                        .small(),
+                    );
+                    if !summary.failures.is_empty() {
+                        let label = if failures_expanded {
+                            format!("Hide failures ({})", summary.failures.len())
+                        } else {
+                            format!("Failures ({})", summary.failures.len())
+                        };
+                        if ui.small_button(label).clicked() {
+                            toggle_failures = true;
+                        }
+                    }
+                }
                 if ui.small_button("Copy output").clicked() {
                     clicked = Some(BlockAction::CopyOutput(hovered));
                 }
@@ -256,8 +299,66 @@ pub(super) fn show(
                     clicked = Some(BlockAction::ToggleCollapsed(hovered));
                 }
             });
+            if let Some(summary) = &block.test_results {
+                if failures_expanded && !summary.failures.is_empty() {
+                    ui.separator();
+                    egui::ScrollArea::vertical()
+                        .max_height(180.0)
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| {
+                            for (index, failure) in summary.failures.iter().enumerate() {
+                                ui.horizontal(|ui| {
+                                    let label = ui.add(
+                                        egui::Label::new(
+                                            egui::RichText::new(clip(&failure.name, 56))
+                                                .monospace(),
+                                        )
+                                        .wrap_mode(egui::TextWrapMode::Truncate),
+                                    );
+                                    label.on_hover_text(&failure.name);
+                                    if let Some(file) = &failure.file {
+                                        ui.weak(clip(file, 36)).on_hover_text(file);
+                                    }
+                                    if let Some(command) = summary.rerun_test_command(failure) {
+                                        if ui
+                                            .small_button("Rerun test")
+                                            .on_hover_text(format!("Run: {command}"))
+                                            .clicked()
+                                        {
+                                            clicked = Some(BlockAction::RerunTest {
+                                                id: hovered,
+                                                failure: index,
+                                                target: RerunTarget::Test,
+                                            });
+                                        }
+                                    }
+                                    if let Some(command) = summary.rerun_file_command(failure) {
+                                        if ui
+                                            .small_button("Rerun file")
+                                            .on_hover_text(format!("Run: {command}"))
+                                            .clicked()
+                                        {
+                                            clicked = Some(BlockAction::RerunTest {
+                                                id: hovered,
+                                                failure: index,
+                                                target: RerunTarget::File,
+                                            });
+                                        }
+                                    }
+                                });
+                            }
+                        });
+                }
+            }
         });
     });
+    if toggle_failures {
+        pane.block_failures_open = if failures_expanded {
+            None
+        } else {
+            Some(hovered)
+        };
+    }
     pane.block_toolbar = Some(area.response.rect);
     action = clicked.or(action);
     action
@@ -279,6 +380,11 @@ impl App {
             BlockAction::Bookmark(id) => (id, BlockKind::Bookmark),
             BlockAction::Jump(id) => (id, BlockKind::Jump),
             BlockAction::ToggleCollapsed(id) => (id, BlockKind::ToggleCollapsed),
+            BlockAction::RerunTest {
+                id,
+                failure,
+                target,
+            } => (id, BlockKind::RerunTest { failure, target }),
         };
         let Some(block) = self
             .tabs
@@ -357,6 +463,87 @@ impl App {
                     }
                 }
             }
+            BlockKind::RerunTest { failure, target } => {
+                let Some(summary) = block.test_results.as_ref() else {
+                    return;
+                };
+                let Some(failure) = summary.failures.get(failure) else {
+                    return;
+                };
+                let Some(command) = summary.rerun_command(failure, target) else {
+                    log::warn!("test rerun command could not be generated");
+                    return;
+                };
+                self.run_test_rerun(pane_id, &command, ctx);
+            }
+        }
+        ctx.request_repaint();
+    }
+
+    /// Runs a generated test-rerun command. When agent execute mode is on,
+    /// the same command policy and approval card apply as for any other
+    /// generated command; otherwise this follows the normal manual command
+    /// block rerun path at an idle prompt.
+    fn run_test_rerun(&mut self, pane_id: u64, command: &str, ctx: &egui::Context) {
+        if command.trim().is_empty() {
+            return;
+        }
+        if self.settings.agent_exec {
+            // Same busy guard as run_after_policy: never start a non-tool
+            // exec (or overwrite pending_exec) while a chat turn is active.
+            if self.chat.rx.is_some()
+                || self.chat.turn.is_some()
+                || self.chat.running_exec.is_some()
+                || self.chat.pending_exec.is_some()
+            {
+                self.chat.error = Some("Wait for the current chat turn to finish".to_owned());
+                ctx.request_repaint();
+                return;
+            }
+            let policy = ExecPolicy::from_config(&self.settings.exec_allowlist);
+            let cwd = self
+                .active_cwd()
+                .map(std::path::PathBuf::from)
+                .unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
+            let cwd = std::fs::canonicalize(&cwd).unwrap_or(cwd);
+            match policy.evaluate(command) {
+                ExecDecision::Allow => {
+                    let pending = PendingExec {
+                        command: command.to_owned(),
+                        cwd,
+                        pane_id,
+                    };
+                    if let Err(err) = self.start_code_block_exec(pending, ExecDecision::Allow, ctx)
+                    {
+                        log::warn!("test rerun failed: {err}");
+                    }
+                }
+                ExecDecision::Prompt => {
+                    self.chat.pending_exec = Some(PendingExec {
+                        command: command.to_owned(),
+                        cwd,
+                        pane_id,
+                    });
+                }
+                ExecDecision::Deny => {
+                    exec::audit(command, &cwd, ExecDecision::Deny, policy.risk(command));
+                    log::warn!(
+                        "test rerun denied by command policy: {}",
+                        exec::deny_reason(command).unwrap_or("denied")
+                    );
+                }
+                ExecDecision::Cancel | ExecDecision::Approve | ExecDecision::SessionAllow => {}
+            }
+            ctx.request_repaint();
+            return;
+        }
+        if !self.tabs.pane_at_prompt(pane_id) {
+            log::warn!("test rerun cannot run while the shell is busy");
+            return;
+        }
+        if let Some(pane) = self.tabs.pane_mut(pane_id) {
+            pane.backend
+                .process_command(BackendCommand::Write(format!("{command}\n").into_bytes()));
         }
         ctx.request_repaint();
     }
@@ -371,6 +558,7 @@ enum BlockKind {
     Bookmark,
     Jump,
     ToggleCollapsed,
+    RerunTest { failure: usize, target: RerunTarget },
 }
 
 struct BlockView {
@@ -390,6 +578,7 @@ struct BlockView {
     duration_ms: Option<u64>,
     output_lines: usize,
     displayed_lines: usize,
+    test_summary: Option<String>,
 }
 
 impl BlockView {
@@ -441,12 +630,21 @@ impl BlockView {
                 }),
             output_lines: block.output_lines,
             displayed_lines: block.displayed_lines,
+            test_summary: block
+                .test_results
+                .as_ref()
+                .map(|summary| format!("{} · {}", summary.runner.label(), summary.label())),
         })
     }
 
     fn tooltip(&self) -> String {
+        let summary = self
+            .test_summary
+            .as_deref()
+            .map(|summary| format!(" · {summary}"))
+            .unwrap_or_default();
         format!(
-            "{} · {} · exit {} · {} · {} lines",
+            "{} · {} · exit {} · {} · {} lines{}",
             clip(&self.command, 60),
             self.status.label(),
             self.exit_code
@@ -459,7 +657,8 @@ impl BlockView {
                     }
                 }),
             format_duration(self.duration_ms),
-            self.displayed_lines.max(self.output_lines)
+            self.displayed_lines.max(self.output_lines),
+            summary
         )
     }
 
