@@ -725,7 +725,7 @@ pub fn format_relative_ms(offset_ms: u64) -> String {
 fn screen_row_hashes(content: &RenderableContent) -> Vec<u64> {
     let screen = content.grid.screen_lines();
     let columns = content.grid.columns();
-    (0..screen as i32)
+    let mut hashes: Vec<u64> = (0..screen as i32)
         .map(|line| {
             let row = &content.grid[Line(line)];
             let mut hash = 0xcbf2_9ce4_8422_2325u64;
@@ -735,7 +735,16 @@ fn screen_row_hashes(content: &RenderableContent) -> Vec<u64> {
             }
             hash
         })
-        .collect()
+        .collect();
+    let mut blank = 0xcbf2_9ce4_8422_2325u64;
+    for _ in 0..columns {
+        blank ^= u64::from(' ' as u32);
+        blank = blank.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    while hashes.last() == Some(&blank) {
+        hashes.pop();
+    }
+    hashes
 }
 
 fn scroll_delta(prev_history: usize, prev_rows: &[u64], history: usize, rows: &[u64]) -> i64 {
@@ -757,7 +766,7 @@ fn screen_scroll_delta(prev: &[u64], current: &[u64]) -> usize {
     }
     for shift in 1..len {
         let overlap = len - shift;
-        if overlap < 2 {
+        if overlap == 0 {
             break;
         }
         if (0..overlap).all(|index| prev[index + shift] == current[index]) {
@@ -785,8 +794,15 @@ mod tests {
     }
 
     fn terminal(columns: usize, lines: usize) -> Term<VoidListener> {
+        terminal_with_history(columns, lines, Config::default().scrolling_history)
+    }
+
+    fn terminal_with_history(columns: usize, lines: usize, history: usize) -> Term<VoidListener> {
         Term::new(
-            Config::default(),
+            Config {
+                scrolling_history: history,
+                ..Config::default()
+            },
             &TermSize::new(columns, lines),
             VoidListener,
         )
@@ -1022,6 +1038,25 @@ mod tests {
         );
         assert!(log.line(id).unwrap().bookmarked);
         assert_eq!(log.bookmark_count(), 1);
+    }
+
+    #[test]
+    fn capped_scrollback_keeps_capturing_real_crlf_output() {
+        let mut term = terminal_with_history(24, 3, 2);
+        let mut log = LogFollow::new();
+        log.start();
+        for index in 0..12 {
+            write(&mut term, &format!("INFO line-{index}\r\n"));
+            log.ingest_content(&renderable(&mut term), index);
+        }
+        let captured = texts(&log);
+        for index in 0..12 {
+            let expected = format!("INFO line-{index}");
+            assert!(
+                captured.contains(&expected.as_str()),
+                "missing {expected} in {captured:?}"
+            );
+        }
     }
 
     #[test]
