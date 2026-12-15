@@ -251,10 +251,19 @@ impl ProjectEnvironment {
     }
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct ParsedEnvironment {
     pub vars: BTreeMap<String, String>,
     pub unset: BTreeSet<String>,
+}
+
+impl std::fmt::Debug for ParsedEnvironment {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ParsedEnvironment")
+            .field("vars", &self.vars.keys().collect::<Vec<_>>())
+            .field("unset", &self.unset)
+            .finish()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1259,6 +1268,23 @@ mod tests {
             !redact_env_value("HTTP_HEADERS", "Authorization: Basic dXNlcjpwYXNz")
                 .contains("dXNlcjpwYXNz")
         );
+    }
+
+    #[test]
+    fn parsed_environment_debug_does_not_leak_values() {
+        let parsed = ParsedEnvironment {
+            vars: BTreeMap::from([
+                ("API_TOKEN".to_owned(), "hunter2".to_owned()),
+                ("PUBLIC".to_owned(), "visible".to_owned()),
+            ]),
+            unset: BTreeSet::from(["REMOVED".to_owned()]),
+        };
+        let debug = format!("{parsed:?}");
+        assert!(debug.contains("API_TOKEN"));
+        assert!(debug.contains("PUBLIC"));
+        assert!(debug.contains("REMOVED"));
+        assert!(!debug.contains("hunter2"));
+        assert!(!debug.contains("visible"));
     }
 
     #[cfg(unix)]

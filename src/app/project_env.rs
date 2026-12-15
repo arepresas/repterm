@@ -533,6 +533,9 @@ impl App {
             if self.project_env.loading.is_some() {
                 self.cancel_project_env_load();
             }
+            // Raw values are only needed while this dialog is open; drop
+            // them on close instead of retaining secrets indefinitely.
+            self.project_env.loaded = None;
             self.project_env.open = false;
         }
     }
