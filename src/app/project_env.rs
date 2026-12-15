@@ -481,6 +481,9 @@ impl App {
                             .show(ui, |ui| {
                                 for change in &loaded.changes {
                                     let line = match &change.value {
+                                        Some(_) if change.redacted => {
+                                            format!("+ {}=<redacted>", change.name)
+                                        }
                                         Some(value) => format!("+ {}={value}", change.name),
                                         None => format!("- {}", change.name),
                                     };
@@ -530,8 +533,12 @@ impl App {
             self.open_tab_in_environment(ctx);
         }
         if close {
-            if self.project_env.loading.is_some() {
+            if self.project_env.loading.take().is_some() {
                 self.cancel_project_env_load();
+                // Invalidate any in-flight result: a worker that already
+                // queued Ok must not store raw values after the dialog
+                // closed. Bumping seq makes poll drop it.
+                self.project_env.seq = self.project_env.seq.wrapping_add(1);
             }
             // Raw values are only needed while this dialog is open; drop
             // them on close instead of retaining secrets indefinitely.
