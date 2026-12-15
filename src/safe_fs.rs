@@ -19,7 +19,7 @@ mod unix {
     use super::ListEntry;
     use std::ffi::{CStr, CString, OsStr};
     use std::fs::File;
-    use std::io;
+    use std::io::{self, Write};
     #[cfg(target_os = "linux")]
     use std::os::fd::RawFd;
     use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd};
@@ -342,6 +342,7 @@ mod unix {
         )
     }
 
+    #[allow(dead_code)]
     pub fn open_write(target: &Path, cwd: &Path) -> io::Result<File> {
         open_target_file(
             target,
@@ -352,6 +353,7 @@ mod unix {
         )
     }
 
+    #[allow(dead_code)]
     pub fn open_edit(target: &Path, cwd: &Path) -> io::Result<File> {
         open_target_file(
             target,
@@ -360,6 +362,120 @@ mod unix {
             0,
             false,
         )
+    }
+
+    fn temp_name_for(name: &OsStr) -> io::Result<CString> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static SEQUENCE: AtomicU64 = AtomicU64::new(0);
+        let seq = SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let pid = std::process::id();
+        let base = name.to_string_lossy();
+        let stem: String = base.chars().take(64).collect();
+        CString::new(format!(".{stem}.repterm-tmp-{pid}-{seq}"))
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid temp name"))
+    }
+
+    /// Atomically replaces `target` with `bytes` anchored to `cwd`: the parent
+    /// directory is opened once (no-follow, creating missing components with
+    /// `mkdirat`), the temp file is created `O_EXCL|O_NOFOLLOW` inside that
+    /// descriptor, synced, and `renameat` swaps it over the final component.
+    /// A parent swapped for a symlink after the anchor opens cannot redirect
+    /// the write, because every operation uses the retained parent fd.
+    pub fn write_atomic(target: &Path, cwd: &Path, bytes: &[u8]) -> io::Result<()> {
+        let anchor = anchor_for(target, cwd)?;
+        let name = anchor.relative.file_name().ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, "target is not a file path")
+        })?;
+        let name_c = CString::new(name.as_bytes())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid file name"))?;
+        let parent_relative = anchor.relative.parent().unwrap_or_else(|| Path::new(""));
+        let parent = open_dir_relative(&anchor.base, parent_relative, true)?;
+        // Preserve existing permissions; refuse non-regular/hard-linked targets.
+        let mut permissions: Option<libc::mode_t> = None;
+        match open_file_at(
+            &parent,
+            name,
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK,
+            0,
+        ) {
+            Ok(existing) => {
+                let meta = existing.metadata()?;
+                if !meta.is_file() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "target is not a regular file",
+                    ));
+                }
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::MetadataExt;
+                    if meta.nlink() > 1 {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            "hard-linked targets are refused",
+                        ));
+                    }
+                }
+                permissions = Some(meta.permissions().mode());
+                // Respect the target's write permission/ACL before replacing
+                // it: opening for write fails on a read-only target (EACCES).
+                drop(open_file_at(
+                    &parent,
+                    name,
+                    libc::O_WRONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK,
+                    0,
+                )?);
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err),
+        }
+        use std::os::unix::fs::PermissionsExt;
+        let tmp_name = temp_name_for(name)?;
+        let tmp_fd = unsafe {
+            libc::openat(
+                parent.as_raw_fd(),
+                tmp_name.as_ptr(),
+                libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                0o666,
+            )
+        };
+        if tmp_fd < 0 {
+            return Err(errno());
+        }
+        let mut tmp_file = unsafe { File::from(OwnedFd::from_raw_fd(tmp_fd)) };
+        let cleanup = |parent: &OwnedFd, tmp_name: &CStr| unsafe {
+            libc::unlinkat(parent.as_raw_fd(), tmp_name.as_ptr(), 0);
+        };
+        let write_result = (|| -> io::Result<()> {
+            tmp_file.write_all(bytes)?;
+            if let Some(mode) = permissions {
+                tmp_file.set_permissions(std::fs::Permissions::from_mode(mode))?;
+            }
+            tmp_file.sync_all()?;
+            Ok(())
+        })();
+        if let Err(err) = write_result {
+            drop(tmp_file);
+            cleanup(&parent, &tmp_name);
+            return Err(err);
+        }
+        drop(tmp_file);
+        let renamed = unsafe {
+            libc::renameat(
+                parent.as_raw_fd(),
+                tmp_name.as_ptr(),
+                parent.as_raw_fd(),
+                name_c.as_ptr(),
+            )
+        };
+        if renamed < 0 {
+            let err = errno();
+            cleanup(&parent, &tmp_name);
+            return Err(err);
+        }
+        // Best-effort directory sync so the rename itself is durable.
+        let _ = unsafe { libc::fsync(parent.as_raw_fd()) };
+        Ok(())
     }
 
     struct DirHandle(*mut libc::DIR);
@@ -459,7 +575,8 @@ mod unix {
 }
 
 #[cfg(unix)]
-pub use unix::{list_dir, open_edit, open_read, open_write};
+#[allow(unused_imports)]
+pub use unix::{list_dir, open_edit, open_read, open_write, write_atomic};
 
 #[cfg(not(unix))]
 use std::path::Path;
@@ -489,6 +606,11 @@ pub fn open_edit(_target: &Path, _cwd: &Path) -> std::io::Result<std::fs::File> 
 
 #[cfg(not(unix))]
 pub fn list_dir(_target: &Path, _cwd: &Path) -> std::io::Result<Vec<ListEntry>> {
+    unsupported()
+}
+
+#[cfg(not(unix))]
+pub fn write_atomic(_target: &Path, _cwd: &Path, _bytes: &[u8]) -> std::io::Result<()> {
     unsupported()
 }
 
