@@ -32,7 +32,7 @@ const HISTORY_LIMIT: usize = 20;
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Total wall-clock bound for model discovery, including reading the body.
-pub const MODEL_DISCOVERY_TIMEOUT: Duration = Duration::from_secs(30);
+pub const MODEL_DISCOVERY_TIMEOUT: Duration = REQUEST_TIMEOUT;
 
 /// Returns the process-wide HTTP agent. Cloning/reusing the same `ureq::Agent`
 /// keeps its connection pool shared without any mutable global state, while
@@ -924,7 +924,6 @@ mod tests {
         assert_eq!(config.timeouts().recv_response, Some(REQUEST_TIMEOUT));
         assert_eq!(config.timeouts().global, None);
         assert!(!config.http_status_as_error());
-        assert_eq!(MODEL_DISCOVERY_TIMEOUT, REQUEST_TIMEOUT);
     }
 
     #[test]
