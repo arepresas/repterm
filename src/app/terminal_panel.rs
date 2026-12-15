@@ -125,7 +125,7 @@ impl App {
                         .set_opacity(self.settings.opacity)
                         .set_cursor_style(cursor_style, cursor_blink)
                         .set_selection_requires_shift(selection_requires_shift)
-                        .set_links_enabled(links_enabled)
+                        .set_links_enabled(links_enabled || pane.remote.is_some())
                         .add_bindings(ctrl_backspace_bindings());
                     if focused {
                         terminal = terminal

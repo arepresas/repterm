@@ -276,6 +276,9 @@ pub fn ssh_args(alias: &str, startup_command: Option<&str>) -> Result<Vec<String
     ];
     args.push(alias.to_owned());
     if let Some(command) = command {
+        if command.starts_with('-') {
+            return Err(SshError::OptionLike);
+        }
         args.push(command.to_owned());
     }
     Ok(args)
@@ -701,6 +704,10 @@ Host staging backup
         assert_eq!(ssh_args("", None), Err(SshError::Empty));
         assert_eq!(
             ssh_args("-oProxyCommand=x", None),
+            Err(SshError::OptionLike)
+        );
+        assert_eq!(
+            ssh_args("prod", Some("-oProxyCommand=touch /tmp/pwned")),
             Err(SshError::OptionLike)
         );
         assert_eq!(ssh_args("host name", None), Err(SshError::Invalid));

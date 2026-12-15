@@ -200,6 +200,9 @@ impl App {
     }
 
     fn open_problem(&self, problem: &Problem) {
+        if self.tabs.pane_remote(problem.pane_id).is_some() {
+            return;
+        }
         let Some(file) = problem.diagnostic.file.as_deref() else {
             return;
         };
