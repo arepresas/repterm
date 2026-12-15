@@ -778,6 +778,27 @@ fn contains_secret_pattern(text: &str) -> bool {
         || lower.contains("github_pat_")
         || has_userinfo_secret(&lower)
         || has_password_flag(&lower)
+        || has_sensitive_assignment(text)
+}
+
+/// Detects credential assignments in common text formats, including
+/// `PASSWORD = value`, `token: value` and `{"password":"value"}`.
+fn has_sensitive_assignment(text: &str) -> bool {
+    for (index, ch) in text.char_indices() {
+        if ch != '=' && ch != ':' {
+            continue;
+        }
+        let prefix = text[..index].trim_end();
+        let prefix = prefix.strip_suffix(['"', '\'']).unwrap_or(prefix);
+        let key = prefix
+            .rsplit(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+            .next()
+            .unwrap_or("");
+        if !key.is_empty() && sensitive_env_key(key) {
+            return true;
+        }
+    }
+    false
 }
 
 fn has_userinfo_secret(lower: &str) -> bool {
@@ -1005,6 +1026,7 @@ fn kill_process(child: &mut Child) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use std::sync::mpsc;
 
     fn temp_dir(name: &str) -> PathBuf {
@@ -1193,8 +1215,12 @@ mod tests {
             assert_eq!(change.value.as_deref(), Some("<redacted>"));
         }
         assert!(contains_secret_pattern("PASS=hunter2"));
+        assert!(!redact_sensitive_text("PASSWORD = hunter2").contains("hunter2"));
+        assert!(!redact_sensitive_text("token: hunter2").contains("hunter2"));
+        assert!(!redact_sensitive_text(r#"{"password":"hunter2"}"#).contains("hunter2"));
     }
 
+    #[cfg(unix)]
     #[test]
     fn loaded_environment_debug_and_errors_do_not_leak_values() {
         let source = ProjectEnvironment {
@@ -1234,6 +1260,7 @@ mod tests {
         assert!(message.contains("<redacted>"), "{message}");
     }
 
+    #[cfg(unix)]
     #[test]
     fn missing_tool_and_invalid_output_produce_actionable_errors() {
         let source = ProjectEnvironment {
@@ -1264,6 +1291,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn full_environment_output_keeps_only_changed_variables() {
         let source = ProjectEnvironment {
@@ -1292,6 +1320,7 @@ mod tests {
         assert!(!loaded.changes.iter().any(|change| change.name == "HOME"));
     }
 
+    #[cfg(unix)]
     #[test]
     fn cancellation_stops_a_running_tool_promptly() {
         let source = custom_source(ProjectEnvironmentKind::Direnv, "sh", &["-c", "sleep 30"]);
@@ -1320,6 +1349,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn timeout_stops_a_hung_tool_and_reports_the_command() {
         let source = custom_source(ProjectEnvironmentKind::Direnv, "sh", &["-c", "sleep 30"]);
@@ -1332,6 +1362,7 @@ mod tests {
         assert!(error.to_string().contains("timed out"), "{error}");
     }
 
+    #[cfg(unix)]
     #[test]
     fn timeout_and_cancel_do_not_block_on_descendant_holding_pipes() {
         let source = custom_source(

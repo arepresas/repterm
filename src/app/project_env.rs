@@ -220,6 +220,26 @@ impl App {
         }
     }
 
+    fn project_env_label_source(&self) -> Option<&ProjectEnvironment> {
+        let detected = &self.project_env.detected;
+        let loaded_source = self
+            .project_env
+            .loaded
+            .as_ref()
+            .map(|loaded| &loaded.source);
+        let loading_source = self
+            .project_env
+            .loading
+            .as_ref()
+            .map(|loading| &loading.source);
+        loaded_source
+            .and_then(|file| detected.iter().find(|source| &source.file == file))
+            .or_else(|| {
+                loading_source.and_then(|file| detected.iter().find(|source| &source.file == file))
+            })
+            .or_else(|| detected.first())
+    }
+
     pub(super) fn project_env_palette_label(&self) -> String {
         if let Some(active) = self.tabs.active_environment() {
             return format!(
@@ -228,7 +248,7 @@ impl App {
                 active.state.label()
             );
         }
-        if let Some(source) = self.project_env.detected.first() {
+        if let Some(source) = self.project_env_label_source() {
             let state = if self
                 .project_env
                 .loaded
@@ -259,7 +279,7 @@ impl App {
         if let Some(active) = self.tabs.active_environment() {
             return Some(active.badge());
         }
-        let source = self.project_env.detected.first()?;
+        let source = self.project_env_label_source()?;
         let state = if self
             .project_env
             .loaded
@@ -290,6 +310,11 @@ impl App {
             .project_env
             .selected
             .min(detected.len().saturating_sub(1));
+        let loading = self
+            .project_env
+            .loading
+            .as_ref()
+            .map(|loading| (loading.source.clone(), loading.label.clone()));
         let loaded = self
             .project_env
             .loaded
@@ -301,11 +326,6 @@ impl App {
                 changes: loaded.changes.clone(),
             });
         let active = self.tabs.active_environment().cloned();
-        let loading = self
-            .project_env
-            .loading
-            .as_ref()
-            .map(|loading| (loading.source.clone(), loading.label.clone()));
         let cancelling = self.project_env.loading.is_some() && self.project_env.cancel.is_none();
         let error = self.project_env.error.clone();
         let notice = self.project_env.notice.clone();
@@ -418,9 +438,19 @@ impl App {
                     ui.colored_label(theme.del(), error);
                 }
 
-                if let Some(loaded) = &loaded {
+                if let Some(loaded) = loaded.as_ref().filter(|loaded| {
+                    loading.is_none()
+                        && detected
+                            .get(selected)
+                            .is_some_and(|source| source.file == loaded.source)
+                }) {
                     ui.separator();
-                    ui.strong(format!("Loaded {}", loaded.kind.label()));
+                    let source_name = loaded
+                        .source
+                        .file_name()
+                        .and_then(|name| name.to_str())
+                        .unwrap_or("environment");
+                    ui.strong(format!("Loaded {} ({source_name})", loaded.kind.label()));
                     ui.weak(format!(
                         "{} variable(s), {} change(s). Sensitive values are shown as <redacted>.",
                         loaded.var_count,

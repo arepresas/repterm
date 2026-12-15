@@ -172,7 +172,9 @@ impl Tabs {
             .filter(|path| path.is_dir())
             .or_else(|| std::env::current_dir().ok());
         let mut backend_env = HashMap::new();
+        #[cfg_attr(not(unix), allow(unused_mut))]
         let mut launch_shell = shell.clone();
+        #[cfg_attr(not(unix), allow(unused_mut))]
         let mut launch_args = shell_args(&shell);
         if let Some(environment) = environment {
             backend_env.extend(
@@ -181,20 +183,29 @@ impl Tabs {
                     .iter()
                     .map(|(key, value)| (key.clone(), value.clone())),
             );
-            // alacritty_terminal only accepts extra variables. Prefixing the
-            // real shell with `env -u` removes variables that the tool asked
-            // to unset without putting any secret values in argv.
-            #[cfg(unix)]
             if !environment.unset.is_empty() {
-                let mut wrapped = Vec::new();
-                for key in &environment.unset {
-                    wrapped.push("-u".to_owned());
-                    wrapped.push(key.clone());
+                // alacritty_terminal only accepts extra variables. Prefixing
+                // the real shell with `env -u` removes variables that the tool
+                // asked to unset without putting any secret values in argv.
+                #[cfg(unix)]
+                {
+                    let mut wrapped = Vec::new();
+                    for key in &environment.unset {
+                        wrapped.push("-u".to_owned());
+                        wrapped.push(key.clone());
+                    }
+                    wrapped.push(shell.clone());
+                    wrapped.extend(launch_args);
+                    launch_shell = "env".to_owned();
+                    launch_args = wrapped;
                 }
-                wrapped.push(shell.clone());
-                wrapped.extend(launch_args);
-                launch_shell = "env".to_owned();
-                launch_args = wrapped;
+                #[cfg(not(unix))]
+                {
+                    return Err(Box::new(std::io::Error::new(
+                        std::io::ErrorKind::Unsupported,
+                        "unsetting environment variables when opening a new tab is not supported on this platform",
+                    )) as Box<dyn std::error::Error + Send + Sync>);
+                }
             }
         }
         let backend = TerminalBackend::new(

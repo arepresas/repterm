@@ -240,6 +240,7 @@ fn new_tab_applies_explicitly_loaded_project_environment() {
 
     let ctx = egui::Context::default();
     let cwd = tempfile::tempdir().unwrap();
+    let _guard = EnvGuard::set("REPTERM_PROJECT_ENV_REMOVE", "stale-value");
     let mut tabs = Tabs::new();
     let old_id = tabs
         .add_at(&ctx, Some(cwd.path().to_path_buf()), false)
@@ -256,12 +257,19 @@ fn new_tab_applies_explicitly_loaded_project_environment() {
         source: cwd.path().join(".envrc"),
         root: cwd.path().to_path_buf(),
         vars,
-        unset: BTreeSet::new(),
-        changes: vec![EnvChange {
-            name: "REPTERM_PROJECT_ENV_TEST".to_owned(),
-            value: Some("active-value".to_owned()),
-            redacted: false,
-        }],
+        unset: BTreeSet::from(["REPTERM_PROJECT_ENV_REMOVE".to_owned()]),
+        changes: vec![
+            EnvChange {
+                name: "REPTERM_PROJECT_ENV_TEST".to_owned(),
+                value: Some("active-value".to_owned()),
+                redacted: false,
+            },
+            EnvChange {
+                name: "REPTERM_PROJECT_ENV_REMOVE".to_owned(),
+                value: None,
+                redacted: false,
+            },
+        ],
     };
     let id = tabs
         .add_at_with_env(&ctx, Some(cwd.path().to_path_buf()), false, Some(&loaded))
@@ -280,13 +288,13 @@ fn new_tab_applies_explicitly_loaded_project_environment() {
         .unwrap()
         .backend_mut()
         .process_command(BackendCommand::Write(
-            b"printf 'project-env-%s\\n' \"$REPTERM_PROJECT_ENV_TEST\"\n".to_vec(),
+            b"printf 'project-env-%s remove-%s\\n' \"$REPTERM_PROJECT_ENV_TEST\" \"${REPTERM_PROJECT_ENV_REMOVE-unset-marker}\"\n".to_vec(),
         ));
     let deadline = Instant::now() + Duration::from_secs(10);
     let mut text = String::new();
     while Instant::now() < deadline {
         text = grid_text(&mut tabs, id);
-        if text.contains("project-env-active-value") {
+        if text.contains("project-env-active-value") && text.contains("remove-unset-marker") {
             break;
         }
         std::thread::sleep(Duration::from_millis(50));
@@ -294,6 +302,10 @@ fn new_tab_applies_explicitly_loaded_project_environment() {
     assert!(
         text.contains("project-env-active-value"),
         "new tab did not inherit the loaded environment; grid:\n{text}"
+    );
+    assert!(
+        text.contains("remove-unset-marker"),
+        "new tab retained a variable the environment asked to unset; grid:\n{text}"
     );
 
     tabs.set_active(old_id);
