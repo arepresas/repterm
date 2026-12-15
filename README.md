@@ -205,9 +205,10 @@ Each expanded failure offers **Rerun test** and, when the runner reports a
 file, **Rerun file**. Hovering either button shows the exact generated command;
 for example, Cargo uses `cargo test --test 'name' 'test::path' -- --exact`,
 pytest uses `pytest 'tests/test_app.py::test_name'`, Jest uses
-`jest 'src/app.test.js' -t 'test name'`, and Vitest uses
+`jest --runTestsByPath 'src/app.test.js' -t 'test name'`, and Vitest uses
 `vitest run 'src/app.test.ts' -t 'suite > test'`. Test names and paths are
-single-quoted for the shell. Rerunning runs in the active pane only at an idle
+single-quoted for the shell, and regex-based runner filters escape regex
+metacharacters. Rerunning runs in the active pane only at an idle
 shell prompt; with **Agent execute mode** enabled it goes through the normal
 command policy and approval card, which also displays the generated command.
 While a test command is still running, completed output rows update the summary

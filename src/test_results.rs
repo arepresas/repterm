@@ -105,7 +105,7 @@ impl TestSummary {
                 if name.is_empty() {
                     return None;
                 }
-                let node = if name.contains("::") {
+                let node = if name.contains("::") || name.ends_with(".py") {
                     name.to_owned()
                 } else if let Some(file) = file {
                     format!("{file}::{name}")
@@ -120,12 +120,12 @@ impl TestSummary {
                 }
                 let mut command = String::from("jest");
                 if let Some(file) = file {
-                    command.push(' ');
+                    command.push_str(" --runTestsByPath ");
                     command.push_str(&shell_quote(file));
                 }
                 if !name.is_empty() {
                     command.push_str(" -t ");
-                    command.push_str(&shell_quote(name));
+                    command.push_str(&shell_quote(&regex::escape(name)));
                 }
                 Some(command)
             }
@@ -140,7 +140,7 @@ impl TestSummary {
                 }
                 if !name.is_empty() {
                     command.push_str(" -t ");
-                    command.push_str(&shell_quote(name));
+                    command.push_str(&shell_quote(&regex::escape(name)));
                 }
                 Some(command)
             }
@@ -151,7 +151,7 @@ impl TestSummary {
                 let mut command = String::from("node --test");
                 if !name.is_empty() {
                     command.push_str(" --test-name-pattern ");
-                    command.push_str(&shell_quote(name));
+                    command.push_str(&shell_quote(&regex::escape(name)));
                 }
                 if let Some(file) = file {
                     command.push(' ');
@@ -170,7 +170,7 @@ impl TestSummary {
                 }
                 if !name.is_empty() {
                     command.push_str(" --grep ");
-                    command.push_str(&shell_quote(name));
+                    command.push_str(&shell_quote(&regex::escape(name)));
                 }
                 Some(command)
             }
@@ -186,7 +186,7 @@ impl TestSummary {
         match self.runner {
             TestRunner::Cargo => cargo_file_command(file),
             TestRunner::Pytest => Some(format!("pytest {}", shell_quote(file))),
-            TestRunner::Jest => Some(format!("jest {}", shell_quote(file))),
+            TestRunner::Jest => Some(format!("jest --runTestsByPath {}", shell_quote(file))),
             TestRunner::Vitest => Some(format!("vitest run {}", shell_quote(file))),
             TestRunner::NodeTest => Some(format!("node --test {}", shell_quote(file))),
             TestRunner::Mocha => Some(format!("mocha {}", shell_quote(file))),
@@ -217,6 +217,62 @@ fn cargo_target_flag(file: &str) -> Option<String> {
 fn cargo_file_command(file: &str) -> Option<String> {
     let flag = cargo_target_flag(file)?;
     Some(format!("cargo test {flag}"))
+}
+
+/// Whether a shell command line plausibly runs one of the supported test
+/// runners. Used to gate live progress parsing so ordinary commands do not
+/// sync and re-scan the terminal grid on every poll.
+pub fn command_looks_like_test_run(command: &str) -> bool {
+    command.split([';', '|', '&', '\n']).any(|segment| {
+        let tokens: Vec<&str> = segment.split_whitespace().collect();
+        let Some(program_index) = tokens.iter().position(|token| {
+            let assignment = token.split_once('=').is_some_and(|(name, _)| {
+                !name.is_empty()
+                    && name
+                        .chars()
+                        .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+            });
+            !assignment && !matches!(*token, "env" | "time" | "command" | "exec")
+        }) else {
+            return false;
+        };
+        let program = tokens[program_index]
+            .rsplit(['/', '\\'])
+            .next()
+            .unwrap_or(tokens[program_index]);
+        let args = &tokens[program_index + 1..];
+        match program {
+            "cargo" => {
+                args.first() == Some(&"test")
+                    || (args.first() == Some(&"nextest") && args.get(1) == Some(&"run"))
+            }
+            "pytest" | "py.test" | "jest" | "vitest" | "mocha" => true,
+            "node" => args
+                .iter()
+                .any(|arg| *arg == "--test" || arg.starts_with("--test-")),
+            "python" | "python3" | "py" => args
+                .windows(2)
+                .any(|pair| pair[0] == "-m" && matches!(pair[1], "pytest" | "unittest")),
+            "npm" => {
+                args.first().is_some_and(|arg| matches!(*arg, "test" | "t"))
+                    || (matches!(args.first(), Some(&"run") | Some(&"run-script"))
+                        && args.get(1).is_some_and(|script| script.starts_with("test")))
+            }
+            "yarn" | "pnpm" | "bun" => {
+                args.first().is_some_and(|arg| *arg == "test")
+                    || (matches!(args.first(), Some(&"run") | Some(&"run-script"))
+                        && args.get(1).is_some_and(|script| script.starts_with("test")))
+                    || args
+                        .first()
+                        .is_some_and(|arg| matches!(*arg, "jest" | "vitest" | "mocha"))
+            }
+            "npx" | "bunx" => args
+                .iter()
+                .find(|arg| !arg.starts_with('-'))
+                .is_some_and(|arg| matches!(*arg, "jest" | "vitest" | "mocha")),
+            _ => false,
+        }
+    })
 }
 
 /// Parses test results from captured command output. Returns `None` when the
@@ -767,13 +823,15 @@ fn parse_mocha(lines: &[&str]) -> Option<TestSummary> {
             }
             continue;
         }
-        if let Some(captures) = mocha_failure_regex().captures(line) {
-            let name = captures
-                .name("name")
-                .map(|m| m.as_str().trim())
-                .unwrap_or("");
-            if !name.is_empty() {
-                push_failure(&mut failures, name, None);
+        if summary.is_none() {
+            if let Some(captures) = mocha_failure_regex().captures(line) {
+                let name = captures
+                    .name("name")
+                    .map(|m| m.as_str().trim())
+                    .unwrap_or("");
+                if !name.is_empty() {
+                    push_failure(&mut failures, name, None);
+                }
             }
         }
     }
@@ -1370,11 +1428,11 @@ Time:        0.123 s
         );
         assert_eq!(
             summary.rerun_test_command(&summary.failures[0]).as_deref(),
-            Some("jest 'src/App.test.tsx' -t 'fails nicely'")
+            Some("jest --runTestsByPath 'src/App.test.tsx' -t 'fails nicely'")
         );
         assert_eq!(
             summary.rerun_file_command(&summary.failures[0]).as_deref(),
-            Some("jest 'src/App.test.tsx'")
+            Some("jest --runTestsByPath 'src/App.test.tsx'")
         );
 
         let non_verbose = "\
@@ -1473,16 +1531,23 @@ not ok 2 - fails numbers
 
   1 passing (7ms)
   1 failing
+
+  1) Array
+       fails index:
+     AssertionError: expected true to be false
 ";
         let summary = parse(output).expect("mocha output should parse");
         assert_eq!(summary.runner, TestRunner::Mocha);
         assert_eq!(summary.passed, 1);
         assert_eq!(summary.failed, 1);
         assert_eq!(summary.ignored, 0);
-        assert!(summary
-            .failures
-            .iter()
-            .any(|failure| failure.name == "fails index"));
+        assert_eq!(
+            summary.failures,
+            vec![FailedTest {
+                name: "fails index".to_owned(),
+                file: None,
+            }]
+        );
     }
 
     #[test]
@@ -1544,11 +1609,13 @@ Tests:       1 failed, 1 total
         );
         assert_eq!(
             summary.rerun_file_command(&summary.failures[0]).as_deref(),
-            Some("jest 'src/my app/a'\\''b.test.js'")
+            Some("jest --runTestsByPath 'src/my app/a'\\''b.test.js'")
         );
         assert_eq!(
             summary.rerun_test_command(&summary.failures[0]).as_deref(),
-            Some("jest 'src/my app/a'\\''b.test.js' -t 'handles '\\''quotes'\\'' and $HOME'")
+            Some(
+                "jest --runTestsByPath 'src/my app/a'\\''b.test.js' -t 'handles '\\''quotes'\\'' and \\$HOME'"
+            )
         );
 
         let pytest = "\
@@ -1565,6 +1632,100 @@ tests/my dir/test_app.py::test_bad FAILED [100%]
             summary.rerun_test_command(&summary.failures[0]).as_deref(),
             Some("pytest 'tests/my dir/test_app.py::test_bad'")
         );
+    }
+
+    #[test]
+    fn escapes_regex_metacharacters_in_runner_filters() {
+        let name = "adds (1 + 2) [fast].v1?";
+        let escaped = regex::escape(name);
+        let file = shell_quote("src/a+b.test.js");
+        let filter = shell_quote(&escaped);
+        for (runner, expected) in [
+            (
+                TestRunner::Jest,
+                format!("jest --runTestsByPath {file} -t {filter}"),
+            ),
+            (TestRunner::Vitest, format!("vitest run {file} -t {filter}")),
+            (
+                TestRunner::NodeTest,
+                format!("node --test --test-name-pattern {filter} {file}"),
+            ),
+            (TestRunner::Mocha, format!("mocha {file} --grep {filter}")),
+        ] {
+            let summary = TestSummary {
+                runner,
+                passed: 0,
+                failed: 1,
+                ignored: 0,
+                failures: vec![FailedTest {
+                    name: name.to_owned(),
+                    file: Some("src/a+b.test.js".to_owned()),
+                }],
+            };
+            assert_eq!(
+                summary.rerun_test_command(&summary.failures[0]).as_deref(),
+                Some(expected.as_str())
+            );
+        }
+    }
+
+    #[test]
+    fn pytest_collection_errors_rerun_the_file() {
+        let output = "\
+ERROR tests/test_x.py - ImportError: cannot import name 'missing'
+================= 1 error in 0.02s =================
+";
+        let summary = parse(output).expect("pytest collection error should parse");
+        assert_eq!(summary.failed, 1);
+        assert_eq!(summary.failures.len(), 1);
+        assert_eq!(summary.failures[0].name, "tests/test_x.py");
+        assert_eq!(
+            summary.rerun_test_command(&summary.failures[0]).as_deref(),
+            Some("pytest 'tests/test_x.py'")
+        );
+    }
+
+    #[test]
+    fn detects_plausible_test_commands_for_live_progress() {
+        for command in [
+            "cargo test",
+            "cargo test --lib tests::adds -- --exact",
+            "cargo nextest run",
+            "RUST_LOG=debug cargo test",
+            "pytest tests/test_app.py",
+            "python3 -m pytest -q",
+            "jest src/App.test.tsx",
+            "./node_modules/.bin/vitest run",
+            "npx mocha test/array.js",
+            "node --test spec/a.test.js",
+            "npm test",
+            "npm run test:unit",
+            "yarn test",
+            "pnpm run test",
+            "bun test",
+            "cd repo && cargo test",
+        ] {
+            assert!(
+                command_looks_like_test_run(command),
+                "should detect test command: {command}"
+            );
+        }
+        for command in [
+            "",
+            "ls -la",
+            "cargo build",
+            "cargo testx",
+            "git commit -m 'cargo test'",
+            "echo pytest",
+            "npm run build",
+            "node script.js",
+            "sleep 10",
+        ] {
+            assert!(
+                !command_looks_like_test_run(command),
+                "should ignore non-test command: {command}"
+            );
+        }
     }
 
     #[test]
@@ -1622,7 +1783,8 @@ tests/my dir/test_app.py::test_bad FAILED [100%]
             };
             let test_command = summary.rerun_test_command(&summary.failures[0]).unwrap();
             let file_command = summary.rerun_file_command(&summary.failures[0]).unwrap();
-            assert!(test_command.contains(shell_quote("handles 'quotes' and $HOME").as_str()));
+            let escaped = regex::escape("handles 'quotes' and $HOME");
+            assert!(test_command.contains(shell_quote(&escaped).as_str()));
             assert!(test_command.contains(shell_quote("src/my app/a'b.test.js").as_str()));
             assert!(file_command.contains(shell_quote("src/my app/a'b.test.js").as_str()));
         }

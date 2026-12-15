@@ -21,6 +21,8 @@ mod markers;
 use markers::*;
 
 const TASK_POLL_INTERVAL: Duration = Duration::from_millis(200);
+/// Maximum output rows parsed for a live test summary while a command runs.
+const LIVE_TEST_TAIL_LINES: i32 = 400;
 /// Wait before the first SSH marker probe so OpenSSH can reach the remote
 /// shell. The probe is retried until the shell answers with a shell marker.
 const REMOTE_PROBE_INITIAL_DELAY: Duration = Duration::from_millis(800);
@@ -968,6 +970,7 @@ impl Tabs {
     ) {
         // Keep block coordinates relative to the current scrollback so a
         // later command's output does not move older gutter dots.
+        let mut output_changed = false;
         if let Some(pane) = self.pane_mut(pane_id) {
             // `last_content` is refreshed by the terminal view each frame;
             // avoid cloning the full grid just to read its history size.
@@ -975,6 +978,7 @@ impl Tabs {
                 let content = pane.backend.last_content();
                 (content.grid.history_size(), screen_row_hashes(content))
             };
+            output_changed = rows != pane.block_rows;
             let delta = block_scroll_delta(pane.block_history, &pane.block_rows, history, &rows);
             if delta != 0 {
                 pane.blocks.shift_lines(delta as i32);
@@ -1057,34 +1061,45 @@ impl Tabs {
                 }
             }
         }
-        // Keep the active block's captured output current so a long-running
-        // test command can show a live structured summary before it finishes.
-        if let Some(pane) = self.pane_mut(pane_id) {
-            if let Some(start) = pane.active_block {
-                let command = pane
-                    .blocks
-                    .block(start.id)
-                    .map(|block| block.command.clone())
-                    .unwrap_or_default();
-                let content = pane.backend.sync();
-                let (history, rows) = block_snapshot(content);
-                let delta =
-                    block_scroll_delta(pane.block_history, &pane.block_rows, history, &rows);
-                if delta != 0 {
-                    pane.blocks.shift_lines(delta as i32);
+        // Keep a running test command's summary current without syncing or
+        // re-scanning the grid for ordinary commands. Only plausible test
+        // commands whose visible output changed are parsed, and only a bounded
+        // tail of the output is collected.
+        if output_changed {
+            if let Some(pane) = self.pane_mut(pane_id) {
+                if let Some(start) = pane.active_block {
+                    let command = pane
+                        .blocks
+                        .block(start.id)
+                        .map(|block| block.command.clone())
+                        .unwrap_or_default();
+                    if crate::test_results::command_looks_like_test_run(&command) {
+                        let content = pane.backend.sync();
+                        let (history, rows) = block_snapshot(content);
+                        let delta = block_scroll_delta(
+                            pane.block_history,
+                            &pane.block_rows,
+                            history,
+                            &rows,
+                        );
+                        if delta != 0 {
+                            pane.blocks.shift_lines(delta as i32);
+                        }
+                        pane.block_history = history;
+                        pane.block_rows = rows;
+                        pane.block_scroll += delta;
+                        let cursor = content.grid.cursor.point.line.0;
+                        let from = pane
+                            .blocks
+                            .block(start.id)
+                            .and_then(|block| block.start_line)
+                            .unwrap_or_else(|| block_start_line(content, &command, cursor))
+                            .max(cursor.saturating_sub(LIVE_TEST_TAIL_LINES));
+                        let lines = collect_block_lines(content, from, cursor);
+                        let output = clean_block_output(lines, &command);
+                        pane.blocks.update_streaming(start.id, output);
+                    }
                 }
-                pane.block_history = history;
-                pane.block_rows = rows;
-                pane.block_scroll += delta;
-                let cursor = content.grid.cursor.point.line.0;
-                let from = pane
-                    .blocks
-                    .block(start.id)
-                    .and_then(|block| block.start_line)
-                    .unwrap_or_else(|| block_start_line(content, &command, cursor));
-                let lines = collect_block_lines(content, from, cursor);
-                let output = clean_block_output(lines, &command);
-                pane.blocks.update_streaming(start.id, output);
             }
         }
         if refresh_prompt && !saw_finish {
