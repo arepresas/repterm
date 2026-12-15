@@ -731,25 +731,34 @@ fn is_pdf_delimiter(byte: u8) -> bool {
     )
 }
 
-fn find_pdf_endstream(bytes: &[u8], start: usize) -> Option<usize> {
-    let marker = b"endstream";
-    let mut offset = start;
-    while let Some(relative) = bytes
-        .get(offset..)?
-        .windows(marker.len())
-        .position(|window| window == marker)
-    {
-        let index = offset + relative;
-        let after = index + marker.len();
-        if bytes
-            .get(after)
-            .is_none_or(|byte| is_pdf_whitespace(*byte) || *byte == b'<' || *byte == b'%')
-        {
-            return Some(index);
+fn lopdf_decodes_filter(filter: &[u8]) -> bool {
+    matches!(
+        filter,
+        b"FlateDecode"
+            | b"Fl"
+            | b"BrotliDecode"
+            | b"LZWDecode"
+            | b"LZW"
+            | b"ASCII85Decode"
+            | b"A85"
+            | b"ASCIIHexDecode"
+            | b"AHx"
+            | b"RunLengthDecode"
+            | b"RL"
+    )
+}
+
+fn stream_with_filter_prefix(stream: &lopdf::Stream, count: usize) -> lopdf::Stream {
+    let mut dict = stream.dict.clone();
+    if let Ok(Object::Array(mut filters)) = dict.get(b"Filter").cloned() {
+        filters.truncate(count);
+        dict.set("Filter", Object::Array(filters));
+        if let Ok(Object::Array(mut params)) = dict.get(b"DecodeParms").cloned() {
+            params.truncate(count);
+            dict.set("DecodeParms", Object::Array(params));
         }
-        offset = index + 1;
     }
-    None
+    lopdf::Stream::new(dict, stream.content.clone())
 }
 
 /// Finds stream objects and decodes their filters up to a document-wide byte
@@ -1013,56 +1022,64 @@ impl<'a> PdfStreamScan<'a> {
             return Err("PDF extraction timed out".into());
         }
         let data_start = self.pos;
-        let declared_length = dictionary
+        let Some(length) = dictionary
             .get(b"Length")
             .ok()
             .and_then(|value| value.as_i64().ok())
-            .and_then(|length| usize::try_from(length).ok());
-        let mut content_end = None;
-        let mut next_pos = None;
-        if let Some(length) = declared_length {
-            if let Some(end) = data_start
-                .checked_add(length)
-                .filter(|end| *end <= self.bytes.len())
-            {
-                let mut probe = end;
-                while probe < self.bytes.len()
-                    && matches!(self.bytes[probe], b' ' | b'\t' | b'\r' | b'\n')
-                {
-                    probe += 1;
-                }
-                if self.bytes[probe..].starts_with(b"endstream") {
-                    content_end = Some(end);
-                    next_pos = Some(probe + b"endstream".len());
-                }
-            }
-        }
-        if content_end.is_none() {
-            let marker = find_pdf_endstream(self.bytes, data_start).ok_or_else(|| {
-                "Could not read PDF: malformed or unsupported PDF document (unterminated stream)"
-                    .to_owned()
-            })?;
-            let mut end = marker;
-            if end > data_start && self.bytes[end - 1] == b'\n' {
-                end -= 1;
-                if end > data_start && self.bytes[end - 1] == b'\r' {
-                    end -= 1;
-                }
-            } else if end > data_start && self.bytes[end - 1] == b'\r' {
-                end -= 1;
-            }
-            content_end = Some(end);
-            next_pos = Some(marker + b"endstream".len());
-        }
-        let (Some(content_end), Some(next_pos)) = (content_end, next_pos) else {
+            .and_then(|length| usize::try_from(length).ok())
+        else {
             return Err(
-                "Could not read PDF: malformed or unsupported PDF document (unterminated stream)"
+                "Could not read PDF: malformed or unsupported PDF document (stream has no direct /Length)"
                     .to_owned(),
             );
         };
+        let content_end = data_start
+            .checked_add(length)
+            .filter(|end| *end <= self.bytes.len())
+            .ok_or_else(|| {
+                "Could not read PDF: malformed or unsupported PDF document (invalid stream /Length)"
+                    .to_owned()
+            })?;
+        let mut probe = content_end;
+        if self.bytes.get(probe) == Some(&b'\r') {
+            probe += 1;
+            if self.bytes.get(probe) == Some(&b'\n') {
+                probe += 1;
+            }
+        } else if self.bytes.get(probe) == Some(&b'\n') {
+            probe += 1;
+        }
+        if !self.bytes[probe..].starts_with(b"endstream") {
+            return Err(
+                "Could not read PDF: malformed or unsupported PDF document (stream /Length does not match data)"
+                    .to_owned(),
+            );
+        }
+        let next_pos = probe + b"endstream".len();
         let remaining = MAX_PDF_TOTAL_DECOMPRESSED_BYTES.saturating_sub(*decoded_total);
         let limit = MAX_PDF_DECOMPRESSED_BYTES.min(remaining);
         let stream = lopdf::Stream::new(dictionary, self.bytes[data_start..content_end].to_vec());
+        let stream = match stream.filters() {
+            Ok(filters) if !filters.is_empty() => {
+                let supported = filters
+                    .iter()
+                    .position(|filter| !lopdf_decodes_filter(filter))
+                    .unwrap_or(filters.len());
+                if supported == 0 {
+                    // The first filter is one lopdf does not decode (for example
+                    // an image codec), so neither loading nor text extraction
+                    // inflates this stream.
+                    self.pos = next_pos;
+                    return Ok(());
+                }
+                if supported < filters.len() {
+                    stream_with_filter_prefix(&stream, supported)
+                } else {
+                    stream
+                }
+            }
+            _ => stream,
+        };
         match stream.decompressed_content_with_limit(limit) {
             Ok(data) => {
                 *decoded_total += data.len();
@@ -1087,9 +1104,7 @@ impl<'a> PdfStreamScan<'a> {
                     "PDF uses {count} stacked stream filters (limit {limit})"
                 ));
             }
-            // Unsupported image/encryption filters and malformed streams are
-            // handled (or ignored) by lopdf's normal load and extraction paths.
-            Err(_) => {}
+            Err(err) => return Err(map_pdf_error(err)),
         }
         self.pos = next_pos;
         Ok(())
@@ -2761,6 +2776,45 @@ mod tests {
             err.contains("document-wide decompression/resource limit"),
             "{err}"
         );
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn read_pdf_rejects_indirect_stream_length_with_embedded_endstream_marker() {
+        use lopdf::{dictionary, Object, Stream};
+        let root = pdf_root("indirect-length");
+        let mut doc = test_pdf_document(&["Safe text"]);
+        let payload = format!("prefix endstream {} suffix", "x".repeat(64));
+        let stream_id = doc.add_object(Stream::new(
+            dictionary! { "Type" => "FontFile2" },
+            payload.into_bytes(),
+        ));
+        let length = doc
+            .get_object(stream_id)
+            .unwrap()
+            .as_stream()
+            .unwrap()
+            .content
+            .len() as i64;
+        let length_id = doc.add_object(Object::Integer(length));
+        doc.get_object_mut(stream_id)
+            .unwrap()
+            .as_stream_mut()
+            .unwrap()
+            .dict
+            .set("Length", Object::Reference(length_id));
+        let bytes = save_pdf(&mut doc);
+        assert!(bytes
+            .windows(b"endstream ".len())
+            .any(|window| window == b"endstream "));
+        std::fs::write(root.join("indirect.pdf"), bytes).unwrap();
+        let err = execute(
+            &call("read_pdf", r#"{"path":"indirect.pdf","reason":"inspect"}"#),
+            &root,
+            None,
+        )
+        .unwrap_err();
+        assert!(err.contains("no direct /Length"), "{err}");
         std::fs::remove_dir_all(&root).ok();
     }
 
