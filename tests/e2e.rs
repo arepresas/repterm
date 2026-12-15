@@ -78,7 +78,7 @@ mod pty_session {
     }
 
     impl PtySession {
-        pub fn spawn(shell: &str) -> io::Result<Self> {
+        pub fn spawn(shell: &str, args: &[&str]) -> io::Result<Self> {
             let mut master: libc::c_int = -1;
             let pid = unsafe {
                 libc::forkpty(
@@ -92,9 +92,7 @@ mod pty_session {
                 return Err(io::Error::last_os_error());
             }
             if pid == 0 {
-                let _ = Command::new(shell)
-                    .args(["--noprofile", "--norc", "-i"])
-                    .exec();
+                let _ = Command::new(shell).args(args).exec();
                 unsafe { libc::_exit(127) };
             }
             let flags = unsafe { libc::fcntl(master, libc::F_GETFL) };
@@ -201,8 +199,8 @@ fn shell_echo_roundtrip_and_osc_hooks() {
     let setup = repterm::shell::notification_setup_command(&shell, &events)
         .expect("bash has OSC 133 prompt hooks");
 
-    let mut session =
-        pty_session::PtySession::spawn(&shell).expect("spawn an interactive bash under a PTY");
+    let mut session = pty_session::PtySession::spawn(&shell, &["--noprofile", "--norc", "-i"])
+        .expect("spawn an interactive bash under a PTY");
     session.send_line(&setup).expect("install prompt hooks");
     // The setup line itself completes through the freshly installed hooks.
     // Drop its markers so the assertions below only cover the tested command.
