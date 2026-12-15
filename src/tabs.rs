@@ -284,7 +284,7 @@ impl Tabs {
         let new_index = tab.panes.len();
         tab.panes.push(pane);
         if !tab.layout.split_pane(active, new_index, axis) {
-            tab.layout = PaneTree::even_split(SplitAxis::Vertical, tab.panes.len());
+            tab.layout = PaneTree::even_split(axis, tab.panes.len());
         }
         tab.active_pane = new_index;
         Ok(true)
