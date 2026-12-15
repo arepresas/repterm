@@ -14,6 +14,9 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 const READ_TIMEOUT: Duration = Duration::from_secs(10);
+/// Mutating actions (start/stop/restart/remove) get a longer deadline than
+/// read-only inspection, but a wedged daemon must not pend forever.
+const ACTION_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ContainerCli {
@@ -654,6 +657,12 @@ fn output_with_timeout(spec: &CommandSpec, timeout: Duration) -> Result<CommandO
         success: status.success(),
         text,
     })
+}
+
+/// Runs a confirmed mutating container action with a hard deadline so a hung
+/// daemon cannot leave the action pending indefinitely.
+pub fn execute_action(spec: &CommandSpec) -> Result<CommandOutput, String> {
+    output_with_timeout(spec, ACTION_TIMEOUT)
 }
 
 #[cfg(test)]

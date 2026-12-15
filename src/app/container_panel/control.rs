@@ -145,11 +145,21 @@ impl App {
                     self.containers.kube_checked = true;
                     match result {
                         Ok((target, pods)) => {
+                            // Only auto-fill the pod input on initial load or
+                            // when the context/namespace actually changed; a
+                            // refresh cycle must not overwrite a pod name the
+                            // user intentionally cleared.
+                            let target_changed =
+                                self.containers.kube.as_ref().is_none_or(|previous| {
+                                    previous.context != target.context
+                                        || previous.namespace != target.namespace
+                                });
                             self.containers.kube = Some(target);
                             self.containers.kube_error = None;
                             match pods {
                                 Ok(pods) => {
-                                    if self.containers.pod_input.trim().is_empty() {
+                                    if target_changed && self.containers.pod_input.trim().is_empty()
+                                    {
                                         if let Some(first) = pods.first() {
                                             self.containers.pod_input = first.name.clone();
                                         }
@@ -263,7 +273,7 @@ impl App {
                 self.spawn_container(ctx, move || ContainerResult::Action {
                     command,
                     target,
-                    result: action.spec.output(),
+                    result: containers::execute_action(&action.spec),
                 });
             }
             PendingRun::OpenTab { title } => {
