@@ -15,16 +15,12 @@ use std::collections::{HashMap, HashSet};
 impl App {
     pub fn new(
         cc: &eframe::CreationContext<'_>,
+        cli_workspace: Option<String>,
     ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
         let settings = crate::settings::load();
         // Command blocks rely on the same OSC prompt hooks as execute mode and
         // notifications, so install them for every supported shell.
         let prompt_hooks = true;
-        let cli_workspace = persistence::workspace_from_args(
-            std::env::args_os()
-                .skip(1)
-                .filter_map(|arg| arg.into_string().ok()),
-        );
         let loaded = settings.remember_session.then(persistence::load).flatten();
         let mut session = loaded.clone().unwrap_or_else(SessionState::new);
         let workspace = cli_workspace

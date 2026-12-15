@@ -3,6 +3,7 @@
 mod app;
 mod blocks;
 mod chat_view;
+mod cli;
 mod diagnostics;
 mod events;
 mod exec;
@@ -23,21 +24,30 @@ mod tools;
 mod workflows;
 
 fn main() -> eframe::Result {
-    // Workflow import/export is headless and must run before any GUI setup.
-    if let Some(code) = workflows::run_cli(std::env::args().skip(1)) {
-        std::process::exit(code);
-    }
-    // Keep the perf workflow's headless smoke test (`repterm --help`) from
-    // starting a window on CI runners that have no display. The release smoke
-    // uses `repterm --version` to prove the binary matches Cargo.toml.
-    if wants_help(std::env::args().skip(1)) {
-        print_usage();
-        return Ok(());
-    }
-    if wants_version(std::env::args().skip(1)) {
-        print_version();
-        return Ok(());
-    }
+    // Parse once before any GUI setup. Workflow import/export is headless and
+    // must run first; `--help`/`--version` keep the perf and release smoke
+    // tests off the display path.
+    let workspace = match cli::parse(std::env::args().skip(1)) {
+        Ok(cli::CliCommand::Workflow(command)) => std::process::exit(workflows::run(command)),
+        Ok(cli::CliCommand::Help) => {
+            print_usage();
+            return Ok(());
+        }
+        Ok(cli::CliCommand::Version) => {
+            print_version();
+            return Ok(());
+        }
+        Ok(cli::CliCommand::Launch { workspace }) => workspace,
+        Err(error) => {
+            if let Some(message) = error.message() {
+                eprintln!("{message}");
+            }
+            if error.shows_workflow_usage() {
+                workflows::print_usage();
+            }
+            std::process::exit(2);
+        }
+    };
 
     env_logger::init();
 
@@ -65,60 +75,8 @@ fn main() -> eframe::Result {
     eframe::run_native(
         "repterm",
         options,
-        Box::new(|cc| Ok(Box::new(app::App::new(cc)?))),
+        Box::new(move |cc| Ok(Box::new(app::App::new(cc, workspace)?))),
     )
-}
-
-/// `--help` and `-h` print usage. A value after `--workspace` is never a
-/// flag, so `repterm --workspace --help` launches instead of printing help.
-fn wants_help<I, S>(args: I) -> bool
-where
-    I: IntoIterator<Item = S>,
-    S: AsRef<str>,
-{
-    let mut args = args.into_iter();
-    while let Some(arg) = args.next() {
-        let arg = arg.as_ref();
-        if arg == "--" {
-            break;
-        }
-        if arg == "--workspace" || arg.starts_with("--workspace=") {
-            if arg == "--workspace" {
-                let _ = args.next();
-            }
-            continue;
-        }
-        if arg == "--help" || arg == "-h" {
-            return true;
-        }
-    }
-    false
-}
-
-/// `--version` and `-V` print the package version. As with `--help`, a value
-/// after `--workspace` is a workspace name, not a flag.
-fn wants_version<I, S>(args: I) -> bool
-where
-    I: IntoIterator<Item = S>,
-    S: AsRef<str>,
-{
-    let mut args = args.into_iter();
-    while let Some(arg) = args.next() {
-        let arg = arg.as_ref();
-        if arg == "--" {
-            break;
-        }
-        if arg == "--workspace" || arg.starts_with("--workspace=") {
-            if arg == "--workspace" {
-                let _ = args.next();
-            }
-            continue;
-        }
-        if arg == "--version" || arg == "-V" {
-            return true;
-        }
-    }
-    false
 }
 
 fn print_version() {
@@ -141,30 +99,5 @@ fn prefer_gl_unless_overridden(options: &mut eframe::NativeOptions) {
     if let eframe::egui_wgpu::WgpuSetup::CreateNew(setup) = &mut options.wgpu_options.wgpu_setup {
         setup.instance_descriptor.backends =
             eframe::wgpu::Backends::from_env().unwrap_or(eframe::wgpu::Backends::GL);
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{wants_help, wants_version};
-
-    #[test]
-    fn help_flags_print_usage_but_workspace_values_do_not() {
-        assert!(wants_help(["--help"]));
-        assert!(wants_help(["-h"]));
-        assert!(wants_help(["--workspace=name", "--help"]));
-        assert!(!wants_help(["--workspace", "--help"]));
-        assert!(!wants_help(["--workspace=name"]));
-        assert!(!wants_help(["--workspace=--help"]));
-    }
-
-    #[test]
-    fn version_flags_print_the_version_but_workspace_values_do_not() {
-        assert!(wants_version(["--version"]));
-        assert!(wants_version(["-V"]));
-        assert!(wants_version(["--workspace=name", "--version"]));
-        assert!(!wants_version(["--workspace", "--version"]));
-        assert!(!wants_version(["--workspace=name"]));
-        assert!(!wants_version(["--workspace=--version"]));
     }
 }
