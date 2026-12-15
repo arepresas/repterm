@@ -361,7 +361,10 @@ impl LlmClient {
     /// Streams a chat completion, sending [`StreamUpdate`]s through `tx`.
     ///
     /// Every returned `Err` is also reported as [`StreamUpdate::Error`] on the
-    /// channel, so callers can rely on the channel alone.
+    /// channel, so callers can rely on the channel alone. `progress` is called
+    /// once per received batch of updates and on terminal errors so the UI can
+    /// repaint event-driven instead of polling while waiting for the next token.
+    #[allow(dead_code)]
     pub fn stream(
         &self,
         model: &str,
@@ -369,6 +372,20 @@ impl LlmClient {
         tx: &Sender<StreamUpdate>,
         tools: &[serde_json::Value],
     ) -> Result<(), String> {
+        self.stream_with_progress(model, messages, tx, tools, || {})
+    }
+
+    pub fn stream_with_progress<F>(
+        &self,
+        model: &str,
+        messages: &[ChatMessage],
+        tx: &Sender<StreamUpdate>,
+        tools: &[serde_json::Value],
+        mut progress: F,
+    ) -> Result<(), String>
+    where
+        F: FnMut(),
+    {
         let url = self.endpoint("chat/completions");
         let payload = completion_payload(model, messages, tools);
 
@@ -378,9 +395,14 @@ impl LlmClient {
         if let Some(session_id) = self.session_id.as_deref() {
             request = request.header(SESSION_ID_HEADER, session_id);
         }
-        let mut response = request
-            .send_json(payload)
-            .map_err(|err| self.redact(format!("POST {url} failed: {err}")))?;
+        let mut response = match request.send_json(payload) {
+            Ok(response) => response,
+            Err(err) => {
+                let result = fail(tx, self.redact(format!("POST {url} failed: {err}")));
+                progress();
+                return result;
+            }
+        };
         if !response.status().is_success() {
             let status = response.status();
             let body = response.body_mut().read_to_string().unwrap_or_default();
@@ -392,7 +414,9 @@ impl LlmClient {
                 let body: String = body.chars().take(500).collect();
                 format!("POST {url} failed: {status}: {body}")
             };
-            return fail(tx, self.redact(detail));
+            let result = fail(tx, self.redact(detail));
+            progress();
+            return result;
         }
 
         let mut reader = response.into_body().into_reader();
@@ -414,7 +438,11 @@ impl LlmClient {
                 {
                     continue;
                 }
-                Err(err) => return fail(tx, self.redact(format!("read error: {err}"))),
+                Err(err) => {
+                    let result = fail(tx, self.redact(format!("read error: {err}")));
+                    progress();
+                    return result;
+                }
             };
             if read == 0 {
                 break;
@@ -437,6 +465,7 @@ impl LlmClient {
 
             let (frames, rest) = parse_sse_frames(&pending);
             pending = rest;
+            let mut changed = false;
 
             for frame in frames {
                 if frame.trim() == "[DONE]" {
@@ -446,19 +475,32 @@ impl LlmClient {
                         )));
                     }
                     let _ = tx.send(StreamUpdate::Done);
+                    progress();
                     return Ok(());
                 }
                 match parse_tool_call_delta(&frame) {
                     Ok(fragments) => tool_fragments.extend(fragments),
-                    Err(err) => return fail(tx, self.redact(err)),
+                    Err(err) => {
+                        let result = fail(tx, self.redact(err));
+                        progress();
+                        return result;
+                    }
                 }
                 match parse_delta(&frame) {
                     Ok(Some(delta)) => {
                         let _ = tx.send(StreamUpdate::Delta(delta));
+                        changed = true;
                     }
                     Ok(None) => {}
-                    Err(err) => return fail(tx, self.redact(err)),
+                    Err(err) => {
+                        let result = fail(tx, self.redact(err));
+                        progress();
+                        return result;
+                    }
                 }
+            }
+            if changed {
+                progress();
             }
         }
 
@@ -468,6 +510,7 @@ impl LlmClient {
             )));
         }
         let _ = tx.send(StreamUpdate::Done);
+        progress();
         Ok(())
     }
 }
@@ -720,7 +763,7 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         let messages = [ChatMessage::user("hello")];
         client
-            .stream("model", &messages, &tx, &tool_definitions())
+            .stream_with_progress("model", &messages, &tx, &tool_definitions(), || {})
             .unwrap();
         server.join().unwrap();
         drop(tx);
@@ -736,6 +779,108 @@ mod tests {
             matches!(updates.last(), Some(StreamUpdate::Done)),
             "tool-call streams must still end with Done; updates: {updates:?}"
         );
+    }
+
+    #[test]
+    fn stream_progress_notifies_for_received_batches() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{mpsc, Arc};
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut conn, _) = listener.accept().unwrap();
+            let mut request = [0u8; 4096];
+            let _ = conn.read(&mut request).unwrap();
+            let response = concat!(
+                "HTTP/1.1 200 OK\r\n",
+                "Content-Type: text/event-stream\r\n",
+                "Connection: close\r\n\r\n",
+                "data: {\"choices\":[{\"delta\":{\"content\":\"hello\"}}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{\"content\":\" world\"}}]}\n\n",
+                "data: [DONE]\n\n"
+            );
+            conn.write_all(response.as_bytes()).unwrap();
+        });
+
+        let client = LlmClient {
+            base_url: format!("http://{addr}/v1"),
+            api_key: "test".into(),
+            session_id: None,
+            cancel: Arc::new(AtomicBool::new(false)),
+        };
+        let (tx, rx) = mpsc::channel();
+        let notified = Arc::new(AtomicUsize::new(0));
+        let counter = notified.clone();
+        client
+            .stream_with_progress(
+                "model",
+                &[ChatMessage::user("hello")],
+                &tx,
+                &[],
+                move || {
+                    counter.fetch_add(1, Ordering::Relaxed);
+                },
+            )
+            .unwrap();
+        server.join().unwrap();
+        drop(tx);
+        let updates: Vec<_> = rx.iter().collect();
+        assert!(notified.load(Ordering::Relaxed) >= 1);
+        assert!(updates
+            .iter()
+            .any(|update| matches!(update, StreamUpdate::Delta(text) if text == "hello")));
+        assert!(matches!(updates.last(), Some(StreamUpdate::Done)));
+    }
+
+    #[test]
+    fn stream_progress_notifies_on_http_error() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{mpsc, Arc};
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut conn, _) = listener.accept().unwrap();
+            let mut request = [0u8; 4096];
+            let _ = conn.read(&mut request).unwrap();
+            let response = concat!(
+                "HTTP/1.1 500 Internal Server Error\r\n",
+                "Content-Length: 4\r\n",
+                "Connection: close\r\n\r\n",
+                "boom"
+            );
+            conn.write_all(response.as_bytes()).unwrap();
+        });
+
+        let client = LlmClient {
+            base_url: format!("http://{addr}/v1"),
+            api_key: "test".into(),
+            session_id: None,
+            cancel: Arc::new(AtomicBool::new(false)),
+        };
+        let (tx, rx) = mpsc::channel();
+        let notified = Arc::new(AtomicUsize::new(0));
+        let counter = notified.clone();
+        let result = client.stream_with_progress(
+            "model",
+            &[ChatMessage::user("hello")],
+            &tx,
+            &[],
+            move || {
+                counter.fetch_add(1, Ordering::Relaxed);
+            },
+        );
+        server.join().unwrap();
+        drop(tx);
+        assert!(result.unwrap_err().contains("failed"));
+        assert_eq!(notified.load(Ordering::Relaxed), 1);
+        let updates: Vec<_> = rx.iter().collect();
+        assert!(matches!(updates.last(), Some(StreamUpdate::Error(_))));
     }
 
     #[test]
@@ -800,7 +945,7 @@ mod tests {
             };
             let (tx, _rx) = mpsc::channel();
             client
-                .stream("model", &[ChatMessage::user("hello")], &tx, &[])
+                .stream_with_progress("model", &[ChatMessage::user("hello")], &tx, &[], || {})
                 .unwrap();
             server.join().unwrap()
         }

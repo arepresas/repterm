@@ -222,9 +222,16 @@ impl App {
         if agent_exec {
             tools.push(exec_tool_definition());
         }
+        let repaint_ctx = ctx.clone();
         std::thread::spawn(move || {
-            if let Err(err) = client.stream(&model, &messages, &tx, &tools) {
+            // Repaint once per received batch instead of polling the channel
+            // every frame while the model is thinking or idle between tokens.
+            let result = client.stream_with_progress(&model, &messages, &tx, &tools, || {
+                repaint_ctx.request_repaint()
+            });
+            if let Err(err) = result {
                 let _ = tx.send(StreamUpdate::Error(err));
+                repaint_ctx.request_repaint();
             }
         });
         ctx.request_repaint();
@@ -302,7 +309,6 @@ impl App {
             clear_tool_turn(&mut self.chat);
         } else {
             self.chat.rx = Some(rx);
-            ctx.request_repaint();
         }
         if finished {
             self.finish_workflow_fill(ctx);

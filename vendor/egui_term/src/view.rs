@@ -440,12 +440,19 @@ impl<'a> TerminalView<'a> {
         );
         let cursor = content.grid.cursor.point;
         let cursor_line = cursor.line.0 + content.grid.display_offset() as i32;
-        let blink_visible = !self.cursor_blink
-            || (layout.ctx.input(|input| input.time) * 2.0).fract() < 0.5;
-        if self.cursor_blink {
+        let window_active = layout.ctx.input(|input| {
+            let viewport = input.viewport();
+            viewport.focused.unwrap_or(true) && viewport.visible().unwrap_or(true)
+        });
+        // repterm: only blink the focused pane's cursor while the window is
+        // visible. Unfocused panes and hidden windows must not schedule frames.
+        let blink_enabled = self.cursor_blink && self.has_focus && window_active;
+        let time = layout.ctx.input(|input| input.time);
+        let blink_visible = !blink_enabled || (time * 2.0).fract() < 0.5;
+        if blink_enabled {
             layout
                 .ctx
-                .request_repaint_after(std::time::Duration::from_millis(250));
+                .request_repaint_after(blink_repaint_delay(time));
         }
         let indicator_active = agent_indicator_active(
             self.agent_conversation,
@@ -747,6 +754,13 @@ fn paint_robot(painter: &Painter, cell: Rect, color: Color32, eye_color: Color32
 fn with_opacity(color: Color32, opacity: f32) -> Color32 {
     let alpha = (color.a() as f32 * opacity.clamp(0.0, 1.0)).round() as u8;
     Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), alpha)
+}
+
+/// Duration from the current egui time until the cursor blink phase toggles.
+fn blink_repaint_delay(time: f64) -> std::time::Duration {
+    let phase = (time * 2.0).fract().rem_euclid(1.0);
+    let until_toggle = if phase < 0.5 { 0.5 - phase } else { 1.0 - phase };
+    std::time::Duration::from_secs_f64((until_toggle / 2.0).max(0.001))
 }
 
 fn cursor_shape(
@@ -1600,6 +1614,19 @@ fn process_mouse_move(
     }
 
     actions
+}
+
+#[cfg(test)]
+mod blink_tests {
+    use super::blink_repaint_delay;
+    use std::time::Duration;
+
+    #[test]
+    fn blink_delay_targets_the_next_phase_boundary() {
+        assert_eq!(blink_repaint_delay(0.0), Duration::from_millis(250));
+        assert_eq!(blink_repaint_delay(0.1), Duration::from_millis(150));
+        assert_eq!(blink_repaint_delay(0.3), Duration::from_millis(200));
+    }
 }
 
 #[cfg(test)]

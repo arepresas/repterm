@@ -161,7 +161,7 @@ impl App {
             }
         }
 
-        if cfg!(target_os = "linux") && self.ports.open {
+        if cfg!(target_os = "linux") && self.ports.open && super::window_active(ctx) {
             let due = self
                 .ports
                 .last_refresh
@@ -209,6 +209,7 @@ impl App {
         }
         let theme = self.theme.clone();
         let panes = self.pane_refs();
+        let window_active = super::window_active(ctx);
         let mut open = true;
         let mut refresh = false;
         let mut clear_message = false;
@@ -228,7 +229,7 @@ impl App {
                         if ui.button("Refresh").clicked() {
                             refresh = true;
                         }
-                        if state.loading {
+                        if window_active && state.loading {
                             ui.spinner();
                         }
                         if let Some(tool) = state.tool.as_deref() {

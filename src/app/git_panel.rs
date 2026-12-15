@@ -66,16 +66,36 @@ impl App {
             self.palette.branches = None;
             self.palette.branches_path = None;
         }
+        // Git status is only useful while the window is visible and focused;
+        // when hidden or unfocused, keep the last status and probe again on the
+        // next focus repaint instead of waking the renderer every two seconds.
+        if !super::window_active(ctx) {
+            return;
+        }
         let due = self
             .last_probe
             .map(|instant| instant.elapsed() >= PROBE_INTERVAL)
             .unwrap_or(true);
         if due {
-            if let Some(path) = cwd {
+            if let Some(path) = self.repo_path.clone() {
                 self.spawn_probe(ctx, path);
             }
         }
-        ctx.request_repaint_after(PROBE_INTERVAL);
+        // An in-flight probe repaints from its worker when it finishes, so only
+        // schedule the next poll when one is not already running.
+        if !self.probing {
+            match self.last_probe {
+                Some(last) => {
+                    let elapsed = last.elapsed();
+                    if elapsed < PROBE_INTERVAL {
+                        ctx.request_repaint_after(PROBE_INTERVAL - elapsed);
+                    }
+                }
+                // No probe has run yet (no cwd when the window became active):
+                // retry on the normal interval instead of stalling the poll.
+                None => ctx.request_repaint_after(PROBE_INTERVAL),
+            }
+        }
     }
     pub(super) fn open_picker(&mut self, ctx: &egui::Context, prompt: Option<(u64, bool)>) {
         let Some(path) = self.repo_path.clone() else {
