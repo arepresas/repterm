@@ -674,6 +674,7 @@ fn parse_node_test(lines: &[&str]) -> Option<TestSummary> {
     let mut summary_tests = false;
     let mut failures: Vec<FailedTest> = Vec::new();
     let mut current_file: Option<String> = None;
+    let mut suite_rows: Vec<String> = Vec::new();
     let mut saw_result = false;
     for &raw in lines {
         let line = raw.trim_end_matches('\r');
@@ -706,6 +707,7 @@ fn parse_node_test(lines: &[&str]) -> Option<TestSummary> {
         }
         if let Some(name) = trimmed.strip_prefix("▶ ") {
             let name = name.trim();
+            suite_rows.push(name.to_owned());
             if looks_like_test_file(name) {
                 current_file = Some(name.to_owned());
             }
@@ -738,6 +740,9 @@ fn parse_node_test(lines: &[&str]) -> Option<TestSummary> {
         }
         if let Some((mark, name)) = node_spec_mark(line) {
             let name = name.trim();
+            if suite_rows.iter().any(|suite| suite == name) {
+                continue;
+            }
             if name.is_empty() {
                 continue;
             }
@@ -1026,7 +1031,7 @@ fn node_spec_mark(line: &str) -> Option<(TestMark, String)> {
         .replace(rest.trim(), "")
         .trim()
         .to_owned();
-    if rest.is_empty() || rest.starts_with('ℹ') {
+    if rest.is_empty() || rest.starts_with('ℹ') || rest == "failing tests:" {
         return None;
     }
     Some((kind, rest))
@@ -1519,6 +1524,16 @@ not ok 2 - fails numbers
         let summary = parse(tap).expect("node TAP output should parse");
         assert_eq!(summary.passed, 1);
         assert_eq!(summary.failed, 1);
+        assert_eq!(summary.failures[0].name, "fails numbers");
+    }
+
+    #[test]
+    fn node_spec_trailer_and_suite_rows_are_not_tests() {
+        let output = "\u{25b6} math suite\n\u{2714} adds numbers (0.5ms)\n\u{2716} math suite (1.0ms)\n\u{2716} failing tests:\n\u{2716} fails numbers (1.2ms)\n\u{2139} tests 2\n\u{2139} pass 1\n\u{2139} fail 1\n";
+        let summary = parse(output).expect("node spec output should parse");
+        assert_eq!(summary.passed, 1);
+        assert_eq!(summary.failed, 1);
+        assert_eq!(summary.failures.len(), 1);
         assert_eq!(summary.failures[0].name, "fails numbers");
     }
 
