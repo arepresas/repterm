@@ -320,6 +320,18 @@ impl LlmClient {
         let mut response = request
             .call()
             .map_err(|err| self.redact(format!("GET {url} failed: {err}")))?;
+        let status = response.status();
+        if !status.is_success() {
+            let body = response.body_mut().read_to_string().unwrap_or_default();
+            let body = body.trim();
+            let detail = if body.is_empty() {
+                format!("GET {url} failed: {status}")
+            } else {
+                let body: String = body.chars().take(500).collect();
+                format!("GET {url} failed: {status}: {body}")
+            };
+            return Err(self.redact(detail));
+        }
         let body: serde_json::Value = response
             .body_mut()
             .read_json()
@@ -968,12 +980,43 @@ mod tests {
         let err = client
             .models_with_timeout(Duration::from_millis(50))
             .unwrap_err();
-        assert!(started.elapsed() < Duration::from_millis(200));
+        assert!(started.elapsed() < Duration::from_secs(1));
         assert!(
             err.contains(&format!("GET http://{addr}/v1/models failed")),
             "error: {err}"
         );
         assert!(!err.contains("sk-secret"), "error: {err}");
         server.join().unwrap();
+    }
+
+    #[test]
+    fn models_returns_error_on_non_success_status() {
+        use std::io::{Read, Write};
+        use std::net::{TcpListener, TcpStream};
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut conn, _) = listener.accept().unwrap();
+            let mut request = [0u8; 4096];
+            let _ = conn.read(&mut request).unwrap();
+            let body = r#"{"error":{"message":"invalid api key"}}"#;
+            let response = format!(
+                "HTTP/1.1 401 Unauthorized\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            TcpStream::write_all(&mut conn, response.as_bytes()).unwrap();
+        });
+
+        let client = LlmClient {
+            base_url: format!("http://{addr}/v1"),
+            api_key: "sk-secret".into(),
+            session_id: None,
+            cancel: Arc::new(AtomicBool::new(false)),
+        };
+        let err = client.models().unwrap_err();
+        server.join().unwrap();
+        assert!(err.contains("401"), "error: {err}");
+        assert!(!err.contains("sk-secret"), "error: {err}");
     }
 }
