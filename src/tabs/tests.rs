@@ -188,9 +188,12 @@ fn restore_plan_keeps_mixed_tree_and_caps_panes() {
     let mut tree = PaneTree::pane(0);
     assert!(tree.split_pane(0, 1, SplitAxis::Vertical));
     assert!(tree.split_pane(1, 2, SplitAxis::Horizontal));
+    assert!(tree.split_pane(2, 3, SplitAxis::Vertical));
     let workspace = Workspace {
         tabs: vec![crate::persistence::TabSnapshot {
             panes: vec![
+                crate::persistence::PaneSnapshot::default(),
+                crate::persistence::PaneSnapshot::default(),
                 crate::persistence::PaneSnapshot::default(),
                 crate::persistence::PaneSnapshot::default(),
                 crate::persistence::PaneSnapshot::default(),
@@ -202,6 +205,7 @@ fn restore_plan_keeps_mixed_tree_and_caps_panes() {
         active_tab: 0,
     };
     let plan = restore_plan(&workspace);
+    assert_eq!(plan[0].panes.len(), MAX_PANES);
     assert_eq!(plan[0].layout, tree);
     assert_eq!(plan[0].active_pane, 2);
 }

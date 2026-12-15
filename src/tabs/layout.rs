@@ -114,7 +114,14 @@ impl PaneTree {
     /// Removes a leaf, collapsing its parent so the sibling fills the space,
     /// and shifts higher pane indices down to match `panes.remove(index)`.
     pub fn remove_pane(&mut self, index: usize) -> bool {
-        if self.pane_count() <= 1 {
+        if self.pane_count() <= 1
+            || self
+                .pane_indices()
+                .iter()
+                .filter(|pane| **pane == index)
+                .count()
+                != 1
+        {
             return false;
         }
         let mut removed = false;
@@ -499,6 +506,9 @@ mod tests {
         assert_eq!(tree.pane_indices(), vec![0, 1, 2, 3]);
         assert!(tree.sanitized(4).is_some());
         assert!(!tree.split_pane(99, 4, SplitAxis::Vertical));
+        let unchanged = tree.clone();
+        assert!(!tree.remove_pane(99));
+        assert_eq!(tree, unchanged);
 
         // Removing the middle leaf collapses its parent and shifts later indices.
         assert!(tree.remove_pane(1));
