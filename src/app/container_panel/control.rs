@@ -137,7 +137,11 @@ impl App {
                             self.containers.containers = containers;
                             self.containers.containers_error = None;
                         }
-                        Err(err) => self.containers.containers_error = Some(err),
+                        Err(err) => {
+                            self.containers.containers.clear();
+                            self.containers.selected_container = None;
+                            self.containers.containers_error = Some(err);
+                        }
                     }
                 }
                 ContainerResult::Kube { result } => {
@@ -145,10 +149,10 @@ impl App {
                     self.containers.kube_checked = true;
                     match result {
                         Ok((target, pods)) => {
-                            // Only auto-fill the pod input on initial load or
-                            // when the context/namespace actually changed; a
-                            // refresh cycle must not overwrite a pod name the
-                            // user intentionally cleared.
+                            // Revalidate or auto-fill the pod input on initial
+                            // load or when the context/namespace actually
+                            // changed; a refresh cycle must not overwrite a pod
+                            // name the user intentionally cleared.
                             let target_changed =
                                 self.containers.kube.as_ref().is_none_or(|previous| {
                                     previous.context != target.context
@@ -158,10 +162,13 @@ impl App {
                             self.containers.kube_error = None;
                             match pods {
                                 Ok(pods) => {
-                                    if target_changed && self.containers.pod_input.trim().is_empty()
-                                    {
-                                        if let Some(first) = pods.first() {
-                                            self.containers.pod_input = first.name.clone();
+                                    if target_changed {
+                                        let current = self.containers.pod_input.trim();
+                                        if !pods.iter().any(|pod| pod.name == current) {
+                                            self.containers.pod_input = pods
+                                                .first()
+                                                .map(|pod| pod.name.clone())
+                                                .unwrap_or_default();
                                         }
                                     }
                                     self.containers.pods = pods;
