@@ -370,8 +370,11 @@ mod unix {
         let seq = SEQUENCE.fetch_add(1, Ordering::Relaxed);
         let pid = std::process::id();
         let base = name.to_string_lossy();
-        let stem: String = base.chars().take(64).collect();
-        CString::new(format!(".{stem}.repterm-tmp-{pid}-{seq}"))
+        let mut end = base.len().min(96);
+        while !base.is_char_boundary(end) {
+            end -= 1;
+        }
+        CString::new(format!(".{}.repterm-tmp-{pid}-{seq}", &base[..end]))
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "invalid temp name"))
     }
 
@@ -429,18 +432,33 @@ mod unix {
             Err(err) if err.kind() == io::ErrorKind::NotFound => {}
             Err(err) => return Err(err),
         }
-        let tmp_name = temp_name_for(name)?;
-        let tmp_fd = unsafe {
-            libc::openat(
-                parent.as_raw_fd(),
-                tmp_name.as_ptr(),
-                libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-                0o666,
-            )
+        let tmp_mode: libc::mode_t = permissions.as_ref().map_or(0o666, |perms| {
+            use std::os::unix::fs::PermissionsExt;
+            perms.mode() & 0o7777
+        });
+        let mut tmp_name = temp_name_for(name)?;
+        let tmp_fd = loop {
+            let fd = unsafe {
+                libc::openat(
+                    parent.as_raw_fd(),
+                    tmp_name.as_ptr(),
+                    libc::O_WRONLY
+                        | libc::O_CREAT
+                        | libc::O_EXCL
+                        | libc::O_NOFOLLOW
+                        | libc::O_CLOEXEC,
+                    tmp_mode as libc::c_uint,
+                )
+            };
+            if fd >= 0 {
+                break fd;
+            }
+            let err = errno();
+            if err.kind() != io::ErrorKind::AlreadyExists {
+                return Err(err);
+            }
+            tmp_name = temp_name_for(name)?;
         };
-        if tmp_fd < 0 {
-            return Err(errno());
-        }
         let mut tmp_file = unsafe { File::from(OwnedFd::from_raw_fd(tmp_fd)) };
         let cleanup = |parent: &OwnedFd, tmp_name: &CStr| unsafe {
             libc::unlinkat(parent.as_raw_fd(), tmp_name.as_ptr(), 0);

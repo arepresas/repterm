@@ -37,8 +37,10 @@ that parent descriptor with `O_NOFOLLOW`.
    checked to be a regular file with a link count of one on Unix. Directory
    listings open the target directory with the same no-follow traversal and
    inspect entries with `fstatat(..., AT_SYMLINK_NOFOLLOW)`. Sensitive path
-   checks are re-run on both the raw and resolved paths. Writes and edits use
-   the same opened descriptor they revalidated, never reopening by name.
+   checks are re-run on both the raw and resolved paths. Writes create and
+   fill a temporary file relative to the retained parent descriptor (with the
+   target's permissions from creation) and replace the final component with
+   `renameat`; the target is never reopened by path.
 
 The existing policy behavior is unchanged: sensitive paths remain always-denied,
 `.git` writes and reads still need fresh approval, writes still always show a
@@ -65,9 +67,9 @@ lexically in-tab path resolves outside the tab through a symlink.
   descriptor anchors each operation to the inode/path opened at execution time;
   the symlink-redirection and dangling-link races are closed, but same-user
   filesystem races over real directories are outside this change.
-- Writes still truncate and rewrite through the opened descriptor rather than
-  using an atomic replace; a crash or failed write can leave a partially
-  updated file. Crash-safe atomic replacement is tracked separately.
+- Writes replace the target using a synced temporary file plus `renameat`.
+  A crash before the rename can leave a stale hidden temporary file, but the
+  original target is not truncated.
 - Link-count validation happens immediately before mutation on the opened
   descriptor, but a same-user process can create a hard link after that check.
   The policy still rejects any regular file with more than one hard link.
