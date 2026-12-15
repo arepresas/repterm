@@ -895,7 +895,9 @@ impl<'a> PdfStreamScan<'a> {
     }
 
     fn parse_object(&mut self, depth: usize) -> Option<Object> {
-        if depth > 64 {
+        // Keep this above lopdf's own nesting limit so every dictionary the
+        // loader accepts is also parsed (and budget-checked) by this scanner.
+        if depth > 128 {
             return None;
         }
         self.skip_ws_and_comments();
@@ -968,7 +970,7 @@ impl<'a> PdfStreamScan<'a> {
     }
 
     fn parse_dictionary(&mut self, depth: usize) -> Option<Dictionary> {
-        if depth > 64 || !self.consume(b"<<") {
+        if depth > 128 || !self.consume(b"<<") {
             return None;
         }
         let mut dictionary = Dictionary::new();
@@ -1123,17 +1125,18 @@ fn enforce_pdf_decompression_budget(
             b'%' => scan.skip_ws_and_comments(),
             b'(' => scan.skip_literal_string(),
             b'<' if bytes.get(scan.pos + 1) == Some(&b'<') => {
-                let dict_start = scan.pos;
-                match scan.parse_dictionary(0) {
-                    Some(dictionary) => {
-                        scan.skip_ws_and_comments();
-                        if scan.consume_stream_keyword() {
-                            scan.decode_stream(dictionary, &mut decoded_total, cancel, deadline)?;
-                        }
-                    }
-                    None => {
-                        scan.pos = dict_start + 2;
-                    }
+                // Fail closed: if a dictionary cannot be scanned, a stream it
+                // decorates could otherwise bypass the decompression budget and
+                // direct-/Length validation that lopdf will later rely on.
+                let Some(dictionary) = scan.parse_dictionary(0) else {
+                    return Err(
+                        "Could not read PDF: malformed or unsupported PDF document (could not scan stream dictionary)"
+                            .into(),
+                    );
+                };
+                scan.skip_ws_and_comments();
+                if scan.consume_stream_keyword() {
+                    scan.decode_stream(dictionary, &mut decoded_total, cancel, deadline)?;
                 }
             }
             b'<' => scan.skip_hex_string(),
@@ -2776,6 +2779,39 @@ mod tests {
             err.contains("document-wide decompression/resource limit"),
             "{err}"
         );
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn read_pdf_scans_streams_with_deeply_nested_dictionaries() {
+        use lopdf::{dictionary, Object, Stream};
+        let root = pdf_root("nested-dict");
+        let mut doc = test_pdf_document(&["Safe text"]);
+        // An unused key nested 80 arrays deep is within lopdf's parsing limit.
+        // A scanner with a lower limit would skip this stream, letting lopdf
+        // inflate it later and bypass the document-wide budget.
+        let mut nested = Object::Array(Vec::new());
+        for _ in 0..80 {
+            nested = Object::Array(vec![nested]);
+        }
+        let mut stream = Stream::new(
+            dictionary! {
+                "Type" => "FontFile2",
+                "Unused" => nested,
+            },
+            vec![b'a'; MAX_PDF_DECOMPRESSED_BYTES + 1024],
+        );
+        stream.compress().unwrap();
+        doc.add_object(stream);
+        let bytes = save_pdf(&mut doc);
+        std::fs::write(root.join("nested.pdf"), bytes).unwrap();
+        let err = execute(
+            &call("read_pdf", r#"{"path":"nested.pdf","reason":"inspect"}"#),
+            &root,
+            None,
+        )
+        .unwrap_err();
+        assert!(err.contains("decompression/resource limit"), "{err}");
         std::fs::remove_dir_all(&root).ok();
     }
 
