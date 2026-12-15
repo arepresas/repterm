@@ -155,12 +155,15 @@ fn pane_navigation_follows_visual_tree_order() {
     // Flat pane order is [0, 1, 2], while visual leaf order is [0, 2, 1].
     assert_eq!(tab.layout.pane_indices(), vec![0, 2, 1]);
     assert_eq!(tab.active_pane, 2);
+    assert_eq!(tabs.pane_position(), Some((2, 3)));
 
     tabs.select_pane_relative(1);
     assert_eq!(tabs.tab(id).unwrap().active_pane, 1);
+    assert_eq!(tabs.pane_position(), Some((3, 3)));
     tabs.focus_pane(tabs.tab(id).unwrap().panes[2].backend.id);
     tabs.select_pane_relative(-1);
     assert_eq!(tabs.tab(id).unwrap().active_pane, 0);
+    assert_eq!(tabs.pane_position(), Some((1, 3)));
 }
 
 #[cfg(unix)]

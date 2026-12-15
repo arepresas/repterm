@@ -1014,7 +1014,13 @@ impl Tabs {
 
     pub fn pane_position(&self) -> Option<(usize, usize)> {
         let tab = self.active_tab()?;
-        Some((tab.active_pane + 1, tab.panes.len()))
+        let position = tab
+            .layout
+            .pane_indices()
+            .iter()
+            .position(|index| *index == tab.active_pane)
+            .unwrap_or(tab.active_pane);
+        Some((position + 1, tab.panes.len()))
     }
 
     pub fn toggle_broadcast(&mut self) -> bool {
