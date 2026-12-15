@@ -649,7 +649,9 @@ fn redacted_change(name: &str, value: Option<&str>) -> EnvChange {
             redacted: false,
         },
         Some(raw) => {
-            let redacted = sensitive_env_key(name) || contains_secret_pattern(raw);
+            let redacted = name.eq_ignore_ascii_case("DIRENV_DIFF")
+                || sensitive_env_key(name)
+                || contains_secret_pattern(raw);
             let shown = if redacted {
                 "<redacted>".to_owned()
             } else {
@@ -672,7 +674,8 @@ pub fn sensitive_env_key(key: &str) -> bool {
     if contains_secret_pattern(key) {
         return true;
     }
-    if upper.contains("DATABASE_URL")
+    if upper == "DIRENV_DIFF"
+        || upper.contains("DATABASE_URL")
         || upper.contains("CONNECTION_STRING")
         || upper.contains("PRIVATE_KEY")
         || upper.contains("ACCESS_KEY")
@@ -691,9 +694,12 @@ pub fn sensitive_env_key(key: &str) -> bool {
                     | "PASSWORD"
                     | "PASS"
                     | "PASSWD"
+                    | "PASSPHRASE"
                     | "KEY"
                     | "APIKEY"
                     | "AUTH"
+                    | "AUTHORIZATION"
+                    | "CREDS"
                     | "COOKIE"
                     | "CREDENTIAL"
                     | "CREDENTIALS"
@@ -1218,6 +1224,26 @@ mod tests {
         assert!(!redact_sensitive_text("PASSWORD = hunter2").contains("hunter2"));
         assert!(!redact_sensitive_text("token: hunter2").contains("hunter2"));
         assert!(!redact_sensitive_text(r#"{"password":"hunter2"}"#).contains("hunter2"));
+        for key in [
+            "GPG_PASSPHRASE",
+            "SERVICE_CREDS",
+            "AUTHORIZATION",
+            "DIRENV_DIFF",
+        ] {
+            assert!(sensitive_env_key(key), "{key}");
+        }
+        let blob = redacted_change("DIRENV_DIFF", Some("compressed-secret-blob"));
+        assert!(blob.redacted);
+        assert_eq!(blob.value.as_deref(), Some("<redacted>"));
+        assert!(
+            !redact_sensitive_text("Authorization: Basic dXNlcjpwYXNz").contains("dXNlcjpwYXNz")
+        );
+        assert!(!redact_sensitive_text("PASSPHRASE=hunter2").contains("hunter2"));
+        assert!(!redact_sensitive_text("SERVICE_CREDS=hunter2").contains("hunter2"));
+        assert!(
+            !redact_env_value("HTTP_HEADERS", "Authorization: Basic dXNlcjpwYXNz")
+                .contains("dXNlcjpwYXNz")
+        );
     }
 
     #[cfg(unix)]

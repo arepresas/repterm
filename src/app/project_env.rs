@@ -110,10 +110,7 @@ impl App {
             ctx.request_repaint();
         }
 
-        let cwd = self
-            .active_cwd()
-            .map(PathBuf::from)
-            .filter(|path| path.is_dir());
+        let cwd = self.project_env_cwd();
         if self.project_env.detected_cwd != cwd {
             self.project_env.detected_cwd = cwd.clone();
             self.project_env.detected = cwd.as_deref().map(project_env::detect).unwrap_or_default();
@@ -143,11 +140,19 @@ impl App {
         ctx.request_repaint();
     }
 
-    fn refresh_project_env_detection(&mut self) {
-        let cwd = self
-            .active_cwd()
+    fn project_env_cwd(&self) -> Option<PathBuf> {
+        self.active_cwd()
             .map(PathBuf::from)
-            .filter(|path| path.is_dir());
+            .or_else(|| {
+                self.tabs
+                    .active()
+                    .and_then(|id| self.tabs.tab_cwd(id).map(PathBuf::from))
+            })
+            .filter(|path| path.is_dir())
+    }
+
+    fn refresh_project_env_detection(&mut self) {
+        let cwd = self.project_env_cwd();
         self.project_env.detected_cwd = cwd.clone();
         self.project_env.detected = cwd.as_deref().map(project_env::detect).unwrap_or_default();
         self.project_env.selected = self

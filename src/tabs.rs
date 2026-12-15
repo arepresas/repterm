@@ -158,6 +158,18 @@ impl Tabs {
         }
     }
 
+    #[cfg(unix)]
+    fn resolve_env_binary() -> String {
+        std::env::var_os("PATH")
+            .and_then(|path| {
+                std::env::split_paths(&path)
+                    .map(|dir| dir.join("env"))
+                    .find(|candidate| candidate.is_file())
+            })
+            .map(|path| path.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "/usr/bin/env".to_owned())
+    }
+
     fn spawn_pane(
         &mut self,
         ctx: &egui::Context,
@@ -196,7 +208,7 @@ impl Tabs {
                     }
                     wrapped.push(shell.clone());
                     wrapped.extend(launch_args);
-                    launch_shell = "env".to_owned();
+                    launch_shell = Self::resolve_env_binary();
                     launch_args = wrapped;
                 }
                 #[cfg(not(unix))]
