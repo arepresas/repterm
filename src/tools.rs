@@ -1,4 +1,5 @@
 use crate::gitinfo::expand_home;
+use lopdf::{Dictionary, Object, StringFormat};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::ffi::OsString;
@@ -6,8 +7,8 @@ use std::fs::{File, OpenOptions, Permissions};
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::Arc;
+use std::sync::mpsc::{self, Receiver, Sender, SyncSender, TrySendError};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
@@ -27,8 +28,12 @@ pub const MAX_PDF_PAGES: usize = 200;
 pub const MAX_PDF_TEXT_BYTES: usize = 65_536;
 /// Maximum decompressed size of one PDF stream or page content stream.
 pub const MAX_PDF_DECOMPRESSED_BYTES: usize = 4 * 1024 * 1024;
+/// Maximum decompressed size across all streams in one PDF document.
+pub const MAX_PDF_TOTAL_DECOMPRESSED_BYTES: usize = 16 * 1024 * 1024;
 /// Wall-clock limit for a single `read_pdf` extraction.
 pub const PDF_EXTRACTION_TIMEOUT: Duration = Duration::from_secs(10);
+/// Maximum queued `read_pdf` requests behind the single reusable PDF worker.
+const PDF_EXTRACTION_QUEUE_CAPACITY: usize = 8;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ToolName {
@@ -715,6 +720,414 @@ fn append_utf8_prefix(dst: &mut String, src: &str, max_bytes: usize) -> usize {
     end
 }
 
+fn is_pdf_whitespace(byte: u8) -> bool {
+    matches!(byte, b' ' | b'\t' | b'\r' | b'\n' | 0 | 0x0c)
+}
+
+fn is_pdf_delimiter(byte: u8) -> bool {
+    matches!(
+        byte,
+        b'(' | b')' | b'<' | b'>' | b'[' | b']' | b'{' | b'}' | b'/' | b'%'
+    )
+}
+
+fn find_pdf_endstream(bytes: &[u8], start: usize) -> Option<usize> {
+    let marker = b"endstream";
+    let mut offset = start;
+    while let Some(relative) = bytes
+        .get(offset..)?
+        .windows(marker.len())
+        .position(|window| window == marker)
+    {
+        let index = offset + relative;
+        let after = index + marker.len();
+        if bytes
+            .get(after)
+            .is_none_or(|byte| is_pdf_whitespace(*byte) || *byte == b'<' || *byte == b'%')
+        {
+            return Some(index);
+        }
+        offset = index + 1;
+    }
+    None
+}
+
+/// Finds stream objects and decodes their filters up to a document-wide byte
+/// budget before `lopdf` eagerly inflates object/xref streams during loading.
+struct PdfStreamScan<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> PdfStreamScan<'a> {
+    fn new(bytes: &'a [u8]) -> Self {
+        Self { bytes, pos: 0 }
+    }
+
+    fn skip_ws_and_comments(&mut self) {
+        loop {
+            while self.pos < self.bytes.len() && is_pdf_whitespace(self.bytes[self.pos]) {
+                self.pos += 1;
+            }
+            if self.pos < self.bytes.len() && self.bytes[self.pos] == b'%' {
+                self.pos += 1;
+                while self.pos < self.bytes.len() && !matches!(self.bytes[self.pos], b'\r' | b'\n')
+                {
+                    self.pos += 1;
+                }
+                continue;
+            }
+            break;
+        }
+    }
+
+    fn skip_literal_string(&mut self) {
+        self.pos += 1;
+        let mut depth = 1usize;
+        while self.pos < self.bytes.len() && depth > 0 {
+            match self.bytes[self.pos] {
+                b'\\' => self.pos = (self.pos + 2).min(self.bytes.len()),
+                b'(' => {
+                    depth += 1;
+                    self.pos += 1;
+                }
+                b')' => {
+                    depth -= 1;
+                    self.pos += 1;
+                }
+                _ => self.pos += 1,
+            }
+        }
+    }
+
+    fn skip_hex_string(&mut self) {
+        self.pos += 1;
+        while self.pos < self.bytes.len() {
+            let byte = self.bytes[self.pos];
+            self.pos += 1;
+            if byte == b'>' {
+                break;
+            }
+        }
+    }
+
+    fn consume(&mut self, token: &[u8]) -> bool {
+        if self.bytes[self.pos..].starts_with(token) {
+            self.pos += token.len();
+            true
+        } else {
+            false
+        }
+    }
+
+    fn at_keyword(&self, keyword: &[u8]) -> bool {
+        self.bytes[self.pos..].starts_with(keyword)
+            && self
+                .bytes
+                .get(self.pos + keyword.len())
+                .is_none_or(|byte| is_pdf_whitespace(*byte) || is_pdf_delimiter(*byte))
+    }
+
+    fn parse_name(&mut self) -> Option<Vec<u8>> {
+        self.skip_ws_and_comments();
+        if self.bytes.get(self.pos) != Some(&b'/') {
+            return None;
+        }
+        self.pos += 1;
+        let mut name = Vec::new();
+        while self.pos < self.bytes.len() {
+            let byte = self.bytes[self.pos];
+            if is_pdf_whitespace(byte) || is_pdf_delimiter(byte) {
+                break;
+            }
+            if byte == b'#' && self.pos + 2 < self.bytes.len() {
+                let high = (self.bytes[self.pos + 1] as char).to_digit(16);
+                let low = (self.bytes[self.pos + 2] as char).to_digit(16);
+                if let (Some(high), Some(low)) = (high, low) {
+                    name.push((high * 16 + low) as u8);
+                    self.pos += 3;
+                    continue;
+                }
+            }
+            name.push(byte);
+            self.pos += 1;
+        }
+        Some(name)
+    }
+
+    fn parse_reference_tail(&mut self, object_number: i64) -> Option<Object> {
+        let save = self.pos;
+        let Ok(object_number) = u32::try_from(object_number) else {
+            return None;
+        };
+        self.skip_ws_and_comments();
+        let start = self.pos;
+        while self.pos < self.bytes.len()
+            && !is_pdf_whitespace(self.bytes[self.pos])
+            && !is_pdf_delimiter(self.bytes[self.pos])
+        {
+            self.pos += 1;
+        }
+        let generation = std::str::from_utf8(&self.bytes[start..self.pos])
+            .ok()
+            .and_then(|token| token.parse::<u16>().ok());
+        let Some(generation) = generation else {
+            self.pos = save;
+            return None;
+        };
+        self.skip_ws_and_comments();
+        if self.at_keyword(b"R") {
+            self.pos += 1;
+            Some(Object::Reference((object_number, generation)))
+        } else {
+            self.pos = save;
+            None
+        }
+    }
+
+    fn parse_object(&mut self, depth: usize) -> Option<Object> {
+        if depth > 64 {
+            return None;
+        }
+        self.skip_ws_and_comments();
+        let byte = *self.bytes.get(self.pos)?;
+        match byte {
+            b'<' if self.bytes.get(self.pos + 1) == Some(&b'<') => {
+                self.parse_dictionary(depth + 1).map(Object::Dictionary)
+            }
+            b'<' => {
+                self.skip_hex_string();
+                Some(Object::String(Vec::new(), StringFormat::Hexadecimal))
+            }
+            b'[' => {
+                self.pos += 1;
+                let mut items = Vec::new();
+                loop {
+                    self.skip_ws_and_comments();
+                    if self.pos >= self.bytes.len() {
+                        return None;
+                    }
+                    if self.bytes[self.pos] == b']' {
+                        self.pos += 1;
+                        break;
+                    }
+                    items.push(self.parse_object(depth + 1)?);
+                }
+                Some(Object::Array(items))
+            }
+            b'(' => {
+                self.skip_literal_string();
+                Some(Object::String(Vec::new(), StringFormat::Literal))
+            }
+            b'/' => self.parse_name().map(Object::Name),
+            b')' | b'>' | b']' | b'}' => None,
+            _ => {
+                let start = self.pos;
+                while self.pos < self.bytes.len()
+                    && !is_pdf_whitespace(self.bytes[self.pos])
+                    && !is_pdf_delimiter(self.bytes[self.pos])
+                {
+                    self.pos += 1;
+                }
+                if start == self.pos {
+                    self.pos += 1;
+                    return Some(Object::Null);
+                }
+                let token = &self.bytes[start..self.pos];
+                match token {
+                    b"true" => Some(Object::Boolean(true)),
+                    b"false" => Some(Object::Boolean(false)),
+                    b"null" => Some(Object::Null),
+                    _ => {
+                        let Ok(text) = std::str::from_utf8(token) else {
+                            return Some(Object::Null);
+                        };
+                        if let Ok(number) = text.parse::<i64>() {
+                            Some(
+                                self.parse_reference_tail(number)
+                                    .unwrap_or(Object::Integer(number)),
+                            )
+                        } else if let Ok(number) = text.parse::<f64>() {
+                            Some(Object::Real(number))
+                        } else {
+                            Some(Object::Null)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn parse_dictionary(&mut self, depth: usize) -> Option<Dictionary> {
+        if depth > 64 || !self.consume(b"<<") {
+            return None;
+        }
+        let mut dictionary = Dictionary::new();
+        loop {
+            self.skip_ws_and_comments();
+            if self.consume(b">>") {
+                return Some(dictionary);
+            }
+            if self.pos >= self.bytes.len() {
+                return None;
+            }
+            let key = self.parse_name()?;
+            let value = self.parse_object(depth + 1)?;
+            dictionary.set(key, value);
+        }
+    }
+
+    fn consume_stream_keyword(&mut self) -> bool {
+        if !self.bytes[self.pos..].starts_with(b"stream") {
+            return false;
+        }
+        let mut after = self.pos + b"stream".len();
+        while matches!(self.bytes.get(after), Some(b' ' | b'\t')) {
+            after += 1;
+        }
+        match self.bytes.get(after) {
+            Some(b'\r') => {
+                after += 1;
+                if self.bytes.get(after) == Some(&b'\n') {
+                    after += 1;
+                }
+            }
+            Some(b'\n') => after += 1,
+            _ => return false,
+        }
+        self.pos = after;
+        true
+    }
+
+    fn decode_stream(
+        &mut self,
+        dictionary: Dictionary,
+        decoded_total: &mut usize,
+        cancel: &AtomicBool,
+        deadline: Instant,
+    ) -> Result<(), String> {
+        if cancel.load(Ordering::Relaxed) {
+            return Err("PDF extraction was cancelled".into());
+        }
+        if Instant::now() >= deadline {
+            return Err("PDF extraction timed out".into());
+        }
+        let data_start = self.pos;
+        let declared_length = dictionary
+            .get(b"Length")
+            .ok()
+            .and_then(|value| value.as_i64().ok())
+            .and_then(|length| usize::try_from(length).ok());
+        let mut content_end = None;
+        let mut next_pos = None;
+        if let Some(length) = declared_length {
+            if let Some(end) = data_start
+                .checked_add(length)
+                .filter(|end| *end <= self.bytes.len())
+            {
+                let mut probe = end;
+                while probe < self.bytes.len()
+                    && matches!(self.bytes[probe], b' ' | b'\t' | b'\r' | b'\n')
+                {
+                    probe += 1;
+                }
+                if self.bytes[probe..].starts_with(b"endstream") {
+                    content_end = Some(end);
+                    next_pos = Some(probe + b"endstream".len());
+                }
+            }
+        }
+        if content_end.is_none() {
+            let marker = find_pdf_endstream(self.bytes, data_start).ok_or_else(|| {
+                "Could not read PDF: malformed or unsupported PDF document (unterminated stream)"
+                    .to_owned()
+            })?;
+            let mut end = marker;
+            if end > data_start && self.bytes[end - 1] == b'\n' {
+                end -= 1;
+                if end > data_start && self.bytes[end - 1] == b'\r' {
+                    end -= 1;
+                }
+            } else if end > data_start && self.bytes[end - 1] == b'\r' {
+                end -= 1;
+            }
+            content_end = Some(end);
+            next_pos = Some(marker + b"endstream".len());
+        }
+        let (Some(content_end), Some(next_pos)) = (content_end, next_pos) else {
+            return Err(
+                "Could not read PDF: malformed or unsupported PDF document (unterminated stream)"
+                    .to_owned(),
+            );
+        };
+        let remaining = MAX_PDF_TOTAL_DECOMPRESSED_BYTES.saturating_sub(*decoded_total);
+        let limit = MAX_PDF_DECOMPRESSED_BYTES.min(remaining);
+        let stream = lopdf::Stream::new(dictionary, self.bytes[data_start..content_end].to_vec());
+        match stream.decompressed_content_with_limit(limit) {
+            Ok(data) => {
+                *decoded_total += data.len();
+            }
+            Err(lopdf::Error::Decompress(lopdf::DecompressError::MemoryLimitExceeded {
+                limit,
+            })) => {
+                if remaining < MAX_PDF_DECOMPRESSED_BYTES {
+                    return Err(format!(
+                        "PDF exceeds the {MAX_PDF_TOTAL_DECOMPRESSED_BYTES}-byte document-wide decompression/resource limit"
+                    ));
+                }
+                return Err(format!(
+                    "PDF exceeds the {limit}-byte decompression/resource limit"
+                ));
+            }
+            Err(lopdf::Error::Decompress(lopdf::DecompressError::TooManyFilters {
+                count,
+                limit,
+            })) => {
+                return Err(format!(
+                    "PDF uses {count} stacked stream filters (limit {limit})"
+                ));
+            }
+            // Unsupported image/encryption filters and malformed streams are
+            // handled (or ignored) by lopdf's normal load and extraction paths.
+            Err(_) => {}
+        }
+        self.pos = next_pos;
+        Ok(())
+    }
+}
+
+fn enforce_pdf_decompression_budget(
+    bytes: &[u8],
+    cancel: &AtomicBool,
+    deadline: Instant,
+) -> Result<(), String> {
+    let mut scan = PdfStreamScan::new(bytes);
+    let mut decoded_total = 0usize;
+    while scan.pos < bytes.len() {
+        match bytes[scan.pos] {
+            b'%' => scan.skip_ws_and_comments(),
+            b'(' => scan.skip_literal_string(),
+            b'<' if bytes.get(scan.pos + 1) == Some(&b'<') => {
+                let dict_start = scan.pos;
+                match scan.parse_dictionary(0) {
+                    Some(dictionary) => {
+                        scan.skip_ws_and_comments();
+                        if scan.consume_stream_keyword() {
+                            scan.decode_stream(dictionary, &mut decoded_total, cancel, deadline)?;
+                        }
+                    }
+                    None => {
+                        scan.pos = dict_start + 2;
+                    }
+                }
+            }
+            b'<' => scan.skip_hex_string(),
+            _ => scan.pos += 1,
+        }
+    }
+    Ok(())
+}
+
 fn extract_pdf_bytes(
     bytes: &[u8],
     label: &str,
@@ -722,6 +1135,13 @@ fn extract_pdf_bytes(
     cancel: &AtomicBool,
     deadline: Instant,
 ) -> Result<String, String> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err("PDF extraction was cancelled".into());
+    }
+    if Instant::now() >= deadline {
+        return Err("PDF extraction timed out".into());
+    }
+    enforce_pdf_decompression_budget(bytes, cancel, deadline)?;
     if cancel.load(Ordering::Relaxed) {
         return Err("PDF extraction was cancelled".into());
     }
@@ -831,6 +1251,49 @@ fn extract_pdf_bytes(
     Ok(out)
 }
 
+struct PdfExtractionJob {
+    path: PathBuf,
+    label: String,
+    bounds: PdfPageBounds,
+    cancel: Arc<AtomicBool>,
+    deadline: Instant,
+    reply: Sender<Result<String, String>>,
+}
+
+fn pdf_extraction_worker() -> Result<&'static SyncSender<PdfExtractionJob>, String> {
+    static WORKER: OnceLock<Result<SyncSender<PdfExtractionJob>, String>> = OnceLock::new();
+    WORKER
+        .get_or_init(|| {
+            let (tx, rx) = mpsc::sync_channel(PDF_EXTRACTION_QUEUE_CAPACITY);
+            std::thread::Builder::new()
+                .name("repterm-pdf-extract".to_owned())
+                .spawn(move || pdf_extraction_worker_loop(rx))
+                .map_err(|err| format!("Could not start PDF extraction: {err}"))?;
+            Ok(tx)
+        })
+        .as_ref()
+        .map_err(Clone::clone)
+}
+
+fn pdf_extraction_worker_loop(rx: Receiver<PdfExtractionJob>) {
+    while let Ok(job) = rx.recv() {
+        let result = if job.cancel.load(Ordering::Relaxed) {
+            Err("PDF extraction was cancelled".into())
+        } else if Instant::now() >= job.deadline {
+            Err("PDF extraction timed out".into())
+        } else {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let bytes = read_pdf_source(&job.path)?;
+                extract_pdf_bytes(&bytes, &job.label, job.bounds, &job.cancel, job.deadline)
+            }))
+            .unwrap_or_else(|_| {
+                Err("Could not read PDF: malformed or unsupported PDF document".into())
+            })
+        };
+        let _ = job.reply.send(result);
+    }
+}
+
 fn read_pdf_with_timeout(
     path: PathBuf,
     label: String,
@@ -845,21 +1308,25 @@ fn read_pdf_with_timeout(
         return Err("PDF extraction timed out".into());
     }
     let deadline = Instant::now() + timeout;
-    let (tx, rx) = mpsc::channel();
-    let thread_cancel = cancel.clone();
-    std::thread::Builder::new()
-        .name("repterm-pdf-extract".to_owned())
-        .spawn(move || {
-            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let bytes = read_pdf_source(&path)?;
-                extract_pdf_bytes(&bytes, &label, bounds, &thread_cancel, deadline)
-            }))
-            .unwrap_or_else(|_| {
-                Err("Could not read PDF: malformed or unsupported PDF document".into())
-            });
-            let _ = tx.send(result);
-        })
-        .map_err(|err| format!("Could not start PDF extraction: {err}"))?;
+    let (reply, rx) = mpsc::channel();
+    let job = PdfExtractionJob {
+        path,
+        label,
+        bounds,
+        cancel: cancel.clone(),
+        deadline,
+        reply,
+    };
+    let sender = pdf_extraction_worker()?;
+    match sender.try_send(job) {
+        Ok(()) => {}
+        Err(TrySendError::Full(_)) => {
+            return Err("PDF extraction worker is busy; retry shortly".into())
+        }
+        Err(TrySendError::Disconnected(_)) => {
+            return Err("PDF extraction worker is unavailable".into())
+        }
+    }
 
     loop {
         if cancel.load(Ordering::Relaxed) {
@@ -1102,8 +1569,9 @@ struct ToolJob {
 /// generation. The queue and single worker keep slow disks or network mounts
 /// off the egui thread without spawning one thread per filesystem call.
 /// Cancellation is checked before dispatch, so it skips queued jobs; `read_pdf`
-/// runs its bounded extraction on one helper thread so it can observe
-/// cancellation and its own timeout while parsing.
+/// hands parsing to a single reusable extraction worker with a bounded queue
+/// so it can observe cancellation and its own timeout while parsing without
+/// accumulating detached parser threads.
 pub struct ToolWorker {
     tx: Sender<ToolJob>,
 }
@@ -2259,6 +2727,40 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.contains("decompression/resource limit"), "{err}");
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn read_pdf_enforces_document_wide_decompression_budget() {
+        use lopdf::{dictionary, Stream};
+        let root = pdf_root("total-budget");
+        let mut doc = test_pdf_document(&["Safe text"]);
+        let per_stream = MAX_PDF_DECOMPRESSED_BYTES - 1024 * 1024;
+        let stream_count = MAX_PDF_TOTAL_DECOMPRESSED_BYTES / per_stream + 1;
+        let mut font = Stream::new(
+            dictionary! { "Type" => "FontFile2" },
+            vec![b'a'; per_stream],
+        );
+        font.compress().unwrap();
+        for _ in 0..stream_count {
+            doc.add_object(font.clone());
+        }
+        let bytes = save_pdf(&mut doc);
+        assert!(bytes.len() < MAX_PDF_BYTES);
+        std::fs::write(root.join("many-streams.pdf"), bytes).unwrap();
+        let err = execute(
+            &call(
+                "read_pdf",
+                r#"{"path":"many-streams.pdf","reason":"inspect"}"#,
+            ),
+            &root,
+            None,
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("document-wide decompression/resource limit"),
+            "{err}"
+        );
         std::fs::remove_dir_all(&root).ok();
     }
 

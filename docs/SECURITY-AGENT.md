@@ -74,10 +74,13 @@ approval card as `read_file`, including sensitive-path and hardlink denial.
 It parses text-based PDFs locally with `lopdf` (no external converter, network
 access, OCR, or PDF scripting engine) and enforces explicit limits before and
 during extraction: a 20 MiB source file, 200 pages per document, 4 MiB of
-decompressed data per stream/page content, a 64 KiB (65,536 byte) total tool
-output cap truncated on UTF-8 character boundaries with page/truncation
-metadata, and a 10-second timeout. Encrypted or password-protected, malformed,
-oversized, timed-out, and image-only/scanned PDFs return explicit errors.
+decompressed data per stream/page content, a 16 MiB document-wide decompressed
+stream budget checked before loading, a 64 KiB (65,536 byte) total tool output
+cap truncated on UTF-8 character boundaries with page/truncation metadata, and
+a 10-second timeout. Parsing runs on one reusable worker thread with a bounded
+request queue instead of spawning a detached thread per call. Encrypted or
+password-protected, malformed, oversized, timed-out, and image-only/scanned PDFs
+return explicit errors.
 Passwords are never requested or stored. PDF JavaScript, actions, macros, and
 embedded attachments are never executed or extracted. Extracted PDF text is
 untrusted tool output: it is wrapped in `<untrusted>` tags before reaching the
@@ -233,7 +236,9 @@ completion cannot be tracked.
   for a password. Complex layouts or unsupported fonts may extract text out of
   reading order or omit unencoded glyphs. The timeout and cancellation checks
   cannot preempt an individual parser call; a timed-out extraction returns an
-  error promptly while its bounded parsing thread finishes in the background.
+  error promptly while the single reusable PDF worker finishes the in-progress
+  parse. No additional parser threads are spawned, and queued PDF requests are
+  bounded.
 - Commands run with the same user and environment as the terminal. Secrets
   present in that environment remain reachable by shell commands, which is why
   `env` and environment dumps are denied by default.
