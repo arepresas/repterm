@@ -361,21 +361,9 @@ impl LlmClient {
     /// Streams a chat completion, sending [`StreamUpdate`]s through `tx`.
     ///
     /// Every returned `Err` is also reported as [`StreamUpdate::Error`] on the
-    /// channel, so callers can rely on the channel alone.
-    #[allow(dead_code)]
-    pub fn stream(
-        &self,
-        model: &str,
-        messages: &[ChatMessage],
-        tx: &Sender<StreamUpdate>,
-        tools: &[serde_json::Value],
-    ) -> Result<(), String> {
-        self.stream_with_progress(model, messages, tx, tools, || {})
-    }
-
-    /// Same as [`Self::stream`], calling `progress` once per received batch of
-    /// updates and on terminal errors so the UI can repaint event-driven
-    /// instead of polling while waiting for the next token.
+    /// channel, so callers can rely on the channel alone. `progress` is called
+    /// once per received batch of updates and on terminal errors so the UI can
+    /// repaint event-driven instead of polling while waiting for the next token.
     pub fn stream_with_progress<F>(
         &self,
         model: &str,
@@ -764,7 +752,7 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         let messages = [ChatMessage::user("hello")];
         client
-            .stream("model", &messages, &tx, &tool_definitions())
+            .stream_with_progress("model", &messages, &tx, &tool_definitions(), || {})
             .unwrap();
         server.join().unwrap();
         drop(tx);
@@ -799,8 +787,8 @@ mod tests {
                 "HTTP/1.1 200 OK\r\n",
                 "Content-Type: text/event-stream\r\n",
                 "Connection: close\r\n\r\n",
-                "data: {\"choices\":[{\"delta\":{\"content\":\"hel\"}}]}\n\n",
-                "data: {\"choices\":[{\"delta\":{\"content\":\"lo\"}}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{\"content\":\"hello\"}}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{\"content\":\" world\"}}]}\n\n",
                 "data: [DONE]\n\n"
             );
             conn.write_all(response.as_bytes()).unwrap();
@@ -832,8 +820,56 @@ mod tests {
         assert!(notified.load(Ordering::Relaxed) >= 1);
         assert!(updates
             .iter()
-            .any(|update| matches!(update, StreamUpdate::Delta(text) if text == "hel")));
+            .any(|update| matches!(update, StreamUpdate::Delta(text) if text == "hello")));
         assert!(matches!(updates.last(), Some(StreamUpdate::Done)));
+    }
+
+    #[test]
+    fn stream_progress_notifies_on_http_error() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{mpsc, Arc};
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut conn, _) = listener.accept().unwrap();
+            let mut request = [0u8; 4096];
+            let _ = conn.read(&mut request).unwrap();
+            let response = concat!(
+                "HTTP/1.1 500 Internal Server Error\r\n",
+                "Content-Length: 4\r\n",
+                "Connection: close\r\n\r\n",
+                "boom"
+            );
+            conn.write_all(response.as_bytes()).unwrap();
+        });
+
+        let client = LlmClient {
+            base_url: format!("http://{addr}/v1"),
+            api_key: "test".into(),
+            session_id: None,
+            cancel: Arc::new(AtomicBool::new(false)),
+        };
+        let (tx, rx) = mpsc::channel();
+        let notified = Arc::new(AtomicUsize::new(0));
+        let counter = notified.clone();
+        let result = client.stream_with_progress(
+            "model",
+            &[ChatMessage::user("hello")],
+            &tx,
+            &[],
+            move || {
+                counter.fetch_add(1, Ordering::Relaxed);
+            },
+        );
+        server.join().unwrap();
+        drop(tx);
+        assert!(result.unwrap_err().contains("failed"));
+        assert_eq!(notified.load(Ordering::Relaxed), 1);
+        let updates: Vec<_> = rx.iter().collect();
+        assert!(matches!(updates.last(), Some(StreamUpdate::Error(_))));
     }
 
     #[test]
@@ -898,7 +934,7 @@ mod tests {
             };
             let (tx, _rx) = mpsc::channel();
             client
-                .stream("model", &[ChatMessage::user("hello")], &tx, &[])
+                .stream_with_progress("model", &[ChatMessage::user("hello")], &tx, &[], || {})
                 .unwrap();
             server.join().unwrap()
         }

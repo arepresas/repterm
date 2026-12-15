@@ -124,9 +124,9 @@ pub struct App {
     frame_trace: Option<FrameTrace>,
 }
 
-/// Optional per-frame timestamp trace used by `scripts/perf/idle.sh` to
-/// measure frame cadence in a live window. Disabled unless the environment
-/// variable is set.
+/// Optional per-frame timestamp trace for measuring frame cadence in a live
+/// window. Disabled unless the `REPTERM_FRAME_TRACE` environment variable is
+/// set.
 struct FrameTrace {
     file: std::fs::File,
     start: std::time::Instant,

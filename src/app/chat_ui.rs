@@ -277,10 +277,7 @@ impl App {
         egui::Panel::bottom("chat_composer").show(ui, |ui| {
             ui.add_space(4.0);
             if streaming {
-                ui.horizontal(|ui| {
-                    ui.spinner();
-                    ui.weak("Generating…");
-                });
+                ui.weak("Generating…");
             }
             if let Some(error) = &self.chat.error {
                 ui.horizontal(|ui| {

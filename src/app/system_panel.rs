@@ -364,6 +364,7 @@ impl App {
             return;
         }
         let theme = self.theme.clone();
+        let window_active = super::window_active(ctx);
         let mut open = true;
         let mut refresh = false;
         let mut load_units = false;
@@ -418,7 +419,7 @@ impl App {
                                         .hint_text("pid, user, name or command")
                                         .desired_width(260.0),
                                 );
-                                if system.process_loading {
+                                if window_active && system.process_loading {
                                     ui.spinner();
                                 }
                             });
@@ -558,7 +559,7 @@ impl App {
                                             .hint_text("unit or description")
                                             .desired_width(220.0),
                                     );
-                                    if system.units_loading {
+                                    if window_active && system.units_loading {
                                         ui.spinner();
                                     }
                                 });
@@ -697,7 +698,7 @@ impl App {
                                     if ui.button("Load journal").clicked() {
                                         load_journal = true;
                                     }
-                                    if system.journal_loading {
+                                    if window_active && system.journal_loading {
                                         ui.spinner();
                                     }
                                 });
