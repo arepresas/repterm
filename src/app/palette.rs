@@ -66,6 +66,7 @@ enum PaletteAction {
     OpenSystemPanel,
     OpenPortsPanel,
     OpenContainerPanel,
+    ToggleLogFollow,
     OpenWorkflow(Workflow),
 }
 
@@ -225,6 +226,14 @@ impl App {
             "Workflow panel",
             "linux container docker podman kubernetes kube pod exec logs shell cluster namespace",
             PaletteAction::OpenContainerPanel,
+        );
+        add(
+            "command.log-follow",
+            PaletteSection::Commands,
+            "Log follow filters…".to_owned(),
+            "View-only filter",
+            "log follow tail journalctl docker filter severity regex pause resume bookmark timestamps",
+            PaletteAction::ToggleLogFollow,
         );
         add(
             "command.api-key",
@@ -473,6 +482,7 @@ impl App {
             PaletteAction::OpenSystemPanel => self.open_system_panel(ctx),
             PaletteAction::OpenPortsPanel => self.open_ports_panel(ctx),
             PaletteAction::OpenContainerPanel => self.open_container_panel(ctx),
+            PaletteAction::ToggleLogFollow => self.toggle_log_follow(ctx),
             PaletteAction::OpenWorkflow(workflow) => {
                 self.open_workflow_preview(workflow, None, ctx)
             }

@@ -18,6 +18,7 @@ impl App {
         permission_pending: bool,
         pending_close: bool,
         search_open: bool,
+        log_follow_open: bool,
     ) {
         let mut inline_question = None;
         let mut bang_draft = None;
@@ -117,7 +118,8 @@ impl App {
                                 && !system_open
                                 && !permission_pending
                                 && !pending_close
-                                && !search_open,
+                                && !search_open
+                                && !log_follow_open,
                         )
                         .set_size(rect.size())
                         .set_theme(terminal_theme.clone())
@@ -148,7 +150,8 @@ impl App {
                         || system_open
                         || permission_pending
                         || pending_close
-                        || search_open;
+                        || search_open
+                        || log_follow_open;
                     if !modals_open {
                         if let Some(action) = block_ui::show(ui, pane, rect, &theme) {
                             block_action = Some((pane.backend.id, action));
@@ -168,6 +171,7 @@ impl App {
                         && !ssh_picker_open
                         && !permission_pending
                         && !pending_close
+                        && !log_follow_open
                     {
                         if let Some(ghost) = ghost.as_ref() {
                             paint_ghost(
@@ -195,6 +199,7 @@ impl App {
                         && !ssh_picker_open
                         && !workflow_preview_open
                         && !system_open
+                        && !log_follow_open
                         && !permission_pending
                         && !pending_close;
                     if links_active {
