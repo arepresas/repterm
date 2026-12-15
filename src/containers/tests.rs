@@ -206,3 +206,31 @@ fn kube_commands_validate_names_and_keep_context_and_namespace_explicit() {
     assert!(list_pods_command(&invalid).is_none());
     assert!(list_pods(&invalid).is_err());
 }
+
+#[cfg(unix)]
+#[test]
+fn successful_command_output_keeps_stdout_separate_from_stderr() {
+    let spec = CommandSpec {
+        program: "sh".to_owned(),
+        args: vec![
+            "-c".to_owned(),
+            r#"printf '{"items":[]}'; printf 'warning: insecure kubeconfig\n' >&2"#.to_owned(),
+        ],
+    };
+    let output = output_with_timeout(&spec, Duration::from_secs(5)).unwrap();
+    assert!(output.success);
+    assert_eq!(output.text, r#"{"items":[]}"#);
+    assert!(parse_pods(&output.text).is_ok());
+
+    let failing = CommandSpec {
+        program: "sh".to_owned(),
+        args: vec![
+            "-c".to_owned(),
+            "printf 'stdout'; printf 'stderr detail' >&2; exit 1".to_owned(),
+        ],
+    };
+    let output = output_with_timeout(&failing, Duration::from_secs(5)).unwrap();
+    assert!(!output.success);
+    assert!(output.text.contains("stdout"));
+    assert!(output.text.contains("stderr detail"));
+}

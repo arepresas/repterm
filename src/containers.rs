@@ -644,7 +644,7 @@ fn output_with_timeout(spec: &CommandSpec, timeout: Duration) -> Result<CommandO
     };
     let mut text = String::from_utf8_lossy(&stdout).into_owned();
     let stderr = String::from_utf8_lossy(&stderr);
-    if !stderr.trim().is_empty() {
+    if !status.success() && !stderr.trim().is_empty() {
         if !text.is_empty() && !text.ends_with('\n') {
             text.push('\n');
         }
