@@ -26,7 +26,7 @@ const MAX_OUTPUT_BYTES: usize = 4 * 1024 * 1024;
 const MAX_DISPLAY_VALUE_CHARS: usize = 120;
 const MAX_ERROR_CHARS: usize = 800;
 pub const SUPPORTED_FILES: &str =
-    ".envrc, mise.toml, .mise.toml, mise.local.toml, .tool-versions, flake.nix and shell.nix";
+    ".envrc, mise.toml, .mise.toml, mise.local.toml, .config/mise/config.toml, .config/mise/config.local.toml, flake.nix and shell.nix";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ProjectEnvironmentKind {
@@ -435,18 +435,6 @@ fn detect_in_directory(root: &Path) -> Vec<ProjectEnvironment> {
         }
     }
 
-    let tool_versions = root.join(".tool-versions");
-    if is_file(&tool_versions) {
-        sources.push(source(
-            ProjectEnvironmentKind::Asdf,
-            root,
-            tool_versions,
-            EnvCommand::new("asdf", ["env", "env"]),
-            "Runs `asdf env env` in the project directory. asdf applies plugin environments for the tool versions in .tool-versions.",
-            true,
-        ));
-    }
-
     let flake = root.join("flake.nix");
     if is_file(&flake) {
         sources.push(source(
@@ -677,6 +665,7 @@ pub fn sensitive_env_key(key: &str) -> bool {
                 "TOKEN"
                     | "SECRET"
                     | "PASSWORD"
+                    | "PASS"
                     | "PASSWD"
                     | "KEY"
                     | "APIKEY"
@@ -748,6 +737,8 @@ fn contains_secret_pattern(text: &str) -> bool {
         || upper.contains("KEY=")
         || upper.contains("_PASSWORD")
         || upper.contains("PASSWORD=")
+        || upper.contains("_PASS")
+        || upper.contains("PASS=")
         || upper.contains("_PASSWD")
         || upper.contains("PASSWD=")
         || lower
@@ -874,12 +865,26 @@ fn run_cancelable(
     let mut child = builder
         .spawn()
         .map_err(|err| RunFailure::Spawn(format!("could not start process: {err}")))?;
+    let pid = child.id();
     let stdout_reader = child.stdout.take();
     let stderr_reader = child.stderr.take();
-    let stdout_thread = stdout_reader
-        .map(|reader| std::thread::spawn(move || read_bounded(reader, MAX_OUTPUT_BYTES)));
-    let stderr_thread = stderr_reader
-        .map(|reader| std::thread::spawn(move || read_bounded(reader, MAX_OUTPUT_BYTES)));
+    let (reader_tx, reader_rx) = std::sync::mpsc::channel::<(bool, Vec<u8>)>();
+    let mut pending_readers = 0;
+    if let Some(reader) = stdout_reader {
+        let tx = reader_tx.clone();
+        pending_readers += 1;
+        std::thread::spawn(move || {
+            let _ = tx.send((false, read_bounded(reader, MAX_OUTPUT_BYTES)));
+        });
+    }
+    if let Some(reader) = stderr_reader {
+        let tx = reader_tx.clone();
+        pending_readers += 1;
+        std::thread::spawn(move || {
+            let _ = tx.send((true, read_bounded(reader, MAX_OUTPUT_BYTES)));
+        });
+    }
+    drop(reader_tx);
     let started = Instant::now();
     let status = loop {
         match child.try_wait() {
@@ -888,8 +893,6 @@ fn run_cancelable(
             Err(err) => {
                 kill_process(&mut child);
                 let _ = child.wait();
-                join_reader(stdout_thread);
-                join_reader(stderr_thread);
                 return Err(RunFailure::Spawn(format!(
                     "could not wait for process: {err}"
                 )));
@@ -898,35 +901,45 @@ fn run_cancelable(
         if started.elapsed() >= timeout {
             kill_process(&mut child);
             let _ = child.wait();
-            join_reader(stdout_thread);
-            join_reader(stderr_thread);
             return Err(RunFailure::Timeout);
         }
         if cancel.load(Ordering::SeqCst) {
             kill_process(&mut child);
             let _ = child.wait();
-            join_reader(stdout_thread);
-            join_reader(stderr_thread);
             return Err(RunFailure::Cancelled);
         }
         std::thread::sleep(Duration::from_millis(20));
     };
-    let stdout = join_reader(stdout_thread);
-    let stderr = join_reader(stderr_thread);
+    let mut stdout = Vec::new();
+    let mut stderr = Vec::new();
+    while pending_readers > 0 {
+        if cancel.load(Ordering::SeqCst) {
+            kill_process_group(pid);
+            return Err(RunFailure::Cancelled);
+        }
+        if started.elapsed() >= timeout {
+            kill_process_group(pid);
+            return Err(RunFailure::Timeout);
+        }
+        match reader_rx.recv_timeout(Duration::from_millis(20)) {
+            Ok((true, bytes)) => {
+                stderr = bytes;
+                pending_readers -= 1;
+            }
+            Ok((false, bytes)) => {
+                stdout = bytes;
+                pending_readers -= 1;
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+    }
     Ok(ProcessOutput {
         success: status.success(),
         code: status.code(),
         stdout: String::from_utf8_lossy(&stdout).into_owned(),
         stderr: String::from_utf8_lossy(&stderr).into_owned(),
     })
-}
-
-type ReaderThread = std::thread::JoinHandle<Vec<u8>>;
-
-fn join_reader(thread: Option<ReaderThread>) -> Vec<u8> {
-    thread
-        .and_then(|handle| handle.join().ok())
-        .unwrap_or_default()
 }
 
 fn read_bounded(mut reader: impl Read, limit: usize) -> Vec<u8> {
@@ -949,18 +962,19 @@ fn read_bounded(mut reader: impl Read, limit: usize) -> Vec<u8> {
 }
 
 #[cfg(unix)]
-fn kill_process(child: &mut Child) {
-    let pid = child.id() as i32;
+fn kill_process_group(pid: u32) {
     // The child leads its own process group, so killing the group also stops
     // any helper shell or tool process that is keeping the output pipes open.
     unsafe {
-        libc::kill(-pid, libc::SIGKILL);
+        libc::kill(-(pid as i32), libc::SIGKILL);
     }
-    let _ = child.kill();
 }
 
 #[cfg(not(unix))]
+fn kill_process_group(_pid: u32) {}
+
 fn kill_process(child: &mut Child) {
+    kill_process_group(child.id());
     let _ = child.kill();
 }
 
@@ -1015,26 +1029,23 @@ mod tests {
             vec![
                 ProjectEnvironmentKind::Direnv,
                 ProjectEnvironmentKind::Mise,
-                ProjectEnvironmentKind::Asdf,
                 ProjectEnvironmentKind::Nix,
                 ProjectEnvironmentKind::Nix,
             ]
         );
-        assert_eq!(found.len(), 5);
+        assert_eq!(found.len(), 4);
         assert_eq!(found[0].file, envrc);
         assert_eq!(found[0].command.program, "direnv");
         assert_eq!(found[0].command.args, vec!["export", "json"]);
         assert_eq!(found[1].command.program, "mise");
         assert_eq!(found[1].command.args, vec!["env", "--json"]);
-        assert_eq!(found[2].command.program, "asdf");
-        assert_eq!(found[2].command.args, vec!["env", "env"]);
-        assert_eq!(found[3].command.program, "nix");
+        assert_eq!(found[2].command.program, "nix");
         assert_eq!(
-            found[3].command.args,
+            found[2].command.args,
             vec!["develop", "--command", "env", "-0"]
         );
-        assert_eq!(found[4].command.program, "nix-shell");
-        assert_eq!(found[4].command.args, vec!["--run", "env -0"]);
+        assert_eq!(found[3].command.program, "nix-shell");
+        assert_eq!(found[3].command.args, vec!["--run", "env -0"]);
         assert!(!marker.exists(), "detection must not execute project files");
         for source in &found {
             assert!(source.explanation.contains(&dir.display().to_string()));
@@ -1147,8 +1158,17 @@ mod tests {
         assert_eq!(removed.value, None);
         assert!(sensitive_env_key("GITHUB_TOKEN"));
         assert!(sensitive_env_key("my_api_key"));
+        assert!(sensitive_env_key("DB_PASS"));
+        assert!(sensitive_env_key("REDIS_PASS"));
+        assert!(sensitive_env_key("SMTP_PASS"));
         assert!(!sensitive_env_key("MONKEY"));
         assert!(!sensitive_env_key("VIRTUAL_ENV"));
+        for key in ["DB_PASS", "REDIS_PASS", "SMTP_PASS"] {
+            let change = redacted_change(key, Some("hunter2"));
+            assert!(change.redacted, "{key}");
+            assert_eq!(change.value.as_deref(), Some("<redacted>"));
+        }
+        assert!(contains_secret_pattern("PASS=hunter2"));
     }
 
     #[test]
@@ -1286,6 +1306,41 @@ mod tests {
         assert!(matches!(error, EnvError::Timeout { .. }));
         assert!(started.elapsed() < Duration::from_secs(2));
         assert!(error.to_string().contains("timed out"), "{error}");
+    }
+
+    #[test]
+    fn timeout_and_cancel_do_not_block_on_descendant_holding_pipes() {
+        let source = custom_source(
+            ProjectEnvironmentKind::Direnv,
+            "sh",
+            &["-c", "sleep 30 & exit 0"],
+        );
+        let started = Instant::now();
+        let error = source
+            .load_with(&AtomicBool::new(false), Duration::from_millis(120))
+            .unwrap_err();
+        assert!(matches!(error, EnvError::Timeout { .. }));
+        assert!(started.elapsed() < Duration::from_secs(2));
+
+        let source = custom_source(
+            ProjectEnvironmentKind::Direnv,
+            "sh",
+            &["-c", "sleep 30 & exit 0"],
+        );
+        let cancel = Arc::new(AtomicBool::new(false));
+        let worker_cancel = cancel.clone();
+        let (tx, rx) = mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            let result = source.load_with(&worker_cancel, Duration::from_secs(10));
+            let _ = tx.send(result);
+        });
+        std::thread::sleep(Duration::from_millis(80));
+        cancel.store(true, Ordering::SeqCst);
+        let started = Instant::now();
+        let result = rx.recv_timeout(Duration::from_secs(3)).unwrap();
+        handle.join().unwrap();
+        assert_eq!(result.unwrap_err(), EnvError::Cancelled);
+        assert!(started.elapsed() < Duration::from_secs(2));
     }
 
     #[test]

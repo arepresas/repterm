@@ -11,7 +11,7 @@ A fast, simple terminal emulator built with Rust, egui, and egui_term.
 - Up to four split panes per tab with independent PTYs and optional broadcast input
 - Session restore with named workspaces, autosave every 10 seconds and crash recovery
 - SSH tabs from `~/.ssh/config` with a host indicator, optional startup command and opt-in remote command markers
-- Project environment detection for `.envrc`, mise, asdf and Nix with explicit loading, redacted change previews and a footer/palette source indicator
+- Project environment detection for `.envrc`, mise and Nix with explicit loading, redacted change previews and a footer/palette source indicator
 - Built-in Dark, Light, Solarized, Dracula, Catppuccin and Warp themes, plus custom JSON themes
 - Font family/size, line height, ligatures, cursor style and terminal opacity controls with live preview
 - A compact bottom footer with the active directory, shell, tab/pane, CPU/RAM, model, clock and shortcut hints
@@ -121,9 +121,9 @@ on, but their startup command is not replayed.
 repterm detects common project environment files in the active tab's directory
 or its nearest parent without reading or executing them: `.envrc` (direnv),
 `mise.toml`, `.mise.toml`, `mise.local.toml`, `.config/mise/config.toml` and
-`.config/mise/config.local.toml` (mise), `.tool-versions` (asdf), `flake.nix`
-and `shell.nix` (Nix). Detection only checks file metadata and never executes
-project files. Open the command palette and choose **Project environment…** to
+`.config/mise/config.local.toml` (mise), `flake.nix` and `shell.nix` (Nix).
+Detection only checks file metadata and never executes project files. Open the
+command palette and choose **Project environment…** to
 see each detected source and its `not loaded` or `loaded` state. The footer
 also shows `env <tool> <source> <state>` while a supported environment is
 detected or active.
@@ -132,9 +132,9 @@ Loading is explicit: selecting **Load environment** shows the exact command
 and working directory first, warns that project-controlled configuration such
 as `.envrc` or `flake.nix` may run, and starts the tool only after you confirm.
 The built-in commands are `direnv export json`, `mise env --json`,
-`asdf env env`, `nix develop --command env -0` and
-`nix-shell --run 'env -0'`. A load can be cancelled and times out after 30
-seconds. Missing tools, blocked `.envrc` files, invalid output and non-zero
+`nix develop --command env -0` and `nix-shell --run 'env -0'`. A load can be
+cancelled and times out after 30 seconds. Missing tools, blocked `.envrc`
+files, invalid output and non-zero
 exits produce actionable errors instead of leaving a half-loaded environment.
 
 The change list shows variable names and display values; values whose key or

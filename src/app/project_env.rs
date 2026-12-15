@@ -1,8 +1,9 @@
 use super::App;
 use crate::project_env::{
-    self, EnvError, EnvironmentState, LoadedEnvironment, ProjectEnvironment, ProjectEnvironmentKind,
+    self, EnvChange, EnvError, EnvironmentState, LoadedEnvironment, ProjectEnvironment,
+    ProjectEnvironmentKind,
 };
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
@@ -14,6 +15,26 @@ struct LoadingEnvironment {
 }
 
 type LoadResult = Result<LoadedEnvironment, EnvError>;
+
+struct LoadedSummary {
+    source: PathBuf,
+    kind: ProjectEnvironmentKind,
+    var_count: usize,
+    changes: Vec<EnvChange>,
+}
+
+fn loaded_is_stale(
+    loaded: Option<&LoadedEnvironment>,
+    cwd: Option<&Path>,
+    detected: &[ProjectEnvironment],
+) -> bool {
+    let Some(loaded) = loaded else {
+        return false;
+    };
+    let in_root = cwd.is_some_and(|path| path.starts_with(&loaded.root));
+    let still_detected = detected.iter().any(|source| source.file == loaded.source);
+    !in_root || !still_detected
+}
 
 pub(super) struct ProjectEnvState {
     pub(super) open: bool,
@@ -98,6 +119,13 @@ impl App {
             self.project_env.detected = cwd.as_deref().map(project_env::detect).unwrap_or_default();
             self.project_env.selected = 0;
         }
+        if loaded_is_stale(
+            self.project_env.loaded.as_ref(),
+            cwd.as_deref(),
+            &self.project_env.detected,
+        ) {
+            self.project_env.loaded = None;
+        }
     }
 
     pub(super) fn open_project_env(&mut self, ctx: &egui::Context) {
@@ -126,6 +154,13 @@ impl App {
             .project_env
             .selected
             .min(self.project_env.detected.len().saturating_sub(1));
+        if loaded_is_stale(
+            self.project_env.loaded.as_ref(),
+            cwd.as_deref(),
+            &self.project_env.detected,
+        ) {
+            self.project_env.loaded = None;
+        }
     }
 
     fn start_project_env_load(&mut self, source: ProjectEnvironment, ctx: &egui::Context) {
@@ -160,7 +195,7 @@ impl App {
     }
 
     fn open_tab_in_environment(&mut self, ctx: &egui::Context) {
-        let Some(loaded) = self.project_env.loaded.clone() else {
+        let Some(loaded) = self.project_env.loaded.take() else {
             self.project_env.error = Some("Load an environment first.".to_owned());
             return;
         };
@@ -178,6 +213,7 @@ impl App {
                 self.project_env.error = None;
             }
             Err(err) => {
+                self.project_env.loaded = Some(loaded);
                 self.project_env.error =
                     Some(format!("Could not open a tab in this environment: {err}"));
             }
@@ -221,7 +257,7 @@ impl App {
             .filter(|loading| loading.source == source.file)
             .map(|_| EnvironmentState::Loading)
             .unwrap_or(EnvironmentState::Detected);
-        Some(format!("env {} {}", source.kind.label(), state.label()))
+        Some(format!("env {} {}", source.label(), state.label()))
     }
 
     pub(super) fn show_project_env(&mut self, ctx: &egui::Context) {
@@ -234,7 +270,16 @@ impl App {
             .project_env
             .selected
             .min(detected.len().saturating_sub(1));
-        let loaded = self.project_env.loaded.clone();
+        let loaded = self
+            .project_env
+            .loaded
+            .as_ref()
+            .map(|loaded| LoadedSummary {
+                source: loaded.source.clone(),
+                kind: loaded.kind,
+                var_count: loaded.vars.len(),
+                changes: loaded.changes.clone(),
+            });
         let loading = self
             .project_env
             .loading
@@ -354,7 +399,7 @@ impl App {
                     ui.strong(format!("Loaded {}", loaded.kind.label()));
                     ui.weak(format!(
                         "{} variable(s), {} change(s). Sensitive values are shown as <redacted>.",
-                        loaded.vars.len(),
+                        loaded.var_count,
                         loaded.changes.len()
                     ));
                     if loaded.changes.is_empty() {

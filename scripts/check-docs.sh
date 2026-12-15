@@ -385,7 +385,7 @@ if [ -f "$readme" ]; then
   if ! grep -Fq '### Project environments' "$readme"; then
     fail "README.md is missing the '### Project environments' section"
   fi
-  for needle in '.envrc' 'mise.toml' '.tool-versions' 'flake.nix' 'shell.nix' \
+  for needle in '.envrc' 'mise.toml' '.config/mise/config.toml' 'flake.nix' 'shell.nix' \
     'never executes' 'explicit' '<redacted>' 'not loaded' 'loaded' 'env <tool>'; do
     if ! grep -Fq -- "$needle" "$readme"; then
       fail "README.md project environment docs are missing: $needle"

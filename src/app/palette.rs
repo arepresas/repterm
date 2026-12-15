@@ -240,8 +240,8 @@ impl App {
             "command.project-environment",
             PaletteSection::Commands,
             self.project_env_palette_label(),
-            "direnv / mise / asdf / nix",
-            "project environment env direnv envrc mise asdf nix load tool versions",
+            "direnv / mise / nix",
+            "project environment env direnv envrc mise nix load",
             PaletteAction::OpenProjectEnvironment,
         );
         add(
