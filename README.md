@@ -271,6 +271,23 @@ The assistant can list directories and read, write and edit files inside the
 active tab's directory. For any path outside it, a permission dialog asks whether
 to allow it once, always for this session, or reject it.
 
+The assistant can also extract text from text-based PDFs with the `read_pdf`
+tool, which takes `path`, `reason`, and optional 1-based inclusive `start_page`
+and `end_page` bounds. Results include page counts, clear `--- page N/M ---`
+delimiters, and truncation metadata. Extraction runs locally on the bounded
+background filesystem worker, not on the UI thread, and uses the same path
+approval, sensitive-path denial, and metadata-only audit rules as `read_file`.
+Extracted PDF text is returned to the model as untrusted data. `read_pdf` does
+not perform OCR: encrypted or password-protected, malformed, image-only/scanned,
+and oversized PDFs return explicit errors, and passwords are never requested or
+stored. PDF JavaScript, actions, macros, and attachments are never executed or
+extracted. Limits are a 20 MiB source file, 200 pages per document, 4 MiB of
+decompressed content per stream/page, 16 MiB of decompressed content across the
+whole document, 64 KiB (65,536 bytes) of total tool output with UTF-8-safe
+truncation, and a 10-second extraction timeout. PDF parsing uses one reusable
+bounded worker with a small queue rather than spawning a thread per call. PDF
+contents are never written to the audit log.
+
 Agent execute mode is **off by default**. Enable **Agent execute mode** in
 Settings to let the assistant propose the `exec` tool with a single command. The
 command card shows the command, directory, risk level and reason, with **Run**,

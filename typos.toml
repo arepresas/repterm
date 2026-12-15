@@ -18,3 +18,6 @@ locale = "en"
 # Test fixture in src/history.rs suggest() ("echo caf"): a truncated word
 # used to exercise prefix suggestions, not prose.
 caf = "caf"
+# PDF specification names used by the `read_pdf` stream scanner.
+Flate = "Flate"
+Parms = "Parms"

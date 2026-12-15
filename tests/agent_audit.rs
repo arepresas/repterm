@@ -19,12 +19,21 @@ fn audit_log_writes_metadata_without_contents() {
         &cwd,
         repterm::exec::ExecDecision::Approve,
     );
+    repterm::exec::audit_tool(
+        "read_pdf",
+        &cwd.join("report.pdf"),
+        &cwd,
+        repterm::exec::ExecDecision::Allow,
+    );
 
     let audit = std::fs::read_to_string(root.join("repterm/audit.jsonl")).unwrap();
     assert!(audit.contains("\"tool\":\"write_file\""), "{audit}");
+    assert!(audit.contains("\"tool\":\"read_pdf\""), "{audit}");
     assert!(audit.contains("\"decision\":\"approve\""), "{audit}");
     assert!(audit.contains("notes.txt"), "{audit}");
+    assert!(audit.contains("report.pdf"), "{audit}");
     assert!(!audit.contains("content"), "{audit}");
+    assert!(!audit.contains("PDF:"), "{audit}");
     assert!(!audit.contains("sk-"), "{audit}");
 
     match previous {

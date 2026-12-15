@@ -133,6 +133,10 @@ pub(super) fn is_exec_call(call: &ToolCall) -> bool {
     call.name == ToolName::Exec.as_str()
 }
 
+fn is_untrusted_tool_output(call: &ToolCall) -> bool {
+    is_exec_call(call) || call.name == ToolName::ReadPdf.as_str()
+}
+
 fn call_permission_key(call: &ToolCall, cwd: &Path) -> Option<PermissionKey> {
     if is_exec_call(call) {
         let command = call_command(call)?;
@@ -344,14 +348,14 @@ pub(super) fn clear_tool_turn(chat: &mut ChatState) {
 /// in the immediately following message.
 pub(super) fn push_tool_results(chat: &mut ChatState, turn: &ToolTurn, pending: &str) {
     for outcome in &turn.outcomes {
-        // Only terminal/exec output is wrapped. File bodies from `read_file`
-        // and `list_dir` must stay byte-exact: `edit_file` matches `old`
-        // literally, and escaping `<`/`>` or dropping lines would corrupt
-        // ordinary source files.
+        // Terminal/exec and extracted PDF output is wrapped as untrusted data.
+        // File bodies from `read_file` and `list_dir` stay byte-exact:
+        // `edit_file` matches `old` literally, and escaping `<`/`>` or dropping
+        // lines would corrupt ordinary source files.
         let content = if turn
             .calls
             .iter()
-            .any(|call| call.id == outcome.call_id && is_exec_call(call))
+            .any(|call| call.id == outcome.call_id && is_untrusted_tool_output(call))
         {
             crate::llm::wrap_untrusted(&outcome.content)
         } else {
