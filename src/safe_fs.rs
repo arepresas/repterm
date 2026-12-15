@@ -391,7 +391,7 @@ mod unix {
         let parent_relative = anchor.relative.parent().unwrap_or_else(|| Path::new(""));
         let parent = open_dir_relative(&anchor.base, parent_relative, true)?;
         // Preserve existing permissions; refuse non-regular/hard-linked targets.
-        let mut permissions: Option<libc::mode_t> = None;
+        let mut permissions: Option<u32> = None;
         match open_file_at(
             &parent,
             name,
@@ -416,7 +416,7 @@ mod unix {
                         ));
                     }
                 }
-                permissions = Some(meta.permissions().mode());
+                permissions = Some(meta.permissions().mode() as u32);
                 // Respect the target's write permission/ACL before replacing
                 // it: opening for write fails on a read-only target (EACCES).
                 drop(open_file_at(
