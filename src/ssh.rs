@@ -479,10 +479,23 @@ fn shell_name(shell: &str) -> &str {
 }
 
 fn strip_comment(line: &str) -> &str {
-    match line.find('#') {
-        Some(index) => &line[..index],
-        None => line,
+    // A '#' inside a double-quoted value is data, not a comment starter:
+    // OpenSSH keeps it, so an IdentityFile or RemoteCommand may contain it.
+    let mut in_quotes = false;
+    let mut escaped = false;
+    for (index, ch) in line.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match ch {
+            '\\' if in_quotes => escaped = true,
+            '"' => in_quotes = !in_quotes,
+            '#' if !in_quotes => return &line[..index],
+            _ => {}
+        }
     }
+    line
 }
 
 fn split_option(line: &str) -> Option<(&str, &str)> {
@@ -628,6 +641,20 @@ Host staging backup
         assert!(is_auth_prompt("пароль: "));
         assert!(!is_auth_prompt("deploy@prod:~/src$ "));
         assert!(!is_auth_prompt("Authenticated to prod."));
+    }
+
+    #[test]
+    fn strip_comment_ignores_hashes_inside_quotes() {
+        assert_eq!(strip_comment("Host prod # production"), "Host prod ");
+        assert_eq!(strip_comment("# full-line comment"), "");
+        assert_eq!(
+            strip_comment(r#"IdentityFile "~/keys/#prod/id" # mine"#),
+            r#"IdentityFile "~/keys/#prod/id" "#
+        );
+        assert_eq!(
+            strip_comment(r##"RemoteCommand "echo \"#hi\"" # trailing"##),
+            r##"RemoteCommand "echo \"#hi\"" "##
+        );
     }
 
     #[test]

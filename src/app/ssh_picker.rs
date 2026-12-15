@@ -69,9 +69,12 @@ impl SshPickerState {
         if self.visible.is_empty() {
             return;
         }
+        let previous = self.current_host().map(|host| host.alias.clone());
         let len = self.visible.len() as isize;
         self.selected = (self.selected as isize + delta).rem_euclid(len) as usize;
-        self.sync_startup();
+        if previous != self.current_host().map(|host| host.alias.clone()) {
+            self.sync_startup();
+        }
     }
 }
 
@@ -256,5 +259,45 @@ impl App {
             }
         }
         self.ssh_picker = Some(state);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn host(alias: &str, remote_command: Option<&str>) -> SshHost {
+        SshHost {
+            alias: alias.to_owned(),
+            host_name: format!("{alias}.example.com"),
+            remote_command: remote_command.map(str::to_owned),
+            ..SshHost::default()
+        }
+    }
+
+    #[test]
+    fn move_selection_preserves_edited_startup_when_selection_is_unchanged() {
+        // With a single visible host, Up/Down wrap back to the same host and
+        // must not discard a startup command the user just edited.
+        let mut state = SshPickerState::new(vec![host("prod", Some("tmux"))], true, None);
+        state.startup_command = "htop".to_owned();
+        state.move_selection(1);
+        assert_eq!(state.startup_command, "htop");
+        state.move_selection(-1);
+        assert_eq!(state.startup_command, "htop");
+    }
+
+    #[test]
+    fn move_selection_syncs_startup_when_selection_changes() {
+        let mut state = SshPickerState::new(
+            vec![host("prod", Some("tmux")), host("dev", None)],
+            true,
+            None,
+        );
+        assert_eq!(state.startup_command, "tmux");
+        state.move_selection(1);
+        assert_eq!(state.startup_command, "");
+        state.move_selection(-1);
+        assert_eq!(state.startup_command, "tmux");
     }
 }
