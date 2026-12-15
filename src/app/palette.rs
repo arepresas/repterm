@@ -67,6 +67,7 @@ enum PaletteAction {
     OpenPortsPanel,
     OpenContainerPanel,
     ToggleLogFollow,
+    OpenProjectEnvironment,
     OpenWorkflow(Workflow),
 }
 
@@ -95,7 +96,7 @@ pub(super) struct PaletteState {
 
 impl App {
     pub(super) fn open_palette(&mut self, ctx: &egui::Context, prompt: Option<(u64, bool)>) {
-        if !self.palette_available() || self.workflow_preview.is_some() {
+        if !self.palette_available() || self.workflow_preview.is_some() || self.project_env.open {
             return;
         }
         self.workflows = crate::workflows::load_all();
@@ -234,6 +235,14 @@ impl App {
             "View-only filter",
             "log follow tail journalctl docker filter severity regex pause resume bookmark timestamps",
             PaletteAction::ToggleLogFollow,
+        );
+        add(
+            "command.project-environment",
+            PaletteSection::Commands,
+            self.project_env_palette_label(),
+            "direnv / mise / asdf / nix",
+            "project environment env direnv envrc mise asdf nix load tool versions",
+            PaletteAction::OpenProjectEnvironment,
         );
         add(
             "command.api-key",
@@ -483,6 +492,7 @@ impl App {
             PaletteAction::OpenPortsPanel => self.open_ports_panel(ctx),
             PaletteAction::OpenContainerPanel => self.open_container_panel(ctx),
             PaletteAction::ToggleLogFollow => self.toggle_log_follow(ctx),
+            PaletteAction::OpenProjectEnvironment => self.open_project_env(ctx),
             PaletteAction::OpenWorkflow(workflow) => {
                 self.open_workflow_preview(workflow, None, ctx)
             }
@@ -508,6 +518,7 @@ impl App {
             || self.settings_open
             || self.picker.is_some()
             || self.ssh_picker.is_some()
+            || self.project_env.open
         {
             self.palette.open = false;
             return;

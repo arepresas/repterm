@@ -202,6 +202,24 @@ else
 fi
 cp "$TMP/README.good" "$FIXTURE/README.md"
 
+sed_i '/### Project environments/d' "$FIXTURE/README.md"
+run_check
+if [ "$RC" -ne 0 ] && contains "$OUTPUT" "missing the '### Project environments' section"; then
+  pass "missing project environment section is reported"
+else
+  fail "missing project environment section is reported (rc=$RC): $OUTPUT"
+fi
+cp "$TMP/README.good" "$FIXTURE/README.md"
+
+sed_i '/<redacted>/d' "$FIXTURE/README.md"
+run_check
+if [ "$RC" -ne 0 ] && contains "$OUTPUT" "project environment docs are missing: <redacted>"; then
+  pass "missing project environment redaction docs are reported"
+else
+  fail "missing project environment redaction docs are reported (rc=$RC): $OUTPUT"
+fi
+cp "$TMP/README.good" "$FIXTURE/README.md"
+
 if [ "$FAIL" -ne 0 ]; then
   exit 1
 fi

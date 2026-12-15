@@ -14,6 +14,8 @@
 #     trees in the pane and session sections.
 #   - SSH connection docs exist and cover the config source, marker setting and
 #     system-client credential boundary.
+#   - project environment docs cover supported files, explicit loading,
+#     redaction and the footer/palette indicator.
 #
 # Run locally before opening a PR:
 #
@@ -371,6 +373,22 @@ if [ -f "$readme" ]; then
   for needle in '.ssh/config' 'ssh_marker_channel' 'does not persist passwords or private key contents'; do
     if ! grep -Fq -- "$needle" "$readme"; then
       fail "README.md SSH docs are missing: $needle"
+    fi
+  done
+else
+  fail "missing $readme"
+fi
+
+# 7. Project environment docs: supported sources, explicit loading, redaction
+# and footer/palette state.
+if [ -f "$readme" ]; then
+  if ! grep -Fq '### Project environments' "$readme"; then
+    fail "README.md is missing the '### Project environments' section"
+  fi
+  for needle in '.envrc' 'mise.toml' '.tool-versions' 'flake.nix' 'shell.nix' \
+    'never executes' 'explicit' '<redacted>' 'not loaded' 'loaded' 'env <tool>'; do
+    if ! grep -Fq -- "$needle" "$readme"; then
+      fail "README.md project environment docs are missing: $needle"
     fi
   done
 else

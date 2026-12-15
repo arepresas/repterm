@@ -16,6 +16,9 @@ pub mod exec;
 pub mod notifications;
 #[cfg(not(test))]
 pub mod persistence;
+/// Project environment detection, explicit loading, cancellation and redaction.
+/// Exported so headless tests can exercise it without a window.
+pub mod project_env;
 pub mod sandbox;
 #[cfg(not(test))]
 pub mod shell;

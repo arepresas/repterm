@@ -232,6 +232,79 @@ fn tab_pty_round_trips_shell_output() {
 
 #[cfg(unix)]
 #[test]
+fn new_tab_applies_explicitly_loaded_project_environment() {
+    use repterm::project_env::{
+        EnvChange, EnvironmentState, LoadedEnvironment, ProjectEnvironmentKind,
+    };
+    use std::collections::BTreeSet;
+
+    let ctx = egui::Context::default();
+    let cwd = tempfile::tempdir().unwrap();
+    let mut tabs = Tabs::new();
+    let old_id = tabs
+        .add_at(&ctx, Some(cwd.path().to_path_buf()), false)
+        .expect("spawn the existing tab");
+    assert!(tabs.active_environment().is_none());
+
+    let mut vars = BTreeMap::new();
+    vars.insert(
+        "REPTERM_PROJECT_ENV_TEST".to_owned(),
+        "active-value".to_owned(),
+    );
+    let loaded = LoadedEnvironment {
+        kind: ProjectEnvironmentKind::Direnv,
+        source: cwd.path().join(".envrc"),
+        root: cwd.path().to_path_buf(),
+        vars,
+        unset: BTreeSet::new(),
+        changes: vec![EnvChange {
+            name: "REPTERM_PROJECT_ENV_TEST".to_owned(),
+            value: Some("active-value".to_owned()),
+            redacted: false,
+        }],
+    };
+    let id = tabs
+        .add_at_with_env(&ctx, Some(cwd.path().to_path_buf()), false, Some(&loaded))
+        .expect("spawn a tab inside the loaded environment");
+
+    let active = tabs.active_environment().expect("loaded environment state");
+    assert_eq!(active.kind, ProjectEnvironmentKind::Direnv);
+    assert_eq!(active.state, EnvironmentState::Loaded);
+    assert_eq!(active.var_count, 1);
+    assert_eq!(
+        tabs.tab(id).unwrap().panes[0].environment.as_ref(),
+        Some(active)
+    );
+
+    tabs.tab_mut(id)
+        .unwrap()
+        .backend_mut()
+        .process_command(BackendCommand::Write(
+            b"printf 'project-env-%s\\n' \"$REPTERM_PROJECT_ENV_TEST\"\n".to_vec(),
+        ));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut text = String::new();
+    while Instant::now() < deadline {
+        text = grid_text(&mut tabs, id);
+        if text.contains("project-env-active-value") {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(
+        text.contains("project-env-active-value"),
+        "new tab did not inherit the loaded environment; grid:\n{text}"
+    );
+
+    tabs.set_active(old_id);
+    assert!(
+        tabs.active_environment().is_none(),
+        "existing tabs must keep their original environment"
+    );
+}
+
+#[cfg(unix)]
+#[test]
 fn ssh_tab_passes_the_config_alias_and_marks_connection_failure() {
     use std::os::unix::fs::PermissionsExt;
 

@@ -18,6 +18,7 @@ mod notifications;
 mod persistence;
 mod ports;
 mod procs;
+mod project_env;
 mod safe_fs;
 mod sandbox;
 mod session;

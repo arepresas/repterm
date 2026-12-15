@@ -70,6 +70,7 @@ impl App {
         pending_close: bool,
         workflow_preview_open: bool,
         ssh_picker_open: bool,
+        project_env_open: bool,
         system_open: bool,
     ) {
         if !self.settings_open
@@ -77,6 +78,7 @@ impl App {
             && !pending_close
             && !workflow_preview_open
             && !ssh_picker_open
+            && !project_env_open
             && !system_open
         {
             // Keep Ctrl+Shift+P as the always-on palette shortcut. Only claim
@@ -137,6 +139,7 @@ impl App {
         pending_close: bool,
         workflow_preview_open: bool,
         ssh_picker_open: bool,
+        project_env_open: bool,
         system_open: bool,
     ) -> TerminalShortcuts {
         let ghost = self.handle_history_keys(ctx, terminal_focused);
@@ -210,6 +213,7 @@ impl App {
             && !self.palette.open
             && !workflow_preview_open
             && !ssh_picker_open
+            && !project_env_open
             && !system_open
             && !permission_pending
             && !pending_close
@@ -251,6 +255,7 @@ impl App {
             && !self.history.palette.open
             && !workflow_preview_open
             && !ssh_picker_open
+            && !project_env_open
             && !system_open
             && !pending_close
             && (self.chat.rx.is_some()
@@ -264,6 +269,7 @@ impl App {
             && !self.history.palette.open
             && !workflow_preview_open
             && !ssh_picker_open
+            && !project_env_open
             && !system_open
             && !pending_close
         {
