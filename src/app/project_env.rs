@@ -229,13 +229,23 @@ impl App {
             );
         }
         if let Some(source) = self.project_env.detected.first() {
-            let state = self
+            let state = if self
+                .project_env
+                .loaded
+                .as_ref()
+                .is_some_and(|loaded| loaded.source == source.file)
+            {
+                EnvironmentState::Loaded
+            } else if self
                 .project_env
                 .loading
                 .as_ref()
-                .filter(|loading| loading.source == source.file)
-                .map(|_| EnvironmentState::Loading)
-                .unwrap_or(EnvironmentState::Detected);
+                .is_some_and(|loading| loading.source == source.file)
+            {
+                EnvironmentState::Loading
+            } else {
+                EnvironmentState::Detected
+            };
             return format!(
                 "Project environment: {} — {}",
                 source.label(),
@@ -250,13 +260,23 @@ impl App {
             return Some(active.badge());
         }
         let source = self.project_env.detected.first()?;
-        let state = self
+        let state = if self
+            .project_env
+            .loaded
+            .as_ref()
+            .is_some_and(|loaded| loaded.source == source.file)
+        {
+            EnvironmentState::Loaded
+        } else if self
             .project_env
             .loading
             .as_ref()
-            .filter(|loading| loading.source == source.file)
-            .map(|_| EnvironmentState::Loading)
-            .unwrap_or(EnvironmentState::Detected);
+            .is_some_and(|loading| loading.source == source.file)
+        {
+            EnvironmentState::Loading
+        } else {
+            EnvironmentState::Detected
+        };
         Some(format!("env {} {}", source.label(), state.label()))
     }
 
@@ -280,6 +300,7 @@ impl App {
                 var_count: loaded.vars.len(),
                 changes: loaded.changes.clone(),
             });
+        let active = self.tabs.active_environment().cloned();
         let loading = self
             .project_env
             .loading
@@ -324,6 +345,9 @@ impl App {
                         let state = if loaded
                             .as_ref()
                             .is_some_and(|loaded| loaded.source == source.file)
+                            || active
+                                .as_ref()
+                                .is_some_and(|active| active.source == source.file)
                         {
                             EnvironmentState::Loaded
                         } else if loading

@@ -172,13 +172,22 @@ impl ProjectEnvironment {
             return Err(self.command_error(&process));
         }
         let parsed = self.kind.parse_output(&process.stdout)?;
-        let changes = build_changes(&parsed.vars, &parsed.unset, baseline.as_ref());
+        let mut unset = parsed.unset;
+        if let Some(baseline) = baseline.as_ref() {
+            unset.extend(
+                baseline
+                    .keys()
+                    .filter(|key| !parsed.vars.contains_key(*key))
+                    .cloned(),
+            );
+        }
+        let changes = build_changes(&parsed.vars, &unset, baseline.as_ref());
         Ok(LoadedEnvironment {
             kind: self.kind,
             source: self.file.clone(),
             root: self.root.clone(),
             vars: parsed.vars,
-            unset: parsed.unset,
+            unset,
             changes,
         })
     }
@@ -546,7 +555,6 @@ fn parse_env_dump(
     let mut saw_entry = false;
     if output.contains('\0') {
         for entry in output.split('\0') {
-            let entry = entry.trim_end_matches(['\r', '\n']);
             if entry.is_empty() {
                 continue;
             }
@@ -581,7 +589,14 @@ fn parse_env_dump(
 }
 
 fn current_environment() -> BTreeMap<String, String> {
-    std::env::vars().collect()
+    std::env::vars_os()
+        .filter_map(|(key, value)| {
+            Some((
+                key.into_string().ok()?,
+                value.to_string_lossy().into_owned(),
+            ))
+        })
+        .collect()
 }
 
 fn build_changes(
@@ -595,6 +610,15 @@ fn build_changes(
             for (name, value) in vars {
                 if baseline.get(name) != Some(value) {
                     changes.push(redacted_change(name, Some(value)));
+                }
+            }
+            for name in unset {
+                if !vars.contains_key(name) {
+                    changes.push(EnvChange {
+                        name: name.clone(),
+                        value: None,
+                        redacted: false,
+                    });
                 }
             }
         }
