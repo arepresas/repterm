@@ -58,6 +58,7 @@ struct PanelEvents {
 
 enum ContainerResult {
     Containers {
+        seq: u64,
         result: Result<Vec<ContainerInfo>, String>,
     },
     Kube {
@@ -82,6 +83,7 @@ pub(super) struct ContainerState {
     containers_error: Option<String>,
     selected_container: Option<String>,
     last_container_refresh: Option<Instant>,
+    request_seq: u64,
     kube: Option<KubeTarget>,
     kube_checked: bool,
     kube_loading: bool,
@@ -112,6 +114,7 @@ impl ContainerState {
             containers_error: None,
             selected_container: None,
             last_container_refresh: None,
+            request_seq: 0,
             kube: None,
             kube_checked: false,
             kube_loading: false,
@@ -215,6 +218,9 @@ impl App {
             self.detect_tooling();
         }
         if events.runtime_changed {
+            self.containers.request_seq = self.containers.request_seq.wrapping_add(1);
+            self.containers.containers_loading = false;
+            self.containers.last_container_refresh = None;
             self.containers.containers.clear();
             self.containers.selected_container = None;
             self.containers.containers_error = None;

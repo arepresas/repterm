@@ -52,6 +52,9 @@ impl App {
             self.containers.selected_cli = available.first().copied();
         }
         if previous != self.containers.selected_cli {
+            self.containers.request_seq = self.containers.request_seq.wrapping_add(1);
+            self.containers.containers_loading = false;
+            self.containers.last_container_refresh = None;
             self.containers.containers.clear();
             self.containers.selected_container = None;
             self.containers.containers_error = None;
@@ -81,10 +84,13 @@ impl App {
                 containers::missing_container_tools_message(&self.containers.available_clis);
             return;
         };
+        let seq = self.containers.request_seq.wrapping_add(1);
+        self.containers.request_seq = seq;
         self.containers.containers_loading = true;
         self.containers.containers_error = None;
         self.containers.last_container_refresh = Some(Instant::now());
         self.spawn_container(ctx, move || ContainerResult::Containers {
+            seq,
             result: containers::list_containers(cli),
         });
     }
@@ -111,7 +117,10 @@ impl App {
         let mut refresh_after_action = false;
         for result in results {
             match result {
-                ContainerResult::Containers { result } => {
+                ContainerResult::Containers { seq, result } => {
+                    if seq != self.containers.request_seq {
+                        continue;
+                    }
                     self.containers.containers_loading = false;
                     match result {
                         Ok(containers) => {
@@ -148,7 +157,11 @@ impl App {
                                     self.containers.pods = pods;
                                     self.containers.pods_error = None;
                                 }
-                                Err(err) => self.containers.pods_error = Some(err),
+                                Err(err) => {
+                                    self.containers.pods.clear();
+                                    self.containers.pod_input.clear();
+                                    self.containers.pods_error = Some(err);
+                                }
                             }
                         }
                         Err(err) => {

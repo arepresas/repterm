@@ -101,7 +101,7 @@ pub(super) fn show(
                 ContainerAction::Remove,
             ] {
                 if ui
-                    .button(action.label())
+                    .add_enabled(target_valid, egui::Button::new(action.label()))
                     .on_hover_text("Asks for confirmation first")
                     .clicked()
                 {

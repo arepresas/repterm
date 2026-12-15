@@ -176,7 +176,7 @@ fn kube_commands_validate_names_and_keep_context_and_namespace_explicit() {
     };
     assert_eq!(
         list_pods_command(&target).unwrap().display(),
-        "kubectl get pods --context 'prod#blue' --namespace payments --output json"
+        "kubectl get pods --request-timeout=10s --context 'prod#blue' --namespace payments --output json"
     );
     assert_eq!(
         kube_logs_command(&target, "web-0").unwrap().display(),

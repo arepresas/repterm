@@ -8,7 +8,12 @@
 
 use crate::procs::{CommandOutput, CommandSpec};
 use std::ffi::OsStr;
+use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+const READ_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ContainerCli {
@@ -174,7 +179,7 @@ pub fn kubectl_available() -> bool {
 
 pub fn list_containers(cli: ContainerCli) -> Result<Vec<ContainerInfo>, String> {
     let spec = cli.list_command();
-    let output = spec.output()?;
+    let output = output_with_timeout(&spec, READ_TIMEOUT)?;
     if !output.success {
         return Err(command_error(&spec, &output));
     }
@@ -311,7 +316,7 @@ pub fn load_kube_target() -> Result<KubeTarget, String> {
         return Err("kubectl was not found in PATH. Install kubectl and configure a kubeconfig to use the Kubernetes workflow.".to_owned());
     }
     let spec = kube_config_command();
-    let output = spec.output()?;
+    let output = output_with_timeout(&spec, READ_TIMEOUT)?;
     if !output.success {
         return Err(command_error(&spec, &output));
     }
@@ -375,6 +380,7 @@ pub fn list_pods_command(target: &KubeTarget) -> Option<CommandSpec> {
         args: vec![
             "get".to_owned(),
             "pods".to_owned(),
+            "--request-timeout=10s".to_owned(),
             "--context".to_owned(),
             target.context.trim().to_owned(),
             "--namespace".to_owned(),
@@ -388,7 +394,7 @@ pub fn list_pods_command(target: &KubeTarget) -> Option<CommandSpec> {
 pub fn list_pods(target: &KubeTarget) -> Result<Vec<PodInfo>, String> {
     let spec = list_pods_command(target)
         .ok_or_else(|| "Kubernetes context, namespace, or target is not valid".to_owned())?;
-    let output = spec.output()?;
+    let output = output_with_timeout(&spec, READ_TIMEOUT)?;
     if !output.success {
         return Err(command_error(&spec, &output));
     }
@@ -582,6 +588,72 @@ fn command_error(spec: &CommandSpec, output: &CommandOutput) -> String {
     } else {
         text.to_owned()
     }
+}
+
+/// Runs a read-only inspection command with a hard deadline so a hung daemon
+/// or unreachable cluster cannot leave the panel permanently loading.
+fn output_with_timeout(spec: &CommandSpec, timeout: Duration) -> Result<CommandOutput, String> {
+    let mut child = Command::new(&spec.program)
+        .args(&spec.args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|err| format!("could not run {}: {err}", spec.program))?;
+    let mut stdout_pipe = child.stdout.take();
+    let mut stderr_pipe = child.stderr.take();
+    let stdout_handle = std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        if let Some(pipe) = stdout_pipe.as_mut() {
+            let _ = pipe.read_to_end(&mut bytes);
+        }
+        bytes
+    });
+    let stderr_handle = std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        if let Some(pipe) = stderr_pipe.as_mut() {
+            let _ = pipe.read_to_end(&mut bytes);
+        }
+        bytes
+    });
+    let started = Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) if started.elapsed() >= timeout => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(20)),
+            Err(err) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("could not wait for {}: {err}", spec.program));
+            }
+        }
+    };
+    let stdout = stdout_handle.join().unwrap_or_default();
+    let stderr = stderr_handle.join().unwrap_or_default();
+    let Some(status) = status else {
+        return Err(format!(
+            "{} timed out after {}s",
+            spec.display(),
+            timeout.as_secs()
+        ));
+    };
+    let mut text = String::from_utf8_lossy(&stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&stderr);
+    if !stderr.trim().is_empty() {
+        if !text.is_empty() && !text.ends_with('\n') {
+            text.push('\n');
+        }
+        text.push_str(&stderr);
+    }
+    Ok(CommandOutput {
+        success: status.success(),
+        text,
+    })
 }
 
 #[cfg(test)]
