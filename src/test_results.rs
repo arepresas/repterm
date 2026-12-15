@@ -10,7 +10,6 @@ use std::sync::OnceLock;
 
 /// Maximum number of failed test entries kept for one command block.
 pub const MAX_TEST_FAILURES: usize = 100;
-const MAX_TEST_NAME_CHARS: usize = 300;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TestRunner {
@@ -81,11 +80,14 @@ impl TestSummary {
 
     pub fn rerun_test_command(&self, failure: &FailedTest) -> Option<String> {
         let name = failure.name.trim();
+        if name.starts_with('-') {
+            return None;
+        }
         let file = failure
             .file
             .as_deref()
             .map(str::trim)
-            .filter(|f| !f.is_empty());
+            .filter(|f| !f.is_empty() && !f.starts_with('-'));
         match self.runner {
             TestRunner::Cargo => {
                 if name.is_empty() {
@@ -182,7 +184,7 @@ impl TestSummary {
             .file
             .as_deref()
             .map(str::trim)
-            .filter(|file| !file.is_empty())?;
+            .filter(|file| !file.is_empty() && !file.starts_with('-'))?;
         match self.runner {
             TestRunner::Cargo => cargo_file_command(file),
             TestRunner::Pytest => Some(format!("pytest {}", shell_quote(file))),
@@ -204,7 +206,7 @@ fn cargo_target_flag(file: &str) -> Option<String> {
     let normalized = file.replace('\\', "/");
     if let Some(rest) = normalized.strip_prefix("tests/") {
         let stem = rest.strip_suffix(".rs")?;
-        if !stem.is_empty() && !stem.contains('/') {
+        if !stem.is_empty() && !stem.contains('/') && !stem.starts_with('-') {
             return Some(format!("--test {}", shell_quote(stem)));
         }
     }
@@ -1094,13 +1096,7 @@ fn push_failure(failures: &mut Vec<FailedTest>, name: &str, file: Option<&str>) 
 }
 
 fn clip_name(text: &str) -> String {
-    let trimmed = text.trim();
-    let mut clipped: String = trimmed.chars().take(MAX_TEST_NAME_CHARS).collect();
-    if trimmed.chars().count() > MAX_TEST_NAME_CHARS {
-        clipped.pop();
-        clipped.push('…');
-    }
-    clipped
+    text.trim().to_owned()
 }
 
 fn failure_tail(name: &str) -> &str {
@@ -1803,5 +1799,59 @@ ERROR tests/test_x.py - ImportError: cannot import name 'missing'
             assert!(test_command.contains(shell_quote("src/my app/a'b.test.js").as_str()));
             assert!(file_command.contains(shell_quote("src/my app/a'b.test.js").as_str()));
         }
+    }
+
+    #[test]
+    fn rerun_commands_reject_option_like_arguments_and_keep_long_names() {
+        for runner in [
+            TestRunner::Cargo,
+            TestRunner::Pytest,
+            TestRunner::Jest,
+            TestRunner::Vitest,
+            TestRunner::NodeTest,
+            TestRunner::Mocha,
+        ] {
+            let summary = TestSummary {
+                runner,
+                passed: 0,
+                failed: 1,
+                ignored: 0,
+                failures: vec![FailedTest {
+                    name: "--config=evil.test.ts".to_owned(),
+                    file: Some("--import=evil.test.js".to_owned()),
+                }],
+            };
+            assert!(
+                summary.rerun_test_command(&summary.failures[0]).is_none(),
+                "{runner:?} should reject option-like names"
+            );
+            assert!(
+                summary.rerun_file_command(&summary.failures[0]).is_none(),
+                "{runner:?} should reject option-like files"
+            );
+        }
+        let cargo = TestSummary {
+            runner: TestRunner::Cargo,
+            passed: 0,
+            failed: 1,
+            ignored: 0,
+            failures: vec![FailedTest {
+                name: "tests::ok".to_owned(),
+                file: Some("tests/-evil.rs".to_owned()),
+            }],
+        };
+        assert!(cargo.rerun_file_command(&cargo.failures[0]).is_none());
+
+        let long_name = "t".repeat(320);
+        let output = format!(
+            "tests/test_long.py::{long_name} FAILED [100%]\n===== 1 failed in 0.01s =====\n"
+        );
+        let summary = parse(&output).expect("long pytest name should parse");
+        let expected = format!("tests/test_long.py::{long_name}");
+        assert_eq!(summary.failures[0].name, expected);
+        assert_eq!(
+            summary.rerun_test_command(&summary.failures[0]).as_deref(),
+            Some(format!("pytest {}", shell_quote(&expected)).as_str())
+        );
     }
 }
