@@ -97,6 +97,10 @@ impl App {
     }
 
     fn refresh_ports(&mut self, ctx: &egui::Context) {
+        if !cfg!(target_os = "linux") {
+            let _ = ctx;
+            return;
+        }
         if self.ports.loading {
             return;
         }
@@ -156,7 +160,7 @@ impl App {
             }
         }
 
-        if self.ports.open {
+        if cfg!(target_os = "linux") && self.ports.open {
             let due = self
                 .ports
                 .last_refresh

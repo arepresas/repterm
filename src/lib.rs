@@ -16,10 +16,6 @@ pub mod exec;
 pub mod notifications;
 #[cfg(not(test))]
 pub mod persistence;
-#[allow(dead_code)]
-pub mod ports;
-#[allow(dead_code)]
-mod procs;
 #[cfg(not(test))]
 pub mod shell;
 // The GUI app reads the pane fields; the library only needs the public tab

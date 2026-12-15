@@ -152,27 +152,33 @@ pub fn scan_listening_ports() -> Result<PortScan, String> {
 
     let lsof = lsof_command();
     match lsof.output() {
-        Ok(output) if output.success => {
-            let mut ports = parse_lsof(&output.text);
-            add_visibility_warning(&mut notes, &ports, &output.text);
-            enrich_cwds(&mut ports);
-            Ok(PortScan {
-                ports,
-                tool: "lsof".to_owned(),
-                warnings: notes,
-            })
-        }
         Ok(output) => {
-            let detail = output.text.trim();
-            if detail.is_empty() {
-                notes.push(format!("`{}` failed.", lsof.display()));
+            let mut ports = parse_lsof(&output.text);
+            if output.success || !ports.is_empty() || output.text.trim().is_empty() {
+                if !output.success {
+                    notes.push(format!(
+                        "`{}` exited with a non-zero status; showing available results.",
+                        lsof.display()
+                    ));
+                }
+                add_visibility_warning(&mut notes, &ports, &output.text);
+                enrich_cwds(&mut ports);
+                Ok(PortScan {
+                    ports,
+                    tool: "lsof".to_owned(),
+                    warnings: notes,
+                })
             } else {
-                notes.push(format!("`{}` failed: {detail}", lsof.display()));
+                notes.push(format!(
+                    "`{}` failed: {}",
+                    lsof.display(),
+                    output.text.trim()
+                ));
+                Err(format!(
+                    "Could not inspect listening ports: {}",
+                    notes.join(" ")
+                ))
             }
-            Err(format!(
-                "Could not inspect listening ports: {}",
-                notes.join(" ")
-            ))
         }
         Err(err) => {
             notes.push(format!("lsof is unavailable ({err})."));
@@ -382,8 +388,9 @@ pub fn filter_ports(ports: &[ListeningPort], query: &str) -> Vec<ListeningPort> 
 }
 
 /// Returns a browser URL for a local TCP listener, or `None` for UDP sockets,
-/// port zero, wildcard/invalid addresses and scoped IPv6 addresses that cannot
-/// be represented safely in a URL host.
+/// port zero, invalid addresses and scoped IPv6 addresses that cannot be
+/// represented safely in a URL host. Wildcard/unspecified addresses map to
+/// `localhost`.
 pub fn local_url(port: &ListeningPort) -> Option<String> {
     if port.protocol != Protocol::Tcp || port.port == 0 {
         return None;
