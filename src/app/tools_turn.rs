@@ -2,8 +2,8 @@ use super::ChatState;
 use crate::exec::{self, ExecDecision, ExecPolicy};
 use crate::llm::ChatMessage;
 use crate::tools::{
-    classify_tool_with_path, requires_fresh_approval, PermissionKey,
-    ToolCall, ToolDecision, ToolName, ToolOutcome, ToolReply,
+    classify_tool_with_path, requires_fresh_approval, PermissionKey, ToolCall, ToolDecision,
+    ToolName, ToolOutcome, ToolReply,
 };
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -95,7 +95,10 @@ pub enum ToolAction {
         approved_path: Option<PathBuf>,
     },
     Ask(PermissionRequest),
-    Deny { call: ToolCall, reason: String },
+    Deny {
+        call: ToolCall,
+        reason: String,
+    },
     Finish,
 }
 pub(super) fn new_tool_turn(

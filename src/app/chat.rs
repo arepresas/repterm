@@ -381,7 +381,12 @@ impl App {
                 );
                 if stale {
                     if let Some(turn) = self.chat.turn.as_mut() {
-                        audit_file_call(&request.call, &turn.cwd, ExecDecision::Deny, Some(&request.key.path));
+                        audit_file_call(
+                            &request.call,
+                            &turn.cwd,
+                            ExecDecision::Deny,
+                            Some(&request.key.path),
+                        );
                         turn.stopped = true;
                     }
                     self.advance_tools(ctx);
@@ -519,7 +524,12 @@ impl App {
                 }
                 ToolAction::Ask(request) => {
                     if !is_exec_call(&request.call) {
-                        audit_file_call(&request.call, &turn.cwd, ExecDecision::Prompt, Some(&request.key.path));
+                        audit_file_call(
+                            &request.call,
+                            &turn.cwd,
+                            ExecDecision::Prompt,
+                            Some(&request.key.path),
+                        );
                     }
                     if request.key.tool.is_write() {
                         let (rx, cancel) = self.chat.fs_worker.preview_approved(
@@ -608,7 +618,12 @@ impl App {
                             );
                         }
                     } else {
-                        audit_file_call(&request.call, &turn.cwd, ExecDecision::Deny, Some(&request.key.path));
+                        audit_file_call(
+                            &request.call,
+                            &turn.cwd,
+                            ExecDecision::Deny,
+                            Some(&request.key.path),
+                        );
                     }
                 }
             }
@@ -633,7 +648,12 @@ impl App {
                         );
                     }
                 } else {
-                    audit_file_call(&request.call, &turn.cwd, ExecDecision::Deny, Some(&request.key.path));
+                    audit_file_call(
+                        &request.call,
+                        &turn.cwd,
+                        ExecDecision::Deny,
+                        Some(&request.key.path),
+                    );
                 }
             }
             if let Some(PendingFsRequest::Preview { request }) = self
@@ -642,7 +662,12 @@ impl App {
                 .as_ref()
                 .map(|pending| &pending.request)
             {
-                audit_file_call(&request.call, &turn.cwd, ExecDecision::Deny, Some(&request.key.path));
+                audit_file_call(
+                    &request.call,
+                    &turn.cwd,
+                    ExecDecision::Deny,
+                    Some(&request.key.path),
+                );
             }
         }
     }

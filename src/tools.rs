@@ -468,9 +468,7 @@ fn checked_metadata(file: &std::fs::File, error_prefix: &str) -> Result<std::fs:
     {
         use std::os::unix::fs::MetadataExt;
         if metadata.nlink() > 1 {
-            return Err(
-                "hard-linked files can alias protected paths and are always denied".into(),
-            );
+            return Err("hard-linked files can alias protected paths and are always denied".into());
         }
     }
     Ok(metadata)
@@ -1675,12 +1673,10 @@ impl ToolWorker {
                             cwd,
                             home,
                             approved_path,
-                        } => {
-                            ToolReply::Previewed(match &approved_path {
+                        } => ToolReply::Previewed(match &approved_path {
                             Some(path) => change_preview_for_path(&call, &cwd, path),
                             None => change_preview(&call, &cwd, home.as_deref()),
-                        })
-                        }
+                        }),
                     };
                     let _ = job.reply.send(reply);
                 }
