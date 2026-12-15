@@ -489,6 +489,18 @@ impl App {
             return;
         }
         if self.settings.agent_exec {
+            // Same busy guard as run_after_policy: never start a non-tool
+            // exec (or overwrite pending_exec) while a chat turn is active.
+            if self.chat.rx.is_some()
+                || self.chat.turn.is_some()
+                || self.chat.running_exec.is_some()
+                || self.chat.pending_exec.is_some()
+            {
+                self.chat.error =
+                    Some("Wait for the current chat turn to finish".to_owned());
+                ctx.request_repaint();
+                return;
+            }
             let policy = ExecPolicy::from_config(&self.settings.exec_allowlist);
             let cwd = self
                 .active_cwd()
