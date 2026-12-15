@@ -328,6 +328,7 @@ impl LlmClient {
         let status = response.status();
         if !status.is_success() {
             let body = response.body_mut().read_to_string().unwrap_or_default();
+            let body = self.redact(body);
             let body = body.trim();
             let detail = if body.is_empty() {
                 format!("GET {url} failed: {status}")
@@ -383,6 +384,7 @@ impl LlmClient {
         if !response.status().is_success() {
             let status = response.status();
             let body = response.body_mut().read_to_string().unwrap_or_default();
+            let body = self.redact(body);
             let body = body.trim();
             let detail = if body.is_empty() {
                 format!("POST {url} failed: {status}")
@@ -448,14 +450,14 @@ impl LlmClient {
                 }
                 match parse_tool_call_delta(&frame) {
                     Ok(fragments) => tool_fragments.extend(fragments),
-                    Err(err) => return fail(tx, err),
+                    Err(err) => return fail(tx, self.redact(err)),
                 }
                 match parse_delta(&frame) {
                     Ok(Some(delta)) => {
                         let _ = tx.send(StreamUpdate::Delta(delta));
                     }
                     Ok(None) => {}
-                    Err(err) => return fail(tx, err),
+                    Err(err) => return fail(tx, self.redact(err)),
                 }
             }
         }
