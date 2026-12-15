@@ -353,8 +353,8 @@ workspace name (so `--workspace --help` launches instead of printing help);
 invalid workspace names are ignored, and `--workspace=NAME` is also accepted.
 The first `--workspace` occurrence wins. `--` ends option parsing, and unknown
 top-level flags or positionals are ignored. Workflow commands run before GUI
-initialization; malformed workflow arguments print an error and exit with
-status 2.
+initialization; malformed workflow arguments print an error or usage and exit
+with status 2.
 
 ### Vendored egui_term
 

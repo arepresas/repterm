@@ -1,6 +1,7 @@
 //! Consolidated command-line parsing for the binary.
 //!
-//! Behavior intentionally mirrors the previous separate scanners:
+//! Behavior intentionally preserves the previous separate scanners while adding
+//! `--` handling to workspace parsing:
 //! - `--help`/`-h` and `--version`/`-V` are recognized before GUI setup, and
 //!   help takes precedence when both appear.
 //! - A token after `--workspace` is always consumed as the workspace value,
