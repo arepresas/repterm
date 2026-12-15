@@ -16,6 +16,7 @@ mod notifications;
 mod persistence;
 mod ports;
 mod procs;
+mod safe_fs;
 mod session;
 mod settings;
 mod shell;

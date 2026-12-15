@@ -47,7 +47,11 @@ shell.
 
 `src/tools.rs` is the single policy point. The decision checks both the lexical
 path and the canonicalized path, so a symlink cannot claim to be inside the tab
-directory or lose an always-denied name such as `.ssh`.
+directory or lose an always-denied name such as `.ssh`. Execution is bound to
+the resolved path from that decision and performed through descriptor-anchored,
+no-follow operations in `src/safe_fs.rs`; see
+[SECURITY-FS-TOCTOU.md](SECURITY-FS-TOCTOU.md) for the platform/syscall design,
+fallback behavior, and residual risks.
 
 | Condition | Decision |
 | --- | --- |
@@ -222,9 +226,19 @@ completion cannot be tracked.
   to wrap the already-running user shell, and a full VM/namespace sandbox is
   outside the scope of this change. The approval cards and the denylist remain
   the final human gate.
-- A symlink is resolved before the path check, and writes whose resolved path
-  still has a symlink component are denied, but a symlink created between the
-  approval and the write can still race the policy. Keep automatic commands
+- The symlink approval TOCTOU gap is closed on Unix: approved operations are
+  bound to the resolved path and executed with descriptor-relative no-follow
+  primitives (`openat2` with `RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS` on Linux
+  5.6+, with an `openat` + `O_NOFOLLOW` component-walk fallback on older Linux
+  and other Unix). Measured on Linux 7.0.0-1018-aws, the deterministic race
+  harness in `tests/agent_policy.rs` swaps a checked parent, target, or read
+  path for a symlink after approval and observes a fail-closed error with the
+  outside target untouched; the fallback walk is unit-tested directly.
+  Non-Unix platforms fail closed with an explicit unsupported error for
+  filesystem tools. Residual risk: a same-user process can still replace a
+  directory with another real directory at the same path, and writes are not
+  crash-atomic (tracked separately). See
+  [SECURITY-FS-TOCTOU.md](SECURITY-FS-TOCTOU.md). Keep automatic commands
   limited to paths you trust.
 - A hardlink with more than one remaining name is denied, but once the other
   name is removed its link count drops to one and it looks like an ordinary

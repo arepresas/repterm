@@ -264,11 +264,42 @@ fn allow_once_executes_without_joining_the_session_list() {
         next_tool_action(&turn, &allowed),
         ToolAction::Execute { .. }
     ));
-    turn.consume_once(&call);
+    turn.consume_once(&call, None);
     assert!(matches!(
         next_tool_action(&turn, &allowed),
         ToolAction::Ask(_)
     ));
+    std::fs::remove_dir_all(&root).ok();
+}
+
+#[test]
+fn consume_once_uses_the_bound_approved_path() {
+    let root = std::env::temp_dir().join(format!("repterm-once-bound-{}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    let cwd = std::fs::canonicalize(&root).unwrap();
+    let call = ToolCall {
+        id: "c1".into(),
+        name: "read_file".into(),
+        arguments: r#"{"path":"raw.txt","reason":"test"}"#.into(),
+    };
+    let approved = cwd.join("approved.txt");
+    let mut turn = ToolTurn {
+        tab_id: 1,
+        pane_id: 1,
+        cwd,
+        round: 1,
+        calls: vec![call.clone()],
+        outcomes: vec![],
+        next: 0,
+        permission: None,
+        once_allowed: HashSet::from([PermissionKey {
+            tool: ToolName::ReadFile,
+            path: approved.clone(),
+        }]),
+        stopped: false,
+    };
+    turn.consume_once(&call, Some(&approved));
+    assert!(turn.once_allowed.is_empty());
     std::fs::remove_dir_all(&root).ok();
 }
 

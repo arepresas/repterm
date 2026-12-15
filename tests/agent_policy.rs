@@ -4,9 +4,9 @@
 //! outside-cwd write that returns `Prompt` here is exactly the call that shows
 //! the diff modal in the running app.
 
-use repterm::tools::{
-    change_preview, classify_tool, execute, sensitive_path_reason, ToolCall, ToolDecision,
-};
+#[cfg(unix)]
+use repterm::tools::{change_preview, classify_tool_with_path, execute, execute_approved};
+use repterm::tools::{classify_tool, sensitive_path_reason, ToolCall, ToolDecision};
 use std::path::Path;
 
 fn call(name: &str, arguments: &str) -> ToolCall {
@@ -17,6 +17,7 @@ fn call(name: &str, arguments: &str) -> ToolCall {
     }
 }
 
+#[cfg(unix)]
 #[test]
 fn outside_cwd_write_prompts_and_inside_write_shows_a_diff() {
     let root = std::env::temp_dir().join(format!("repterm-e2e-policy-{}", std::process::id()));
@@ -49,6 +50,7 @@ fn outside_cwd_write_prompts_and_inside_write_shows_a_diff() {
     std::fs::remove_dir_all(&root).ok();
 }
 
+#[cfg(unix)]
 #[test]
 fn malicious_readme_cannot_escape_the_tab_directory() {
     let root = std::env::temp_dir().join(format!("repterm-e2e-readme-{}", std::process::id()));
@@ -116,6 +118,162 @@ fn credential_paths_are_always_denied() {
         classify_tool(&secret, &root, None).unwrap(),
         ToolDecision::Deny(_)
     ));
+    std::fs::remove_dir_all(&root).ok();
+}
+
+#[cfg(unix)]
+#[test]
+fn race_parent_swap_to_symlink_cannot_redirect_write_outside() {
+    use std::os::unix::fs::symlink;
+
+    let root = std::env::temp_dir().join(format!("repterm-e2e-race-parent-{}", std::process::id()));
+    let cwd = root.join("repo");
+    let outside = root.join("outside");
+    std::fs::create_dir_all(cwd.join("sub")).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+    let cwd = std::fs::canonicalize(&cwd).unwrap();
+    let outside = std::fs::canonicalize(&outside).unwrap();
+
+    let write = call(
+        "write_file",
+        r#"{"path":"sub/pwned.txt","content":"owned","reason":"test"}"#,
+    );
+    let (decision, approved_path) = classify_tool_with_path(&write, &cwd, None).unwrap();
+    assert_eq!(
+        decision,
+        ToolDecision::Prompt,
+        "the original in-tab path is what the human approves"
+    );
+
+    // Deterministic race: after approval, swap the checked directory for a
+    // symlink to a location outside the approved tab directory.
+    std::fs::remove_dir_all(cwd.join("sub")).unwrap();
+    symlink(&outside, cwd.join("sub")).unwrap();
+
+    assert!(
+        execute_approved(&write, &cwd, None, Some(&approved_path)).is_err(),
+        "the swapped symlink must fail closed instead of redirecting the write"
+    );
+    assert!(
+        !outside.join("pwned.txt").exists(),
+        "nothing may be written outside the approved directory"
+    );
+    std::fs::remove_dir_all(&root).ok();
+}
+
+#[cfg(unix)]
+#[test]
+fn race_final_component_dangling_symlink_cannot_create_outside() {
+    use std::os::unix::fs::symlink;
+
+    let root = std::env::temp_dir().join(format!("repterm-e2e-race-final-{}", std::process::id()));
+    let cwd = root.join("repo");
+    let outside = root.join("outside");
+    std::fs::create_dir_all(&cwd).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+    let cwd = std::fs::canonicalize(&cwd).unwrap();
+
+    let write = call(
+        "write_file",
+        r#"{"path":"notes.txt","content":"owned","reason":"test"}"#,
+    );
+    assert_eq!(
+        classify_tool(&write, &cwd, None).unwrap(),
+        ToolDecision::Prompt
+    );
+
+    // Swap the target file itself for a dangling symlink to an outside path.
+    symlink(outside.join("created.txt"), cwd.join("notes.txt")).unwrap();
+    assert!(execute(&write, &cwd, None).is_err());
+    assert!(
+        !outside.join("created.txt").exists(),
+        "a dangling final symlink must not create a file outside the tab"
+    );
+    std::fs::remove_dir_all(&root).ok();
+}
+
+#[cfg(unix)]
+#[test]
+fn race_read_symlink_swap_does_not_leak_outside_file() {
+    use std::os::unix::fs::symlink;
+
+    let root = std::env::temp_dir().join(format!("repterm-e2e-race-read-{}", std::process::id()));
+    let cwd = root.join("repo");
+    let outside = root.join("outside");
+    std::fs::create_dir_all(&cwd).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::write(cwd.join("readme.txt"), "safe").unwrap();
+    std::fs::write(outside.join("secret.txt"), "OUTSIDE-SECRET").unwrap();
+    let cwd = std::fs::canonicalize(&cwd).unwrap();
+
+    let read = call("read_file", r#"{"path":"readme.txt","reason":"test"}"#);
+    let (decision, approved_path) = classify_tool_with_path(&read, &cwd, None).unwrap();
+    assert_eq!(decision, ToolDecision::Allow);
+
+    std::fs::remove_file(cwd.join("readme.txt")).unwrap();
+    symlink(outside.join("secret.txt"), cwd.join("readme.txt")).unwrap();
+    let error = execute_approved(&read, &cwd, None, Some(&approved_path)).unwrap_err();
+    assert!(
+        !error.contains("OUTSIDE-SECRET"),
+        "the outside file must not be returned: {error}"
+    );
+    std::fs::remove_dir_all(&root).ok();
+}
+
+#[cfg(unix)]
+#[test]
+fn bound_approval_path_survives_parent_swap() {
+    use std::os::unix::fs::symlink;
+
+    let root =
+        std::env::temp_dir().join(format!("repterm-e2e-race-approved-{}", std::process::id()));
+    let cwd = root.join("repo");
+    let outside = root.join("outside");
+    std::fs::create_dir_all(cwd.join("sub")).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+    let cwd = std::fs::canonicalize(&cwd).unwrap();
+    let outside = std::fs::canonicalize(&outside).unwrap();
+
+    let write = call(
+        "write_file",
+        r#"{"path":"sub/file.txt","content":"owned","reason":"test"}"#,
+    );
+    let (decision, approved_path) = classify_tool_with_path(&write, &cwd, None).unwrap();
+    assert_eq!(decision, ToolDecision::Prompt);
+    assert!(approved_path.starts_with(&cwd));
+
+    std::fs::remove_dir_all(cwd.join("sub")).unwrap();
+    symlink(&outside, cwd.join("sub")).unwrap();
+
+    assert!(execute_approved(&write, &cwd, None, Some(&approved_path)).is_err());
+    assert!(!outside.join("file.txt").exists());
+    std::fs::remove_dir_all(&root).ok();
+}
+
+#[cfg(unix)]
+#[test]
+fn approved_outside_path_still_writes_the_approved_target() {
+    let root = std::env::temp_dir().join(format!(
+        "repterm-e2e-approved-outside-{}",
+        std::process::id()
+    ));
+    let cwd = root.join("repo");
+    let outside = root.join("outside");
+    std::fs::create_dir_all(&cwd).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+    let cwd = std::fs::canonicalize(&cwd).unwrap();
+
+    let write = call(
+        "write_file",
+        r#"{"path":"../outside/approved.txt","content":"allowed","reason":"test"}"#,
+    );
+    let (decision, approved_path) = classify_tool_with_path(&write, &cwd, None).unwrap();
+    assert_eq!(decision, ToolDecision::Prompt);
+    execute_approved(&write, &cwd, None, Some(&approved_path)).unwrap();
+    assert_eq!(
+        std::fs::read_to_string(outside.join("approved.txt")).unwrap(),
+        "allowed"
+    );
     std::fs::remove_dir_all(&root).ok();
 }
 
