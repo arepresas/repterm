@@ -107,6 +107,9 @@ pub struct Pane {
     pub(crate) block_hover: Option<u64>,
     pub(crate) block_toolbar: Option<egui::Rect>,
     pub(crate) block_jump_end: Option<u64>,
+    /// Command block whose structured test failures are expanded in the
+    /// toolbar. UI state only; not persisted with the workspace.
+    pub(crate) block_failures_open: Option<u64>,
 }
 
 pub struct Tab {
@@ -210,6 +213,7 @@ impl Tabs {
             block_hover: None,
             block_toolbar: None,
             block_jump_end: None,
+            block_failures_open: None,
         };
         if let Some(setup) = history_setup_command(&shell) {
             pane.backend
@@ -291,6 +295,7 @@ impl Tabs {
             block_hover: None,
             block_toolbar: None,
             block_jump_end: None,
+            block_failures_open: None,
         };
         // Do not write the probe here: OpenSSH flushes queued tty input with
         // TCSAFLUSH at password, passphrase and host-key prompts, so a write at
@@ -1050,6 +1055,36 @@ impl Tabs {
                         finished.push(task);
                     }
                 }
+            }
+        }
+        // Keep the active block's captured output current so a long-running
+        // test command can show a live structured summary before it finishes.
+        if let Some(pane) = self.pane_mut(pane_id) {
+            if let Some(start) = pane.active_block {
+                let command = pane
+                    .blocks
+                    .block(start.id)
+                    .map(|block| block.command.clone())
+                    .unwrap_or_default();
+                let content = pane.backend.sync();
+                let (history, rows) = block_snapshot(content);
+                let delta =
+                    block_scroll_delta(pane.block_history, &pane.block_rows, history, &rows);
+                if delta != 0 {
+                    pane.blocks.shift_lines(delta as i32);
+                }
+                pane.block_history = history;
+                pane.block_rows = rows;
+                pane.block_scroll += delta;
+                let cursor = content.grid.cursor.point.line.0;
+                let from = pane
+                    .blocks
+                    .block(start.id)
+                    .and_then(|block| block.start_line)
+                    .unwrap_or_else(|| block_start_line(content, &command, cursor));
+                let lines = collect_block_lines(content, from, cursor);
+                let output = clean_block_output(lines, &command);
+                pane.blocks.update_streaming(start.id, output);
             }
         }
         if refresh_prompt && !saw_finish {
