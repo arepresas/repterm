@@ -25,7 +25,7 @@ A fast, simple terminal emulator built with Rust, egui, and egui_term.
 - `Ctrl+K` (empty prompt) or `Ctrl+Shift+P` command palette for actions, tabs, branches, AI prompts and settings
 - Reusable YAML/JSON workflows with preview, parameters, per-step Run and import/export
 - Desktop notifications and red/green tab badges for long-running background commands
-- Command blocks with grouped output, copy, re-run, failure explanations, and bookmarks
+- Command blocks with grouped output, copy, re-run, test-result summaries and targeted reruns, failure explanations, and bookmarks
 - View-only log follow mode with severity/regex filters, pause/resume, relative timestamps, and line bookmarks
 - Local structured compiler, test-runner and linter diagnostics in a problems panel
 - Linux process, systemd service and journal panel with explicit confirmation for mutating actions
@@ -196,6 +196,37 @@ The panel provides:
 - **Relative timestamps** measured from when follow mode started, and **bookmarks** (`☆`/`★`) attached to whole logical lines. Long lines are joined across terminal soft wraps into one entry, so filtering and bookmarks apply to the complete line. Click a row to jump back to its position in the pane's terminal scrollback; **★ only** shows bookmarked lines.
 
 Filtering is view-only: it never writes files, alters scrollback, or sends input to the command. Memory and rendering are bounded per pane at 5,000 lines, 1 MiB of text, and 4 KiB per line; oldest lines (and any bookmarks on them) are dropped first. Bookmarks and captured lines are in memory only and are not persisted across restarts. The initial capture includes existing scrollback up to the cursor, so prompt or earlier command lines may appear until hidden by the filters. High-volume output that scrolls past the terminal's own scrollback between updates, and full-screen alternate-screen apps, may not be captured completely.
+## Test results
+
+Command blocks also parse local test-runner output into a compact summary with
+passed, failed, and ignored counts. When failures are present, **Failures (N)**
+expands the failed test names and files inside the block toolbar; hover the
+status dot to see the same summary in the tooltip. Parsing is local and
+output-based, and unsupported or malformed output is ignored so the block keeps
+its normal copy, re-run, and collapse behavior.
+
+Supported runners:
+
+- `cargo test` (unit, integration, and doc-test lines plus `test result:` summaries)
+- `pytest` (verbose status lines, `FAILED`/`ERROR` summary lines, and quiet summaries)
+- Jest (`PASS`/`FAIL` files, check-mark test rows, `●` failure headers, and `Tests:` summaries)
+- Vitest (mark rows, `FAIL` headers, `Test Files`/`Tests` summaries)
+- `node --test` (spec reporter rows and TAP summaries)
+- Mocha (`passing`/`failing`/`pending` summaries and `✓`/numbered failure rows)
+
+Each expanded failure offers **Rerun test** and, when the runner reports a
+file, **Rerun file**. Hovering either button shows the exact generated command;
+for example, Cargo uses `cargo test --test 'name' 'test::path' -- --exact`,
+pytest uses `pytest 'tests/test_app.py::test_name'`, Jest uses
+`jest --runTestsByPath 'src/app.test.js' -t 'test name'`, and Vitest uses
+`vitest run 'src/app.test.ts' -t 'suite > test'`. Test names and paths are
+single-quoted for the shell, and regex-based runner filters escape regex
+metacharacters. Rerunning runs in the active pane only at an idle
+shell prompt; with **Agent execute mode** enabled it goes through the normal
+command policy and approval card, which also displays the generated command.
+While a test command is still running, completed output rows update the summary
+in place so long or partially streamed runs remain readable; malformed or
+unrecognized rows are simply skipped.
 
 ## Structured diagnostics
 

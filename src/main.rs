@@ -25,6 +25,7 @@ mod settings;
 mod shell;
 mod ssh;
 mod tabs;
+mod test_results;
 mod theme;
 mod tools;
 mod workflows;
