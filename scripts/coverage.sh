@@ -2,15 +2,17 @@
 # Coverage gate for repterm.
 #
 # Runs the workspace test suite under llvm-cov, writes an LCOV report, and
-# enforces line coverage for the initial target modules (tools, llm, gitinfo)
-# from issue #63. The threshold starts at 70% and is ratcheted by +2% per minor
-# release until it reaches 85%. The full workspace report is still written for
-# browsing and future expansion.
+# enforces line coverage for the critical domain modules: tools, llm, gitinfo
+# (issue #63) plus exec, persistence, workflows, and blocks (issue #156). The
+# threshold starts at 70% at 0.5.0 and is ratcheted by +2% per minor release
+# until it reaches 85%. Coverage is still collected across the whole workspace;
+# GUI code and the ignored E2E suite are deliberately outside the gate instead
+# of weakening it with display-dependent tests.
 #
 # Usage:
 #   scripts/coverage.sh
 #   COVERAGE_THRESHOLD=72 scripts/coverage.sh
-#   COVERAGE_SCOPE='src/(tools|llm|gitinfo)[.]rs$' scripts/coverage.sh
+#   COVERAGE_SCOPE='src/(tools|llm|gitinfo|exec|persistence|workflows|blocks)[.]rs$' scripts/coverage.sh
 set -euo pipefail
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -35,8 +37,9 @@ if (( default_threshold < 70 )); then
 fi
 threshold="${COVERAGE_THRESHOLD:-$default_threshold}"
 report="${COVERAGE_LCOV_PATH:-lcov.info}"
-# Initial scope from issue #63; widen it as coverage improves.
-scope="${COVERAGE_SCOPE:-src/(tools|llm|gitinfo)[.]rs\$}"
+# Critical domain modules from issues #63 and #156. Override to inspect a
+# narrower or wider set without changing the default gate.
+scope="${COVERAGE_SCOPE:-src/(tools|llm|gitinfo|exec|persistence|workflows|blocks)[.]rs\$}"
 
 if ! cargo llvm-cov --version >/dev/null 2>&1; then
   echo "error: cargo-llvm-cov is not installed; run: cargo install cargo-llvm-cov --locked" >&2
@@ -80,6 +83,23 @@ workspace_percent="$(awk -v hit="$workspace_hit" -v total="$workspace_total" 'BE
 echo "coverage scope: ${scope}"
 echo "line coverage: ${percent}% (${hit}/${total}) - minimum ${threshold}%"
 echo "workspace line coverage (informational): ${workspace_percent}% (${workspace_hit}/${workspace_total})"
+echo "coverage by module:"
+awk -F: -v scope="$scope" '
+  /^SF:/ {
+    keep = ($2 ~ scope)
+    name = $2
+    if (match(name, /src\/.*$/)) name = substr(name, RSTART)
+  }
+  keep && /^LH:/ { hit[name] += $2 }
+  keep && /^LF:/ { total[name] += $2 }
+  END {
+    for (name in total) {
+      if (total[name] > 0) {
+        printf "  %s: %.2f%% (%d/%d)\n", name, 100 * hit[name] / total[name], hit[name] + 0, total[name]
+      }
+    }
+  }
+' "$report" | sort
 
 if awk -v percent="$percent" -v threshold="$threshold" 'BEGIN { exit !(percent < threshold) }'; then
   echo "error: line coverage ${percent}% is below the ${threshold}% threshold" >&2

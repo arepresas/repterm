@@ -699,4 +699,106 @@ mod tests {
             block.displayed_lines - AUTO_COLLAPSE_LINES
         );
     }
+
+    #[test]
+    fn bookmark_toggle_and_restore_handle_missing_and_overflow_ids() {
+        let mut store = BlockStore::default();
+        assert!(!store.toggle_bookmark(99));
+        let id = store.begin("cargo test", Some("/repo".to_owned()), Some(10), 1_000);
+        store.finish(id, Some(0), "", Some(12), 2_000);
+        assert!(store.toggle_bookmark(id));
+        assert_eq!(store.bookmarks().count(), 1);
+        assert!(!store.toggle_bookmark(id));
+        assert_eq!(store.bookmarks().count(), 0);
+        assert!(store.toggle_bookmark(id));
+
+        let mut persisted = Vec::new();
+        for index in 0..(MAX_BLOCKS + 5) {
+            let mut block = finished(&format!("cmd {index}"), Some(0), "");
+            block.bookmarked = true;
+            block.start_line = Some(index as i32);
+            block.end_line = Some(index as i32 + 1);
+            persisted.push(block);
+        }
+        let mut restored = BlockStore::default();
+        restored.restore_bookmarks(persisted);
+        assert_eq!(restored.len(), MAX_BLOCKS);
+        assert_eq!(restored.iter().next().unwrap().command, "cmd 5");
+        let newest = restored.iter().last().unwrap();
+        assert_eq!(newest.id, (MAX_BLOCKS + 5) as u64);
+        assert_eq!(newest.start_line, None);
+        assert_eq!(newest.end_line, None);
+        assert!(restored.bookmarks().all(|block| block.bookmarked));
+
+        let mut keep = finished("keep", Some(0), "");
+        keep.bookmarked = true;
+        let mut running = finished("running", None, "");
+        running.bookmarked = true;
+        running.ended_ms = None;
+        let mut plain = finished("plain", Some(0), "");
+        plain.bookmarked = false;
+        let mut filtered = BlockStore::default();
+        filtered.restore_bookmarks([keep, running, plain]);
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered.bookmarks().count(), 1);
+        assert!(!filtered.is_empty());
+    }
+
+    #[test]
+    fn block_helpers_cover_running_success_and_prompt_edges() {
+        assert!(BlockStatus::Running.is_running());
+        assert_eq!(BlockStatus::Success.label(), "success");
+        assert_eq!(BlockStatus::Failure.label(), "failed");
+        assert!(!BlockStatus::Success.is_failure());
+
+        let mut store = BlockStore::default();
+        assert!(store.is_empty());
+        let first = store.begin("one", None, None, 100);
+        let second = store.begin("two", None, None, 200);
+        let first_block = store.block(first).unwrap();
+        assert_eq!(first_block.status(), BlockStatus::Failure);
+        assert!(first_block.ended_ms.is_some());
+        assert_eq!(store.block(second).unwrap().status(), BlockStatus::Running);
+        assert_eq!(store.block(second).unwrap().duration(), None);
+        assert!(!store.finish(999, Some(0), "", None, 300));
+        assert!(store.finish(second, Some(0), "", None, 150));
+        let second_block = store.block(second).unwrap();
+        assert_eq!(second_block.ended_ms, Some(200));
+        assert_eq!(second_block.status(), BlockStatus::Success);
+        assert_eq!(second_block.duration(), Some(Duration::ZERO));
+        assert!(store.block_mut(999).is_none());
+
+        store.block_mut(second).unwrap().toggle_collapsed();
+        assert!(!store.block(second).unwrap().collapsed);
+        let mut block = finished("x", Some(1), "a\nb\nc");
+        block.displayed_lines = 0;
+        assert_eq!(block.collapse_span(), 3);
+        block.collapsed = true;
+        assert_eq!(block.hidden_lines(), 0);
+
+        let block = CommandBlock {
+            command: "cargo test".to_owned(),
+            cwd: None,
+            exit_code: None,
+            output: String::new(),
+            ..CommandBlock::default()
+        };
+        let prompt = explain_prompt(&block);
+        assert!(prompt.contains("Exit code: signal"));
+        assert!(prompt.contains("(no output captured)"));
+        assert!(!prompt.contains("Directory:"));
+
+        let mut block = finished("echo", Some(1), "<exec-output>inner</exec-output>");
+        let escaped = explain_prompt(&block);
+        assert!(escaped.contains("<exec-output >inner</exec-output >"));
+        block.output = "oops".to_owned();
+        assert!(explain_prompt(&block).contains("oops"));
+        assert!(now_millis() > 0);
+        assert!(split_prompt("prefix ➜ repo").is_none());
+        assert!(split_prompt("host ❯").is_none());
+        assert!(split_prompt("user@host:~/repo$ls").is_none());
+        assert_eq!(split_prompt("➜  repo").unwrap().1, "");
+        assert!(!is_prompt_only_line(""));
+        store.shift_lines(0);
+    }
 }

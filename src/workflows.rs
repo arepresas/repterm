@@ -1283,4 +1283,257 @@ steps:
         }
         assert!(workflow.all_steps_unconfirmed());
     }
+
+    #[test]
+    fn invalid_workflows_report_actionable_errors() {
+        assert!(parse_workflows("", "fallback").unwrap().is_empty());
+        assert!(parse_workflows("hello", "fallback")
+            .unwrap_err()
+            .contains("expected key: value"));
+        assert!(parse_workflows("{\"bad\":", "fallback")
+            .unwrap_err()
+            .contains("invalid JSON"));
+        for (content, needle) in [
+            ("workflows: nope", "workflows must be a list"),
+            (
+                "workflows:\n  - just-a-string",
+                "each workflow must be an object",
+            ),
+            ("steps: nope", "steps must be a list"),
+            (
+                "params: 1\nsteps:\n  - cmd: ls\n",
+                "parameters must be a list or an object",
+            ),
+            (
+                "name: x\nparams:\n  - 1\nsteps:\n  - cmd: ls\n",
+                "parameters must be strings or objects",
+            ),
+            (
+                "name: x\nparams:\n  - description: oops\nsteps:\n  - cmd: ls\n",
+                "workflow parameter is missing name",
+            ),
+            ("name: x\nsteps:\n  - cwd: .\n", "step is missing cmd"),
+            (
+                "name: x\nsteps:\n  - 5\n",
+                "steps must be strings or objects with cmd",
+            ),
+            (
+                "name: x\nparams:\n  - name: a\n  - name: a\nsteps:\n  - cmd: ls\n",
+                "duplicate parameter",
+            ),
+            ("name: x\nsteps:\n\t- cmd: ls\n", "tabs are not allowed"),
+            (
+                "name: x\n  bad: indentation\nsteps:\n  - cmd: ls\n",
+                "unexpected indentation",
+            ),
+            (
+                "name: x\nnot-a-key\nsteps:\n  - cmd: ls\n",
+                "expected key: value",
+            ),
+        ] {
+            let error = parse_workflows(content, "fallback").unwrap_err();
+            assert!(error.contains(needle), "{content:?} -> {error}");
+        }
+    }
+
+    #[test]
+    fn parses_json_packs_flow_values_and_scalar_kinds() {
+        let json = r#"[{
+            "name": "list",
+            "params": {"branch": "main", "count": 2},
+            "steps": [
+                {"cmd": "echo {{branch}}", "confirm": "off"},
+                "pwd"
+            ]
+        }]"#;
+        let workflows = parse_workflows(json, "fallback").unwrap();
+        assert_eq!(workflows.len(), 1);
+        assert_eq!(workflows[0].name, "list");
+        let params: BTreeMap<_, _> = workflows[0]
+            .params
+            .iter()
+            .map(|param| (param.name.as_str(), param.default.as_str()))
+            .collect();
+        assert_eq!(params["branch"], "main");
+        assert_eq!(params["count"], "2");
+        assert!(!workflows[0].steps[0].confirm);
+        assert_eq!(workflows[0].steps[1].cmd, "pwd");
+        assert_eq!(workflows[0].steps[1].cwd, ".");
+
+        let wrapped = parse_workflows(
+            "workflows:\n  name: wrapped\n  steps:\n    - cmd: ls\n",
+            "fallback",
+        )
+        .unwrap();
+        assert_eq!(wrapped[0].name, "wrapped");
+
+        assert_eq!(parse_scalar("true"), Value::Bool(true));
+        assert_eq!(parse_scalar("off"), Value::Bool(false));
+        assert_eq!(parse_scalar("null"), Value::Null);
+        assert_eq!(parse_scalar("~"), Value::Null);
+        assert_eq!(parse_scalar("42"), serde_json::json!(42));
+        assert_eq!(parse_scalar("1.5"), serde_json::json!(1.5));
+        assert_eq!(parse_scalar("\"quoted\""), Value::String("quoted".into()));
+        assert_eq!(parse_scalar("'it''s'"), Value::String("it's".into()));
+        assert_eq!(parse_scalar("[]"), serde_json::json!([]));
+        assert_eq!(
+            parse_scalar("[a, {b: 2}]"),
+            serde_json::json!(["a", {"b": 2}])
+        );
+        assert_eq!(
+            parse_scalar("{name: value}"),
+            serde_json::json!({"name": "value"})
+        );
+        assert_eq!(
+            parse_document("\u{feff} {\"name\":\"json\"}").unwrap(),
+            serde_json::json!({"name": "json"})
+        );
+        assert_eq!(strip_comment("key: value # comment"), "key: value ");
+        assert_eq!(strip_comment("key: 'a # b'"), "key: 'a # b'");
+        assert_eq!(unquote("'a''b'"), "a'b");
+        assert_eq!(unquote("\"quoted\""), "quoted");
+        assert_eq!(split_key("k: v").unwrap(), ("k".into(), "v"));
+        assert_eq!(
+            split_key("\"a:b\": value").unwrap(),
+            ("a:b".into(), "value")
+        );
+        assert!(split_key("missing-colon").is_err());
+        assert!(split_key(": empty-key").is_err());
+    }
+
+    #[test]
+    fn load_import_and_export_cover_missing_invalid_and_named_paths() {
+        let dir = std::env::temp_dir().join(format!(
+            "repterm-workflow-edge-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let missing = dir.join("missing");
+        assert!(load_all_in(&missing).unwrap().is_empty());
+
+        let store = dir.join("store");
+        std::fs::create_dir_all(&store).unwrap();
+        std::fs::write(store.join("good.yaml"), workflow().to_yaml()).unwrap();
+        std::fs::write(store.join("broken.yaml"), "name: [").unwrap();
+        std::fs::write(store.join("ignored.txt"), "not a workflow").unwrap();
+        let loaded = load_all_in(&store).unwrap();
+        assert_eq!(loaded, vec![workflow()]);
+
+        let error = export_file_in(&store, &dir.join("out.yaml"), Some("missing")).unwrap_err();
+        assert!(error.contains("workflow not found"), "{error}");
+        let empty = dir.join("empty");
+        std::fs::create_dir_all(&empty).unwrap();
+        let error = export_file_in(&empty, &dir.join("none.yaml"), None).unwrap_err();
+        assert!(error.contains("no workflows to export"), "{error}");
+
+        let exported_json = dir.join("one.json");
+        assert_eq!(
+            export_file_in(&store, &exported_json, Some("fix-ci")).unwrap(),
+            1
+        );
+        let parsed = parse_workflows(
+            &std::fs::read_to_string(&exported_json).unwrap(),
+            "fallback",
+        )
+        .unwrap();
+        assert_eq!(parsed, vec![workflow()]);
+
+        let error = import_file_in(&store, &dir.join("absent.yaml")).unwrap_err();
+        assert!(error.contains("failed to read"), "{error}");
+        let empty_source = dir.join("empty.yaml");
+        std::fs::write(&empty_source, "").unwrap();
+        let error = import_file_in(&store, &empty_source).unwrap_err();
+        assert!(error.contains("contains no workflows"), "{error}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn validation_rejects_bad_names_params_and_steps() {
+        let mut bad = workflow();
+        bad.description = "line one\nline two".to_owned();
+        assert!(bad.validate().is_err());
+
+        let mut bad = workflow();
+        bad.steps.clear();
+        assert!(bad.validate().is_err());
+
+        let mut bad = workflow();
+        bad.name = "bad/name".to_owned();
+        assert!(bad.validate().is_err());
+
+        let mut bad = workflow();
+        bad.name = "API_KEY".to_owned();
+        assert!(bad.validate().is_err());
+
+        let mut bad = workflow();
+        bad.name = "x".repeat(MAX_NAME_CHARS + 1);
+        assert!(bad.validate().is_err());
+
+        let mut bad = workflow();
+        bad.params.push(bad.params[0].clone());
+        assert!(bad.validate().is_err());
+
+        let mut bad = workflow();
+        bad.params[0].name.clear();
+        assert!(bad.validate().is_err());
+
+        let mut bad = workflow();
+        bad.params[0].name = "bad name".to_owned();
+        assert!(bad.validate().is_err());
+
+        let mut bad = workflow();
+        bad.params[0].name = "x".repeat(MAX_NAME_CHARS + 1);
+        assert!(bad.validate().is_err());
+
+        let mut bad = workflow();
+        bad.steps[0].cmd = "  ".to_owned();
+        assert!(bad.validate().is_err());
+
+        let mut bad = workflow();
+        bad.steps[0].cwd = "line one\nline two".to_owned();
+        assert!(bad.validate().is_err());
+    }
+
+    #[test]
+    fn render_and_parameter_helpers_cover_edges_and_values() {
+        let mut values = BTreeMap::new();
+        values.insert("branch".to_owned(), "main".to_owned());
+        assert_eq!(render("open {{branch", &values), "open {{branch");
+        assert_eq!(render("{{}} {{ branch }}", &values), "{{}} main");
+
+        let workflow = workflow();
+        let prompt = workflow.fill_prompt();
+        assert!(prompt.contains("- branch: Branch to use"));
+        assert!(prompt.contains("Placeholders used by steps: branch"));
+
+        let initial = workflow.initial_values(None);
+        assert_eq!(initial["branch"], "main");
+        let mut provided = BTreeMap::new();
+        provided.insert("branch".to_owned(), "feature".to_owned());
+        provided.insert("unknown".to_owned(), "ignored".to_owned());
+        let overridden = workflow.initial_values(Some(&provided));
+        assert_eq!(overridden["branch"], "feature");
+        assert!(!overridden.contains_key("unknown"));
+        assert!(workflow.missing_params(&overridden).is_empty());
+        let mut empty_values = initial.clone();
+        empty_values.insert("branch".to_owned(), "  ".to_owned());
+        assert_eq!(workflow.missing_params(&empty_values), vec!["branch"]);
+
+        assert!(parse_param_values("no json here", &workflow).is_err());
+        assert!(parse_param_values("}{", &workflow).is_err());
+        assert!(parse_param_values("[1]", &workflow).is_err());
+        assert!(parse_param_values("{bad}", &workflow)
+            .unwrap_err()
+            .contains("invalid parameter JSON"));
+
+        let fenced =
+            parse_param_values("```\n{\"branch\": \"feature/login\"}\n```", &workflow).unwrap();
+        assert_eq!(fenced["branch"], "feature/login");
+        let numeric = parse_param_values("{\"branch\": 42}", &workflow).unwrap();
+        assert_eq!(numeric["branch"], "42");
+    }
 }

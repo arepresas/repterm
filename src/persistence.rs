@@ -864,4 +864,114 @@ mod tests {
         assert!(lock_workspace_in(&dir, "backend").unwrap().is_some());
         std::fs::remove_dir_all(&dir).ok();
     }
+
+    #[test]
+    fn load_accepts_legacy_snapshots_and_falls_back_from_a_stale_active_marker() {
+        let dir = temp_path("legacy-load");
+        let workspaces = workspaces_dir_in(&dir);
+        std::fs::create_dir_all(&workspaces).unwrap();
+        // Older workspace files predate fields such as `version`, `split`,
+        // `active_pane`, and bookmark metadata. Missing fields must default
+        // instead of discarding the user's saved layout.
+        std::fs::write(
+            workspaces.join("legacy.json"),
+            r#"{
+                "name": " legacy ",
+                "clean_exit": false,
+                "workspace": {
+                    "tabs": [{"title": "old tab", "panes": [{}]}],
+                    "active_tab": 0
+                }
+            }"#,
+        )
+        .unwrap();
+        std::fs::write(workspaces.join("broken.json"), "{not json").unwrap();
+        std::fs::write(
+            workspaces.join("empty.json"),
+            r#"{"name":"   ","workspace":{}}"#,
+        )
+        .unwrap();
+        std::fs::write(workspaces.join("notes.txt"), "ignore me").unwrap();
+        std::fs::write(active_file_in(&dir), "missing-workspace").unwrap();
+
+        let loaded = load_in(&dir).unwrap();
+        assert_eq!(loaded.active_workspace, "legacy");
+        assert_eq!(loaded.clean.get("legacy"), Some(&false));
+        let workspace = &loaded.workspaces["legacy"];
+        assert_eq!(workspace.tabs.len(), 1);
+        assert_eq!(workspace.tabs[0].title.as_deref(), Some("old tab"));
+        assert_eq!(workspace.tabs[0].panes.len(), 1);
+        assert!(workspace.tabs[0].panes[0].bookmarks.is_empty());
+
+        std::fs::remove_file(workspaces.join("legacy.json")).unwrap();
+        assert_eq!(load_in(&dir), None);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn clear_removes_the_legacy_session_file_and_keeps_unrelated_files() {
+        let dir = temp_path("legacy-clear");
+        clear_in(&dir).unwrap();
+        let workspaces = workspaces_dir_in(&dir);
+        std::fs::create_dir_all(&workspaces).unwrap();
+        std::fs::write(legacy_session_file_in(&dir), "{}").unwrap();
+        std::fs::write(active_file_in(&dir), "default").unwrap();
+        std::fs::write(workspaces.join("keep.txt"), "keep").unwrap();
+        std::fs::write(workspaces.join("old.json"), "{}").unwrap();
+
+        clear_in(&dir).unwrap();
+        assert!(!legacy_session_file_in(&dir).exists());
+        assert!(!active_file_in(&dir).exists());
+        assert!(!workspaces.join("old.json").exists());
+        assert!(workspaces.join("keep.txt").exists());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn workspace_validation_and_secret_bookmark_filtering_cover_edge_cases() {
+        assert_eq!(
+            valid_workspace_name("  backend  "),
+            Some("backend".to_owned())
+        );
+        assert_eq!(valid_workspace_name(""), None);
+        assert_eq!(valid_workspace_name("-leading-dash"), None);
+        assert_eq!(valid_workspace_name(&"x".repeat(65)), None);
+        assert_eq!(valid_workspace_name("my_API_KEY"), None);
+
+        let dir = temp_path("bookmark-secrets");
+        let bookmark =
+            |command: &str, cwd: Option<&str>, output: &str| crate::blocks::CommandBlock {
+                id: 1,
+                command: command.to_owned(),
+                cwd: cwd.map(str::to_owned),
+                output: output.to_owned(),
+                output_lines: output.lines().count(),
+                bookmarked: true,
+                ended_ms: Some(2),
+                ..crate::blocks::CommandBlock::default()
+            };
+        let workspace = Workspace {
+            tabs: vec![TabSnapshot {
+                panes: vec![PaneSnapshot {
+                    bookmarks: vec![
+                        bookmark("cargo test", Some("/repo"), "secret output"),
+                        bookmark("echo GITHUB_TOKEN=abc", Some("/repo"), ""),
+                        bookmark("pwd", Some("/tmp/ghp_abc"), ""),
+                    ],
+                    ..PaneSnapshot::default()
+                }],
+                ..TabSnapshot::default()
+            }],
+            active_tab: 0,
+        };
+        save_workspace_in(&dir, "default", &workspace, true).unwrap();
+        let loaded = load_in(&dir).unwrap();
+        let bookmarks = &loaded.workspaces["default"].tabs[0].panes[0].bookmarks;
+        assert_eq!(bookmarks.len(), 1);
+        assert_eq!(bookmarks[0].command, "cargo test");
+        assert_eq!(bookmarks[0].cwd.as_deref(), Some("/repo"));
+        assert!(bookmarks[0].output.is_empty());
+        assert_eq!(bookmarks[0].output_lines, 0);
+        std::fs::remove_dir_all(&dir).ok();
+    }
 }
