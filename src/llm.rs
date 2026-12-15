@@ -341,7 +341,7 @@ impl LlmClient {
         let body: serde_json::Value = response
             .body_mut()
             .read_json()
-            .map_err(|err| self.redact(format!("GET {url}: invalid JSON: {err}")))?;
+            .map_err(|err| self.redact(format!("GET {url}: {err}")))?;
 
         let ids = body
             .get("data")
@@ -969,11 +969,12 @@ mod tests {
 
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
         let server = std::thread::spawn(move || {
             let (mut conn, _) = listener.accept().unwrap();
             let mut request = [0u8; 4096];
             let _ = conn.read(&mut request).unwrap();
-            std::thread::sleep(Duration::from_millis(250));
+            let _ = release_rx.recv_timeout(Duration::from_secs(2));
         });
 
         let client = LlmClient {
@@ -986,13 +987,15 @@ mod tests {
         let err = client
             .models_with_timeout(Duration::from_millis(50))
             .unwrap_err();
+        drop(release_tx);
+        server.join().unwrap();
         assert!(started.elapsed() < Duration::from_secs(1));
         assert!(
             err.contains(&format!("GET http://{addr}/v1/models failed")),
             "error: {err}"
         );
+        assert!(err.to_lowercase().contains("timeout"), "error: {err}");
         assert!(!err.contains("sk-secret"), "error: {err}");
-        server.join().unwrap();
     }
 
     #[test]
@@ -1003,6 +1006,7 @@ mod tests {
 
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
         let server = std::thread::spawn(move || {
             let (mut conn, _) = listener.accept().unwrap();
             let mut request = [0u8; 4096];
@@ -1012,7 +1016,7 @@ mod tests {
                 b"HTTP/1.1 200 OK\r\nContent-Length: 64\r\nConnection: close\r\n\r\n",
             )
             .unwrap();
-            std::thread::sleep(Duration::from_millis(250));
+            let _ = release_rx.recv_timeout(Duration::from_secs(2));
         });
 
         let client = LlmClient {
@@ -1025,13 +1029,15 @@ mod tests {
         let err = client
             .models_with_timeout(Duration::from_millis(50))
             .unwrap_err();
+        drop(release_tx);
+        server.join().unwrap();
         assert!(started.elapsed() < Duration::from_secs(1));
         assert!(
             err.contains(&format!("GET http://{addr}/v1/models")),
             "error: {err}"
         );
+        assert!(err.to_lowercase().contains("timeout"), "error: {err}");
         assert!(!err.contains("sk-secret"), "error: {err}");
-        server.join().unwrap();
     }
 
     #[test]
@@ -1045,7 +1051,7 @@ mod tests {
             let (mut conn, _) = listener.accept().unwrap();
             let mut request = [0u8; 4096];
             let _ = conn.read(&mut request).unwrap();
-            let body = r#"{"error":{"message":"invalid api key"}}"#;
+            let body = r#"{"error":{"message":"invalid key sk-secret"}}"#;
             let response = format!(
                 "HTTP/1.1 401 Unauthorized\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                 body.len()
@@ -1062,6 +1068,7 @@ mod tests {
         let err = client.models().unwrap_err();
         server.join().unwrap();
         assert!(err.contains("401"), "error: {err}");
+        assert!(err.contains("<redacted>"), "error: {err}");
         assert!(!err.contains("sk-secret"), "error: {err}");
     }
 }
