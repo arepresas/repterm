@@ -496,8 +496,7 @@ impl App {
                 || self.chat.running_exec.is_some()
                 || self.chat.pending_exec.is_some()
             {
-                self.chat.error =
-                    Some("Wait for the current chat turn to finish".to_owned());
+                self.chat.error = Some("Wait for the current chat turn to finish".to_owned());
                 ctx.request_repaint();
                 return;
             }

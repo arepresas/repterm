@@ -582,9 +582,9 @@ fn parse_jest(lines: &[&str]) -> Option<TestSummary> {
     }
     for failure in header_failures {
         let last = failure_tail(&failure.name);
-        let duplicate = failures.iter().any(|existing| {
-            failure_tail(&existing.name) == last && existing.file == failure.file
-        });
+        let duplicate = failures
+            .iter()
+            .any(|existing| failure_tail(&existing.name) == last && existing.file == failure.file);
         if !duplicate {
             push_failure(&mut failures, &failure.name, failure.file.as_deref());
         }
