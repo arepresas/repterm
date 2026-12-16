@@ -69,9 +69,9 @@ loading forever. Shell and PTY work stays outside these workers.
 Jobs receive a cancellation flag. Cancelled queued jobs are skipped, and UI
 polling rejects stale results that belong to a closed picker, a previous
 directory, an older request generation, or a superseded chat/model request.
-Shutdown rejects new submissions, drains queued jobs, and detaches workers that
-are still finishing an in-flight command, so blocked external commands cannot
-keep the process alive.
+Shutdown rejects new submissions, cancels and discards queued jobs, and detaches
+workers that are still finishing an in-flight command, so blocked external
+commands cannot keep the process alive.
 
 ## Module map
 

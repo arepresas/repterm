@@ -16,6 +16,7 @@ pub(super) struct ChangesState {
     selected_file: Option<(String, bool)>,
     diff_key: Option<DiffKey>,
     diff_lines: Option<Vec<String>>,
+    diff_error: Option<String>,
 }
 
 pub(super) type DiffKey = (String, String, bool, u32, u32);
@@ -55,6 +56,7 @@ impl App {
             if let Some(state) = self.changes.get_mut(&id) {
                 if diff_result_is_current(state.diff_key.as_ref(), &key) {
                     state.diff_lines = Some(lines);
+                    state.diff_error = None;
                 }
             }
         }
@@ -296,6 +298,7 @@ impl App {
         if wanted != state.diff_key {
             state.diff_key = wanted.clone();
             state.diff_lines = None;
+            state.diff_error = None;
             if let (Some(key), Some(file)) = (wanted, selected.cloned()) {
                 let tx = self.diff_tx.clone();
                 let repaint_ctx = ctx.clone();
@@ -311,7 +314,7 @@ impl App {
                 });
                 if let Err(err) = submit {
                     log::warn!("diff load not queued: {err}");
-                    state.diff_lines = Some(Vec::new());
+                    state.diff_error = Some(err.to_string());
                 }
             }
         }
@@ -364,38 +367,42 @@ impl App {
                         }
                     });
                 ui.separator();
-                match (&state.diff_lines, selected) {
-                    (None, _) => {
-                        ui.weak("Loading diff…");
-                    }
-                    (Some(lines), Some(f)) if lines.is_empty() => {
-                        ui.weak(if f.status == '?' {
-                            "Untracked file — no diff"
-                        } else {
-                            "No diff available"
-                        });
-                    }
-                    (Some(lines), _) => {
-                        let height = ui.text_style_height(&egui::TextStyle::Monospace);
-                        egui::ScrollArea::both()
-                            .id_salt("diff")
-                            .auto_shrink([false, false])
-                            .show_rows(ui, height, lines.len(), |ui, range| {
-                                for line in &lines[range] {
-                                    let color = match classify_diff_line(line) {
-                                        DiffLine::Add => theme.add(),
-                                        DiffLine::Del => theme.del(),
-                                        DiffLine::Meta => ui.visuals().weak_text_color(),
-                                        DiffLine::Context => ui.visuals().text_color(),
-                                    };
-                                    ui.add(
-                                        egui::Label::new(
-                                            egui::RichText::new(line).monospace().color(color),
-                                        )
-                                        .wrap_mode(egui::TextWrapMode::Extend),
-                                    );
-                                }
+                if let Some(err) = &state.diff_error {
+                    ui.weak(format!("Could not load diff: {err}"));
+                } else {
+                    match (&state.diff_lines, selected) {
+                        (None, _) => {
+                            ui.weak("Loading diff…");
+                        }
+                        (Some(lines), Some(f)) if lines.is_empty() => {
+                            ui.weak(if f.status == '?' {
+                                "Untracked file — no diff"
+                            } else {
+                                "No diff available"
                             });
+                        }
+                        (Some(lines), _) => {
+                            let height = ui.text_style_height(&egui::TextStyle::Monospace);
+                            egui::ScrollArea::both()
+                                .id_salt("diff")
+                                .auto_shrink([false, false])
+                                .show_rows(ui, height, lines.len(), |ui, range| {
+                                    for line in &lines[range] {
+                                        let color = match classify_diff_line(line) {
+                                            DiffLine::Add => theme.add(),
+                                            DiffLine::Del => theme.del(),
+                                            DiffLine::Meta => ui.visuals().weak_text_color(),
+                                            DiffLine::Context => ui.visuals().text_color(),
+                                        };
+                                        ui.add(
+                                            egui::Label::new(
+                                                egui::RichText::new(line).monospace().color(color),
+                                            )
+                                            .wrap_mode(egui::TextWrapMode::Extend),
+                                        );
+                                    }
+                                });
+                        }
                     }
                 }
             });

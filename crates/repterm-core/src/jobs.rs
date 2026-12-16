@@ -14,9 +14,9 @@
 //! Shell and PTY jobs never use these workers. Jobs carry a cancellation flag;
 //! queued jobs whose flag is set are skipped, and UI polling layers discard
 //! results that no longer match the active picker, directory, or request.
-//! Shutting down rejects new work and drains the queue; running jobs are left
-//! on detached threads so a blocked external command cannot prevent process
-//! exit.
+//! Shutting down rejects new work and cancels and discards queued jobs;
+//! running jobs are left on detached threads so a blocked external command
+//! cannot prevent process exit.
 
 use std::collections::VecDeque;
 use std::fmt;
@@ -104,8 +104,8 @@ fn worker_loop(shared: Arc<PoolShared>) {
             let mut state = shared.lock();
             loop {
                 if state.shutting_down {
-                    // Shutdown already drained the queue; make sure no job is
-                    // left behind if a worker raced with it.
+                    // Shutdown already discarded the queue; make sure no job
+                    // is left behind if a worker raced with it.
                     state.queue.clear();
                     return;
                 }
