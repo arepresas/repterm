@@ -52,8 +52,8 @@ Environment:
 
 Verdicts:
   CONFIRMED           Move the issue to Todo for agent-todo.
-  NEEDS-INFO          Keep the issue in needs-info and ask specific questions.
-  DUPLICATE           Keep the issue in needs-info and link the existing issue.
+  NEEDS-INFO          Keep the issue in Backlog and ask specific questions.
+  DUPLICATE           Keep the issue in Backlog and link the existing issue.
 
 Artifacts stay in repro/<issue>/. The workflow should upload that directory as
 an artifact; this helper never commits, pushes, or opens a pull request.
@@ -114,7 +114,7 @@ normalize_verdict() {
 status_for_verdict() {
   case "$1" in
     CONFIRMED) printf 'Todo\n' ;;
-    *) printf 'needs-info\n' ;;
+    *) printf 'Backlog\n' ;;
   esac
 }
 
@@ -612,8 +612,8 @@ build_comment() {
 
   case "$verdict" in
     CONFIRMED) status_note="\`Todo\` (agent-todo may now claim this issue)" ;;
-    DUPLICATE) status_note="\`needs-info\` (tracked at the duplicate issue)" ;;
-    *) status_note="\`needs-info\` (answer the questions to unlock \`Todo\`)" ;;
+    DUPLICATE) status_note="\`Backlog\` (tracked at the duplicate issue)" ;;
+    *) status_note="\`Backlog\` (answer the questions to unlock \`Todo\`)" ;;
   esac
 
   jq -nr \
@@ -711,7 +711,7 @@ publish_result() {
     die "could not read the status of #${issue}; refusing to publish"
   fi
   case "$current" in
-    ""|needs-info|Todo)
+    ""|Backlog|Todo)
       # Apply the verdict label before the status PATCH: a bug must never sit in
       # Todo without agent:repro-confirmed, or agent-todo can claim it and the
       # CAS lock makes this gate skip.
@@ -865,12 +865,12 @@ park_issue() {
       # Park the issue outside Todo before the agent/repro starts so agent-todo
       # cannot claim it concurrently. CONFIRMED moves it back to Todo at publish.
       if ! gh_api -X PATCH "repos/${REPO}/issues/${issue}" \
-          -f status=needs-info --jq '.status.name' >/dev/null; then
+          -f status=Backlog --jq '.status.name' >/dev/null; then
         release_lock
         die "could not park issue #${issue} outside Todo before the repro run"
       fi
       ;;
-    needs-info)
+    Backlog)
       # Already parked; the lock still prevents a concurrent claim.
       ;;
     *)
@@ -925,7 +925,7 @@ run_repro() {
   fi
 
   # Park only after the body, prompt, and tool checks succeed so a failure in
-  # that window cannot leave the issue stranded in needs-info.
+  # that window cannot leave the issue stranded in Backlog.
   if ! park_issue "$issue" "$dry_run" "$base_sha"; then
     return 0
   fi

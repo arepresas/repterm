@@ -120,7 +120,7 @@ on:
         type: string
 permissions:
   # contents: write is required by the refs/agent-locks/issue-N
-  # compare-and-swap around the needs-info status gate.
+  # compare-and-swap around the triage status gate.
   contents: write
   issues: write
 concurrency:
@@ -156,10 +156,10 @@ workflow, as the other agent workflows require; the Setup OpenCode CLI step
 fails fast when it is unset. Set it to a model under the `opencode-go` provider,
 such as `opencode-go/deepseek-v4.1-flash`; the embedded configs keep the
 `opencode-go` provider block and use the variable only for the `model` field.
-Create the `needs-info` status option before
-enabling the workflow, as the repro gate also requires. A failed status update
-stops the triage run before it posts the comment, so the issue never shows a
-checklist that was not applied.
+Triage and the repro gate use the built-in `Backlog` and `Todo` issue statuses;
+no custom status option is required. A failed status update stops the triage
+run before it posts the comment, so the issue never shows a checklist that was
+not applied.
 
 Run the helper directly while tuning a decision:
 
@@ -205,20 +205,21 @@ What the helper does:
   the body has no RUSTSEC id; it gets `P0`, an unknown severity, and no
   crate/fix hint until someone adds the advisory details.
 - **Status gate.** When `needs_info` is true, triage applies the `needs-info`
-  label and moves the issue to the `needs-info` status, but never to `Todo`.
-  `run` claims the same `refs/agent-locks/issue-N` compare-and-swap ref as
-  `agent-todo` before it fetches the issue, runs duplicate search, or invokes
+  label and moves the issue to the built-in `Backlog` status, but never to
+  `Todo`. `run` claims the same `refs/agent-locks/issue-N` compare-and-swap ref
+  as `agent-todo` before it fetches the issue, runs duplicate search, or invokes
   the agent, and holds it through the label writes, status read/PATCH, and
   comment. A later concurrent `issues.opened` claim loses the ref. If
   `agent-todo` already holds the lock, triage leaves the status unchanged and
   lets the lock holder finish; the maintainer-owned `agent-todo` poll still
-  needs a `needs-info` filter before the gate is fully race-free.
+  needs a `needs-info` label filter before the gate is fully race-free.
   `agent-todo` only polls issues whose status is `Todo`, so missing reproduction
   steps or success criteria block the transition until a maintainer moves the
-  issue. When an edit fills the fields, triage replaces the stale `needs-info`
-  label but leaves the status for a maintainer to advance; `agent-repro` polls
-  only `Todo` and does not run on `issues.edited`. This is why the unprefixed `needs-info` label and
-  status are separate from the repro-owned `agent:needs-info` label.
+  issue to `Todo`. When an edit fills the fields, triage replaces the stale
+  `needs-info` label but leaves the status for a maintainer to advance;
+  `agent-repro` polls only `Todo` and does not run on `issues.edited`. This is
+  why the unprefixed `needs-info` label is separate from the repro-owned
+  `agent:needs-info` label.
 - **Metrics.** Each run appends triage latency, candidate count, and the
   selected duplicate score to `$GITHUB_STEP_SUMMARY`. Duplicate precision is
   advisory until a maintainer confirms the `duplicate` label; the summary never
@@ -1288,11 +1289,11 @@ file is maintainer-owned because agents cannot edit `.github/workflows/*`; add
 Bug reports often arrive with a failing `cargo test` log but no version, OS,
 `$SHELL`, or minimal steps. `scripts/repro/repro.sh` implements the repro gate
 for #84, and `.github/workflows/agent-repro.yml` ships with the helper and runs
-it. It parks the issue in `needs-info`, builds `repro/<issue>/repro.sh`, runs it
+it. It parks the issue in `Backlog`, builds `repro/<issue>/repro.sh`, runs it
 headlessly with `RUST_LOG=debug` and a bounded log, redacts every artifact, and
 posts a `Repro attempt` comment with the last 200 log lines. Only `CONFIRMED`
 with a failing collected script moves the issue to `Todo`; `NEEDS-INFO` and
-`DUPLICATE` leave it in `needs-info` and apply `agent:needs-info`.
+`DUPLICATE` leave it in `Backlog` and apply `agent:needs-info`.
 
 `agent:repro-confirmed` is the handoff between the two workflows: the helper
 applies it before the status PATCH back to `Todo`, and `agent-todo` only claims
@@ -1356,8 +1357,8 @@ concurrent agent-todo claim. It never pushes, commits, or opens a PR.
 
 `scripts/repro/` and `.github/workflows/agent-repro.yml` are maintainer-owned
 because `agent-todo` cannot edit `.github/workflows/*` or `scripts/repro/`.
-Before enabling the gate, create the `needs-info` issue status option (the
-helper PATCHes it). The workflow ships in this repository and runs on:
+The gate uses the built-in `Backlog` and `Todo` issue statuses; no custom
+status option is required. The workflow ships in this repository and runs on:
 
 - `issues` (`opened`, `reopened`, and `labeled` when the added label is `bug`);
 - `workflow_dispatch` with an `issue` input, for a manual retry;
@@ -1370,16 +1371,16 @@ the API and proceeds only when it still has the `bug` label, status `Todo`, and
 no `agent:repro-confirmed` label, so a confirmed bug is not re-run while
 `agent-todo` prepares to claim it.
 
-The workflow parks the issue in `needs-info` right after the gate, before it
+The workflow parks the issue in `Backlog` right after the gate, before it
 installs the Rust toolchain, the Cargo prefetch, or the OpenCode CLI, after
 re-reading the status and only patching when it is still `Todo`; a status change
 to `In progress` is therefore not overwritten. This narrows the transition race,
 so a slow or failed install cannot leave a still-Todo issue for the poll to
 redispatch.
 A step that fails after the gate comments the run URL on the issue, so a failed
-install is visible instead of silent. `scripts/repro/repro.sh run` treats
-`needs-info` as patchable and moves the issue back to `Todo` only on
-`CONFIRMED`.
+install is visible instead of silent; move the issue back to `Todo` to retry.
+`scripts/repro/repro.sh run` treats `Backlog` as patchable and moves the issue
+back to `Todo` only on `CONFIRMED`.
 
 The workflow sets `permissions: {}` at the top. The repro job gets
 `contents: write` for the `refs/agent-locks/issue-N` compare-and-swap,
@@ -1452,8 +1453,8 @@ scripts/agent/lock-janitor.sh --mark-stuck
 The script only matches `refs/agent-locks/issue-<number>`, compares the lock
 commit date with the current time, deletes stale refs, resets the issue status
 to `Todo`, and posts a comment with the lock age. An open issue that carries
-the `needs-info` label keeps that status, so a stale triage lock cannot put it
-back in the `Todo` queue. The script exits non-zero if a ref could not be read
+the `needs-info` label keeps it out of the `Todo` queue, so a stale triage lock
+cannot put it back into active work. The script exits non-zero if a ref could not be read
 or released, so a red janitor job means manual inspection is needed.
 
 An owner-managed daily schedule can call it like this (the workflow file is
@@ -1624,9 +1625,9 @@ activity.
 
 | Symptom | Check | Action |
 | --- | --- | --- |
-| Issue stays in `needs-info` after triage | Agent triage comment and `needs-info` label | Fill the missing template fields, then let the repro gate or a maintainer move it to `Todo`; triage never sets `Todo` |
+| Issue stays in `Backlog` after triage | Agent triage comment and `needs-info` label | Fill the missing template fields, then let the repro gate or a maintainer move it to `Todo`; triage never sets `Todo` |
 | Duplicate link looks wrong | `duplicate` label and the triage similarity scores | Remove the label and correct the comment; no issue was closed automatically |
-| Bug stays in `needs-info` | `Repro attempt` comment and `agent:needs-info` label | Answer the questions or mark the duplicate, then set status `Todo` |
+| Bug stays in `Backlog` | `Repro attempt` comment and `agent:needs-info` label | Answer the questions or mark the duplicate, then set status `Todo` to retry |
 | Repro comment contains a secret | Artifact log and redaction patterns | Rotate the credential, remove the artifact, and extend `redact_stream` |
 | Perf job is red | `perf:regression` comment and `perf.json` artifact | Fix growth over 20% or startup growth over 100 ms, or document an accepted budget change |
 | No perf baseline on a PR | Latest successful `main` run and `perf` artifact | Land one nightly run, then re-run the PR job |

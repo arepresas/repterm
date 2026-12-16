@@ -152,9 +152,9 @@ while IFS=$'\t' read -r REF SHA; do
     ERRORS=$((ERRORS + 1))
     RESET_NOTE="Could not read labels; status left unchanged."
   elif printf '%s\n' "$LABELS" | grep -Fxq needs-info; then
-    # A stale triage lock must not undo the needs-info gate. agent-todo has no
+    # A stale triage lock must not undo the triage gate. agent-todo has no
     # needs-info filter, so returning the issue to Todo would let it be claimed.
-    RESET_NOTE="Triage lock released; needs-info status left unchanged."
+    RESET_NOTE="Triage lock released; needs-info label left in place and status unchanged."
   elif ! gh_api -X PATCH "repos/${REPO}/issues/${ISSUE}" -f status="Todo" --jq .status.name >/dev/null; then
     echo "::warning::Released #${ISSUE} but could not return status to Todo" >&2
     ERRORS=$((ERRORS + 1))
