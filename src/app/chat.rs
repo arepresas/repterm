@@ -205,7 +205,7 @@ impl App {
         let context = self.chat_context();
         let agent_exec = self.settings.agent_exec;
         let messages = build_messages_with_exec(&context, &self.chat.messages, agent_exec);
-        let client = LlmClient {
+        let mut client = LlmClient {
             base_url: self.settings.base_url.clone(),
             api_key: self.settings.api_key.clone(),
             session_id: self
@@ -214,7 +214,6 @@ impl App {
                 .then(|| self.session_id.clone()),
             cancel: Arc::new(AtomicBool::new(false)),
         };
-        self.chat.cancel = client.cancel.clone();
         let (tx, rx) = std::sync::mpsc::channel();
         self.chat.rx = Some(rx);
         let model = self.settings.model.clone();
@@ -223,17 +222,33 @@ impl App {
             tools.push(exec_tool_definition());
         }
         let repaint_ctx = ctx.clone();
-        std::thread::spawn(move || {
+        let error_tx = tx.clone();
+        let submit = self.jobs.submit(move |cancel| {
+            client.cancel = cancel.clone();
             // Repaint once per received batch instead of polling the channel
             // every frame while the model is thinking or idle between tokens.
             let result = client.stream_with_progress(&model, &messages, &tx, &tools, || {
                 repaint_ctx.request_repaint()
             });
+            if cancel.load(Ordering::Relaxed) {
+                return;
+            }
             if let Err(err) = result {
                 let _ = tx.send(StreamUpdate::Error(err));
                 repaint_ctx.request_repaint();
             }
         });
+        match submit {
+            Ok(handle) => self.chat.cancel = handle.flag(),
+            Err(err) => {
+                log::warn!("chat request not queued: {err}");
+                self.chat.cancel = Arc::new(AtomicBool::new(false));
+                let _ = error_tx.send(StreamUpdate::Error(format!(
+                    "Could not start chat request: {err}"
+                )));
+                ctx.request_repaint();
+            }
+        }
         ctx.request_repaint();
     }
 

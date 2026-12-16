@@ -9,6 +9,7 @@ pub mod blocks;
 pub mod diagnostics;
 pub mod exec;
 pub mod gitinfo;
+pub mod jobs;
 pub mod llm;
 pub mod notifications;
 pub mod safe_fs;

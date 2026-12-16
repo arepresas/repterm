@@ -188,11 +188,17 @@ impl App {
         self.project_env.loaded = None;
         let tx = self.project_env.tx.clone();
         let repaint_ctx = ctx.clone();
-        std::thread::spawn(move || {
+        let submit = self.jobs.submit(move |_| {
             let result = source.load_with(&cancel, project_env::DEFAULT_TIMEOUT);
             let _ = tx.send((seq, result));
             repaint_ctx.request_repaint();
         });
+        if let Err(err) = submit {
+            log::warn!("project environment load not queued: {err}");
+            self.project_env.loading = None;
+            self.project_env.cancel = None;
+            self.project_env.error = Some(format!("Could not start environment load: {err}"));
+        }
         ctx.request_repaint();
     }
 

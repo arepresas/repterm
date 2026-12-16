@@ -90,6 +90,7 @@ pub struct App {
     agent_output_committed: bool,
     agent_history: Vec<String>,
     model_rx: Option<Receiver<Result<Vec<String>, String>>>,
+    model_cancel: Option<crate::jobs::CancelFlag>,
     model_list: Option<Vec<String>>,
     model_error: Option<String>,
     models_loading: bool,
@@ -124,6 +125,10 @@ pub struct App {
     ports: ports_panel::PortsState,
     containers: container_panel::ContainerState,
     project_env: project_env::ProjectEnvState,
+    /// Dedicated bounded worker for Git probes, branches, and diffs.
+    git_jobs: crate::jobs::SingleWorker,
+    /// Bounded pool for other non-PTY background work.
+    jobs: crate::jobs::JobPool,
     frame_trace: Option<FrameTrace>,
 }
 
@@ -229,6 +234,13 @@ pub(super) fn shell_quote(path: &std::path::Path) -> String {
     )
 }
 
+impl Drop for App {
+    fn drop(&mut self) {
+        self.jobs.shutdown();
+        self.git_jobs.shutdown();
+    }
+}
+
 impl eframe::App for App {
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
         // The terminal paints its own background so it can fade to the desktop
@@ -255,6 +267,10 @@ impl eframe::App for App {
                 }
                 self.exit_saved = true;
             }
+            // Reject new background work and drop queued jobs; detached workers
+            // must never keep the process alive on exit.
+            self.jobs.shutdown();
+            self.git_jobs.shutdown();
             self.tabs.clear();
         }
         self.show_crash_banner(ui);

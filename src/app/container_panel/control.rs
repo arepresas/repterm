@@ -62,16 +62,18 @@ impl App {
         self.containers.available_clis = available;
     }
 
-    fn spawn_container<F>(&self, ctx: &egui::Context, task: F)
+    fn spawn_container<F>(&self, ctx: &egui::Context, task: F) -> Result<(), crate::jobs::JobError>
     where
         F: FnOnce() -> ContainerResult + Send + 'static,
     {
         let tx = self.containers.tx.clone();
-        let ctx = ctx.clone();
-        std::thread::spawn(move || {
-            let _ = tx.send(task());
-            ctx.request_repaint();
-        });
+        let repaint_ctx = ctx.clone();
+        self.jobs
+            .submit(move |_| {
+                let _ = tx.send(task());
+                repaint_ctx.request_repaint();
+            })
+            .map(|_| ())
     }
 
     pub(super) fn refresh_containers(&mut self, ctx: &egui::Context) {
@@ -89,10 +91,14 @@ impl App {
         self.containers.containers_loading = true;
         self.containers.containers_error = None;
         self.containers.last_container_refresh = Some(Instant::now());
-        self.spawn_container(ctx, move || ContainerResult::Containers {
+        if let Err(err) = self.spawn_container(ctx, move || ContainerResult::Containers {
             seq,
             result: containers::list_containers(cli),
-        });
+        }) {
+            log::warn!("container refresh not queued: {err}");
+            self.containers.containers_loading = false;
+            self.containers.containers_error = Some(err.to_string());
+        }
     }
 
     pub(super) fn refresh_kube(&mut self, ctx: &egui::Context) {
@@ -103,12 +109,16 @@ impl App {
         self.containers.kube_error = None;
         self.containers.pods_error = None;
         self.containers.last_kube_refresh = Some(Instant::now());
-        self.spawn_container(ctx, || ContainerResult::Kube {
+        if let Err(err) = self.spawn_container(ctx, || ContainerResult::Kube {
             result: containers::load_kube_target().map(|target| {
                 let pods = containers::list_pods(&target);
                 (target, pods)
             }),
-        });
+        }) {
+            log::warn!("kubernetes refresh not queued: {err}");
+            self.containers.kube_loading = false;
+            self.containers.kube_error = Some(err.to_string());
+        }
     }
 
     pub(crate) fn poll_containers(&mut self, ctx: &egui::Context) {
@@ -277,11 +287,15 @@ impl App {
                 let command = action.spec.display();
                 let target = action.target;
                 self.containers.message = Some(format!("Running `{command}` on `{target}`…"));
-                self.spawn_container(ctx, move || ContainerResult::Action {
+                let error_message = format!("`{command}` on `{target}`");
+                if let Err(err) = self.spawn_container(ctx, move || ContainerResult::Action {
                     command,
                     target,
                     result: containers::execute_action(&action.spec),
-                });
+                }) {
+                    log::warn!("container action not queued: {err}");
+                    self.containers.message = Some(format!("Could not run {error_message}: {err}"));
+                }
             }
             PendingRun::OpenTab { title } => {
                 let command = action.spec.display();

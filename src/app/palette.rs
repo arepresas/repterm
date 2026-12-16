@@ -120,12 +120,16 @@ impl App {
         });
         if let Some(path) = self.repo_path.clone() {
             let tx = self.branch_tx.clone();
-            let ctx = ctx.clone();
-            std::thread::spawn(move || {
+            let repaint_ctx = ctx.clone();
+            let submit = self.git_jobs.submit(move |_| {
                 let list = branches(&path);
                 let _ = tx.send((path, list));
-                ctx.request_repaint();
+                repaint_ctx.request_repaint();
             });
+            if let Err(err) = submit {
+                log::warn!("palette branch load not queued: {err}");
+                self.palette.branches_path = None;
+            }
         }
         ctx.request_repaint();
     }

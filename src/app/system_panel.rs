@@ -156,16 +156,18 @@ impl App {
         ctx.request_repaint();
     }
 
-    fn spawn_system<F>(&self, ctx: &egui::Context, task: F)
+    fn spawn_system<F>(&self, ctx: &egui::Context, task: F) -> Result<(), crate::jobs::JobError>
     where
         F: FnOnce() -> SystemResult + Send + 'static,
     {
         let tx = self.system.tx.clone();
-        let ctx = ctx.clone();
-        std::thread::spawn(move || {
-            let _ = tx.send(task());
-            ctx.request_repaint();
-        });
+        let repaint_ctx = ctx.clone();
+        self.jobs
+            .submit(move |_| {
+                let _ = tx.send(task());
+                repaint_ctx.request_repaint();
+            })
+            .map(|_| ())
     }
 
     fn refresh_processes(&mut self, ctx: &egui::Context) {
@@ -175,7 +177,13 @@ impl App {
         self.system.process_loading = true;
         self.system.process_error = None;
         self.system.last_refresh = Some(Instant::now());
-        self.spawn_system(ctx, || SystemResult::Processes(procs::list_processes()));
+        if let Err(err) =
+            self.spawn_system(ctx, || SystemResult::Processes(procs::list_processes()))
+        {
+            log::warn!("process refresh not queued: {err}");
+            self.system.process_loading = false;
+            self.system.process_error = Some(err.to_string());
+        }
     }
 
     fn load_units(&mut self, ctx: &egui::Context) {
@@ -189,7 +197,13 @@ impl App {
         }
         self.system.units_loading = true;
         self.system.units_error = None;
-        self.spawn_system(ctx, || SystemResult::Units(procs::list_service_units()));
+        if let Err(err) =
+            self.spawn_system(ctx, || SystemResult::Units(procs::list_service_units()))
+        {
+            log::warn!("unit load not queued: {err}");
+            self.system.units_loading = false;
+            self.system.units_error = Some(err.to_string());
+        }
     }
 
     fn load_status(&mut self, ctx: &egui::Context, unit: &str) {
@@ -203,10 +217,14 @@ impl App {
         self.system.status_loading = true;
         self.system.status_error = None;
         self.system.status.clear();
-        self.spawn_system(ctx, move || SystemResult::Output {
+        if let Err(err) = self.spawn_system(ctx, move || SystemResult::Output {
             target: OutputTarget::Status,
             result: spec.output(),
-        });
+        }) {
+            log::warn!("unit status not queued: {err}");
+            self.system.status_loading = false;
+            self.system.status_error = Some(err.to_string());
+        }
     }
 
     fn load_journal(&mut self, ctx: &egui::Context) {
@@ -234,10 +252,14 @@ impl App {
         };
         self.system.journal_loading = true;
         self.system.journal_error = None;
-        self.spawn_system(ctx, move || SystemResult::Output {
+        if let Err(err) = self.spawn_system(ctx, move || SystemResult::Output {
             target: OutputTarget::Journal,
             result: spec.output(),
-        });
+        }) {
+            log::warn!("journal load not queued: {err}");
+            self.system.journal_loading = false;
+            self.system.journal_error = Some(err.to_string());
+        }
     }
 
     pub(super) fn poll_system(&mut self, ctx: &egui::Context) {
@@ -352,11 +374,15 @@ impl App {
     fn run_system_action(&mut self, action: PendingAction, ctx: &egui::Context) {
         let command = action.spec.display();
         self.system.message = Some(format!("Running `{command}`…"));
-        self.spawn_system(ctx, move || SystemResult::Action {
+        let error_command = command.clone();
+        if let Err(err) = self.spawn_system(ctx, move || SystemResult::Action {
             command,
             result: action.spec.output(),
             refresh: action.refresh,
-        });
+        }) {
+            log::warn!("system action not queued: {err}");
+            self.system.message = Some(format!("Could not run `{error_command}`: {err}"));
+        }
     }
 
     pub(super) fn show_system_panel(&mut self, ctx: &egui::Context) {
