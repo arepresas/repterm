@@ -1,35 +1,38 @@
 #![warn(clippy::all, rust_2018_idioms)]
 
 mod app;
-mod blocks;
 mod chat_view;
 mod cli;
 mod containers;
-mod diagnostics;
 mod events;
-mod exec;
 mod fonts;
-mod gitinfo;
 mod history;
 mod links;
-mod llm;
 mod log_follow;
-mod notifications;
 mod persistence;
 mod ports;
 mod procs;
 mod project_env;
-mod safe_fs;
-mod sandbox;
 mod session;
 mod settings;
-mod shell;
-mod ssh;
 mod tabs;
-mod test_results;
 mod theme;
-mod tools;
 mod workflows;
+
+// GUI-independent domain modules live in `repterm-core`. Re-export them at the
+// binary crate root so existing `crate::<module>` paths keep resolving.
+pub use repterm_core::blocks;
+pub use repterm_core::diagnostics;
+pub use repterm_core::exec;
+pub use repterm_core::gitinfo;
+pub use repterm_core::llm;
+pub use repterm_core::notifications;
+pub use repterm_core::safe_fs;
+pub use repterm_core::sandbox;
+pub use repterm_core::shell;
+pub use repterm_core::ssh;
+pub use repterm_core::test_results;
+pub use repterm_core::tools;
 
 fn main() -> eframe::Result {
     // Parse once before any GUI setup. Workflow import/export is headless and

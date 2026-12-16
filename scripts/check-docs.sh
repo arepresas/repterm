@@ -317,7 +317,7 @@ else
     fi
   fi
 
-  exec_src="$ROOT/src/exec.rs"
+  exec_src="$ROOT/crates/repterm-core/src/exec.rs"
   if [ ! -f "$exec_src" ]; then
     fail "missing $exec_src"
   else
