@@ -3,8 +3,8 @@
 This directory is a vendored copy of [`egui_term`](https://github.com/kemokempo/egui_term)
 with local patches. It is wired in through `[patch.crates-io]` in the root
 `Cargo.toml`, so `cargo build` and `cargo test` use this tree instead of the
-registry crate. Because the repository is a single package and not a workspace,
-run the vendored crate's own tests from this directory:
+registry crate. Because `vendor/egui_term` is excluded from the root Cargo
+workspace, run the vendored crate's own tests from this directory:
 
 ```bash
 cd vendor/egui_term

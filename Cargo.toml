@@ -1,5 +1,6 @@
 [workspace]
-members = [".", "crates/repterm-core"]
+exclude = ["vendor/egui_term"]
+members = ["crates/repterm-core"]
 default-members = [".", "crates/repterm-core"]
 resolver = "2"
 
