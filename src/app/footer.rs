@@ -68,7 +68,7 @@ impl App {
                     footer_text(ui, &cwd);
                     footer_text(ui, &shell);
                     if let Some(environment) = &environment {
-                        footer_text(ui, environment);
+                        footer_text(ui, &clip_title(environment, 28));
                     }
                     footer_text(ui, &tab);
                     footer_text(ui, &cpu);

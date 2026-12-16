@@ -160,14 +160,19 @@ impl Tabs {
 
     #[cfg(unix)]
     fn resolve_env_binary() -> String {
-        std::env::var_os("PATH")
-            .and_then(|path| {
-                std::env::split_paths(&path)
-                    .map(|dir| dir.join("env"))
-                    .find(|candidate| candidate.is_file())
-            })
-            .map(|path| path.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "/usr/bin/env".to_owned())
+        Self::resolve_env_binary_in(std::env::var_os("PATH").as_deref())
+    }
+
+    #[cfg(unix)]
+    fn resolve_env_binary_in(path: Option<&std::ffi::OsStr>) -> String {
+        path.and_then(|path| {
+            std::env::split_paths(path)
+                .filter(|dir| dir.is_absolute())
+                .map(|dir| dir.join("env"))
+                .find(|candidate| candidate.is_file())
+        })
+        .map(|path| path.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "/usr/bin/env".to_owned())
     }
 
     fn spawn_pane(

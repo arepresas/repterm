@@ -185,6 +185,7 @@ impl App {
         });
         self.project_env.error = None;
         self.project_env.notice = None;
+        self.project_env.loaded = None;
         let tx = self.project_env.tx.clone();
         let repaint_ctx = ctx.clone();
         std::thread::spawn(move || {
@@ -549,4 +550,4 @@ impl App {
 }
 
 // Keep tool kinds listed in one place for the UI and future tests.
-const _: [ProjectEnvironmentKind; 4] = ProjectEnvironmentKind::ALL;
+const _: [ProjectEnvironmentKind; 3] = ProjectEnvironmentKind::ALL;

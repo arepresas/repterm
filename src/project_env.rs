@@ -32,24 +32,22 @@ pub const SUPPORTED_FILES: &str =
 pub enum ProjectEnvironmentKind {
     Direnv,
     Mise,
-    Asdf,
     Nix,
 }
 
 impl ProjectEnvironmentKind {
-    pub const ALL: [Self; 4] = [Self::Direnv, Self::Mise, Self::Asdf, Self::Nix];
+    pub const ALL: [Self; 3] = [Self::Direnv, Self::Mise, Self::Nix];
 
     pub fn label(self) -> &'static str {
         match self {
             Self::Direnv => "direnv",
             Self::Mise => "mise",
-            Self::Asdf => "asdf",
             Self::Nix => "nix",
         }
     }
 
     /// Parses command output for this tool. Direnv and mise emit JSON diffs;
-    /// asdf and Nix expose a complete environment.
+    /// Nix exposes a complete environment.
     pub fn parse_output(self, output: &str) -> Result<ParsedEnvironment, EnvError> {
         parse_environment_output(self, output)
     }
@@ -201,9 +199,6 @@ impl ProjectEnvironment {
             ProjectEnvironmentKind::Mise => {
                 "Install mise and make sure `mise` is on PATH, then retry loading the project environment."
             }
-            ProjectEnvironmentKind::Asdf => {
-                "Install asdf and make sure `asdf` is on PATH, then retry loading .tool-versions."
-            }
             ProjectEnvironmentKind::Nix => {
                 "Install Nix and make sure `nix` and `nix-shell` are on PATH, then retry loading the project environment."
             }
@@ -231,9 +226,6 @@ impl ProjectEnvironment {
             }
             ProjectEnvironmentKind::Mise => {
                 "Check the mise configuration and tool installation, then retry."
-            }
-            ProjectEnvironmentKind::Asdf => {
-                "Check the plugins and tool versions listed in .tool-versions, then retry."
             }
             ProjectEnvironmentKind::Nix => {
                 "Check flake.nix or shell.nix and that the required tools are installed, then retry."
@@ -513,7 +505,7 @@ pub fn parse_environment_output(
         ProjectEnvironmentKind::Direnv | ProjectEnvironmentKind::Mise => {
             parse_json_output(kind, output)
         }
-        ProjectEnvironmentKind::Asdf | ProjectEnvironmentKind::Nix => parse_env_dump(kind, output),
+        ProjectEnvironmentKind::Nix => parse_env_dump(kind, output),
     }
 }
 
@@ -835,7 +827,10 @@ fn has_password_flag(lower: &str) -> bool {
     let mut parts = lower.split_whitespace().peekable();
     while let Some(part) = parts.next() {
         if part == "-u" || part == "--user" {
-            return parts.peek().is_some_and(|value| value.contains(':'));
+            if parts.peek().is_some_and(|value| value.contains(':')) {
+                return true;
+            }
+            continue;
         }
         if part
             .strip_prefix("--user=")
@@ -1069,10 +1064,7 @@ mod tests {
             file: PathBuf::from("/tmp/project/.envrc"),
             command: EnvCommand::new(program, args.iter().copied()),
             explanation: "test".to_owned(),
-            full_environment: matches!(
-                kind,
-                ProjectEnvironmentKind::Asdf | ProjectEnvironmentKind::Nix
-            ),
+            full_environment: kind == ProjectEnvironmentKind::Nix,
         }
     }
 
@@ -1083,7 +1075,6 @@ mod tests {
         let envrc = dir.join(".envrc");
         std::fs::write(&envrc, format!("touch '{}'\n", marker.display())).unwrap();
         std::fs::write(dir.join("mise.toml"), "[tools]\n").unwrap();
-        std::fs::write(dir.join(".tool-versions"), "nodejs 22\n").unwrap();
         std::fs::write(dir.join("flake.nix"), "{}\n").unwrap();
         std::fs::write(dir.join("shell.nix"), "{}\n").unwrap();
 
@@ -1178,13 +1169,13 @@ mod tests {
             Some("/bin:/usr/bin")
         );
 
-        let lines = ProjectEnvironmentKind::Asdf
+        let lines = ProjectEnvironmentKind::Nix
             .parse_output("FOO=bar\nEMPTY=\n")
             .unwrap();
         assert_eq!(lines.vars.get("FOO").map(String::as_str), Some("bar"));
         assert_eq!(lines.vars.get("EMPTY").map(String::as_str), Some(""));
         assert!(matches!(
-            ProjectEnvironmentKind::Asdf.parse_output("not an env dump"),
+            ProjectEnvironmentKind::Nix.parse_output("not an env dump"),
             Err(EnvError::InvalidOutput { .. })
         ));
     }
@@ -1234,6 +1225,7 @@ mod tests {
             assert_eq!(change.value.as_deref(), Some("<redacted>"));
         }
         assert!(contains_secret_pattern("PASS=hunter2"));
+        assert!(!redact_sensitive_text("mysql -u root -psekret").contains("sekret"));
         assert!(!redact_sensitive_text("PASSWORD = hunter2").contains("hunter2"));
         assert!(!redact_sensitive_text("token: hunter2").contains("hunter2"));
         assert!(!redact_sensitive_text(r#"{"password":"hunter2"}"#).contains("hunter2"));
