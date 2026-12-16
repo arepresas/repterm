@@ -41,7 +41,7 @@ impl App {
         let chat_open = self.tabs.chat_open();
         let settings_open = self.settings_open;
         let picker_open = self.picker.is_some();
-        let ssh_picker_open = self.ssh_picker.is_some();
+        let ssh_picker_open = self.ssh_picker.is_some() || self.project_env.open;
         let palette_open = self.palette.open;
         let history_palette_open = self.history.palette.open;
         let workflow_preview_open = self.workflow_preview.is_some();

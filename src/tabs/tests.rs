@@ -1,5 +1,35 @@
 use super::*;
 
+#[cfg(unix)]
+#[test]
+fn env_binary_ignores_relative_path_entries() {
+    let relative_dir =
+        PathBuf::from("target").join(format!("repterm-env-path-test-{}", std::process::id()));
+    let relative_root = std::env::current_dir().unwrap().join(&relative_dir);
+    std::fs::create_dir_all(&relative_root).unwrap();
+    std::fs::write(relative_root.join("env"), "").unwrap();
+
+    let absolute_dir =
+        std::env::temp_dir().join(format!("repterm-env-path-abs-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&absolute_dir);
+    std::fs::create_dir_all(&absolute_dir).unwrap();
+    let absolute_env = absolute_dir.join("env");
+    std::fs::write(&absolute_env, "").unwrap();
+
+    let path = std::env::join_paths([
+        relative_dir.into_os_string(),
+        absolute_dir.clone().into_os_string(),
+    ])
+    .unwrap();
+    assert_eq!(
+        Tabs::resolve_env_binary_in(Some(&path)),
+        absolute_env.to_string_lossy()
+    );
+
+    let _ = std::fs::remove_dir_all(&relative_root);
+    let _ = std::fs::remove_dir_all(&absolute_dir);
+}
+
 #[test]
 fn no_tabs_left_means_no_active_tab() {
     assert_eq!(select_active_after_removal(&[], 0, Some(0)), None);

@@ -15,6 +15,7 @@ mod palette;
 mod pane_actions;
 mod ports_panel;
 mod problems;
+mod project_env;
 mod search;
 mod search_ui;
 mod session;
@@ -122,6 +123,7 @@ pub struct App {
     system: system_panel::SystemState,
     ports: ports_panel::PortsState,
     containers: container_panel::ContainerState,
+    project_env: project_env::ProjectEnvState,
     frame_trace: Option<FrameTrace>,
 }
 
@@ -291,6 +293,7 @@ impl eframe::App for App {
         let pending_close = self.pending_close_pane.is_some();
         let workflow_preview_open = self.workflow_preview.is_some();
         let ssh_picker_open = self.ssh_picker.is_some();
+        let project_env_open = self.project_env.open;
         let system_open = self.system.open || self.ports.open || self.containers.open;
 
         let log_follow_open = self.tabs.active_log_follow_active();
@@ -298,6 +301,7 @@ impl eframe::App for App {
             && !self.settings_open
             && self.picker.is_none()
             && !ssh_picker_open
+            && !project_env_open
             && !self.palette.open
             && !self.history.palette.open
             && !workflow_preview_open
@@ -311,6 +315,7 @@ impl eframe::App for App {
                 || self.settings_open
                 || self.picker.is_some()
                 || ssh_picker_open
+                || project_env_open
                 || self.palette.open
                 || self.history.palette.open
                 || workflow_preview_open
@@ -333,6 +338,7 @@ impl eframe::App for App {
             pending_close,
             workflow_preview_open,
             ssh_picker_open,
+            project_env_open,
             system_open,
         );
 
@@ -340,6 +346,7 @@ impl eframe::App for App {
             && !self.settings_open
             && self.picker.is_none()
             && !ssh_picker_open
+            && !project_env_open
             && !permission_pending
             && !pending_close
             && !search_open
@@ -357,6 +364,7 @@ impl eframe::App for App {
             pending_close,
             workflow_preview_open,
             ssh_picker_open,
+            project_env_open,
             system_open,
         );
         if shortcut.close_window {
@@ -370,6 +378,7 @@ impl eframe::App for App {
         self.poll_ports(ctx);
         self.poll_containers(ctx);
         self.poll_log_follow(ctx);
+        self.poll_project_env(ctx);
 
         let events: Vec<_> = self.tabs.try_iter().take(256).collect();
         let theme = self.theme.clone();
@@ -431,6 +440,7 @@ impl eframe::App for App {
         }
         self.show_picker(ctx);
         self.show_ssh_picker(ctx);
+        self.show_project_env(ctx);
         self.show_palette(ctx);
         self.show_history_palette(ctx);
         self.show_workflow_preview(ctx);

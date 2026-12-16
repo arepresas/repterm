@@ -40,6 +40,7 @@ upstream and add new ones in the same PR that introduces them.
 | Agent input overlay and selection | repterm draws `!` drafts and streamed agent replies itself, adds a prompt robot indicator, copies drag selections with a visible confirmation, and routes mouse drags to the application when it captures the mouse (Shift selects). | `src/view.rs` |
 | Host-managed links | repterm linkifies the terminal grid itself and opens files, URLs and issue references. Ctrl/Cmd+Click is reserved for the host instead of starting a selection, while mouse-capturing TUIs keep receiving it. | `src/view.rs` |
 | Idle cursor-blink scheduling | The cursor blink timer only schedules repaints for the focused pane while the window is visible and sleeps until the next blink phase instead of polling every 250 ms unconditionally. | `src/view.rs` |
+| Spawn environment overrides | repterm starts a new tab inside an explicitly loaded project environment without changing the process-wide environment or exposing values in argv. | `src/backend/settings.rs`, `src/backend/mod.rs` |
 
 Tests for every patch live in the same files (`prompt_preservation_tests`,
 `ctrl_u_sends_ctrl_u_byte`, `pointer_route_tests`, `bang_edit_tests`, `blink_tests` (in `src/view.rs`),

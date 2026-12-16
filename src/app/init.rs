@@ -1,6 +1,7 @@
 use super::chat::ChatState;
 use super::history_palette::HistoryState;
 use super::palette::PaletteState;
+use super::project_env::ProjectEnvState;
 use super::search::SearchState;
 use super::settings::SettingsForm;
 use super::{container_panel, ports_panel, problems, system_panel, App};
@@ -145,6 +146,7 @@ impl App {
             system: system_panel::SystemState::new(),
             ports: ports_panel::PortsState::new(),
             containers: container_panel::ContainerState::new(),
+            project_env: ProjectEnvState::new(),
             frame_trace: super::FrameTrace::from_env(),
         };
         app.apply_appearance(&cc.egui_ctx);

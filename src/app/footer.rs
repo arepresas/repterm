@@ -46,6 +46,7 @@ impl App {
                 Some(label)
             })
             .unwrap_or_else(|| "no tab".to_owned());
+        let environment = self.project_env_footer_label();
         let broadcast = self.tabs.broadcast_active().then_some("BROADCAST");
         let model = self.tabs.chat_open().then(|| {
             if self.settings.model.trim().is_empty() {
@@ -66,6 +67,9 @@ impl App {
                     ui.spacing_mut().item_spacing.x = 8.0;
                     footer_text(ui, &cwd);
                     footer_text(ui, &shell);
+                    if let Some(environment) = &environment {
+                        footer_text(ui, &clip_title(environment, 28));
+                    }
                     footer_text(ui, &tab);
                     footer_text(ui, &cpu);
                     footer_text(ui, &ram);

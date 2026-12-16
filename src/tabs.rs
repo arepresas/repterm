@@ -3,6 +3,7 @@ use crate::notifications::{
     first_error_line, CommandMarker, MarkerBuffer, TaskBadge, TaskFinished,
 };
 use crate::persistence::Workspace;
+use crate::project_env::{ActiveEnvironment, LoadedEnvironment};
 use crate::shell::{history_setup_command, notification_setup_command, resolve_shell, shell_args};
 use crate::ssh::{self, RemoteMarker, RemoteSession, SshHost};
 use alacritty_terminal::grid::Dimensions;
@@ -10,7 +11,7 @@ use alacritty_terminal::index::{Column, Line, Point};
 use alacritty_terminal::term::cell::Flags;
 use egui_term::{BackendCommand, BackendSettings, PtyEvent, RenderableContent, TerminalBackend};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant, SystemTime};
@@ -80,6 +81,9 @@ pub struct Pane {
     pub cwd: Option<PathBuf>,
     /// Set for SSH panes. Their directory is remote text, never a local path.
     pub remote: Option<RemoteSession>,
+    /// Public source/state metadata for an explicitly loaded project
+    /// environment. Raw variable values are never stored on the pane.
+    pub environment: Option<ActiveEnvironment>,
     /// Last directory reported by the remote prompt, kept separate from `cwd`.
     pub remote_cwd: Option<String>,
     /// Pending post-authentication SSH marker probe and its retry state.
@@ -154,11 +158,29 @@ impl Tabs {
         }
     }
 
+    #[cfg(unix)]
+    fn resolve_env_binary() -> String {
+        Self::resolve_env_binary_in(std::env::var_os("PATH").as_deref())
+    }
+
+    #[cfg(unix)]
+    fn resolve_env_binary_in(path: Option<&std::ffi::OsStr>) -> String {
+        path.and_then(|path| {
+            std::env::split_paths(path)
+                .filter(|dir| dir.is_absolute())
+                .map(|dir| dir.join("env"))
+                .find(|candidate| candidate.is_file())
+        })
+        .map(|path| path.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "/usr/bin/env".to_owned())
+    }
+
     fn spawn_pane(
         &mut self,
         ctx: &egui::Context,
         working_directory: Option<PathBuf>,
         prompt_hooks: bool,
+        environment: Option<&LoadedEnvironment>,
     ) -> Result<Pane, Box<dyn std::error::Error + Send + Sync>> {
         let id = self.next_id;
         let shell = resolve_shell(std::env::var("SHELL").ok().as_deref());
@@ -166,14 +188,52 @@ impl Tabs {
             .clone()
             .filter(|path| path.is_dir())
             .or_else(|| std::env::current_dir().ok());
+        let mut backend_env = HashMap::new();
+        #[cfg_attr(not(unix), allow(unused_mut))]
+        let mut launch_shell = shell.clone();
+        #[cfg_attr(not(unix), allow(unused_mut))]
+        let mut launch_args = shell_args(&shell);
+        if let Some(environment) = environment {
+            backend_env.extend(
+                environment
+                    .vars
+                    .iter()
+                    .map(|(key, value)| (key.clone(), value.clone())),
+            );
+            if !environment.unset.is_empty() {
+                // alacritty_terminal only accepts extra variables. Prefixing
+                // the real shell with `env -u` removes variables that the tool
+                // asked to unset without putting any secret values in argv.
+                #[cfg(unix)]
+                {
+                    let mut wrapped = Vec::new();
+                    for key in &environment.unset {
+                        wrapped.push("-u".to_owned());
+                        wrapped.push(key.clone());
+                    }
+                    wrapped.push(shell.clone());
+                    wrapped.extend(launch_args);
+                    launch_shell = Self::resolve_env_binary();
+                    launch_args = wrapped;
+                }
+                #[cfg(not(unix))]
+                {
+                    return Err(Box::new(std::io::Error::new(
+                        std::io::ErrorKind::Unsupported,
+                        "unsetting environment variables when opening a new tab is not supported on this platform",
+                    )) as Box<dyn std::error::Error + Send + Sync>);
+                }
+            }
+        }
         let backend = TerminalBackend::new(
             id,
             ctx.clone(),
             self.sender.clone(),
             BackendSettings {
-                args: shell_args(&shell),
-                shell: shell.clone(),
+                args: launch_args,
+                shell: launch_shell,
                 working_directory,
+                env: backend_env,
             },
         )
         .map_err(|err| {
@@ -196,6 +256,7 @@ impl Tabs {
             cwd,
             remote: None,
             remote_cwd: None,
+            environment: environment.map(LoadedEnvironment::active_environment),
             probe_pending: false,
             probe_attempts: 0,
             probe_due: None,
@@ -254,6 +315,7 @@ impl Tabs {
                 args,
                 shell: ssh::ssh_binary(),
                 working_directory: None,
+                env: HashMap::new(),
             },
         )
         .map_err(|err| {
@@ -279,6 +341,7 @@ impl Tabs {
             cwd: None,
             remote: Some(host.session(markers)),
             remote_cwd: None,
+            environment: None,
             probe_pending: markers,
             probe_attempts: 0,
             probe_due: markers.then(|| Instant::now() + REMOTE_PROBE_INITIAL_DELAY),
@@ -348,7 +411,29 @@ impl Tabs {
         working_directory: Option<PathBuf>,
         prompt_hooks: bool,
     ) -> Result<u64, Box<dyn std::error::Error + Send + Sync>> {
-        let pane = self.spawn_pane(ctx, working_directory, prompt_hooks)?;
+        self.add_at_with_env(ctx, working_directory, prompt_hooks, None)
+    }
+
+    /// Opens a tab with an environment that the user explicitly loaded. The
+    /// raw variables are passed only to this spawn.
+    #[allow(dead_code)]
+    pub fn add_with_env(
+        &mut self,
+        ctx: &egui::Context,
+        prompt_hooks: bool,
+        environment: &LoadedEnvironment,
+    ) -> Result<u64, Box<dyn std::error::Error + Send + Sync>> {
+        self.add_at_with_env(ctx, None, prompt_hooks, Some(environment))
+    }
+
+    pub fn add_at_with_env(
+        &mut self,
+        ctx: &egui::Context,
+        working_directory: Option<PathBuf>,
+        prompt_hooks: bool,
+        environment: Option<&LoadedEnvironment>,
+    ) -> Result<u64, Box<dyn std::error::Error + Send + Sync>> {
+        let pane = self.spawn_pane(ctx, working_directory, prompt_hooks, environment)?;
         let id = pane.backend.id;
         self.entries.insert(
             id,
@@ -383,7 +468,7 @@ impl Tabs {
                     let host = SshHost::from_session(&session);
                     tabs.spawn_remote_pane(ctx, &host, notify, session.marker_channel)
                 }
-                None => tabs.spawn_pane(ctx, cwd, notify),
+                None => tabs.spawn_pane(ctx, cwd, notify, None),
             },
         )
     }
@@ -422,7 +507,7 @@ impl Tabs {
                 let host = SshHost::from_session(&session);
                 self.spawn_remote_pane(ctx, &host, prompt_hooks, session.marker_channel)?
             }
-            None => self.spawn_pane(ctx, working_directory, prompt_hooks)?,
+            None => self.spawn_pane(ctx, working_directory, prompt_hooks, None)?,
         };
         pane.title = title;
         let Some(tab) = self.entries.get_mut(&tab_id) else {
@@ -1355,6 +1440,14 @@ impl Tabs {
         self.active_pane_id()
             .and_then(|id| self.pane(id))
             .is_some_and(|pane| pane.log_follow.is_active())
+    }
+
+    /// Source and loaded state of the active pane's project environment.
+    pub fn active_environment(&self) -> Option<&ActiveEnvironment> {
+        let tab = self.active_tab()?;
+        tab.panes
+            .get(tab.active_pane.min(tab.panes.len().saturating_sub(1)))
+            .and_then(|pane| pane.environment.as_ref())
     }
 
     pub fn pane_position(&self) -> Option<(usize, usize)> {
