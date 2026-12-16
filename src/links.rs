@@ -859,3 +859,100 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod property_tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    fn arbitrary_text() -> impl Strategy<Value = String> {
+        prop_oneof![
+            4 => any::<String>(),
+            1 => prop::collection::vec(any::<char>(), 512..=2048)
+                .prop_map(|chars| chars.into_iter().collect::<String>()),
+        ]
+    }
+
+    proptest! {
+        #[test]
+        fn find_links_returns_sorted_bounded_non_overlapping_char_spans(
+            line in arbitrary_text(),
+            in_git_repo in any::<bool>(),
+        ) {
+            let links = find_links(&line, in_git_repo);
+            let char_count = line.chars().count();
+            let mut previous_end = 0;
+            for link in &links {
+                prop_assert!(link.start < link.end);
+                prop_assert!(link.end <= char_count);
+                prop_assert!(link.start >= previous_end);
+                previous_end = link.end;
+                if !in_git_repo {
+                    prop_assert!(!matches!(link.target, Target::Issue(_)));
+                }
+                match &link.target {
+                    Target::Url(url) => {
+                        let lower = url.to_ascii_lowercase();
+                        prop_assert!(
+                            lower.starts_with("http://") || lower.starts_with("https://")
+                        );
+                    }
+                    Target::Issue(number) => prop_assert!(*number > 0),
+                    Target::File { .. } => {}
+                }
+            }
+            prop_assert_eq!(find_links(&line, in_git_repo), links);
+        }
+
+        #[test]
+        fn find_links_recognizes_wrapped_urls_and_issues(
+            token in "[A-Za-z0-9]{1,40}",
+            number in 1u64..=1_000_000,
+        ) {
+            let url = format!("https://example.test/{token}");
+            let line = format!("see {url} now");
+            let links = find_links(&line, false);
+            prop_assert_eq!(links.len(), 1);
+            prop_assert_eq!(&links[0].target, &Target::Url(url));
+
+            let issue_line = format!("fixes #{number}");
+            let links = find_links(&issue_line, true);
+            prop_assert_eq!(links.len(), 1);
+            prop_assert_eq!(&links[0].target, &Target::Issue(number));
+            prop_assert_eq!(&issue_line[links[0].start..links[0].end], format!("#{number}"));
+        }
+
+        #[test]
+        fn find_links_recognizes_relative_file_locations(
+            directory in "[A-Za-z0-9_]{1,16}",
+            filename in "[A-Za-z0-9_]{1,16}",
+            line_number in 1u32..=100_000,
+            column in 1u32..=1_000,
+        ) {
+            let path = format!("src/{directory}/{filename}.rs");
+            let target = format!("{path}:{line_number}:{column}");
+            let links = find_links(&format!("at {target}"), false);
+            prop_assert_eq!(links.len(), 1);
+            prop_assert_eq!(
+                &links[0].target,
+                &Target::File {
+                    path: PathBuf::from(&path),
+                    line: Some(line_number),
+                    column: Some(column),
+                }
+            );
+        }
+
+        #[test]
+        fn find_links_handles_empty_and_whitespace_only_lines(
+            whitespace in prop::collection::vec(
+                prop::sample::select(vec![' ', '\t', '\r', '\n']),
+                0..=64,
+            ),
+            in_git_repo in any::<bool>(),
+        ) {
+            let line: String = whitespace.into_iter().collect();
+            prop_assert!(find_links(&line, in_git_repo).is_empty());
+        }
+    }
+}

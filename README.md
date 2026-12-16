@@ -196,6 +196,7 @@ The panel provides:
 - **Relative timestamps** measured from when follow mode started, and **bookmarks** (`☆`/`★`) attached to whole logical lines. Long lines are joined across terminal soft wraps into one entry, so filtering and bookmarks apply to the complete line. Click a row to jump back to its position in the pane's terminal scrollback; **★ only** shows bookmarked lines.
 
 Filtering is view-only: it never writes files, alters scrollback, or sends input to the command. Memory and rendering are bounded per pane at 5,000 lines, 1 MiB of text, and 4 KiB per line; oldest lines (and any bookmarks on them) are dropped first. Bookmarks and captured lines are in memory only and are not persisted across restarts. The initial capture includes existing scrollback up to the cursor, so prompt or earlier command lines may appear until hidden by the filters. High-volume output that scrolls past the terminal's own scrollback between updates, and full-screen alternate-screen apps, may not be captured completely.
+
 ## Test results
 
 Command blocks also parse local test-runner output into a compact summary with
