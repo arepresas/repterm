@@ -16,6 +16,7 @@ pub(super) struct ChangesState {
     selected_file: Option<(String, bool)>,
     diff_key: Option<DiffKey>,
     diff_lines: Option<Vec<String>>,
+    diff_error: Option<String>,
 }
 
 pub(super) type DiffKey = (String, String, bool, u32, u32);
@@ -23,6 +24,7 @@ pub(super) type DiffKey = (String, String, bool, u32, u32);
 pub(super) struct Picker {
     query: String,
     branches: Option<Vec<BranchInfo>>,
+    branches_error: Option<String>,
     selected: usize,
     focus: bool,
     /// `(pane id, at prompt)` captured when the picker opens, so typing in the
@@ -36,25 +38,31 @@ impl App {
         self.changes.retain(|id, _| ids.contains(id));
 
         while let Ok((path, list)) = self.branch_rx.try_recv() {
-            if let Some(picker) = self.picker.as_mut() {
-                if self.repo_path.as_deref() == Some(path.as_str()) {
+            if branch_result_is_current(
+                self.picker.is_some(),
+                self.repo_path.as_deref(),
+                path.as_str(),
+            ) {
+                if let Some(picker) = self.picker.as_mut() {
                     picker.branches = Some(list.clone());
+                    picker.branches_error = None;
                 }
             }
-            if self.palette.branches_path.as_deref() == Some(path.as_str()) {
+            if self.palette.open && self.palette.branches_path.as_deref() == Some(path.as_str()) {
                 self.palette.branches = Some(list);
             }
         }
         while let Ok((id, key, lines)) = self.diff_rx.try_recv() {
             if let Some(state) = self.changes.get_mut(&id) {
-                if state.diff_key.as_ref() == Some(&key) {
+                if diff_result_is_current(state.diff_key.as_ref(), &key) {
                     state.diff_lines = Some(lines);
+                    state.diff_error = None;
                 }
             }
         }
         while let Ok((path, status)) = self.probe_rx.try_recv() {
             self.probing = false;
-            if self.repo_path.as_deref() == Some(path.as_str()) {
+            if probe_result_is_current(self.repo_path.as_deref(), path.as_str()) {
                 self.repo = Some(status);
             }
         }
@@ -112,17 +120,24 @@ impl App {
         self.picker = Some(Picker {
             query: String::new(),
             branches: None,
+            branches_error: None,
             selected: 0,
             focus: true,
             prompt,
         });
         let tx = self.branch_tx.clone();
-        let ctx = ctx.clone();
-        std::thread::spawn(move || {
+        let repaint_ctx = ctx.clone();
+        let submit = self.git_jobs.submit(move |_| {
             let list = branches(&path);
             let _ = tx.send((path, list));
-            ctx.request_repaint();
+            repaint_ctx.request_repaint();
         });
+        if let Err(err) = submit {
+            log::warn!("branch load not queued: {err}");
+            if let Some(picker) = self.picker.as_mut() {
+                picker.branches_error = Some(err.to_string());
+            }
+        }
     }
 
     /// Writes the same checkout command used by the branch picker. The command
@@ -201,7 +216,11 @@ impl App {
                 }
                 ui.separator();
                 let Some(list) = picker.branches.as_ref() else {
-                    ui.weak("Loading branches…");
+                    if let Some(err) = &picker.branches_error {
+                        ui.weak(format!("Could not load branches: {err}"));
+                    } else {
+                        ui.weak("Loading branches…");
+                    }
                     return;
                 };
                 let matches: Vec<usize> = (0..list.len())
@@ -279,10 +298,11 @@ impl App {
         if wanted != state.diff_key {
             state.diff_key = wanted.clone();
             state.diff_lines = None;
+            state.diff_error = None;
             if let (Some(key), Some(file)) = (wanted, selected.cloned()) {
                 let tx = self.diff_tx.clone();
-                let ctx = ctx.clone();
-                std::thread::spawn(move || {
+                let repaint_ctx = ctx.clone();
+                let submit = self.git_jobs.submit(move |_| {
                     let text = diff_for(&key.0, &file);
                     let lines = text
                         .lines()
@@ -290,8 +310,12 @@ impl App {
                         .map(str::to_owned)
                         .collect();
                     let _ = tx.send((id, key, lines));
-                    ctx.request_repaint();
+                    repaint_ctx.request_repaint();
                 });
+                if let Err(err) = submit {
+                    log::warn!("diff load not queued: {err}");
+                    state.diff_error = Some(err.to_string());
+                }
             }
         }
 
@@ -343,38 +367,42 @@ impl App {
                         }
                     });
                 ui.separator();
-                match (&state.diff_lines, selected) {
-                    (None, _) => {
-                        ui.weak("Loading diff…");
-                    }
-                    (Some(lines), Some(f)) if lines.is_empty() => {
-                        ui.weak(if f.status == '?' {
-                            "Untracked file — no diff"
-                        } else {
-                            "No diff available"
-                        });
-                    }
-                    (Some(lines), _) => {
-                        let height = ui.text_style_height(&egui::TextStyle::Monospace);
-                        egui::ScrollArea::both()
-                            .id_salt("diff")
-                            .auto_shrink([false, false])
-                            .show_rows(ui, height, lines.len(), |ui, range| {
-                                for line in &lines[range] {
-                                    let color = match classify_diff_line(line) {
-                                        DiffLine::Add => theme.add(),
-                                        DiffLine::Del => theme.del(),
-                                        DiffLine::Meta => ui.visuals().weak_text_color(),
-                                        DiffLine::Context => ui.visuals().text_color(),
-                                    };
-                                    ui.add(
-                                        egui::Label::new(
-                                            egui::RichText::new(line).monospace().color(color),
-                                        )
-                                        .wrap_mode(egui::TextWrapMode::Extend),
-                                    );
-                                }
+                if let Some(err) = &state.diff_error {
+                    ui.weak(format!("Could not load diff: {err}"));
+                } else {
+                    match (&state.diff_lines, selected) {
+                        (None, _) => {
+                            ui.weak("Loading diff…");
+                        }
+                        (Some(lines), Some(f)) if lines.is_empty() => {
+                            ui.weak(if f.status == '?' {
+                                "Untracked file — no diff"
+                            } else {
+                                "No diff available"
                             });
+                        }
+                        (Some(lines), _) => {
+                            let height = ui.text_style_height(&egui::TextStyle::Monospace);
+                            egui::ScrollArea::both()
+                                .id_salt("diff")
+                                .auto_shrink([false, false])
+                                .show_rows(ui, height, lines.len(), |ui, range| {
+                                    for line in &lines[range] {
+                                        let color = match classify_diff_line(line) {
+                                            DiffLine::Add => theme.add(),
+                                            DiffLine::Del => theme.del(),
+                                            DiffLine::Meta => ui.visuals().weak_text_color(),
+                                            DiffLine::Context => ui.visuals().text_color(),
+                                        };
+                                        ui.add(
+                                            egui::Label::new(
+                                                egui::RichText::new(line).monospace().color(color),
+                                            )
+                                            .wrap_mode(egui::TextWrapMode::Extend),
+                                        );
+                                    }
+                                });
+                        }
                     }
                 }
             });
@@ -393,13 +421,36 @@ impl App {
         self.probing = true;
         self.last_probe = Some(std::time::Instant::now());
         let tx = self.probe_tx.clone();
-        let ctx = ctx.clone();
-        std::thread::spawn(move || {
+        let repaint_ctx = ctx.clone();
+        let submit = self.git_jobs.submit(move |_| {
             let status = probe(&path);
             let _ = tx.send((path, status));
-            ctx.request_repaint();
+            repaint_ctx.request_repaint();
         });
+        if let Err(err) = submit {
+            log::warn!("git probe not queued: {err}");
+            self.probing = false;
+        }
     }
+}
+
+/// Only a probe for the current directory may update the repo bar.
+fn probe_result_is_current(current_path: Option<&str>, result_path: &str) -> bool {
+    current_path == Some(result_path)
+}
+
+/// Branch results must match an open picker or palette for the same directory.
+fn branch_result_is_current(
+    picker_open: bool,
+    current_path: Option<&str>,
+    result_path: &str,
+) -> bool {
+    picker_open && current_path == Some(result_path)
+}
+
+/// Diff results are discarded once the selected file or repository changed.
+fn diff_result_is_current(current_key: Option<&DiffKey>, result_key: &DiffKey) -> bool {
+    current_key == Some(result_key)
 }
 
 #[derive(Debug, PartialEq, Eq)]

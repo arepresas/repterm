@@ -29,6 +29,7 @@ targets and lets its tests run in a crate with no GUI dependencies.
 | `crates/repterm-core/src/diagnostics.rs` | `repterm-core` | Compiler/test diagnostic parsing and prompt formatting |
 | `crates/repterm-core/src/exec.rs` | `repterm-core` | Opt-in agent command policy, risk levels, markers, audit log |
 | `crates/repterm-core/src/gitinfo.rs` | `repterm-core` | Git probes, branch/diff commands, repository types, URL/path helpers |
+| `crates/repterm-core/src/jobs.rs` | `repterm-core` | Bounded non-PTY background workers, cancellation, queue saturation, and shutdown |
 | `crates/repterm-core/src/llm.rs` | `repterm-core` | LLM request building, streaming, and provider transport |
 | `crates/repterm-core/src/notifications.rs` | `repterm-core` | Desktop notification policy and delivery helpers |
 | `crates/repterm-core/src/safe_fs.rs` | `repterm-core` | No-follow filesystem operations for agent tools |
@@ -46,6 +47,31 @@ targets and lets its tests run in a crate with no GUI dependencies.
 | `src/containers.rs`, `src/ports.rs`, `src/procs.rs`, `src/session.rs` | `repterm` | Local process/container/system probes used by UI panels |
 | `src/history.rs`, `src/links.rs`, `src/theme.rs`, `src/fonts.rs`, `src/events.rs`, `src/chat_view.rs` | `repterm` | UI-facing history, links, theming, fonts, events, and markdown rendering |
 | `src/lib.rs`, `src/main.rs` | `repterm` | Thin library facade for integration tests and binary/GUI entry point |
+
+## Background jobs
+
+All non-PTY background work is bounded and documented in
+`crates/repterm-core/src/jobs.rs`:
+
+- **Git work** (status probes, branch loading, and diff generation) uses one
+  dedicated worker thread with a bounded queue of 8 waiting jobs
+  (`GIT_QUEUE_CAPACITY`).
+- **Other short tasks** (model discovery, chat requests, system/ports/container
+  panel refreshes, and project environment loading) share a fixed pool of 4
+  worker threads with a bounded queue of 16 waiting jobs (`TASK_WORKERS`,
+  `TASK_QUEUE_CAPACITY`).
+
+Submitting beyond a queue's capacity fails immediately with
+`JobError::QueueFull`; callers surface the error instead of creating more
+threads. A failed submission never leaves a panel or chat request marked as
+loading forever. Shell and PTY work stays outside these workers.
+
+Jobs receive a cancellation flag. Cancelled queued jobs are skipped, and UI
+polling rejects stale results that belong to a closed picker, a previous
+directory, an older request generation, or a superseded chat/model request.
+Shutdown rejects new submissions, cancels and discards queued jobs, and detaches
+workers that are still finishing an in-flight command, so blocked external
+commands cannot keep the process alive.
 
 ## Module map
 
@@ -87,6 +113,8 @@ Supporting modules outside `src/app/` keep their existing responsibilities:
   PTY markers, and audit log.
 - `crates/repterm-core/src/tools.rs` owns tool definitions, path policy, and execution.
 - `crates/repterm-core/src/gitinfo.rs` owns git probes, branch/diff commands, and repository types.
+- `crates/repterm-core/src/jobs.rs` owns the bounded background worker strategy, cancellation flags,
+  queue limits, and shutdown behavior for non-PTY work.
 - `crates/repterm-core/src/safe_fs.rs` owns no-follow filesystem operations for agent tools.
 - `crates/repterm-core/src/sandbox.rs` owns Bubblewrap command construction and sandbox policy.
 - `crates/repterm-core/src/shell.rs` owns shell discovery and OSC setup commands.

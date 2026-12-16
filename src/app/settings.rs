@@ -3,7 +3,7 @@ use crate::llm::LlmClient;
 use crate::notifications;
 use crate::settings::{CursorStyle, Settings};
 use crate::theme;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 #[derive(Clone)]
@@ -162,7 +162,8 @@ impl App {
     }
 
     fn load_models(&mut self, ctx: &egui::Context) {
-        let client = LlmClient {
+        self.cancel_model_load();
+        let mut client = LlmClient {
             base_url: self.settings_form.base_url.clone(),
             api_key: self.settings_form.api_key.clone(),
             session_id: None,
@@ -173,24 +174,59 @@ impl App {
         self.model_list = None;
         self.model_error = None;
         self.models_loading = true;
-        std::thread::spawn(move || {
-            let _ = tx.send(client.models());
+        let submit = self.jobs.submit(move |cancel| {
+            client.cancel = cancel.clone();
+            if cancel.load(Ordering::SeqCst) {
+                return;
+            }
+            let result = client.models();
+            // A superseded discovery request must not deliver a stale list.
+            if cancel.load(Ordering::SeqCst) {
+                return;
+            }
+            let _ = tx.send(result);
         });
+        match submit {
+            Ok(handle) => self.model_cancel = Some(handle.flag()),
+            Err(err) => {
+                log::warn!("model discovery not queued: {err}");
+                self.model_rx = None;
+                self.model_cancel = None;
+                self.models_loading = false;
+                self.model_error = Some(err.to_string());
+            }
+        }
         ctx.request_repaint();
     }
 
+    fn cancel_model_load(&mut self) {
+        if let Some(cancel) = self.model_cancel.take() {
+            cancel.store(true, Ordering::SeqCst);
+        }
+        self.model_rx = None;
+        self.models_loading = false;
+    }
+
     fn poll_models(&mut self, ctx: &egui::Context) {
-        let results: Vec<_> = self
-            .model_rx
-            .as_ref()
-            .map(|rx| {
-                let mut pending = Vec::new();
-                while let Ok(result) = rx.try_recv() {
-                    pending.push(result);
+        let mut results = Vec::new();
+        let mut disconnected = false;
+        if let Some(rx) = self.model_rx.as_ref() {
+            loop {
+                match rx.try_recv() {
+                    Ok(result) => results.push(result),
+                    Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        disconnected = true;
+                        break;
+                    }
                 }
-                pending
-            })
-            .unwrap_or_default();
+            }
+        }
+        if !results.is_empty() || disconnected {
+            self.model_rx = None;
+            self.model_cancel = None;
+            self.models_loading = false;
+        }
         for result in results {
             match result {
                 Ok(models) => {
@@ -202,12 +238,12 @@ impl App {
                     self.model_list = None;
                 }
             }
-            self.models_loading = false;
             ctx.request_repaint();
         }
     }
 
     fn cancel_settings(&mut self) {
+        self.cancel_model_load();
         if let Some(saved) = self.settings_snapshot.take() {
             self.settings = saved.clone();
             self.settings_form = SettingsForm::from_settings(&saved);
@@ -628,6 +664,7 @@ impl App {
                         }
                         self.settings_snapshot = None;
                         self.settings_open = false;
+                        self.cancel_model_load();
                         self.settings_form.save_error = None;
                         // Existing panes keep running without prompt hooks; writing
                         // the hook setup to their PTY could corrupt a foreground

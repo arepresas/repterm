@@ -117,6 +117,7 @@ impl App {
             agent_output_committed: false,
             agent_history: Vec::new(),
             model_rx: None,
+            model_cancel: None,
             model_list: None,
             model_error: None,
             models_loading: false,
@@ -147,6 +148,15 @@ impl App {
             ports: ports_panel::PortsState::new(),
             containers: container_panel::ContainerState::new(),
             project_env: ProjectEnvState::new(),
+            git_jobs: crate::jobs::SingleWorker::new(
+                "repterm-git",
+                crate::jobs::GIT_QUEUE_CAPACITY,
+            ),
+            jobs: crate::jobs::JobPool::new(
+                "repterm-job",
+                crate::jobs::TASK_WORKERS,
+                crate::jobs::TASK_QUEUE_CAPACITY,
+            ),
             frame_trace: super::FrameTrace::from_env(),
         };
         app.apply_appearance(&cc.egui_ctx);

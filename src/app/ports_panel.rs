@@ -85,16 +85,18 @@ impl App {
         ctx.request_repaint();
     }
 
-    fn spawn_ports<F>(&self, ctx: &egui::Context, task: F)
+    fn spawn_ports<F>(&self, ctx: &egui::Context, task: F) -> Result<(), crate::jobs::JobError>
     where
         F: FnOnce() -> PortsResult + Send + 'static,
     {
         let tx = self.ports.tx.clone();
-        let ctx = ctx.clone();
-        std::thread::spawn(move || {
-            let _ = tx.send(task());
-            ctx.request_repaint();
-        });
+        let repaint_ctx = ctx.clone();
+        self.jobs
+            .submit(move |_| {
+                let _ = tx.send(task());
+                repaint_ctx.request_repaint();
+            })
+            .map(|_| ())
     }
 
     fn refresh_ports(&mut self, ctx: &egui::Context) {
@@ -108,7 +110,12 @@ impl App {
         self.ports.loading = true;
         self.ports.error = None;
         self.ports.last_refresh = Some(Instant::now());
-        self.spawn_ports(ctx, || PortsResult::Scan(ports::scan_listening_ports()));
+        if let Err(err) = self.spawn_ports(ctx, || PortsResult::Scan(ports::scan_listening_ports()))
+        {
+            log::warn!("port scan not queued: {err}");
+            self.ports.loading = false;
+            self.ports.error = Some(err.to_string());
+        }
     }
 
     pub(super) fn poll_ports(&mut self, ctx: &egui::Context) {
@@ -177,10 +184,14 @@ impl App {
     fn run_termination(&mut self, pending: PendingTermination, ctx: &egui::Context) {
         let command = pending.spec.display();
         self.ports.message = Some(format!("Running `{command}`…"));
-        self.spawn_ports(ctx, move || PortsResult::Action {
+        let error_command = command.clone();
+        if let Err(err) = self.spawn_ports(ctx, move || PortsResult::Action {
             command,
             result: pending.spec.output(),
-        });
+        }) {
+            log::warn!("port action not queued: {err}");
+            self.ports.message = Some(format!("Could not run `{error_command}`: {err}"));
+        }
     }
 
     fn pane_refs(&self) -> Vec<PaneRef> {
