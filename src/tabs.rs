@@ -1365,6 +1365,15 @@ impl Tabs {
         })
     }
 
+    /// Current shell input line with the recorded left prompt removed. Returns
+    /// `None` while a command is running, in a full-screen app, or when the
+    /// cursor is not at the end of the editable line.
+    pub fn pane_command_input_line(&self, pane_id: u64) -> Option<String> {
+        let line = self.pane_ghost_input_line(pane_id)?;
+        let prefix = self.pane_prompt_prefix(pane_id)?;
+        line.strip_prefix(&prefix).map(str::to_owned)
+    }
+
     fn pane_input_line_inner(&self, pane_id: u64, require_end: bool) -> Option<String> {
         let pane = self.pane(pane_id)?;
         let content = pane.backend.last_content();
