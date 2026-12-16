@@ -701,7 +701,7 @@ source_file_for_test() {
   local matches
   matches="$(
     grep -RlE --include='*.rs' "(^|[[:space:]])fn[[:space:]]+${escaped}([[:space:]]*[(<])" \
-      "$REPO_ROOT/src" "$REPO_ROOT/tests" 2>/dev/null || true
+      "$REPO_ROOT/src" "$REPO_ROOT/crates" "$REPO_ROOT/tests" 2>/dev/null || true
   )"
   local count
   count="$(printf '%s\n' "$matches" | sed '/^$/d' | wc -l | tr -d ' ')"

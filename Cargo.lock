@@ -3599,6 +3599,7 @@ dependencies = [
  "log",
  "lopdf",
  "notify-rust",
+ "proptest",
  "regex",
  "serde",
  "serde_json",

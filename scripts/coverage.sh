@@ -12,7 +12,7 @@
 # Usage:
 #   scripts/coverage.sh
 #   COVERAGE_THRESHOLD=72 scripts/coverage.sh
-#   COVERAGE_SCOPE='src/(tools|llm|gitinfo|exec|persistence|workflows|blocks)[.]rs$' scripts/coverage.sh
+#   COVERAGE_SCOPE='(^|/)(crates/repterm-core/)?src/(tools|llm|gitinfo|exec|persistence|workflows|blocks)[.]rs$' scripts/coverage.sh
 set -euo pipefail
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -39,7 +39,7 @@ threshold="${COVERAGE_THRESHOLD:-$default_threshold}"
 report="${COVERAGE_LCOV_PATH:-lcov.info}"
 # Critical domain modules from issues #63 and #156. Override to inspect a
 # narrower or wider set without changing the default gate.
-scope="${COVERAGE_SCOPE:-src/(tools|llm|gitinfo|exec|persistence|workflows|blocks)[.]rs\$}"
+scope="${COVERAGE_SCOPE:-(^|/)(crates/repterm-core/)?src/(tools|llm|gitinfo|exec|persistence|workflows|blocks)[.]rs\$}"
 
 if ! cargo llvm-cov --version >/dev/null 2>&1; then
   echo "error: cargo-llvm-cov is not installed; run: cargo install cargo-llvm-cov --locked" >&2
