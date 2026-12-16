@@ -3,8 +3,10 @@
 //! Workflows live in `$XDG_CONFIG_HOME/repterm/workflows` (or
 //! `~/.config/repterm/workflows`). The on-disk format is intentionally small:
 //! a name, an optional description, optional parameters and a list of steps.
-//! YAML is parsed by a tiny indentation parser so repterm does not need another
-//! dependency; JSON files are parsed with `serde_json`.
+//! YAML is parsed by a small indentation parser so repterm does not need another
+//! dependency; JSON files are parsed with `serde_json`. The supported YAML
+//! subset and limits are documented in `docs/WORKFLOWS.md`; the decision to
+//! retain the parser lives in `docs/decisions/0001-workflow-yaml-parser.md`.
 //!
 //! Safety: workflows never run when they are opened. Every command needs an
 //! explicit Run action, and "Run all" is only offered when every step opts out
@@ -17,6 +19,11 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 const MAX_NAME_CHARS: usize = 64;
+/// Workflow files are local configuration; these bounds keep malformed or
+/// hostile input from consuming unbounded CPU, memory, or stack.
+const MAX_WORKFLOW_BYTES: usize = 256 * 1024;
+const MAX_WORKFLOW_LINES: usize = 4096;
+const MAX_YAML_DEPTH: usize = 32;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -695,7 +702,14 @@ fn yaml_string(value: &str) -> String {
 }
 
 fn parse_document(content: &str) -> Result<Value, String> {
-    let trimmed = content.trim_start_matches('\u{feff}').trim_start();
+    if content.len() > MAX_WORKFLOW_BYTES {
+        return Err(format!(
+            "workflow file is too large ({} bytes; limit {MAX_WORKFLOW_BYTES} bytes)",
+            content.len()
+        ));
+    }
+    let content = content.strip_prefix('\u{feff}').unwrap_or(content);
+    let trimmed = content.trim_start();
     if trimmed.starts_with('{') || trimmed.starts_with('[') {
         return serde_json::from_str(trimmed).map_err(|err| format!("invalid JSON: {err}"));
     }
@@ -709,8 +723,14 @@ struct YamlLine {
 }
 
 fn parse_yaml(content: &str) -> Result<Value, String> {
+    let content = content.strip_prefix('\u{feff}').unwrap_or(content);
     let mut lines: Vec<YamlLine> = Vec::new();
-    for raw in content.lines() {
+    for (line_number, raw) in content.lines().enumerate() {
+        if line_number >= MAX_WORKFLOW_LINES {
+            return Err(format!(
+                "workflow YAML exceeds maximum of {MAX_WORKFLOW_LINES} lines"
+            ));
+        }
         let raw = raw.trim_end();
         let trimmed = raw.trim_start();
         if trimmed.is_empty() || trimmed.starts_with('#') {
@@ -733,7 +753,7 @@ fn parse_yaml(content: &str) -> Result<Value, String> {
         return Ok(Value::Null);
     }
     let indent = lines[0].indent;
-    let (value, index) = parse_block(&lines, 0, indent)?;
+    let (value, index) = parse_block(&lines, 0, indent, 0)?;
     if index != lines.len() {
         return Err(format!(
             "unexpected indentation near {:?}",
@@ -743,7 +763,17 @@ fn parse_yaml(content: &str) -> Result<Value, String> {
     Ok(value)
 }
 
-fn parse_block(lines: &[YamlLine], start: usize, indent: usize) -> Result<(Value, usize), String> {
+fn parse_block(
+    lines: &[YamlLine],
+    start: usize,
+    indent: usize,
+    depth: usize,
+) -> Result<(Value, usize), String> {
+    if depth > MAX_YAML_DEPTH {
+        return Err(format!(
+            "YAML nesting exceeds maximum depth of {MAX_YAML_DEPTH}"
+        ));
+    }
     if start >= lines.len() || lines[start].indent < indent {
         return Ok((Value::Null, start));
     }
@@ -754,9 +784,9 @@ fn parse_block(lines: &[YamlLine], start: usize, indent: usize) -> Result<(Value
         ));
     }
     if is_sequence_line(&lines[start].text) {
-        parse_sequence(lines, start, indent)
+        parse_sequence(lines, start, indent, depth)
     } else {
-        parse_mapping(lines, start, indent)
+        parse_mapping(lines, start, indent, depth)
     }
 }
 
@@ -764,6 +794,7 @@ fn parse_mapping(
     lines: &[YamlLine],
     mut index: usize,
     indent: usize,
+    depth: usize,
 ) -> Result<(Value, usize), String> {
     let mut map = Map::new();
     while index < lines.len() && lines[index].indent == indent {
@@ -778,7 +809,7 @@ fn parse_mapping(
                 && (lines[index].indent > indent || is_sequence_line(&lines[index].text))
             {
                 let child_indent = lines[index].indent;
-                let (value, next) = parse_block(lines, index, child_indent)?;
+                let (value, next) = parse_block(lines, index, child_indent, depth + 1)?;
                 index = next;
                 map.insert(key, value);
             } else {
@@ -791,7 +822,7 @@ fn parse_mapping(
                     lines[index].text
                 ));
             }
-            map.insert(key, parse_scalar(rest));
+            map.insert(key, parse_scalar(rest)?);
         }
     }
     Ok((Value::Object(map), index))
@@ -801,6 +832,7 @@ fn parse_sequence(
     lines: &[YamlLine],
     mut index: usize,
     indent: usize,
+    depth: usize,
 ) -> Result<(Value, usize), String> {
     let mut values = Vec::new();
     while index < lines.len()
@@ -812,7 +844,7 @@ fn parse_sequence(
             index += 1;
             if index < lines.len() && lines[index].indent > indent {
                 let child_indent = lines[index].indent;
-                let (value, next) = parse_block(lines, index, child_indent)?;
+                let (value, next) = parse_block(lines, index, child_indent, depth + 1)?;
                 index = next;
                 values.push(value);
             } else {
@@ -832,7 +864,7 @@ fn parse_sequence(
                 item_lines.push(lines[index].clone());
                 index += 1;
             }
-            let (value, consumed) = parse_block(&item_lines, 0, item_indent)?;
+            let (value, consumed) = parse_block(&item_lines, 0, item_indent, depth + 1)?;
             if consumed != item_lines.len() {
                 return Err(format!(
                     "unexpected indentation near {:?}",
@@ -841,7 +873,7 @@ fn parse_sequence(
             }
             values.push(value);
         } else {
-            values.push(parse_scalar(&rest));
+            values.push(parse_scalar(&rest)?);
             index += 1;
         }
     }
@@ -852,10 +884,18 @@ fn is_sequence_line(text: &str) -> bool {
     text == "-" || text.starts_with("- ")
 }
 
+fn quote_can_open(text: &str, index: usize) -> bool {
+    match text[..index].chars().next_back() {
+        None => true,
+        Some(ch) => ch.is_whitespace() || matches!(ch, '[' | '{' | ',' | ':'),
+    }
+}
+
 fn split_key(text: &str) -> Result<(String, &str), String> {
     let mut quote = None;
     let mut escaped = false;
-    for (index, ch) in text.char_indices() {
+    let mut chars = text.char_indices().peekable();
+    while let Some((index, ch)) = chars.next() {
         if escaped {
             escaped = false;
             continue;
@@ -868,16 +908,20 @@ fn split_key(text: &str) -> Result<(String, &str), String> {
             },
             Some('\'') => {
                 if ch == '\'' {
-                    quote = None;
+                    if chars.peek().is_some_and(|(_, next)| *next == '\'') {
+                        chars.next();
+                    } else {
+                        quote = None;
+                    }
                 }
             }
             _ => match ch {
-                '"' | '\'' => quote = Some(ch),
+                '"' | '\'' if quote_can_open(text, index) => quote = Some(ch),
                 ':' => {
                     let after = &text[index + 1..];
                     if after.is_empty() || after.chars().next().is_some_and(char::is_whitespace) {
-                        let key = text[..index].trim();
-                        let key = unquote(key);
+                        let raw_key = text[..index].trim();
+                        let key = parse_key(raw_key)?;
                         if key.is_empty() {
                             return Err("empty YAML key".to_owned());
                         }
@@ -892,67 +936,130 @@ fn split_key(text: &str) -> Result<(String, &str), String> {
     Err(format!("expected key: value near {text:?}"))
 }
 
-fn parse_scalar(text: &str) -> Value {
+fn parse_key(raw_key: &str) -> Result<String, String> {
+    if raw_key.starts_with('"') {
+        serde_json::from_str::<String>(raw_key)
+            .map_err(|err| format!("invalid double-quoted YAML key {raw_key:?}: {err}"))
+    } else if raw_key.starts_with('\'') {
+        parse_single_quoted(raw_key)
+    } else {
+        Ok(raw_key.to_owned())
+    }
+}
+
+fn parse_scalar(text: &str) -> Result<Value, String> {
+    parse_scalar_at_depth(text, 0)
+}
+
+fn parse_scalar_at_depth(text: &str, depth: usize) -> Result<Value, String> {
+    if depth > MAX_YAML_DEPTH {
+        return Err(format!(
+            "YAML nesting exceeds maximum depth of {MAX_YAML_DEPTH}"
+        ));
+    }
     let text = text.trim();
     if text.is_empty() {
-        return Value::Null;
+        return Ok(Value::Null);
     }
-    if text.starts_with('"') && text.ends_with('"') {
-        if let Ok(value) = serde_json::from_str::<String>(text) {
-            return Value::String(value);
+    if text.starts_with('"') {
+        if text.len() < 2 || !text.ends_with('"') {
+            return Err(format!(
+                "unterminated double-quoted YAML string near {text:?}"
+            ));
         }
+        let value = serde_json::from_str::<String>(text)
+            .map_err(|err| format!("invalid double-quoted YAML string near {text:?}: {err}"))?;
+        return Ok(Value::String(value));
     }
-    if text.len() >= 2 && text.starts_with('\'') && text.ends_with('\'') {
-        return Value::String(text[1..text.len() - 1].replace("''", "'"));
+    if text.starts_with('\'') {
+        return Ok(Value::String(parse_single_quoted(text)?));
     }
-    if text.starts_with('[') && text.ends_with(']') {
+    if text.starts_with('[') {
+        if !text.ends_with(']') {
+            return Err(format!("unterminated flow sequence near {text:?}"));
+        }
         let inner = &text[1..text.len() - 1];
         if inner.trim().is_empty() {
-            return Value::Array(Vec::new());
+            return Ok(Value::Array(Vec::new()));
         }
-        return Value::Array(
-            split_flow(inner)
-                .into_iter()
-                .map(|item| parse_scalar(&item))
-                .collect(),
-        );
+        let mut values = Vec::new();
+        for item in split_flow(inner)? {
+            values.push(parse_scalar_at_depth(&item, depth + 1)?);
+        }
+        return Ok(Value::Array(values));
     }
-    if text.starts_with('{') && text.ends_with('}') {
+    if text.starts_with('{') {
+        if !text.ends_with('}') {
+            return Err(format!("unterminated flow mapping near {text:?}"));
+        }
         let inner = &text[1..text.len() - 1];
         let mut map = Map::new();
         if !inner.trim().is_empty() {
-            for item in split_flow(inner) {
-                if let Ok((key, value)) = split_key(&item) {
-                    map.insert(key, parse_scalar(value));
-                }
+            for item in split_flow(inner)? {
+                let (key, value) = split_key(&item)?;
+                map.insert(key, parse_scalar_at_depth(value, depth + 1)?);
             }
         }
-        return Value::Object(map);
+        return Ok(Value::Object(map));
     }
     match text.to_ascii_lowercase().as_str() {
-        "true" | "yes" | "on" => return Value::Bool(true),
-        "false" | "no" | "off" => return Value::Bool(false),
-        "null" | "~" => return Value::Null,
+        "true" | "yes" | "on" => return Ok(Value::Bool(true)),
+        "false" | "no" | "off" => return Ok(Value::Bool(false)),
+        "null" | "~" => return Ok(Value::Null),
         _ => {}
     }
     if let Ok(value) = text.parse::<i64>() {
-        return Value::Number(value.into());
+        return Ok(Value::Number(value.into()));
     }
     if let Ok(value) = text.parse::<f64>() {
         if let Some(number) = serde_json::Number::from_f64(value) {
-            return Value::Number(number);
+            return Ok(Value::Number(number));
         }
     }
-    Value::String(unquote(text))
+    Ok(Value::String(text.to_owned()))
 }
 
-fn split_flow(text: &str) -> Vec<String> {
+fn parse_single_quoted(text: &str) -> Result<String, String> {
+    let bytes = text.as_bytes();
+    if bytes.first() != Some(&b'\'') {
+        return Err(format!("expected single-quoted YAML string near {text:?}"));
+    }
+    let mut out = String::new();
+    let mut index = 1;
+    while index < bytes.len() {
+        if bytes[index] == b'\'' {
+            if bytes.get(index + 1) == Some(&b'\'') {
+                out.push('\'');
+                index += 2;
+            } else if index + 1 == bytes.len() {
+                return Ok(out);
+            } else {
+                return Err(format!(
+                    "unexpected text after single-quoted YAML string near {text:?}"
+                ));
+            }
+        } else {
+            let ch = text[index..]
+                .chars()
+                .next()
+                .ok_or_else(|| format!("invalid single-quoted YAML string near {text:?}"))?;
+            out.push(ch);
+            index += ch.len_utf8();
+        }
+    }
+    Err(format!(
+        "unterminated single-quoted YAML string near {text:?}"
+    ))
+}
+
+fn split_flow(text: &str) -> Result<Vec<String>, String> {
     let mut items = Vec::new();
     let mut start = 0;
     let mut quote = None;
     let mut escaped = false;
-    let mut depth = 0usize;
-    for (index, ch) in text.char_indices() {
+    let mut stack: Vec<char> = Vec::new();
+    let mut chars = text.char_indices().peekable();
+    while let Some((index, ch)) = chars.next() {
         if escaped {
             escaped = false;
             continue;
@@ -965,32 +1072,55 @@ fn split_flow(text: &str) -> Vec<String> {
             },
             Some('\'') => {
                 if ch == '\'' {
-                    quote = None;
+                    if chars.peek().is_some_and(|(_, next)| *next == '\'') {
+                        chars.next();
+                    } else {
+                        quote = None;
+                    }
                 }
             }
             _ => match ch {
-                '"' | '\'' => quote = Some(ch),
-                '[' | '{' => depth += 1,
-                ']' | '}' => depth = depth.saturating_sub(1),
-                ',' if depth == 0 => {
-                    items.push(text[start..index].trim().to_owned());
-                    start = index + 1;
+                '"' | '\'' if quote_can_open(text, index) => quote = Some(ch),
+                '[' | '{' => stack.push(if ch == '[' { ']' } else { '}' }),
+                ']' | '}' => {
+                    if stack.pop() != Some(ch) {
+                        return Err(format!(
+                            "mismatched closing bracket {ch:?} in flow collection near {text:?}"
+                        ));
+                    }
+                }
+                ',' if stack.is_empty() => {
+                    let item = text[start..index].trim();
+                    if item.is_empty() {
+                        return Err(format!("empty item in flow collection near {text:?}"));
+                    }
+                    items.push(item.to_owned());
+                    start = index + ch.len_utf8();
                 }
                 _ => {}
             },
         }
     }
+    if quote.is_some() {
+        return Err(format!(
+            "unterminated quoted string in flow collection near {text:?}"
+        ));
+    }
+    if !stack.is_empty() {
+        return Err(format!("unterminated nested flow collection near {text:?}"));
+    }
     let tail = text[start..].trim();
     if !tail.is_empty() {
         items.push(tail.to_owned());
     }
-    items
+    Ok(items)
 }
 
+#[cfg(test)]
 fn unquote(text: &str) -> String {
     let text = text.trim();
     if text.len() >= 2 && text.starts_with('\'') && text.ends_with('\'') {
-        text[1..text.len() - 1].replace("''", "'")
+        parse_single_quoted(text).unwrap_or_else(|_| text[1..text.len() - 1].replace("''", "'"))
     } else if text.len() >= 2 && text.starts_with('"') && text.ends_with('"') {
         serde_json::from_str(text).unwrap_or_else(|_| text[1..text.len() - 1].to_owned())
     } else {
@@ -999,32 +1129,46 @@ fn unquote(text: &str) -> String {
 }
 
 fn strip_comment(text: &str) -> &str {
+    let bytes = text.as_bytes();
     let mut quote = None;
     let mut escaped = false;
-    for (index, ch) in text.char_indices() {
+    let mut index = 0;
+    while index < bytes.len() {
+        let ch = bytes[index];
         if escaped {
             escaped = false;
+            index += 1;
             continue;
         }
         match quote {
-            Some('"') => match ch {
-                '\\' => escaped = true,
-                '"' => quote = None,
+            Some(b'"') => match ch {
+                b'\\' => escaped = true,
+                b'"' => quote = None,
                 _ => {}
             },
-            Some('\'') => {
-                if ch == '\'' {
+            Some(b'\'') => {
+                if ch == b'\'' {
+                    if bytes.get(index + 1) == Some(&b'\'') {
+                        index += 2;
+                        continue;
+                    }
                     quote = None;
                 }
             }
             _ => match ch {
-                '"' | '\'' => quote = Some(ch),
-                '#' if index == 0 || text[..index].ends_with(char::is_whitespace) => {
+                b'"' | b'\'' if quote_can_open(text, index) => quote = Some(ch),
+                b'#' if index == 0
+                    || text[..index]
+                        .chars()
+                        .next_back()
+                        .is_some_and(char::is_whitespace) =>
+                {
                     return &text[..index];
                 }
                 _ => {}
             },
         }
+        index += 1;
     }
     text
 }
@@ -1367,21 +1511,27 @@ steps:
         .unwrap();
         assert_eq!(wrapped[0].name, "wrapped");
 
-        assert_eq!(parse_scalar("true"), Value::Bool(true));
-        assert_eq!(parse_scalar("off"), Value::Bool(false));
-        assert_eq!(parse_scalar("null"), Value::Null);
-        assert_eq!(parse_scalar("~"), Value::Null);
-        assert_eq!(parse_scalar("42"), serde_json::json!(42));
-        assert_eq!(parse_scalar("1.5"), serde_json::json!(1.5));
-        assert_eq!(parse_scalar("\"quoted\""), Value::String("quoted".into()));
-        assert_eq!(parse_scalar("'it''s'"), Value::String("it's".into()));
-        assert_eq!(parse_scalar("[]"), serde_json::json!([]));
+        assert_eq!(parse_scalar("true").unwrap(), Value::Bool(true));
+        assert_eq!(parse_scalar("off").unwrap(), Value::Bool(false));
+        assert_eq!(parse_scalar("null").unwrap(), Value::Null);
+        assert_eq!(parse_scalar("~").unwrap(), Value::Null);
+        assert_eq!(parse_scalar("42").unwrap(), serde_json::json!(42));
+        assert_eq!(parse_scalar("1.5").unwrap(), serde_json::json!(1.5));
         assert_eq!(
-            parse_scalar("[a, {b: 2}]"),
+            parse_scalar("\"quoted\"").unwrap(),
+            Value::String("quoted".into())
+        );
+        assert_eq!(
+            parse_scalar("'it''s'").unwrap(),
+            Value::String("it's".into())
+        );
+        assert_eq!(parse_scalar("[]").unwrap(), serde_json::json!([]));
+        assert_eq!(
+            parse_scalar("[a, {b: 2}]").unwrap(),
             serde_json::json!(["a", {"b": 2}])
         );
         assert_eq!(
-            parse_scalar("{name: value}"),
+            parse_scalar("{name: value}").unwrap(),
             serde_json::json!({"name": "value"})
         );
         assert_eq!(
@@ -1535,6 +1685,226 @@ steps:
         assert_eq!(fenced["branch"], "feature/login");
         let numeric = parse_param_values("{\"branch\": 42}", &workflow).unwrap();
         assert_eq!(numeric["branch"], "42");
+    }
+
+    struct TestRng(u64);
+
+    impl TestRng {
+        fn new(seed: u64) -> Self {
+            Self(seed | 1)
+        }
+
+        fn next_u64(&mut self) -> u64 {
+            let mut value = self.0;
+            value ^= value >> 12;
+            value ^= value << 25;
+            value ^= value >> 27;
+            self.0 = value;
+            value.wrapping_mul(0x2545_F491_4F6C_DD1D)
+        }
+
+        fn below(&mut self, max: usize) -> usize {
+            if max == 0 {
+                0
+            } else {
+                (self.next_u64() % max as u64) as usize
+            }
+        }
+
+        fn pick<'a, T>(&mut self, items: &'a [T]) -> &'a T {
+            &items[self.below(items.len())]
+        }
+
+        fn string(&mut self, alphabet: &[char], max_len: usize) -> String {
+            let len = self.below(max_len + 1);
+            (0..len).map(|_| *self.pick(alphabet)).collect()
+        }
+    }
+
+    fn random_workflow(rng: &mut TestRng, index: usize) -> Workflow {
+        let name_chars: Vec<char> =
+            "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_."
+                .chars()
+                .collect();
+        let line_chars: Vec<char> = "abXY09 '\"\\#:-,[]{}!@$%^&*()_+=/?\té中✓".chars().collect();
+        let text_chars: Vec<char> = "abXY09 '\"\\#:-,[]{}!@$%^&*()_+=/?\n\té中✓"
+            .chars()
+            .collect();
+        let cwd_chars: Vec<char> = "abXY09._-/\\'\"#:{}[]".chars().collect();
+
+        let name = format!("w{index}{}", rng.string(&name_chars, 8));
+        let description = rng.string(&line_chars, 12);
+        let params = (0..rng.below(4))
+            .map(|param_index| WorkflowParam {
+                name: format!("p{index}_{param_index}"),
+                description: rng.string(&text_chars, 12),
+                default: rng.string(&text_chars, 10),
+            })
+            .collect();
+        let steps = (0..1 + rng.below(4))
+            .map(|_| WorkflowStep {
+                cmd: format!("echo {}", rng.string(&line_chars, 12)),
+                cwd: format!("d{}", rng.string(&cwd_chars, 8)),
+                confirm: rng.below(2) == 0,
+            })
+            .collect();
+        let workflow = Workflow {
+            name,
+            description,
+            params,
+            steps,
+        };
+        workflow.validate().unwrap();
+        workflow
+    }
+
+    #[test]
+    fn random_workflows_roundtrip_through_yaml_json_and_packs() {
+        let mut rng = TestRng::new(0x158_5EED);
+        for iteration in 0..96 {
+            let count = 1 + rng.below(3);
+            let workflows: Vec<Workflow> = (0..count)
+                .map(|index| random_workflow(&mut rng, iteration * 4 + index))
+                .collect();
+
+            let single = workflows[0].to_yaml();
+            assert_eq!(
+                parse_workflows(&single, "fallback").unwrap(),
+                vec![workflows[0].clone()]
+            );
+
+            let pack = workflows_to_yaml(&workflows, true);
+            assert_eq!(parse_workflows(&pack, "fallback").unwrap(), workflows);
+
+            let json = serde_json::to_string_pretty(&serde_json::json!({
+                "workflows": workflows
+            }))
+            .unwrap();
+            assert_eq!(parse_workflows(&json, "fallback").unwrap(), workflows);
+        }
+    }
+
+    #[test]
+    fn parser_never_panics_on_arbitrary_or_mutated_input() {
+        let seed = workflow().to_yaml();
+        let alphabet: Vec<char> = "abcXYZ09 '\"\\#:-,[]{}!@$%^&*()_+=/?\n\r\té中✓\0"
+            .chars()
+            .collect();
+        let mut rng = TestRng::new(0x158_F022);
+        for iteration in 0..800 {
+            let input = if iteration % 3 == 0 {
+                rng.string(&alphabet, 120)
+            } else {
+                let mut chars: Vec<char> = seed.chars().collect();
+                for _ in 0..1 + rng.below(8) {
+                    match rng.below(4) {
+                        0 if !chars.is_empty() => {
+                            chars.remove(rng.below(chars.len()));
+                        }
+                        1 => {
+                            let index = rng.below(chars.len() + 1);
+                            let ch = *rng.pick(&alphabet);
+                            chars.insert(index, ch);
+                        }
+                        2 if !chars.is_empty() => {
+                            let index = rng.below(chars.len());
+                            chars[index] = *rng.pick(&alphabet);
+                        }
+                        _ => chars.push(*rng.pick(&alphabet)),
+                    }
+                }
+                chars.into_iter().collect()
+            };
+
+            let parsed = std::panic::catch_unwind(|| parse_workflows(&input, "fallback"));
+            assert!(parsed.is_ok(), "parser panicked for {input:?}");
+            let helpers = std::panic::catch_unwind(|| {
+                let _ = strip_comment(&input);
+                let _ = split_key(&input);
+                let _ = parse_scalar(&input);
+            });
+            assert!(helpers.is_ok(), "helper panicked for {input:?}");
+        }
+    }
+
+    #[test]
+    fn malformed_yaml_quotes_flow_and_limits_are_rejected() {
+        for (content, needle) in [
+            (
+                "name: \"unterminated\nsteps:\n  - cmd: ls\n",
+                "unterminated double-quoted",
+            ),
+            (
+                "name: 'unterminated\nsteps:\n  - cmd: ls\n",
+                "unterminated single-quoted",
+            ),
+            (
+                "description: 'bad' trailing\n",
+                "unexpected text after single-quoted",
+            ),
+            ("name: \"bad\\q\"\n", "invalid double-quoted"),
+            ("name: x\nsteps: [\"a\",\n", "unterminated flow sequence"),
+            ("name: x\nsteps: [a,,b]\n", "empty item in flow collection"),
+            ("name: x\nsteps: [a}]\n", "mismatched closing bracket"),
+            ("name: x\nsteps: {cmd: ls, bad}\n", "expected key: value"),
+            (
+                "name: x\nsteps: [\"unterminated]\n",
+                "unterminated quoted string",
+            ),
+            (
+                "name: x\nsteps: [a, [b]\n",
+                "unterminated nested flow collection",
+            ),
+        ] {
+            let error = parse_workflows(content, "fallback").unwrap_err();
+            assert!(error.contains(needle), "{content:?} -> {error}");
+        }
+
+        let oversized = format!(
+            "name: big\nsteps:\n  - cmd: {}\n",
+            "x".repeat(MAX_WORKFLOW_BYTES)
+        );
+        let error = parse_workflows(&oversized, "fallback").unwrap_err();
+        assert!(error.contains("too large"), "{error}");
+
+        let too_many_lines = format!(
+            "name: x\nsteps:\n  - cmd: ls\n{}",
+            "#\n".repeat(MAX_WORKFLOW_LINES)
+        );
+        let error = parse_workflows(&too_many_lines, "fallback").unwrap_err();
+        assert!(error.contains("lines"), "{error}");
+
+        let mut deep_block = String::new();
+        for depth in 0..=MAX_YAML_DEPTH + 1 {
+            deep_block.push_str(&"  ".repeat(depth));
+            deep_block.push_str(&format!("key{depth}:\n"));
+        }
+        let error = parse_workflows(&deep_block, "fallback").unwrap_err();
+        assert!(error.contains("nesting"), "{error}");
+
+        let deep_flow = format!(
+            "{}{}",
+            "[".repeat(MAX_YAML_DEPTH + 2),
+            "]".repeat(MAX_YAML_DEPTH + 2)
+        );
+        let error = parse_scalar(&deep_flow).unwrap_err();
+        assert!(error.contains("nesting"), "{error}");
+    }
+
+    #[test]
+    fn yaml_bom_apostrophes_and_partial_documents_are_handled() {
+        let yaml = "\
+\u{feff}---
+name: apostrophe
+description: it's fine # trailing comment
+steps:
+  - cmd: echo it's fine # comment
+...
+";
+        let workflow = parse_workflows(yaml, "fallback").unwrap().remove(0);
+        assert_eq!(workflow.name, "apostrophe");
+        assert_eq!(workflow.description, "it's fine");
+        assert_eq!(workflow.steps[0].cmd, "echo it's fine");
     }
 }
 
