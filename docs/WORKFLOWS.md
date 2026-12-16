@@ -116,8 +116,9 @@ Intentional limitations:
   aliases, merge keys (`<<`), explicit tags (`!!str`, `!foo`), directives
   (`%YAML`), or complex non-scalar keys.
 - Tabs are rejected in indentation; use spaces.
-- Flow collections must fit on one line. A plain sequence item containing
-  `: ` is parsed as a compact mapping, so quote it when it is meant as text.
+- Flow collections must fit on one line. A plain sequence item containing a
+  colon followed by a space is parsed as a compact mapping, so quote it when it
+  is meant as text.
 - Numbers use decimal `i64`/finite `f64` parsing only. YAML 1.1 forms such as
   hex, octal, or sexagesimal numbers remain strings.
 - Malformed quotes, unclosed or mismatched flow brackets, empty flow items,
