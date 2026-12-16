@@ -1537,3 +1537,178 @@ steps:
         assert_eq!(numeric["branch"], "42");
     }
 }
+
+#[cfg(test)]
+mod property_tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    fn arbitrary_text() -> impl Strategy<Value = String> {
+        prop_oneof![
+            4 => any::<String>(),
+            1 => prop::collection::vec(any::<char>(), 1024..=2048)
+                .prop_map(|chars| chars.into_iter().collect::<String>()),
+        ]
+    }
+
+    fn line_text() -> impl Strategy<Value = String> {
+        arbitrary_text().prop_map(|text| text.replace(['\n', '\r'], " "))
+    }
+
+    fn trimmed_line() -> impl Strategy<Value = String> {
+        line_text().prop_filter("non-empty trimmed line", |text| {
+            !text.trim().is_empty() && text.trim() == text
+        })
+    }
+
+    fn valid_name() -> impl Strategy<Value = String> {
+        "[a-z][a-z0-9]{0,15}".prop_filter("not a credential-like name", |name| {
+            !crate::persistence::contains_secret(name)
+        })
+    }
+
+    fn valid_workflow() -> impl Strategy<Value = Workflow> {
+        (
+            valid_name(),
+            line_text(),
+            prop::collection::vec((valid_name(), line_text(), line_text()), 0..=3).prop_map(
+                |params| {
+                    let mut seen = BTreeSet::new();
+                    params
+                        .into_iter()
+                        .filter(|(name, _, _)| seen.insert(name.clone()))
+                        .map(|(name, description, default)| WorkflowParam {
+                            name,
+                            description,
+                            default,
+                        })
+                        .collect::<Vec<_>>()
+                },
+            ),
+            prop::collection::vec(
+                (
+                    line_text().prop_filter("cmd must not be blank", |cmd| !cmd.trim().is_empty()),
+                    trimmed_line(),
+                    any::<bool>(),
+                ),
+                1..=4,
+            ),
+        )
+            .prop_map(|(name, description, params, steps)| Workflow {
+                name,
+                description,
+                params,
+                steps: steps
+                    .into_iter()
+                    .map(|(cmd, cwd, confirm)| WorkflowStep { cmd, cwd, confirm })
+                    .collect(),
+            })
+    }
+
+    fn param_map() -> impl Strategy<Value = BTreeMap<String, String>> {
+        prop::collection::vec(("[A-Za-z0-9_]{1,12}", arbitrary_text()), 0..=4)
+            .prop_map(|pairs| pairs.into_iter().collect())
+    }
+
+    proptest! {
+        #[test]
+        fn yaml_roundtrip_is_lossless_for_valid_workflows(workflow in valid_workflow()) {
+            prop_assert_eq!(workflow.validate(), Ok(()));
+            let yaml = workflow.to_yaml();
+            let parsed = parse_workflows(&yaml, "fallback")
+                .map_err(TestCaseError::fail)?;
+            prop_assert_eq!(parsed, vec![workflow]);
+        }
+
+        #[test]
+        fn yaml_pack_roundtrip_is_lossless(
+            workflows in prop::collection::vec(valid_workflow(), 1..=3)
+        ) {
+            let text = workflows_to_yaml(&workflows, true);
+            let parsed = parse_workflows(&text, "fallback")
+                .map_err(TestCaseError::fail)?;
+            prop_assert_eq!(parsed, workflows);
+        }
+
+        #[test]
+        fn parse_workflows_accepts_or_rejects_arbitrary_input(content in arbitrary_text()) {
+            match parse_workflows(&content, "fallback") {
+                Ok(workflows) => {
+                    for workflow in &workflows {
+                        prop_assert_eq!(workflow.validate(), Ok(()));
+                    }
+                }
+                Err(error) => prop_assert!(!error.is_empty()),
+            }
+        }
+
+        #[test]
+        fn render_never_panics_and_stays_bounded(
+            text in arbitrary_text(),
+            values in param_map(),
+        ) {
+            let rendered = render(&text, &values);
+            let occurrences = text.matches("{{").count();
+            let max_value = values.values().map(String::len).max().unwrap_or(0);
+            prop_assert!(rendered.len() <= text.len() + occurrences * max_value);
+            prop_assert_eq!(render(&text, &BTreeMap::new()), text);
+        }
+
+        #[test]
+        fn render_replaces_known_placeholders_without_reexpanding(
+            name in "[A-Za-z0-9_]{1,16}",
+            value in arbitrary_text(),
+        ) {
+            let mut values = BTreeMap::new();
+            values.insert(name.clone(), value.clone());
+            let placeholder = format!("{{{{{name}}}}}");
+            let text = format!("before {placeholder} after");
+            prop_assert_eq!(
+                render(&text, &values),
+                format!("before {value} after")
+            );
+            prop_assert_eq!(render(&placeholder, &BTreeMap::new()), placeholder);
+        }
+
+        #[test]
+        fn parse_param_values_roundtrips_arbitrary_strings(value in arbitrary_text()) {
+            let workflow = Workflow {
+                name: "wf".to_owned(),
+                description: String::new(),
+                params: vec![WorkflowParam {
+                    name: "value".to_owned(),
+                    ..WorkflowParam::default()
+                }],
+                steps: vec![WorkflowStep {
+                    cmd: "echo {{value}}".to_owned(),
+                    ..WorkflowStep::default()
+                }],
+            };
+            let json = serde_json::to_string(&serde_json::json!({ "value": value }))
+                .map_err(|err| TestCaseError::fail(err.to_string()))?;
+            let parsed = parse_param_values(&json, &workflow)
+                .map_err(TestCaseError::fail)?;
+            prop_assert_eq!(parsed.get("value"), Some(&value));
+        }
+
+        #[test]
+        fn parse_param_values_never_panics_on_malformed_text(text in arbitrary_text()) {
+            let workflow = Workflow {
+                name: "wf".to_owned(),
+                description: String::new(),
+                params: Vec::new(),
+                steps: vec![WorkflowStep {
+                    cmd: "echo".to_owned(),
+                    ..WorkflowStep::default()
+                }],
+            };
+            match parse_param_values(&text, &workflow) {
+                Ok(values) => {
+                    prop_assert_eq!(&values, &parse_param_values(&text, &workflow)
+                        .map_err(TestCaseError::fail)?);
+                }
+                Err(error) => prop_assert!(!error.is_empty()),
+            }
+        }
+    }
+}

@@ -1217,3 +1217,224 @@ mod tests {
         assert!(!err.contains("sk-secret"), "error: {err}");
     }
 }
+
+#[cfg(test)]
+mod property_tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    fn arbitrary_text() -> impl Strategy<Value = String> {
+        prop_oneof![
+            4 => any::<String>(),
+            1 => prop::collection::vec(any::<char>(), 512..=2048)
+                .prop_map(|chars| chars.into_iter().collect::<String>()),
+        ]
+    }
+
+    fn single_line_text() -> impl Strategy<Value = String> {
+        arbitrary_text().prop_map(|text| text.replace(['\n', '\r'], " "))
+    }
+
+    fn text_and_char_split() -> impl Strategy<Value = (String, usize)> {
+        arbitrary_text().prop_flat_map(|text| {
+            let char_count = text.chars().count();
+            (Just(text), 0..=char_count)
+        })
+    }
+
+    proptest! {
+        #[test]
+        fn parse_sse_frames_preserves_remainder_and_bounds(input in arbitrary_text()) {
+            let (frames, rest) = parse_sse_frames(&input);
+            prop_assert!(input.ends_with(&rest));
+            prop_assert!(!rest.contains("\n\n"));
+            let total: usize = frames.iter().map(String::len).sum();
+            prop_assert!(total <= input.len());
+        }
+
+        #[test]
+        fn parse_sse_frames_supports_incremental_chunks(
+            (input, split_chars) in text_and_char_split(),
+        ) {
+            let split = input
+                .char_indices()
+                .nth(split_chars)
+                .map(|(index, _)| index)
+                .unwrap_or(input.len());
+            let (all_frames, all_rest) = parse_sse_frames(&input);
+            let (mut first_frames, first_rest) = parse_sse_frames(&input[..split]);
+            let combined = format!("{first_rest}{}", &input[split..]);
+            let (second_frames, second_rest) = parse_sse_frames(&combined);
+            first_frames.extend(second_frames);
+            prop_assert_eq!(first_frames, all_frames);
+            prop_assert_eq!(second_rest, all_rest);
+        }
+
+        #[test]
+        fn constructed_sse_frames_roundtrip(
+            values in prop::collection::vec(single_line_text(), 0..=8),
+            tail in single_line_text(),
+        ) {
+            let mut input = String::new();
+            let mut expected = Vec::new();
+            for value in &values {
+                input.push_str("data:");
+                input.push_str(value);
+                input.push_str("\n\n");
+                expected.push(value.trim_start().trim_end_matches('\r').to_owned());
+            }
+            let trailing = format!("data: {tail}");
+            input.push_str(&trailing);
+            let (frames, rest) = parse_sse_frames(&input);
+            prop_assert_eq!(frames, expected);
+            prop_assert_eq!(rest, trailing);
+        }
+
+        #[test]
+        fn parse_delta_is_deterministic_on_arbitrary_input(frame in arbitrary_text()) {
+            let first = parse_delta(&frame);
+            let second = parse_delta(&frame);
+            prop_assert_eq!(first, second);
+        }
+
+        #[test]
+        fn parse_delta_extracts_arbitrary_content(content in arbitrary_text()) {
+            let frame = serde_json::json!({
+                "choices": [{"delta": {"content": content}}]
+            })
+            .to_string();
+            let parsed = parse_delta(&frame).map_err(TestCaseError::fail)?;
+            prop_assert_eq!(parsed, Some(content));
+        }
+
+        #[test]
+        fn parse_delta_extracts_error_messages(message in arbitrary_text()) {
+            let frame = serde_json::json!({"error": {"message": message}}).to_string();
+            prop_assert_eq!(parse_delta(&frame), Err(message));
+        }
+
+        #[test]
+        fn parse_delta_ignores_done_and_role_only_frames(
+            padding in prop::collection::vec(
+                prop::sample::select(vec![' ', '\t', '\r', '\n']),
+                0..=8,
+            )
+        ) {
+            let padding: String = padding.into_iter().collect();
+            prop_assert_eq!(
+                parse_delta(&format!("{padding}[DONE]{padding}")),
+                Ok(None)
+            );
+            let role = serde_json::json!({
+                "choices": [{"delta": {"role": "assistant"}}]
+            })
+            .to_string();
+            prop_assert_eq!(parse_delta(&role), Ok(None));
+        }
+
+        #[test]
+        fn parse_tool_call_delta_roundtrips_fragments(
+            index in 0usize..=64,
+            id in prop::option::of(any::<String>()),
+            name in prop::option::of(any::<String>()),
+            arguments in prop::option::of(any::<String>()),
+        ) {
+            let frame = serde_json::json!({
+                "choices": [{
+                    "delta": {
+                        "tool_calls": [{
+                            "index": index,
+                            "id": id,
+                            "function": {"name": name, "arguments": arguments}
+                        }]
+                    }
+                }]
+            })
+            .to_string();
+            let fragments = parse_tool_call_delta(&frame)
+                .map_err(TestCaseError::fail)?;
+            prop_assert_eq!(
+                fragments,
+                vec![ToolCallFragment {
+                    index,
+                    id: id.filter(|value| !value.is_empty()),
+                    name: name.filter(|value| !value.is_empty()),
+                    arguments: arguments.filter(|value| !value.is_empty()),
+                }]
+            );
+        }
+
+        #[test]
+        fn parse_tool_call_delta_never_panics(frame in arbitrary_text()) {
+            let _ = parse_tool_call_delta(&frame);
+        }
+
+        #[test]
+        fn aggregate_tool_calls_groups_by_first_seen_index(
+            fragments in prop::collection::vec(
+                (
+                    0usize..=3,
+                    prop::option::of(any::<String>()),
+                    prop::option::of(any::<String>()),
+                    prop::option::of(any::<String>()),
+                ),
+                0..=12,
+            )
+        ) {
+            let fragments: Vec<ToolCallFragment> = fragments
+                .into_iter()
+                .map(|(index, id, name, arguments)| ToolCallFragment {
+                    index,
+                    id,
+                    name,
+                    arguments,
+                })
+                .collect();
+            let aggregated = aggregate_tool_calls(&fragments);
+            let mut indices = Vec::new();
+            for fragment in &fragments {
+                if !indices.contains(&fragment.index) {
+                    indices.push(fragment.index);
+                }
+            }
+            prop_assert_eq!(aggregated.len(), indices.len());
+            let input_size: usize = fragments
+                .iter()
+                .map(|fragment| {
+                    fragment.id.as_ref().map_or(0, String::len)
+                        + fragment.name.as_ref().map_or(0, String::len)
+                        + fragment.arguments.as_ref().map_or(0, String::len)
+                })
+                .sum();
+            let output_size: usize = aggregated
+                .iter()
+                .map(|call| call.id.len() + call.name.len() + call.arguments.len())
+                .sum();
+            prop_assert!(output_size <= input_size);
+            for (call, index) in aggregated.iter().zip(indices) {
+                let matching: Vec<&ToolCallFragment> = fragments
+                    .iter()
+                    .filter(|fragment| fragment.index == index)
+                    .collect();
+                let expected_id = matching
+                    .iter()
+                    .find_map(|fragment| {
+                        fragment.id.as_ref().filter(|value| !value.is_empty())
+                    })
+                    .cloned()
+                    .unwrap_or_default();
+                let expected_name: String = matching
+                    .iter()
+                    .filter_map(|fragment| fragment.name.as_deref())
+                    .collect();
+                let expected_arguments: String = matching
+                    .iter()
+                    .filter_map(|fragment| fragment.arguments.as_deref())
+                    .collect();
+                prop_assert_eq!(&call.id, &expected_id);
+                prop_assert_eq!(&call.name, &expected_name);
+                prop_assert_eq!(&call.arguments, &expected_arguments);
+            }
+        }
+    }
+}
