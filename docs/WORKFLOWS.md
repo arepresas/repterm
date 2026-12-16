@@ -84,6 +84,58 @@ to read the current branch, `git status` and changed files and return only a
 JSON object mapping parameter names to values. You can still edit the values
 in the preview before running anything.
 
+## YAML subset and limits
+
+Workflow files may be JSON or a documented subset of YAML. A file whose first
+non-whitespace byte is `{` or `[` is parsed as JSON with `serde_json`; other
+files use the built-in YAML subset parser. An optional UTF-8 BOM is accepted.
+
+Supported YAML syntax:
+
+- Block mappings written as `key: value`, with child blocks indented by spaces.
+- Block sequences written as `- item`, including the `- key: value` compact
+  mapping form. A sequence may be indented at the same level as its parent key
+  (`steps:` followed by `- cmd: ...`), matching the examples above.
+- Plain scalars, single-quoted scalars (`''` escapes a quote) and double-quoted
+  scalars using JSON string escapes.
+- Flow sequences (`[a, b]`) and flow mappings (`{key: value}`) on one line,
+  including nested flow collections.
+- Comments starting with `#` at the start of a line or after whitespace
+  outside quotes. A `#` inside quotes or directly attached to a plain scalar is
+  literal text.
+- Scalar conversion: `true`/`false`, `yes`/`no` and `on`/`off` (case-insensitive)
+  become booleans; `null` and `~` become null; decimal integers and finite
+  decimal floats become JSON numbers; every other scalar remains a string.
+- Single-document files with optional `---`/`...` marker lines.
+
+Intentional limitations:
+
+- No multi-document streams. `---` and `...` lines are ignored as markers, not
+  as document separators.
+- No block scalars (`|`, `>`), multiline plain or quoted scalars, anchors,
+  aliases, merge keys (`<<`), explicit tags (`!!str`, `!foo`), directives
+  (`%YAML`), or complex non-scalar keys.
+- Tabs are rejected in indentation; use spaces.
+- Flow collections must fit on one line. A plain sequence item containing
+  `: ` is parsed as a compact mapping, so quote it when it is meant as text.
+- Numbers use decimal `i64`/finite `f64` parsing only. YAML 1.1 forms such as
+  hex, octal, or sexagesimal numbers remain strings.
+- Malformed quotes, unclosed or mismatched flow brackets, empty flow items,
+  and malformed flow mapping entries are rejected instead of being guessed.
+
+Explicit input limits protect the parser from hostile or accidental input:
+
+| Limit | Value |
+| --- | --- |
+| Maximum workflow file size | 256 KiB (262,144 bytes) |
+| Maximum YAML lines | 4,096 |
+| Maximum block or flow nesting depth | 32 |
+| Maximum workflow or parameter name | 64 characters |
+
+The decision to retain this parser instead of adding a YAML dependency is
+recorded in
+[`docs/decisions/0001-workflow-yaml-parser.md`](decisions/0001-workflow-yaml-parser.md).
+
 ## Running a workflow
 
 Opening a workflow only shows a preview. Nothing is executed automatically.
