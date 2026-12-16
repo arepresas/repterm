@@ -136,6 +136,7 @@ pub struct Tabs {
     events: Receiver<(u64, PtyEvent)>,
     last_task_poll: Option<Instant>,
     recent_commands: Vec<String>,
+    terminal_images: bool,
 }
 
 impl Default for Tabs {
@@ -155,6 +156,17 @@ impl Tabs {
             events,
             last_task_poll: None,
             recent_commands: Vec::new(),
+            terminal_images: false,
+        }
+    }
+
+    /// Enables or disables opt-in Kitty graphics on existing and future panes.
+    pub fn set_terminal_images(&mut self, enabled: bool) {
+        self.terminal_images = enabled;
+        for tab in self.entries.values_mut() {
+            for pane in &mut tab.panes {
+                pane.backend.set_images_enabled(enabled);
+            }
         }
     }
 
@@ -234,6 +246,7 @@ impl Tabs {
                 shell: launch_shell,
                 working_directory,
                 env: backend_env,
+                images_enabled: self.terminal_images,
             },
         )
         .map_err(|err| {
@@ -316,6 +329,7 @@ impl Tabs {
                 shell: ssh::ssh_binary(),
                 working_directory: None,
                 env: HashMap::new(),
+                images_enabled: self.terminal_images,
             },
         )
         .map_err(|err| {

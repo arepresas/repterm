@@ -41,12 +41,17 @@ upstream and add new ones in the same PR that introduces them.
 | Host-managed links | repterm linkifies the terminal grid itself and opens files, URLs and issue references. Ctrl/Cmd+Click is reserved for the host instead of starting a selection, while mouse-capturing TUIs keep receiving it. | `src/view.rs` |
 | Idle cursor-blink scheduling | The cursor blink timer only schedules repaints for the focused pane while the window is visible and sleeps until the next blink phase instead of polling every 250 ms unconditionally. | `src/view.rs` |
 | Spawn environment overrides | repterm starts a new tab inside an explicitly loaded project environment without changing the process-wide environment or exposing values in argv. | `src/backend/settings.rs`, `src/backend/mod.rs` |
+| Opt-in Kitty graphics | Adds a bounded Kitty graphics protocol parser, PNG/RGBA/RGB decoder, in-memory image store, raw PTY filter and image renderer. A local PTY event loop replaces alacritty_terminal's loop so graphics sequences are handled at the cursor position under the terminal lock. Disabled by default through `BackendSettings::images_enabled`; Sixel and file/temp transfers are rejected. | `Cargo.toml` (normalized), `src/image.rs`, `src/pty_loop.rs`, `src/backend/mod.rs`, `src/backend/settings.rs`, `src/view.rs`, `src/lib.rs` |
 
 Tests for every patch live in the same files (`prompt_preservation_tests`,
 `ctrl_u_sends_ctrl_u_byte`, `pointer_route_tests`, `bang_edit_tests`, `blink_tests` (in `src/view.rs`),
 `agent_indicator_tests`). The scrollback-search tests live in the repository
 root at `tests/search.rs` so the root `cargo test` runs them; they use the
 doc-hidden `search_term_for_tests` and `scroll_to_line_for_tests` helpers.
+Kitty graphics parser/decoder tests live in `src/image.rs` and in
+`tests/terminal_images.rs` at the repository root; the root tests use the
+doc-hidden image parser/store exports so `cargo test` covers the limits and
+decoder without a window.
 
 ## Syncing
 

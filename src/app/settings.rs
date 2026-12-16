@@ -25,6 +25,7 @@ pub(super) struct SettingsForm {
     pub remember_session: bool,
     pub ssh_marker_channel: bool,
     pub history_suggestions: bool,
+    pub terminal_images: bool,
     pub palette_history: Vec<String>,
     pub include_terminal_context: bool,
     pub send_session_id: bool,
@@ -61,6 +62,7 @@ impl SettingsForm {
             remember_session: settings.remember_session,
             ssh_marker_channel: settings.ssh_marker_channel,
             history_suggestions: settings.history_suggestions,
+            terminal_images: settings.terminal_images,
             palette_history: settings.palette_history.clone(),
             include_terminal_context: settings.include_terminal_context,
             send_session_id: settings.send_session_id,
@@ -115,6 +117,7 @@ impl SettingsForm {
             remember_session: self.remember_session,
             ssh_marker_channel: self.ssh_marker_channel,
             history_suggestions: self.history_suggestions,
+            terminal_images: self.terminal_images,
             palette_history: self.palette_history.clone(),
             agent_exec: self.agent_exec,
             exec_allowlist: self
@@ -486,6 +489,17 @@ impl App {
                     "Reads zsh, bash or fish history locally. Never sent to the assistant unless you type !question.",
                 );
 
+                ui.checkbox(
+                    &mut form.terminal_images,
+                    "Kitty terminal images (experimental)",
+                )
+                .on_hover_text(
+                    "Opt in to the Kitty graphics protocol for images and plots in terminal panes. Direct PNG/RGBA/RGB data is decoded with strict dimension and memory limits.",
+                );
+                ui.weak(
+                    "Off by default. Only direct Kitty data is accepted; Sixel, file paths, animations and frames are rejected.",
+                );
+
                 ui.separator();
                 ui.label("Session");
                 ui.checkbox(&mut form.remember_session, "Remember session")
@@ -754,6 +768,7 @@ mod tests {
             remember_session: true,
             ssh_marker_channel: true,
             history_suggestions: false,
+            terminal_images: true,
             palette_history: vec!["command.new-tab".into()],
             include_terminal_context: false,
             send_session_id: true,
@@ -781,6 +796,7 @@ mod tests {
         assert_eq!(settings.agent_sandbox_env, vec!["CARGO_HOME".to_owned()]);
         assert_eq!(settings.agent_max_rounds, 16);
         assert!(!settings.history_suggestions);
+        assert!(settings.terminal_images);
         assert_eq!(settings.palette_history, vec!["command.new-tab".to_owned()]);
         assert!(!settings.include_terminal_context);
         assert!(settings.send_session_id);

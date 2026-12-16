@@ -14,6 +14,7 @@ A fast, simple terminal emulator built with Rust, egui, and egui_term.
 - Project environment detection for `.envrc`, mise and Nix with explicit loading, redacted change previews and a footer/palette source indicator
 - Built-in Dark, Light, Solarized, Dracula, Catppuccin and Warp themes, plus custom JSON themes
 - Font family/size, line height, ligatures, cursor style and terminal opacity controls with live preview
+- Opt-in Kitty graphics protocol images with bounded decoding, memory limits and explicit compatibility limitations
 - A compact bottom footer with the active directory, shell, tab/pane, CPU/RAM, model, clock and shortcut hints
 - Git and GitHub status in a bar below the tabs
 - Optional Ctrl/Cmd+Click links for `file:line`, URLs, GitHub PRs and `#issue` references in scrollback
@@ -359,6 +360,43 @@ Supported tools are `docker`, `podman` and `kubectl`. Missing CLIs are reported 
 
 Opening the panel, refreshing lists, switching tabs and auto-refreshing only run read-only `docker`/`podman ps` and `kubectl config view`/`kubectl get pods` commands. Logs open in a new tab immediately. Every mutating container action (start, stop, restart, remove) and both interactive shell actions open a confirmation card that shows the exact target, command and effect before anything runs; removing a container is destructive. The panel requires Linux.
 
+## Terminal images
+
+Kitty graphics protocol support is opt-in and disabled by default. Enable
+**Kitty terminal images (experimental)** in Settings, or set
+`terminal_images` to `true` in `settings.json`; existing panes update
+immediately. When enabled, repterm answers Kitty capability queries and renders
+images sent with the protocol without changing the terminal grid, keyboard
+handling or text selection. Text selected or copied from an image area remains
+the underlying cell text, and images are painted below cell text and selection
+highlights.
+
+Supported protocol subset:
+
+- Actions: query (`a=q`), transmit (`a=t`), transmit and display (`a=T`), place
+  an existing image (`a=p`) and delete (`a=d` with all/image/placement targets).
+- Direct base64 transmission (`t=d`) with PNG (`f=100`), RGBA (`f=32`) and RGB
+  (`f=24`) formats. Raw RGBA/RGB data also accepts zlib compression (`o=z`).
+- Chunked transmissions (`m=1`/`m=0`), image ids (`i`), placement ids (`p`),
+  cell sizing (`c`/`r`), cell and pixel offsets (`X`/`Y`/`x`/`y`) and z-order.
+  By default the cursor advances past a displayed image; `C=1` leaves it in
+  place.
+
+Sixel is not supported, and selecting one protocol first keeps the decoder and
+maintenance scope small (see
+[docs/decisions/0002-terminal-image-support.md](docs/decisions/0002-terminal-image-support.md)).
+Unsupported Kitty features such as animations/frames, file or temporary-file
+transmissions (`t=f`, `t=t`), shared-memory transmission and compressed PNG are
+rejected. Images live only in memory for the current pane and are not saved in
+workspaces or sessions; disabling the setting clears them.
+
+Limits are enforced before allocation for untrusted terminal output: at most
+2,048 pixels per dimension and 2,500,000 pixels (~10 MB RGBA) per image, 16 MiB
+of base64 data buffered per transmission, 32 MiB of decoded images per pane, 32
+stored images and 128 placements. Oversized, malformed or excessive image data
+is rejected with a bounded Kitty error response; payload bytes are never logged
+and image data cannot read files, execute commands or reach the AI context.
+
 ## Themes and appearance
 
 Open **Settings → Appearance** to choose a theme, system monospace font, font size, line height, ligatures, terminal opacity, and block/beam/underline cursor style. Changes are previewed live and saved to `settings.json`. Custom themes live in `$XDG_CONFIG_HOME/repterm/themes/*.json`; see [docs/THEMES.md](docs/THEMES.md) for the format and authoring guide.
@@ -395,6 +433,7 @@ table, the sample, and the `Settings` struct stay in sync.
 | `remember_session` | `false` | Autosave and restore tabs, panes, and directories |
 | `ssh_marker_channel` | `false` | Opt-in remote command markers for SSH tabs over the encrypted SSH PTY |
 | `history_suggestions` | `true` | Local ghost suggestions and the `Ctrl+R` history palette |
+| `terminal_images` | `false` | Opt-in Kitty graphics protocol image rendering |
 | `palette_history` | `[]` | Recent command-palette picks, newest first |
 | `agent_exec` | `false` | Enable the opt-in agent execute mode |
 | `exec_allowlist` | `["ls"]` | Commands that run without an approval prompt in agent execute mode |
