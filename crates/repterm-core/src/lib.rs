@@ -11,6 +11,7 @@ pub mod exec;
 pub mod gitinfo;
 pub mod jobs;
 pub mod llm;
+pub mod manpages;
 pub mod notifications;
 pub mod safe_fs;
 pub mod sandbox;
