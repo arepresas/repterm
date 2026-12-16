@@ -64,7 +64,10 @@ write_entry() {
 }
 
 : > "$TMP/lcov.info"
-for file in tools llm gitinfo exec persistence workflows blocks; do
+for file in tools llm gitinfo exec blocks; do
+  write_entry "crates/repterm-core/src/${file}.rs" 80 100
+done
+for file in persistence workflows; do
   write_entry "src/${file}.rs" 80 100
 done
 write_entry "src/app/gui_only.rs" 0 100
@@ -112,7 +115,7 @@ else
   fail "gate fails below the threshold (rc=$RC): $OUT"
 fi
 
-run_coverage COVERAGE_THRESHOLD=80 COVERAGE_SCOPE='src/(exec|persistence|workflows|blocks)[.]rs$'
+run_coverage COVERAGE_THRESHOLD=80 COVERAGE_SCOPE='(^|/)(crates/repterm-core/)?src/(exec|persistence|workflows|blocks)[.]rs$'
 if [ "$RC" -eq 0 ] && contains "$OUT" "line coverage: 80.00% (320/400)"; then
   pass "COVERAGE_SCOPE overrides the enforced modules"
 else

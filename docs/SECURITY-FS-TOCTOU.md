@@ -5,7 +5,7 @@ approving an agent filesystem operation and mutating the filesystem.
 
 ## Supported platforms and syscalls
 
-The implementation lives in `src/safe_fs.rs` and uses only the Rust standard
+The implementation lives in `crates/repterm-core/src/safe_fs.rs` and uses only the Rust standard
 library plus the existing `libc` dependency (`cfg(unix)`). No new crates are
 added.
 

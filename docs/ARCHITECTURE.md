@@ -1,7 +1,51 @@
 # Architecture
 
-`repterm` is a flat binary crate. The terminal, tab, LLM, and tool layers stay
-independent; the UI state and `eframe` integration live under `src/app/`.
+`repterm` is a Cargo workspace split into a GUI-independent core crate and the
+desktop binary. The terminal, tab, LLM, and tool layers stay independent; the
+UI state and `eframe` integration live under `src/app/`.
+
+## Workspace and core-crate design note
+
+The workspace has two packages:
+
+- `crates/repterm-core` (`repterm-core`) owns pure domain logic: models,
+  parsers, policies, and helpers that do not depend on egui, eframe, or a
+  display server. Its unit tests live beside the modules and run with
+  `cargo test -p repterm-core` without GUI initialization.
+- `repterm` at the repository root owns the binary entry point, egui/eframe
+  integration, PTY/tab lifecycle, and persistence/configuration wiring.
+  `src/lib.rs` is a thin facade that re-exports the core modules for existing
+  headless integration tests plus the root `tabs`/`persistence` modules they
+  use; `src/main.rs` re-exports the same core modules at the binary crate root
+  so existing `crate::<module>` paths keep resolving.
+
+This is the first incremental extraction. Moving a module into
+`repterm-core` removes its duplicate compilation between the library and binary
+targets and lets its tests run in a crate with no GUI dependencies.
+
+| Module | Package | Responsibility |
+| --- | --- | --- |
+| `crates/repterm-core/src/blocks.rs` | `repterm-core` | Bounded command-block model, bookmarks, prompt fallback, AI failure prompts |
+| `crates/repterm-core/src/diagnostics.rs` | `repterm-core` | Compiler/test diagnostic parsing and prompt formatting |
+| `crates/repterm-core/src/exec.rs` | `repterm-core` | Opt-in agent command policy, risk levels, markers, audit log |
+| `crates/repterm-core/src/gitinfo.rs` | `repterm-core` | Git probes, branch/diff commands, repository types, URL/path helpers |
+| `crates/repterm-core/src/llm.rs` | `repterm-core` | LLM request building, streaming, and provider transport |
+| `crates/repterm-core/src/notifications.rs` | `repterm-core` | Desktop notification policy and delivery helpers |
+| `crates/repterm-core/src/safe_fs.rs` | `repterm-core` | No-follow filesystem operations for agent tools |
+| `crates/repterm-core/src/sandbox.rs` | `repterm-core` | Bubblewrap command construction and sandbox policy |
+| `crates/repterm-core/src/shell.rs` | `repterm-core` | Shell discovery, command args, and OSC setup commands |
+| `crates/repterm-core/src/ssh.rs` | `repterm-core` | SSH config parsing, argument construction, remote marker protocol |
+| `crates/repterm-core/src/test_results.rs` | `repterm-core` | Test-result parsing, summaries, targeted rerun commands |
+| `crates/repterm-core/src/tools.rs` | `repterm-core` | Agent tool definitions, path policy, and execution |
+| `src/log_follow.rs` | `repterm` | Log filters/bookmarks; depends on `egui_term` renderable content |
+| `src/persistence.rs` | `repterm` | Session snapshots, workspaces, secret filtering, crash detection; tied to tab/pane state |
+| `src/tabs.rs`, `src/tabs/` | `repterm` | PTY tabs/panes, terminal backends, markers, and layout state |
+| `src/settings.rs` | `repterm` | Settings persistence and defaults shared with the settings UI |
+| `src/cli.rs`, `src/workflows.rs` | `repterm` | CLI parsing and workflow import/export; uses persistence/settings |
+| `src/app/` | `repterm` | `App` state, egui panels, dialogs, shortcuts, and `eframe::App` loop |
+| `src/containers.rs`, `src/ports.rs`, `src/procs.rs`, `src/session.rs` | `repterm` | Local process/container/system probes used by UI panels |
+| `src/history.rs`, `src/links.rs`, `src/theme.rs`, `src/fonts.rs`, `src/events.rs`, `src/chat_view.rs` | `repterm` | UI-facing history, links, theming, fonts, events, and markdown rendering |
+| `src/lib.rs`, `src/main.rs` | `repterm` | Thin library facade for integration tests and binary/GUI entry point |
 
 ## Module map
 
@@ -37,19 +81,24 @@ Supporting modules outside `src/app/` keep their existing responsibilities:
   capture, and task state.
 - `src/tabs/markers.rs` owns OSC event-file creation, marker reads/truncation,
   and exec-wrapper marker filtering; `src/tabs/tests.rs` holds its tests.
-- `src/blocks.rs` owns the bounded command-block model, bookmark restoration, prompt fallback, and AI failure prompts.
-- `src/llm.rs` owns request building, streaming, and provider transport.
-- `src/exec.rs` owns the opt-in agent command policy, risk levels, session key,
+- `crates/repterm-core/src/blocks.rs` owns the bounded command-block model, bookmark restoration, prompt fallback, and AI failure prompts.
+- `crates/repterm-core/src/llm.rs` owns request building, streaming, and provider transport.
+- `crates/repterm-core/src/exec.rs` owns the opt-in agent command policy, risk levels, session key,
   PTY markers, and audit log.
-- `src/tools.rs` owns tool definitions, path policy, and execution.
-- `src/gitinfo.rs` owns git probes, branch/diff commands, and repository types.
+- `crates/repterm-core/src/tools.rs` owns tool definitions, path policy, and execution.
+- `crates/repterm-core/src/gitinfo.rs` owns git probes, branch/diff commands, and repository types.
+- `crates/repterm-core/src/safe_fs.rs` owns no-follow filesystem operations for agent tools.
+- `crates/repterm-core/src/sandbox.rs` owns Bubblewrap command construction and sandbox policy.
+- `crates/repterm-core/src/shell.rs` owns shell discovery and OSC setup commands.
+- `crates/repterm-core/src/diagnostics.rs` owns diagnostic parsing and prompt formatting.
+- `crates/repterm-core/src/notifications.rs` owns desktop notification delivery and thresholds.
 - `src/chat_view.rs` owns markdown/code-block rendering helpers.
 - `src/persistence.rs` owns session snapshots, workspaces, secret filtering and crash detection.
 - `src/session.rs` owns CPU/RAM/clock sampling.
 - `src/settings.rs` owns settings persistence.
-- `src/ssh.rs` owns `~/.ssh/config` parsing, SSH argument construction and the
+- `crates/repterm-core/src/ssh.rs` owns `~/.ssh/config` parsing, SSH argument construction and the
   opt-in remote marker protocol carried over the encrypted SSH PTY.
-- `src/test_results.rs` owns local test-result parsing, structured summaries, and
+- `crates/repterm-core/src/test_results.rs` owns local test-result parsing, structured summaries, and
   quoted targeted rerun command generation for command blocks.
 - `src/containers.rs` owns Docker/Podman/kubectl detection, output parsing, target validation, and command construction for the container panel.
 

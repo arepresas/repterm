@@ -3580,16 +3580,29 @@ dependencies = [
  "fontdb",
  "libc",
  "log",
- "lopdf",
- "notify-rust",
  "predicates",
  "proptest",
  "pulldown-cmark",
  "regex",
+ "repterm-core",
  "serde",
  "serde_json",
  "tempfile",
  "unicode-width",
+]
+
+[[package]]
+name = "repterm-core"
+version = "0.8.0"
+dependencies = [
+ "libc",
+ "log",
+ "lopdf",
+ "notify-rust",
+ "proptest",
+ "regex",
+ "serde",
+ "serde_json",
  "ureq",
 ]
 

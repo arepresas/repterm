@@ -48,11 +48,11 @@ shell.
 
 ## Filesystem tool policy
 
-`src/tools.rs` is the single policy point. The decision checks both the lexical
+`crates/repterm-core/src/tools.rs` is the single policy point. The decision checks both the lexical
 path and the canonicalized path, so a symlink cannot claim to be inside the tab
 directory or lose an always-denied name such as `.ssh`. Execution is bound to
 the resolved path from that decision and performed through descriptor-anchored,
-no-follow operations in `src/safe_fs.rs`; see
+no-follow operations in `crates/repterm-core/src/safe_fs.rs`; see
 [SECURITY-FS-TOCTOU.md](SECURITY-FS-TOCTOU.md) for the platform/syscall design,
 fallback behavior, and residual risks.
 

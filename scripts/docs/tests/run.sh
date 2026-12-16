@@ -46,13 +46,13 @@ fi
 
 FIXTURE="$TMP/repo"
 mkdir -p "$FIXTURE"
-cp -R "$ROOT/src" "$ROOT/docs" "$FIXTURE/"
+cp -R "$ROOT/src" "$ROOT/crates" "$ROOT/docs" "$FIXTURE/"
 cp "$ROOT/README.md" "$ROOT/settings.example.json" "$FIXTURE/"
 cp "$FIXTURE/README.md" "$TMP/README.good"
 cp "$FIXTURE/settings.example.json" "$TMP/settings.good"
 cp "$FIXTURE/docs/SECURITY-AGENT.md" "$TMP/security.good"
 cp "$FIXTURE/src/app/tools_turn.rs" "$TMP/tools_turn.good"
-cp "$FIXTURE/src/exec.rs" "$TMP/exec.good"
+cp "$FIXTURE/crates/repterm-core/src/exec.rs" "$TMP/exec.good"
 cp "$FIXTURE/src/app/footer.rs" "$TMP/footer.good"
 
 run_check() {
@@ -134,14 +134,14 @@ else
 fi
 mv "$TMP/tools_turn.absent" "$FIXTURE/src/app/tools_turn.rs"
 
-mv "$FIXTURE/src/exec.rs" "$TMP/exec.absent"
+mv "$FIXTURE/crates/repterm-core/src/exec.rs" "$TMP/exec.absent"
 run_check
-if [ "$RC" -ne 0 ] && contains "$OUTPUT" "missing $FIXTURE/src/exec.rs"; then
+if [ "$RC" -ne 0 ] && contains "$OUTPUT" "missing $FIXTURE/crates/repterm-core/src/exec.rs"; then
   pass "missing ExecRisk source is reported"
 else
   fail "missing ExecRisk source is reported (rc=$RC): $OUTPUT"
 fi
-mv "$TMP/exec.absent" "$FIXTURE/src/exec.rs"
+mv "$TMP/exec.absent" "$FIXTURE/crates/repterm-core/src/exec.rs"
 
 mv "$FIXTURE/src/app/footer.rs" "$TMP/footer.absent"
 run_check
@@ -164,14 +164,15 @@ else
 fi
 cp "$TMP/tools_turn.good" "$FIXTURE/src/app/tools_turn.rs"
 
-sed_i 's/pub enum ExecRisk {/pub enum RenamedExecRisk {/' "$FIXTURE/src/exec.rs"
+sed_i 's/pub enum ExecRisk {/pub enum RenamedExecRisk {/' \
+  "$FIXTURE/crates/repterm-core/src/exec.rs"
 run_check
 if [ "$RC" -ne 0 ] && contains "$OUTPUT" "could not read ExecRisk variants"; then
   pass "empty ExecRisk extraction is reported"
 else
   fail "empty ExecRisk extraction is reported (rc=$RC): $OUTPUT"
 fi
-cp "$TMP/exec.good" "$FIXTURE/src/exec.rs"
+cp "$TMP/exec.good" "$FIXTURE/crates/repterm-core/src/exec.rs"
 
 sed_i 's/FOOTER_MIN_WIDTH: f32 = 700.0/FOOTER_MIN_WIDTH: f32 = 640.0/' \
   "$FIXTURE/src/app/footer.rs"
