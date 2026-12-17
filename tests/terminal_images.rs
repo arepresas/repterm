@@ -145,10 +145,10 @@ fn chunked_transmissions_are_bounded_and_assembled() {
 fn malformed_oversized_and_unsupported_images_are_rejected() {
     let mut store = ImageStore::new();
     for command in [
-        b"\x1b_Ga=T,f=32,t=d,s=2,v=1;@@@@\x1b\\".as_slice(),
-        b"\x1b_Ga=T,f=32,t=d,s=0,v=1;AAAA\x1b\\".as_slice(),
-        b"\x1b_Ga=T,f=24,t=f,s=1,v=1;AAAA\x1b\\".as_slice(),
-        b"\x1b_Ga=T,f=24,t=d,s=1,v=2;AAAA\x1b\\".as_slice(),
+        b"\x1b_Ga=T,f=32,t=d,i=41,s=2,v=1;@@@@\x1b\\".as_slice(),
+        b"\x1b_Ga=T,f=32,t=d,i=42,s=0,v=1;AAAA\x1b\\".as_slice(),
+        b"\x1b_Ga=T,f=24,t=f,i=43,s=1,v=1;AAAA\x1b\\".as_slice(),
+        b"\x1b_Ga=T,f=24,t=d,i=44,s=1,v=2;AAAA\x1b\\".as_slice(),
         b"\x1b_Ga=f,i=1\x1b\\".as_slice(),
     ] {
         let (replies, changed, _) = run(command, &mut store);
@@ -175,6 +175,11 @@ fn queries_reply_and_delete_frees_memory() {
     assert!(changed);
     assert!(store.total_bytes() > 0);
     let (_, changed, _) = run(b"\x1b_Ga=d,d=a\x1b\\", &mut store);
+    assert!(changed);
+    assert_eq!(store.image_count(), 1);
+    assert_eq!(store.placement_count(), 0);
+    assert!(store.total_bytes() > 0);
+    let (_, changed, _) = run(b"\x1b_Ga=d,d=A\x1b\\", &mut store);
     assert!(changed);
     assert_eq!(store.image_count(), 0);
     assert_eq!(store.total_bytes(), 0);

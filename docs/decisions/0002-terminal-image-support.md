@@ -31,8 +31,9 @@ Implement the **Kitty graphics protocol** rather than Sixel:
 - Support the common subset needed for representative images and plots:
   query, transmit, transmit-and-display, place, delete, direct base64 payloads,
   PNG/RGBA/RGB formats, zlib compression for raw formats, chunked transmission,
-  image/placement ids, cell sizing, offsets and z-order. Respect `C=1` cursor
-  suppression; otherwise advance the cursor past the image.
+  image/placement ids, cell sizing, sub-cell pixel offsets (`X`/`Y`) and
+  z-order. Respect `C=1` cursor suppression; otherwise advance the cursor past
+  the image.
 
 ### Backend and vendor changes
 
@@ -85,10 +86,11 @@ compatibility notes.
 ## Compatibility and limitations
 
 - Supported: Kitty query/transmit/display/place/delete, direct PNG/RGBA/RGB,
-  raw zlib compression, chunking, ids/placements, sizing/offsets/z-order,
-  cursor advancement (with `C=1` opt-out).
-- Unsupported and rejected: Sixel, Kitty animations/frames, file/temp/shared
-  memory transfers, compressed PNG, and arbitrary compressed payload formats.
+  raw zlib compression, chunking, ids/placements, sizing, sub-cell offsets and
+  z-order, cursor advancement (with `C=1` opt-out).
+- Unsupported and rejected: Sixel, Kitty animations/frames, source cropping
+  (`x`/`y`), file/temp/shared memory transfers, compressed PNG, and arbitrary
+  compressed payload formats.
 - Images scroll with their anchored grid line and are clipped to the pane.
   Applications that position images outside the visible grid or rely on Kitty
   animation frames need a future extension.

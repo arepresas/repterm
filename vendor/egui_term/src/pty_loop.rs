@@ -383,7 +383,7 @@ fn pty_read<U: EventListener + Clone + Send + 'static>(
                 protocol,
                 ..
             } = &mut *state;
-            let term_ref: &mut Term<U> = &mut **guard;
+            let term_ref: &mut Term<U> = guard;
             filter.feed(&buf[..unprocessed], |segment| match segment {
                 ImageSegment::Text(bytes) => parser.advance(term_ref, bytes),
                 ImageSegment::Kitty(payload) => {

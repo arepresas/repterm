@@ -378,17 +378,17 @@ Supported protocol subset:
 - Direct base64 transmission (`t=d`) with PNG (`f=100`), RGBA (`f=32`) and RGB
   (`f=24`) formats. Raw RGBA/RGB data also accepts zlib compression (`o=z`).
 - Chunked transmissions (`m=1`/`m=0`), image ids (`i`), placement ids (`p`),
-  cell sizing (`c`/`r`), cell and pixel offsets (`X`/`Y`/`x`/`y`) and z-order.
+  cell sizing (`c`/`r`), sub-cell pixel offsets (`X`/`Y`) and z-order.
   By default the cursor advances past a displayed image; `C=1` leaves it in
   place.
 
 Sixel is not supported, and selecting one protocol first keeps the decoder and
 maintenance scope small (see
 [docs/decisions/0002-terminal-image-support.md](docs/decisions/0002-terminal-image-support.md)).
-Unsupported Kitty features such as animations/frames, file or temporary-file
-transmissions (`t=f`, `t=t`), shared-memory transmission and compressed PNG are
-rejected. Images live only in memory for the current pane and are not saved in
-workspaces or sessions; disabling the setting clears them.
+Unsupported Kitty features such as animations/frames, source cropping (`x`/`y`),
+file or temporary-file transmissions (`t=f`, `t=t`), shared-memory transmission
+and compressed PNG are rejected. Images live only in memory for the current pane
+and are not saved in workspaces or sessions; disabling the setting clears them.
 
 Limits are enforced before allocation for untrusted terminal output: at most
 2,048 pixels per dimension and 2,500,000 pixels (~10 MB RGBA) per image, 16 MiB
