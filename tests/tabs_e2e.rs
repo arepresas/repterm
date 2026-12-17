@@ -484,3 +484,75 @@ fn ssh_marker_probe_waits_for_authentication() {
         .unwrap()
         .contains("repterm:shell"));
 }
+
+#[cfg(unix)]
+#[test]
+fn raw_output_sink_captures_pty_bytes_and_stops_when_cleared() {
+    use std::sync::{Arc, Mutex};
+
+    let ctx = egui::Context::default();
+    let cwd = tempfile::tempdir().unwrap();
+    let mut tabs = Tabs::new();
+    let id = tabs
+        .add_at(&ctx, Some(cwd.path().to_path_buf()), false)
+        .expect("spawn a shell-backed tab");
+    let (cols, rows) = tabs.tab_mut(id).unwrap().backend_mut().terminal_size();
+    assert!(cols > 0 && rows > 0);
+
+    let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
+    let tx = Arc::new(Mutex::new(tx));
+    let sink = Arc::new(move |bytes: &[u8]| {
+        if let Ok(tx) = tx.lock() {
+            let _ = tx.send(bytes.to_vec());
+        }
+    });
+    tabs.tab_mut(id)
+        .unwrap()
+        .backend_mut()
+        .set_output_sink(Some(sink));
+    tabs.tab_mut(id)
+        .unwrap()
+        .backend_mut()
+        .process_command(BackendCommand::Write(
+            b"printf 'repterm-record-%s\\n' captured\n".to_vec(),
+        ));
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut captured = Vec::new();
+    while Instant::now() < deadline {
+        while let Ok(chunk) = rx.try_recv() {
+            captured.extend_from_slice(&chunk);
+        }
+        if String::from_utf8_lossy(&captured).contains("repterm-record-captured") {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert!(
+        String::from_utf8_lossy(&captured).contains("repterm-record-captured"),
+        "raw output sink never saw the expected output: {:?}",
+        String::from_utf8_lossy(&captured)
+    );
+
+    tabs.tab_mut(id)
+        .unwrap()
+        .backend_mut()
+        .set_output_sink(None);
+    // Drain whatever was already in flight, then verify new output is not sent.
+    while rx.try_recv().is_ok() {}
+    tabs.tab_mut(id)
+        .unwrap()
+        .backend_mut()
+        .process_command(BackendCommand::Write(
+            b"printf 'repterm-record-%s\\n' after-clear\n".to_vec(),
+        ));
+    std::thread::sleep(Duration::from_millis(200));
+    let mut after = Vec::new();
+    while let Ok(chunk) = rx.try_recv() {
+        after.extend_from_slice(&chunk);
+    }
+    assert!(
+        !String::from_utf8_lossy(&after).contains("repterm-record-after-clear"),
+        "output sink kept capturing after being cleared"
+    );
+}

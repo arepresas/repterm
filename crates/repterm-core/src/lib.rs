@@ -12,6 +12,7 @@ pub mod gitinfo;
 pub mod jobs;
 pub mod llm;
 pub mod notifications;
+pub mod recording;
 pub mod safe_fs;
 pub mod sandbox;
 pub mod shell;

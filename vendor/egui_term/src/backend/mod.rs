@@ -22,9 +22,11 @@ use std::borrow::Cow;
 use std::cmp::min;
 use std::io::Result;
 use std::ops::{Index, RangeInclusive};
+use std::io::Read;
+use std::marker::PhantomData;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
-use std::sync::{mpsc, Arc};
+use std::sync::{mpsc, Arc, Mutex};
 
 /// Number of scrollback lines scanned while holding the terminal lock. The
 /// worker releases the lock between chunks so rendering can interleave.
@@ -162,6 +164,7 @@ pub struct TerminalBackend {
     size: TerminalSize,
     notifier: Notifier,
     last_content: RenderableContent,
+    output_tap: OutputTap,
 }
 
 impl TerminalBackend {
@@ -180,6 +183,8 @@ impl TerminalBackend {
         let config = term::Config::default();
         let terminal_size = TerminalSize::default();
         let pty = tty::new(&pty_config, terminal_size.into(), id)?;
+        let output_tap = OutputTap::default();
+        let tapped_pty = TappedPty::new(pty, output_tap.clone());
         let (event_sender, event_receiver) = mpsc::channel();
         let event_proxy = EventProxy(event_sender);
         let mut term = Term::new(config, &terminal_size, event_proxy.clone());
@@ -193,7 +198,7 @@ impl TerminalBackend {
         };
         let term = Arc::new(FairMutex::new(term));
         let pty_event_loop =
-            EventLoop::new(term.clone(), event_proxy, pty, false, false)?;
+            EventLoop::new(term.clone(), event_proxy, tapped_pty, false, false)?;
         let notifier = Notifier(pty_event_loop.channel());
         let url_regex = RegexSearch::new(r#"(ipfs:|ipns:|magnet:|mailto:|gemini://|gopher://|https://|http://|news:|file://|git://|ssh:|ftp://)[^\u{0000}-\u{001F}\u{007F}-\u{009F}<>"\s{-}\^⟨⟩`]+"#).unwrap();
         let _pty_event_loop_thread = pty_event_loop.spawn();
@@ -220,7 +225,22 @@ impl TerminalBackend {
             size: terminal_size,
             notifier,
             last_content: initial_content,
+            output_tap,
         })
+    }
+
+    /// Receives a copy of every raw byte read from the PTY. The sink runs on
+    /// the PTY reader thread, so it should hand data off without blocking.
+    pub fn set_output_sink(
+        &self,
+        sink: Option<Arc<dyn Fn(&[u8]) + Send + Sync>>,
+    ) {
+        self.output_tap.set_sink(sink);
+    }
+
+    /// Current terminal grid size as `(columns, rows)`.
+    pub fn terminal_size(&self) -> (u16, u16) {
+        (self.size.num_cols, self.size.num_lines)
     }
 
     pub fn process_command(&mut self, cmd: BackendCommand) {
@@ -877,6 +897,150 @@ impl Default for RenderableContent {
 impl Drop for TerminalBackend {
     fn drop(&mut self) {
         let _ = self.notifier.0.send(Msg::Shutdown);
+    }
+}
+
+/// Optional copy of raw PTY output for repterm's asciicast recorder. The tap
+/// is idle (one atomic load per read) unless a recording is active.
+#[derive(Clone, Default)]
+struct OutputTap {
+    inner: Arc<OutputTapInner>,
+}
+
+struct OutputTapInner {
+    sink: Mutex<Option<Arc<dyn Fn(&[u8]) + Send + Sync>>>,
+    active: AtomicBool,
+}
+
+impl Default for OutputTapInner {
+    fn default() -> Self {
+        Self {
+            sink: Mutex::new(None),
+            active: AtomicBool::new(false),
+        }
+    }
+}
+
+impl OutputTap {
+    fn set_sink(&self, sink: Option<Arc<dyn Fn(&[u8]) + Send + Sync>>) {
+        let active = sink.is_some();
+        if let Ok(mut guard) = self.inner.sink.lock() {
+            *guard = sink;
+        }
+        self.inner.active.store(active, Ordering::Release);
+    }
+
+    fn push(&self, bytes: &[u8]) {
+        if !self.inner.active.load(Ordering::Acquire) {
+            return;
+        }
+        let sink = self
+            .inner
+            .sink
+            .lock()
+            .ok()
+            .and_then(|guard| guard.clone());
+        if let Some(sink) = sink {
+            sink(bytes);
+        }
+    }
+}
+
+/// Wraps an alacritty PTY so reads are observed before the terminal parser sees
+/// them. The wrapper delegates polling and child events to the underlying PTY.
+struct TappedPty<P: tty::EventedReadWrite> {
+    inner: Box<P>,
+    _tap: OutputTap,
+    reader: TappedReader<P::Reader>,
+}
+
+impl<P: tty::EventedReadWrite> TappedPty<P> {
+    fn new(inner: P, tap: OutputTap) -> Self {
+        Self {
+            inner: Box::new(inner),
+            reader: TappedReader {
+                ptr: std::ptr::null_mut(),
+                tap: tap.clone(),
+                _marker: PhantomData,
+            },
+            _tap: tap,
+        }
+    }
+}
+
+struct TappedReader<R> {
+    ptr: *mut R,
+    tap: OutputTap,
+    _marker: PhantomData<R>,
+}
+
+// The pointer refers to `TappedPty::inner`'s reader inside the same Box, which
+// keeps its address when the PTY is moved into the event-loop thread.
+unsafe impl<R: Send> Send for TappedReader<R> {}
+
+impl<R: Read> Read for TappedReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.ptr.is_null() {
+            return Ok(0);
+        }
+        // Safety: `TappedPty::reader` sets this pointer to its boxed inner
+        // reader immediately before handing out this wrapper, and the inner
+        // reader lives until the event loop stops using the wrapper.
+        let inner = unsafe { &mut *self.ptr };
+        let read = inner.read(buf)?;
+        if read > 0 {
+            self.tap.push(&buf[..read]);
+        }
+        Ok(read)
+    }
+}
+
+impl<P: tty::EventedReadWrite> tty::EventedReadWrite for TappedPty<P> {
+    type Reader = TappedReader<P::Reader>;
+    type Writer = P::Writer;
+
+    unsafe fn register(
+        &mut self,
+        poll: &Arc<polling::Poller>,
+        interest: polling::Event,
+        poll_opts: polling::PollMode,
+    ) -> std::io::Result<()> {
+        unsafe { self.inner.register(poll, interest, poll_opts) }
+    }
+
+    fn reregister(
+        &mut self,
+        poll: &Arc<polling::Poller>,
+        interest: polling::Event,
+        poll_opts: polling::PollMode,
+    ) -> std::io::Result<()> {
+        self.inner.reregister(poll, interest, poll_opts)
+    }
+
+    fn deregister(&mut self, poll: &Arc<polling::Poller>) -> std::io::Result<()> {
+        self.inner.deregister(poll)
+    }
+
+    fn reader(&mut self) -> &mut Self::Reader {
+        let ptr = self.inner.reader() as *mut P::Reader;
+        self.reader.ptr = ptr;
+        &mut self.reader
+    }
+
+    fn writer(&mut self) -> &mut Self::Writer {
+        self.inner.writer()
+    }
+}
+
+impl<P: tty::EventedPty> tty::EventedPty for TappedPty<P> {
+    fn next_child_event(&mut self) -> Option<tty::ChildEvent> {
+        self.inner.next_child_event()
+    }
+}
+
+impl<P: tty::EventedReadWrite + OnResize> OnResize for TappedPty<P> {
+    fn on_resize(&mut self, window_size: WindowSize) {
+        self.inner.on_resize(window_size);
     }
 }
 

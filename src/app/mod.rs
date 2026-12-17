@@ -16,6 +16,7 @@ mod pane_actions;
 mod ports_panel;
 mod problems;
 mod project_env;
+mod recording;
 mod search;
 mod search_ui;
 mod session;
@@ -125,6 +126,9 @@ pub struct App {
     ports: ports_panel::PortsState,
     containers: container_panel::ContainerState,
     project_env: project_env::ProjectEnvState,
+    recordings: HashMap<u64, recording::ActiveRecording>,
+    recording_review: Option<recording::RecordingReview>,
+    recording_notice: Option<(String, std::time::Instant)>,
     /// Dedicated bounded worker for Git probes, branches, and diffs.
     git_jobs: crate::jobs::SingleWorker,
     /// Bounded pool for other non-PTY background work.
@@ -306,7 +310,7 @@ impl eframe::App for App {
 
         let pending_exec = self.chat.pending_exec.is_some();
         let permission_pending = permission_pending(self.chat.turn.as_ref()) || pending_exec;
-        let pending_close = self.pending_close_pane.is_some();
+        let pending_close = self.pending_close_pane.is_some() || self.recording_review.is_some();
         let workflow_preview_open = self.workflow_preview.is_some();
         let ssh_picker_open = self.ssh_picker.is_some();
         let project_env_open = self.project_env.open;
@@ -395,6 +399,7 @@ impl eframe::App for App {
         self.poll_containers(ctx);
         self.poll_log_follow(ctx);
         self.poll_project_env(ctx);
+        self.poll_recordings(ctx);
 
         let events: Vec<_> = self.tabs.try_iter().take(256).collect();
         let theme = self.theme.clone();
@@ -461,6 +466,7 @@ impl eframe::App for App {
         self.show_history_palette(ctx);
         self.show_workflow_preview(ctx);
         self.show_close_pane_confirm(ctx);
+        self.show_recording_review(ctx);
 
         if self.settings_open {
             egui::CentralPanel::default()
@@ -494,6 +500,7 @@ impl eframe::App for App {
         self.show_log_follow_panel(ctx);
         self.show_search_bar(ctx);
         self.show_copy_toast(ctx);
+        self.show_recording_notice(ctx);
         self.autosave_session(ctx);
         self.take_copy_commands(ctx);
     }
