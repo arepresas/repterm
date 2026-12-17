@@ -46,7 +46,7 @@ pub struct TerminalViewState {
     bang_draft: Option<String>,
     bang_cursor: usize,
     bang_committed: Option<String>,
-    image_textures: HashMap<(u32, u32, u64), TextureHandle>,
+    image_textures: HashMap<(u32, u64), TextureHandle>,
 }
 
 impl Default for TerminalViewState {
@@ -489,13 +489,15 @@ impl<'a> TerminalView<'a> {
         // Kitty graphics are painted above the pane background but below cell
         // backgrounds and text, so images never alter text layout or selection
         // rendering. Only opt-in decoded images from the backend are present.
-        if !content.images.is_empty() {
-            let active: HashSet<(u32, u32, u64)> = content
+        {
+            let active: HashSet<(u32, u64)> = content
                 .images
                 .iter()
-                .map(|image| (image.image_id, image.placement_id, image.generation))
+                .map(|image| (image.image_id, image.generation))
                 .collect();
             state.image_textures.retain(|key, _| active.contains(key));
+        }
+        if !content.images.is_empty() {
             let max_side = layout.ctx.input(|input| input.max_texture_side);
             let tint = Color32::from_white_alpha(
                 (self.opacity.clamp(0.0, 1.0) * 255.0).round() as u8,
@@ -506,7 +508,7 @@ impl<'a> TerminalView<'a> {
                 {
                     continue;
                 }
-                let key = (image.image_id, image.placement_id, image.generation);
+                let key = (image.image_id, image.generation);
                 let texture = state.image_textures.entry(key).or_insert_with(|| {
                     let pixels = &image.image.pixels;
                     layout.ctx.load_texture(

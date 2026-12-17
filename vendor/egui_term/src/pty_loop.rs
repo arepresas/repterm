@@ -303,7 +303,7 @@ fn drain_channel(
 fn write_closed(err: &io::Error) -> bool {
     matches!(
         err.kind(),
-        ErrorKind::BrokenPipe | ErrorKind::WouldBlock | ErrorKind::Interrupted
+        ErrorKind::WouldBlock | ErrorKind::Interrupted
     )
 }
 

@@ -178,7 +178,8 @@ impl ImageStore {
         }
         let placement = Placement {
             anchor_line: anchor.line,
-            anchor_column: anchor.column as i32 + control.offset_columns,
+            anchor_column: (anchor.column as i32)
+                .saturating_add(control.offset_columns),
             columns: control.columns,
             rows: control.rows,
             offset_x: control.offset_x,
@@ -250,8 +251,10 @@ impl ImageStore {
                     placement_id: *placement_id,
                     generation: stored.generation,
                     image,
-                    line: placement.anchor_line - history_size
-                        + placement.offset_rows,
+                    line: placement
+                        .anchor_line
+                        .saturating_sub(history_size)
+                        .saturating_add(placement.offset_rows),
                     column: placement.anchor_column,
                     columns,
                     rows,
@@ -322,18 +325,113 @@ impl ImageFilter {
         if input.is_empty() {
             return;
         }
+        let mut rest = input;
         if self.pending_esc {
             self.pending_esc = false;
-            if input[0] == b'_' {
+            if rest[0] == b'_' {
                 self.start_apc();
-                self.consume_apc(&input[1..], &mut emit);
-                return;
+                rest = &rest[1..];
+            } else {
+                emit(ImageSegment::Text(b"\x1b"));
             }
-            emit(ImageSegment::Text(b"\x1b"));
         }
-        match self.state {
-            FilterState::Ground => self.scan_ground(input, &mut emit),
-            FilterState::Apc => self.consume_apc(input, &mut emit),
+        // Iterate over state/input transitions instead of recursing, so large
+        // inputs containing many APC sequences cannot overflow the stack.
+        loop {
+            match self.state {
+                FilterState::Ground => {
+                    let mut i = 0;
+                    let mut found_apc = false;
+                    while i < rest.len() {
+                        if rest[i] != 0x1b {
+                            i += 1;
+                            continue;
+                        }
+                        if i + 1 >= rest.len() {
+                            if i > 0 {
+                                emit(ImageSegment::Text(&rest[..i]));
+                            }
+                            self.pending_esc = true;
+                            return;
+                        }
+                        if rest[i + 1] == b'_' {
+                            if i > 0 {
+                                emit(ImageSegment::Text(&rest[..i]));
+                            }
+                            self.start_apc();
+                            rest = &rest[i + 2..];
+                            found_apc = true;
+                            break;
+                        }
+                        // Non-APC escape: leave it in the text stream and
+                        // continue looking for a later ESC _ pair.
+                        i += 1;
+                    }
+                    if !found_apc {
+                        if !rest.is_empty() {
+                            emit(ImageSegment::Text(rest));
+                        }
+                        return;
+                    }
+                },
+                FilterState::Apc => {
+                    let mut i = 0;
+                    let mut closed = false;
+                    while i < rest.len() {
+                        let byte = rest[i];
+                        if self.apc_esc {
+                            self.apc_esc = false;
+                            if byte == b'\\' {
+                                self.finish_apc(&mut emit);
+                                self.state = FilterState::Ground;
+                                rest = &rest[i + 1..];
+                                closed = true;
+                                break;
+                            }
+                            if byte == 0x1b {
+                                self.apc_esc = true;
+                                i += 1;
+                                continue;
+                            }
+                        }
+                        match byte {
+                            0x1b => {
+                                self.apc_esc = true;
+                                i += 1;
+                            },
+                            0x9c => {
+                                self.finish_apc(&mut emit);
+                                self.state = FilterState::Ground;
+                                rest = &rest[i + 1..];
+                                closed = true;
+                                break;
+                            },
+                            0x18 | 0x1a => {
+                                self.apc.clear();
+                                self.apc_overflow = false;
+                                self.state = FilterState::Ground;
+                                rest = &rest[i + 1..];
+                                closed = true;
+                                break;
+                            },
+                            _ => {
+                                if !self.apc_overflow {
+                                    if self.apc.len() < MAX_APC_BYTES {
+                                        self.apc.push(byte);
+                                    } else {
+                                        self.apc_overflow = true;
+                                        self.apc.clear();
+                                    }
+                                }
+                                i += 1;
+                            },
+                        }
+                    }
+                    if !closed {
+                        return;
+                    }
+                },
+            }
         }
     }
 
@@ -342,97 +440,6 @@ impl ImageFilter {
         self.apc.clear();
         self.apc_esc = false;
         self.apc_overflow = false;
-    }
-
-    fn scan_ground<F: FnMut(ImageSegment<'_>)>(
-        &mut self,
-        input: &[u8],
-        emit: &mut F,
-    ) {
-        let text_start = 0;
-        let mut i = 0;
-        while i < input.len() {
-            if input[i] != 0x1b {
-                i += 1;
-                continue;
-            }
-            if i + 1 >= input.len() {
-                if i > text_start {
-                    emit(ImageSegment::Text(&input[text_start..i]));
-                }
-                self.pending_esc = true;
-                return;
-            }
-            if input[i + 1] == b'_' {
-                if i > text_start {
-                    emit(ImageSegment::Text(&input[text_start..i]));
-                }
-                self.start_apc();
-                self.consume_apc(&input[i + 2..], emit);
-                return;
-            }
-            // Non-APC escape: leave it in the text stream and continue
-            // looking for a later ESC _ pair.
-            i += 1;
-        }
-        if text_start < input.len() {
-            emit(ImageSegment::Text(&input[text_start..]));
-        }
-    }
-
-    fn consume_apc<F: FnMut(ImageSegment<'_>)>(
-        &mut self,
-        input: &[u8],
-        emit: &mut F,
-    ) {
-        let mut i = 0;
-        while i < input.len() {
-            let byte = input[i];
-            if self.apc_esc {
-                self.apc_esc = false;
-                if byte == b'\\' {
-                    self.finish_apc(emit);
-                    self.state = FilterState::Ground;
-                    self.scan_ground(&input[i + 1..], emit);
-                    return;
-                }
-                if byte == 0x1b {
-                    self.apc_esc = true;
-                    i += 1;
-                    continue;
-                }
-            }
-            match byte {
-                0x1b => {
-                    self.apc_esc = true;
-                    i += 1;
-                },
-                0x9c => {
-                    self.finish_apc(emit);
-                    self.state = FilterState::Ground;
-                    self.scan_ground(&input[i + 1..], emit);
-                    return;
-                },
-                0x18 | 0x1a => {
-                    self.apc.clear();
-                    self.apc_overflow = false;
-                    self.state = FilterState::Ground;
-                    self.scan_ground(&input[i + 1..], emit);
-                    return;
-                },
-                _ => {
-                    if !self.apc_overflow {
-                        if self.apc.len() < MAX_APC_BYTES {
-                            self.apc.push(byte);
-                        } else {
-                            self.apc_overflow = true;
-                            self.apc.clear();
-                        }
-                    }
-                    i += 1;
-                },
-            }
-        }
     }
 
     fn finish_apc<F: FnMut(ImageSegment<'_>)>(&mut self, emit: &mut F) {
@@ -1324,6 +1331,28 @@ mod tests {
             run(b"\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\", &mut store);
         assert!(!changed);
         assert_eq!(replies, vec!["\x1b_Gi=31;OK\x1b\\".to_owned()]);
+    }
+
+    #[test]
+    fn filters_many_apc_sequences_without_recursion() {
+        let mut filter = ImageFilter::new();
+        let count = 50_000;
+        let sequence = b"\x1b_Ga=q\x1b\\";
+        let mut data = Vec::with_capacity(sequence.len() * count);
+        for _ in 0..count {
+            data.extend_from_slice(sequence);
+        }
+        let mut images = 0usize;
+        let mut text = 0usize;
+        filter.feed(&data, |segment| match segment {
+            ImageSegment::Text(bytes) => text += bytes.len(),
+            ImageSegment::Kitty(payload) => {
+                assert_eq!(payload, b"a=q");
+                images += 1;
+            },
+        });
+        assert_eq!(images, count);
+        assert_eq!(text, 0);
     }
 
     fn base64_decode_for_test(input: &str) -> Vec<u8> {
