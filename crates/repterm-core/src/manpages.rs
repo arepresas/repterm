@@ -2,7 +2,8 @@
 //!
 //! The lookup only reads local documentation. It never executes the command
 //! being explained, never invokes a shell, and never calls a network client.
-//! `tldr` is invoked with `--offline` so it only reads its local cache.
+//! `tldr` is invoked with the client's offline/cached-only flag (`--offline`
+//! for tlrc, `--no-auto-update` for tealdeer) so it only reads its local cache.
 
 use std::ffi::{OsStr, OsString};
 use std::io;
@@ -648,11 +649,17 @@ fn lookup_query_with_tools(
 
     if let Some(tldr) = tools.tldr.as_deref() {
         match run_tldr(tldr, &query.command) {
-            Ok(Some(raw)) => {
+            Ok(TldrOutcome::Found(raw)) => {
                 let version = tool_version(tldr, &["--version"]);
                 return Ok(build_tldr_explanation(&query.command, &raw, version));
             }
-            Ok(None) => ran_without_page = true,
+            Ok(TldrOutcome::NotFound) => ran_without_page = true,
+            Ok(TldrOutcome::UnsupportedClient) => {
+                last_error = Some(format!(
+                    "`{}` does not support an offline cache-only lookup flag",
+                    tldr.display()
+                ));
+            }
             Err(err) => last_error = Some(err.to_string()),
         }
     }
@@ -670,6 +677,7 @@ fn lookup_query_with_tools(
 struct ToolRun {
     success: bool,
     stdout: String,
+    stderr: String,
 }
 
 fn run_man(program: &Path, command: &str) -> io::Result<Option<String>> {
@@ -681,21 +689,44 @@ fn run_man(program: &Path, command: &str) -> io::Result<Option<String>> {
     }
 }
 
-fn run_tldr(program: &Path, command: &str) -> io::Result<Option<String>> {
-    // `--offline` guarantees the tldr client only reads its cache instead of
-    // attempting a network refresh, which also keeps lookups local-only.
+enum TldrOutcome {
+    Found(String),
+    NotFound,
+    UnsupportedClient,
+}
+
+/// Detects the cache-only lookup flag supported by the installed tldr client.
+/// tealdeer uses `--no-auto-update` while tlrc and other clients use
+/// `--offline`. Returns `None` when the client supports neither, so callers can
+/// skip it instead of mistaking the error for a missing page.
+fn tldr_offline_flag(program: &Path) -> io::Result<Option<&'static str>> {
+    let output = run_tool(program, &[OsString::from("--help")])?;
+    let help = format!("{}\n{}", output.stdout, output.stderr);
+    if help.contains("--no-auto-update") {
+        Ok(Some("--no-auto-update"))
+    } else if help.contains("--offline") {
+        Ok(Some("--offline"))
+    } else {
+        Ok(None)
+    }
+}
+
+fn run_tldr(program: &Path, command: &str) -> io::Result<TldrOutcome> {
+    let Some(flag) = tldr_offline_flag(program)? else {
+        return Ok(TldrOutcome::UnsupportedClient);
+    };
     let output = run_tool(
         program,
         &[
-            OsString::from("--offline"),
+            OsString::from(flag),
             OsString::from("--"),
             OsString::from(command),
         ],
     )?;
     if output.success && !output.stdout.trim().is_empty() {
-        Ok(Some(output.stdout))
+        Ok(TldrOutcome::Found(output.stdout))
     } else {
-        Ok(None)
+        Ok(TldrOutcome::NotFound)
     }
 }
 
@@ -737,6 +768,7 @@ fn run_tool(program: &Path, args: &[OsString]) -> io::Result<ToolRun> {
     Ok(ToolRun {
         success: output.status.success(),
         stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
     })
 }
 
@@ -1005,8 +1037,9 @@ printf 'NAME\n       demo - demonstrate the demo\n\nSYNOPSIS\n       demo [OPTIO
         let tldr = write_fake_tool(
             &dir,
             "tldr",
-            r#"if [ "$1" = "--version" ]; then echo "tldr 1.2.3"; exit 0; fi
-if [ "$1" != "--offline" ]; then exit 2; fi
+            r#"if [ "$1" = "--version" ]; then echo "tealdeer 1.6.1"; exit 0; fi
+if [ "$1" = "--help" ]; then printf 'Options:\n  --no-auto-update  Do not auto-update\n'; exit 0; fi
+if [ "$1" != "--no-auto-update" ]; then exit 2; fi
 printf '# demo\n\n> Demo command.\n\n- Run it:\n\n`demo`\n'
 "#,
         );
@@ -1016,9 +1049,46 @@ printf '# demo\n\n> Demo command.\n\n- Run it:\n\n`demo`\n'
         };
         let explanation = lookup_command_with_tools("demo", &tools).unwrap();
         assert_eq!(explanation.source, DocSource::Tldr);
-        assert_eq!(explanation.version.as_deref(), Some("tldr 1.2.3"));
+        assert_eq!(explanation.version.as_deref(), Some("tealdeer 1.6.1"));
         assert_eq!(explanation.title.as_deref(), Some("demo"));
         assert!(explanation.body.contains("`demo`"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn supports_tlrc_offline_flag_and_skips_unsupported_clients() {
+        let dir =
+            std::env::temp_dir().join(format!("repterm-manpages-tlrc-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let tldr = write_fake_tool(
+            &dir,
+            "tldr",
+            r#"if [ "$1" = "--help" ]; then printf 'Usage: tldr [OPTIONS] <COMMAND>\n  --offline  Read cache only\n'; exit 0; fi
+if [ "$1" != "--offline" ]; then exit 2; fi
+printf '# demo\n\n> Demo command.\n'
+"#,
+        );
+        let tools = ToolPaths {
+            man: Some(PathBuf::from("/bin/false")),
+            tldr: Some(tldr),
+        };
+        let explanation = lookup_command_with_tools("demo", &tools).unwrap();
+        assert_eq!(explanation.source, DocSource::Tldr);
+
+        let unsupported = write_fake_tool(
+            &dir,
+            "tldr-unsupported",
+            r#"if [ "$1" = "--help" ]; then echo "no offline flags"; exit 0; fi
+exit 2
+"#,
+        );
+        let tools = ToolPaths {
+            man: None,
+            tldr: Some(unsupported),
+        };
+        let error = lookup_command_with_tools("demo", &tools).unwrap_err();
+        assert!(matches!(error, ExplainError::Failed(_)));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

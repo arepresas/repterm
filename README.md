@@ -228,11 +228,12 @@ version when the tool reports one.
 
 Local requirements are the system `man` command (for example man-db) with the
 desired man pages installed, plus optionally a `tldr` client such as tealdeer
-with cached pages. `tldr` is only invoked with `--offline`, so it reads its
-local cache and never refreshes over the network. Lookups never execute the
-selected command, reject shell operators and control characters, and run the
-documentation tools directly without a shell. Output is sanitized and bounded
-before it is rendered.
+with cached pages. `tldr` is invoked in its client's cache-only mode
+(`--no-auto-update` for tealdeer, `--offline` for tlrc), so it reads its local
+cache and never refreshes over the network; clients that support neither flag
+are skipped. Lookups never execute the selected command, reject shell
+operators and control characters, and run the documentation tools directly
+without a shell. Output is sanitized and bounded before it is rendered.
 
 Missing tools or missing pages show actionable install/search guidance instead
 of failing silently. AI explanation remains a separate explicit action: the

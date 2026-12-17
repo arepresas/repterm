@@ -54,6 +54,8 @@ impl App {
             .unwrap_or_default();
         let selected = selection.trim();
         self.command_explain.open = true;
+        self.command_explain.seq = self.command_explain.seq.wrapping_add(1);
+        self.command_explain.loading = false;
         if selected.is_empty() {
             self.command_explain.result = None;
             self.command_explain.focus = true;
@@ -68,6 +70,7 @@ impl App {
     fn start_command_explain(&mut self, ctx: &egui::Context) {
         let input = self.command_explain.input.trim().to_owned();
         if input.is_empty() {
+            self.command_explain.seq = self.command_explain.seq.wrapping_add(1);
             self.command_explain.loading = false;
             self.command_explain.result = Some(Err(ExplainError::EmptyInput));
             ctx.request_repaint();
