@@ -28,6 +28,7 @@ pub use repterm_core::gitinfo;
 pub use repterm_core::jobs;
 pub use repterm_core::llm;
 pub use repterm_core::notifications;
+pub use repterm_core::recording;
 pub use repterm_core::safe_fs;
 pub use repterm_core::sandbox;
 pub use repterm_core::shell;

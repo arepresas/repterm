@@ -41,6 +41,7 @@ upstream and add new ones in the same PR that introduces them.
 | Host-managed links | repterm linkifies the terminal grid itself and opens files, URLs and issue references. Ctrl/Cmd+Click is reserved for the host instead of starting a selection, while mouse-capturing TUIs keep receiving it. | `src/view.rs` |
 | Idle cursor-blink scheduling | The cursor blink timer only schedules repaints for the focused pane while the window is visible and sleeps until the next blink phase instead of polling every 250 ms unconditionally. | `src/view.rs` |
 | Spawn environment overrides | repterm starts a new tab inside an explicitly loaded project environment without changing the process-wide environment or exposing values in argv. | `src/backend/settings.rs`, `src/backend/mod.rs` |
+| Raw PTY output tap | repterm records opt-in asciicast sessions from the active pane. A tee wrapper observes bytes read from the PTY before the terminal parser without changing shell behavior; it is inactive unless a recording is running. `terminal_size()` exposes the current grid size for resize events. Adds `polling` as a direct dependency to delegate the PTY wrapper's poller hooks. | `Cargo.toml`, `src/backend/mod.rs` |
 
 Tests for every patch live in the same files (`prompt_preservation_tests`,
 `ctrl_u_sends_ctrl_u_byte`, `pointer_route_tests`, `bang_edit_tests`, `blink_tests` (in `src/view.rs`),

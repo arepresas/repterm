@@ -48,6 +48,7 @@ impl App {
             .unwrap_or_else(|| "no tab".to_owned());
         let environment = self.project_env_footer_label();
         let broadcast = self.tabs.broadcast_active().then_some("BROADCAST");
+        let recording = self.recording_indicator();
         let model = self.tabs.chat_open().then(|| {
             if self.settings.model.trim().is_empty() {
                 "AI no model".to_owned()
@@ -81,6 +82,9 @@ impl App {
                         }
                         if let Some(broadcast) = broadcast {
                             footer_text(ui, broadcast);
+                        }
+                        if let Some(recording) = &recording {
+                            footer_text(ui, recording);
                         }
                     });
                 });

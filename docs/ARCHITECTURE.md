@@ -32,6 +32,7 @@ targets and lets its tests run in a crate with no GUI dependencies.
 | `crates/repterm-core/src/jobs.rs` | `repterm-core` | Bounded non-PTY background workers, cancellation, queue saturation, and shutdown |
 | `crates/repterm-core/src/llm.rs` | `repterm-core` | LLM request building, streaming, and provider transport |
 | `crates/repterm-core/src/notifications.rs` | `repterm-core` | Desktop notification policy and delivery helpers |
+| `crates/repterm-core/src/recording.rs` | `repterm-core` | Opt-in asciicast v2 recording events, streaming UTF-8, redaction and private file writes |
 | `crates/repterm-core/src/safe_fs.rs` | `repterm-core` | No-follow filesystem operations for agent tools |
 | `crates/repterm-core/src/sandbox.rs` | `repterm-core` | Bubblewrap command construction and sandbox policy |
 | `crates/repterm-core/src/shell.rs` | `repterm-core` | Shell discovery, command args, and OSC setup commands |
@@ -100,6 +101,7 @@ commands cannot keep the process alive.
 | `src/app/settings.rs` | Settings dialog/form (`SettingsForm` owns form-only state), model loading, save/cancel flow | Settings fields or validation change |
 | `src/app/ssh_picker.rs` | SSH host picker, startup command, remote marker opt-in | SSH selection or connection UI changes |
 | `src/app/container_panel/` | Container and Kubernetes panel state, tabs, confirmations, and command-tab opening | Container/kubectl workflow changes |
+| `src/app/recording.rs` | Active pane recording lifecycle, review/redaction dialog and save notice | Recording UI or storage flow changes |
 
 Supporting modules outside `src/app/` keep their existing responsibilities:
 
