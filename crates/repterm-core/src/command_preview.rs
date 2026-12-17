@@ -222,13 +222,16 @@ impl PreviewAnalysis {
 /// hidden behind shell chaining or escaping is refused instead of executed
 /// without confirmation.
 pub fn mentions_risky_command(command: &str) -> bool {
-    command.split([';', '&', '|', '\n', '\r']).any(|segment| {
-        let first = segment.split_whitespace().next().unwrap_or("");
-        matches!(
-            program_base(first.trim_matches(['\'', '"', '\\'])),
-            "rm" | "find" | "git"
-        )
-    })
+    command
+        .split(|ch: char| {
+            ch.is_whitespace()
+                || matches!(
+                    ch,
+                    ';' | '&' | '|' | '\n' | '\r' | '(' | ')' | '{' | '}' | '$' | '`'
+                )
+        })
+        .map(|token| token.replace(['\'', '"', '\\'], ""))
+        .any(|token| matches!(program_base(&token), "rm" | "find" | "git"))
 }
 
 /// Analyzes a shell command without executing it.
@@ -586,7 +589,6 @@ fn scan_scope(root: &Path) -> ScopeEstimate {
 
 fn collect_snapshot(path: &Path, relative: &Path, out: &mut Vec<String>, limit: usize) {
     if out.len() >= limit {
-        out.push(format!("... snapshot truncated at {limit} entries"));
         return;
     }
     out.push(metadata_snapshot(path, relative));
@@ -612,6 +614,12 @@ fn collect_snapshot(path: &Path, relative: &Path, out: &mut Vec<String>, limit: 
         .collect();
     children.sort_by(|left, right| left.0.cmp(&right.0));
     for (name, child) in children {
+        if out.len() >= limit {
+            if out.len() == limit {
+                out.push(format!("... snapshot truncated at {limit} entries"));
+            }
+            break;
+        }
         collect_snapshot(&child, &relative.join(name), out, limit);
     }
 }
@@ -690,6 +698,7 @@ fn analyze_rm(
     let mut recursive = false;
     let mut force = false;
     let mut interactive = false;
+    let mut remove_empty_dirs = false;
     let mut paths: Vec<String> = Vec::new();
     let mut options_done = false;
     for arg in args {
@@ -704,7 +713,8 @@ fn analyze_rm(
                 "--interactive" | "--interactive=once" | "--interactive=always" => {
                     interactive = true
                 }
-                "--verbose" | "--dir" | "--one-file-system" => {}
+                "--dir" => remove_empty_dirs = true,
+                "--verbose" | "--one-file-system" => {}
                 other => {
                     return Err(format!("rm option {:?} is not supported by preview", other));
                 }
@@ -717,7 +727,8 @@ fn analyze_rm(
                     'r' | 'R' => recursive = true,
                     'f' => force = true,
                     'i' | 'I' => interactive = true,
-                    'd' | 'v' => {}
+                    'd' => remove_empty_dirs = true,
+                    'v' => {}
                     other => {
                         return Err(format!("rm flag '-{other}' is not supported by preview"));
                     }
@@ -756,7 +767,7 @@ fn analyze_rm(
         // Never recurse through the entire filesystem from the UI thread for a
         // root target; the exact target is already known.
         let target = probe_target(&path, recursive && !is_root);
-        if target.kind == TargetKind::Directory && !recursive {
+        if target.kind == TargetKind::Directory && !recursive && !remove_empty_dirs {
             warnings.push(format!(
                 "{} is a directory; rm without -r will fail on it",
                 target.quoted()

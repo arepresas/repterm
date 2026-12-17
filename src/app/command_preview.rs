@@ -90,7 +90,13 @@ impl App {
             (enter, editing)
         });
         let (has_enter, editing) = frame_input;
-        if !has_enter || editing {
+        if !has_enter {
+            return;
+        }
+        if editing {
+            ctx.input_mut(|input| {
+                input.events.retain(|event| !is_submit_key(event));
+            });
             return;
         }
         let Some(pane_id) = self.tabs.active_pane_id() else {
@@ -100,6 +106,16 @@ impl App {
             return;
         }
         let Some(command) = self.tabs.pane_command_input_line(pane_id) else {
+            if self
+                .tabs
+                .pane_ghost_input_line(pane_id)
+                .is_some_and(|line| !line.trim().is_empty())
+            {
+                ctx.input_mut(|input| {
+                    input.events.retain(|event| !is_submit_key(event));
+                });
+                ctx.request_repaint();
+            }
             return;
         };
         if command.trim().is_empty() {
