@@ -44,6 +44,9 @@ impl App {
         self.ssh_picker = None;
         self.palette.open = false;
         self.history.palette.open = false;
+        self.system.open = false;
+        self.ports.open = false;
+        self.containers.open = false;
         if self.search.open {
             self.search.close();
         }

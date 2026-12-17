@@ -554,15 +554,20 @@ pub fn bound_output(text: &str, max_lines: usize, max_chars: usize) -> String {
             truncated = true;
             break;
         }
-        let line = clip_chars(raw_line, MAX_LINE_CHARS);
-        let line_len = line.chars().count();
         let separator = usize::from(!lines.is_empty());
-        if used_chars + separator + line_len > max_chars {
+        let remaining = max_chars.saturating_sub(used_chars + separator);
+        if remaining == 0 {
             truncated = true;
             break;
         }
+        let line = clip_chars(raw_line, MAX_LINE_CHARS.min(remaining));
+        let line_len = line.chars().count();
         used_chars += separator + line_len;
         lines.push(line);
+        if line_len == remaining && raw_line.chars().count() > remaining {
+            truncated = true;
+            break;
+        }
     }
 
     if truncated && max_lines >= 2 && max_chars > marker_chars {
@@ -947,6 +952,10 @@ mod tests {
         let long_line = "a".repeat(MAX_LINE_CHARS + 50);
         let clipped = bound_output(&long_line, 10, MAX_OUTPUT_CHARS);
         assert!(clipped.chars().count() <= MAX_LINE_CHARS);
+
+        let tiny = bound_output("abcdefgh", 10, 4);
+        assert_eq!(tiny, "abc…");
+        assert_eq!(tiny.chars().count(), 4);
     }
 
     #[test]
