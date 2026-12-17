@@ -17,6 +17,7 @@ pub use repterm_core::exec;
 pub use repterm_core::gitinfo;
 pub use repterm_core::jobs;
 pub use repterm_core::llm;
+pub use repterm_core::manpages;
 pub use repterm_core::notifications;
 pub use repterm_core::safe_fs;
 pub use repterm_core::sandbox;

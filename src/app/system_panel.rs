@@ -145,6 +145,7 @@ impl App {
         }
         self.ports.open = false;
         self.containers.open = false;
+        self.command_explain.open = false;
         self.system.open = true;
         self.system.systemd = procs::systemd_available();
         if self.system.processes.is_empty() && !self.system.process_loading {
