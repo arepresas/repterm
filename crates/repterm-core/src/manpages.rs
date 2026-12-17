@@ -756,7 +756,7 @@ fn run_tool(program: &Path, args: &[OsString]) -> io::Result<ToolRun> {
         .env("PAGER", "cat")
         .env("MANPAGER", "cat")
         .env("MANWIDTH", "78")
-        .env("MAN_KEEP_FORMATTING", "0")
+        .env_remove("MAN_KEEP_FORMATTING")
         .env("GROFF_NO_SGR", "1")
         .env("NO_COLOR", "1")
         .env("TERM", "dumb")
