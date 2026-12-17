@@ -1393,22 +1393,45 @@ impl Tabs {
             return None;
         }
         let cursor = content.grid.cursor.point;
-        input_line_from_cells(
-            cursor.line.0,
-            cursor.column.0,
-            content.grid.display_iter().map(|indexed| {
-                (
-                    indexed.point.line.0,
-                    indexed.point.column.0,
-                    indexed.c,
-                    indexed
-                        .cell
-                        .flags
-                        .contains(alacritty_terminal::term::cell::Flags::WIDE_CHAR_SPACER),
-                )
-            }),
-            require_end,
-        )
+        // A long command wraps onto continuation rows marked by WRAPLINE on
+        // the last cell of the preceding row. Start from the first row of the
+        // logical line so the full typed command is reconstructed.
+        let top = content.grid.topmost_line().0;
+        let last_column = content.grid.last_column();
+        let mut start_line = cursor.line.0;
+        while start_line > top {
+            let previous = start_line - 1;
+            if content.grid[Line(previous)][last_column]
+                .flags
+                .contains(Flags::WRAPLINE)
+            {
+                start_line = previous;
+            } else {
+                break;
+            }
+        }
+        let cells = content.grid.display_iter().map(|indexed| {
+            (
+                indexed.point.line.0,
+                indexed.point.column.0,
+                indexed.c,
+                indexed
+                    .cell
+                    .flags
+                    .contains(alacritty_terminal::term::cell::Flags::WIDE_CHAR_SPACER),
+            )
+        });
+        if start_line == cursor.line.0 {
+            input_line_from_cells(cursor.line.0, cursor.column.0, cells, require_end)
+        } else {
+            input_line_from_wrapped_cells(
+                start_line,
+                cursor.line.0,
+                cursor.column.0,
+                cells,
+                require_end,
+            )
+        }
     }
 
     fn pane(&self, pane_id: u64) -> Option<&Pane> {
@@ -1751,16 +1774,36 @@ fn input_line_from_cells<I>(
 where
     I: IntoIterator<Item = (i32, usize, char, bool)>,
 {
-    let mut cells: Vec<(usize, char)> = cells
+    input_line_from_wrapped_cells(cursor_line, cursor_line, cursor_column, cells, require_end)
+}
+
+/// Like [`input_line_from_cells`], but joins every physical row from
+/// `start_line` through `cursor_line` so a wrapped command is returned whole.
+fn input_line_from_wrapped_cells<I>(
+    start_line: i32,
+    cursor_line: i32,
+    cursor_column: usize,
+    cells: I,
+    require_end: bool,
+) -> Option<String>
+where
+    I: IntoIterator<Item = (i32, usize, char, bool)>,
+{
+    let mut cells: Vec<(i32, usize, char)> = cells
         .into_iter()
-        .filter(|(line_index, _, _, spacer)| *line_index == cursor_line && !*spacer)
-        .map(|(_, column, ch, _)| (column, ch))
+        .filter(|(line_index, _, _, spacer)| {
+            *line_index >= start_line && *line_index <= cursor_line && !*spacer
+        })
+        .map(|(line_index, column, ch, _)| (line_index, column, ch))
         .collect();
-    cells.sort_unstable_by_key(|(column, _)| *column);
+    cells.sort_unstable_by_key(|(line_index, column, _)| (*line_index, *column));
     if require_end {
         let after_cursor = cursor_column.saturating_add(1);
-        let editing_near_cursor = cells.iter().any(|(column, ch)| {
-            *column >= cursor_column && *column <= after_cursor && !ch.is_whitespace()
+        let editing_near_cursor = cells.iter().any(|(line_index, column, ch)| {
+            *line_index == cursor_line
+                && *column >= cursor_column
+                && *column <= after_cursor
+                && !ch.is_whitespace()
         });
         if editing_near_cursor {
             return None;
@@ -1769,8 +1812,10 @@ where
     Some(
         cells
             .into_iter()
-            .filter(|(column, _)| *column < cursor_column)
-            .map(|(_, ch)| ch)
+            .filter(|(line_index, column, _)| {
+                *line_index < cursor_line || (*line_index == cursor_line && *column < cursor_column)
+            })
+            .map(|(_, _, ch)| ch)
             .collect(),
     )
 }

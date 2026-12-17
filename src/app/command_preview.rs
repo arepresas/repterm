@@ -106,16 +106,9 @@ impl App {
             return;
         }
         let Some(command) = self.tabs.pane_command_input_line(pane_id) else {
-            if self
-                .tabs
-                .pane_ghost_input_line(pane_id)
-                .is_some_and(|line| !line.trim().is_empty())
-            {
-                ctx.input_mut(|input| {
-                    input.events.retain(|event| !is_submit_key(event));
-                });
-                ctx.request_repaint();
-            }
+            // Never consume Enter without showing a card: if the input line
+            // cannot be reconstructed (multiline paste, unknown prompt prefix,
+            // or mid-line editing), let the shell receive the key unchanged.
             return;
         };
         if command.trim().is_empty() {

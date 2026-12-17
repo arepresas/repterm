@@ -217,21 +217,113 @@ impl PreviewAnalysis {
     }
 }
 
-/// Whether the command line mentions a previewed program in any chained
-/// segment. This is deliberately coarser than [`analyze`] so a risky command
-/// hidden behind shell chaining or escaping is refused instead of executed
-/// without confirmation.
+/// Whether the command line contains a previewed command in any chained
+/// segment. Each segment's program and subcommand/tests are inspected so
+/// benign pipelines such as `git log | head` or read-only `find` pipelines are
+/// not refused, while a risky command hidden behind chaining or escaping is
+/// still refused instead of executed without confirmation.
 pub fn mentions_risky_command(command: &str) -> bool {
-    command
+    command_segments(command)
+        .iter()
+        .any(|segment| segment_is_risky(segment))
+}
+
+/// Splits a command line into simple-command candidates at shell control
+/// operators outside quotes, and at command substitutions inside double
+/// quotes. This is lexical only; each candidate is either parsed strictly or
+/// inspected conservatively.
+fn command_segments(command: &str) -> Vec<String> {
+    let mut segments = Vec::new();
+    let mut current = String::new();
+    let mut quote: Option<char> = None;
+    let mut chars = command.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match quote {
+            Some('\'') => {
+                if ch == '\'' {
+                    quote = None;
+                }
+                current.push(ch);
+            }
+            Some('"') => {
+                if ch == '"' {
+                    quote = None;
+                    current.push(ch);
+                } else if ch == '`' || (ch == '$' && chars.peek() == Some(&'(')) {
+                    // Command substitution inside double quotes still executes.
+                    segments.push(std::mem::take(&mut current));
+                    current.push(ch);
+                } else {
+                    current.push(ch);
+                }
+            }
+            Some(_) => unreachable!(),
+            None => match ch {
+                '\'' | '"' => {
+                    quote = Some(ch);
+                    current.push(ch);
+                }
+                '`' | ';' | '|' | '&' | '\n' | '\r' | '(' | ')' | '{' | '}' => {
+                    segments.push(std::mem::take(&mut current));
+                }
+                _ => current.push(ch),
+            },
+        }
+    }
+    segments.push(current);
+    segments
+}
+
+fn is_find_risky_token(token: &str) -> bool {
+    matches!(token, "-delete" | "-exec" | "-execdir" | "-ok" | "-okdir")
+}
+
+fn parsed_invocation_is_risky(program: &str, args: &[String]) -> bool {
+    match program_base(program) {
+        "rm" => true,
+        "find" => args.iter().any(|arg| is_find_risky_token(arg)),
+        "git" => match args.first().map(String::as_str) {
+            Some("checkout" | "switch" | "restore") => true,
+            // Global options before the subcommand are refused by analysis;
+            // still detect the risky subcommand after them.
+            Some(first) if first.starts_with('-') => args
+                .iter()
+                .any(|arg| matches!(arg.as_str(), "checkout" | "switch" | "restore")),
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+fn segment_is_risky(segment: &str) -> bool {
+    if let Ok(parsed) = parse_simple_command(segment) {
+        return parsed_invocation_is_risky(&parsed.program, &parsed.args);
+    }
+    // Shell syntax or escapes make strict parsing fail. Inspect the leading
+    // word conservatively so chained/escaped risky invocations are refused.
+    let words: Vec<String> = segment
         .split(|ch: char| {
             ch.is_whitespace()
                 || matches!(
                     ch,
-                    ';' | '&' | '|' | '<' | '>' | '\n' | '\r' | '(' | ')' | '{' | '}' | '$' | '`'
+                    ';' | '&' | '|' | '<' | '>' | '(' | ')' | '{' | '}' | '`' | '$' | '\'' | '"'
                 )
         })
-        .map(|token| token.replace(['\'', '"', '\\'], ""))
-        .any(|token| matches!(program_base(&token), "rm" | "find" | "git"))
+        .map(|token| token.replace('\\', ""))
+        .filter(|token| !token.is_empty())
+        .collect();
+    let Some(program) = words.first() else {
+        return false;
+    };
+    match program_base(program) {
+        "rm" => true,
+        "find" => words.iter().skip(1).any(|token| is_find_risky_token(token)),
+        "git" => words
+            .iter()
+            .skip(1)
+            .any(|token| matches!(token.as_str(), "checkout" | "switch" | "restore")),
+        _ => false,
+    }
 }
 
 /// Analyzes a shell command without executing it.
@@ -912,6 +1004,7 @@ fn analyze_find(
                         pattern
                     ));
                 }
+                validate_glob_pattern(pattern)?;
                 spec.name_patterns.push((pattern.clone(), arg == "-iname"));
             }
             "-type" => {
@@ -1142,6 +1235,55 @@ fn matches_find(path: &Path, kind: char, spec: &FindSpec) -> bool {
     })
 }
 
+/// Rejects glob bracket syntax that [`glob_match`] does not implement, so a
+/// preview cannot list fewer targets than the real `find -delete` deletes.
+fn validate_glob_pattern(pattern: &str) -> Result<(), String> {
+    let chars: Vec<char> = pattern.chars().collect();
+    let mut index = 0;
+    while index < chars.len() {
+        match chars[index] {
+            '\\' => {
+                // A trailing backslash is matched literally by glob_match.
+                index = (index + 2).min(chars.len());
+            }
+            '[' => {
+                let mut cursor = index + 1;
+                if cursor < chars.len() && matches!(chars[cursor], '!' | '^') {
+                    cursor += 1;
+                }
+                // A `]` immediately after `[` or the negation is a literal
+                // member, not the end of the bracket expression.
+                if cursor < chars.len() && chars[cursor] == ']' {
+                    cursor += 1;
+                }
+                let Some(close) = (cursor..chars.len()).find(|&pos| {
+                    if matches!(chars[pos], '\\' | '[') {
+                        return false;
+                    }
+                    chars[pos] == ']'
+                }) else {
+                    return Err(format!(
+                        "find glob pattern {:?} has an unsupported or unclosed bracket expression",
+                        pattern
+                    ));
+                };
+                if chars[cursor..close]
+                    .iter()
+                    .any(|ch| matches!(ch, '\\' | '['))
+                {
+                    return Err(format!(
+                        "find glob pattern {:?} uses POSIX bracket classes or escapes that are not previewed",
+                        pattern
+                    ));
+                }
+                index = close + 1;
+            }
+            _ => index += 1,
+        }
+    }
+    Ok(())
+}
+
 fn glob_match(pattern: &str, text: &str) -> bool {
     fn rec(pattern: &[char], text: &[char]) -> bool {
         match pattern.first() {
@@ -1169,10 +1311,20 @@ fn glob_match(pattern: &str, text: &str) -> bool {
                 text.first() == Some(next) && rec(&pattern[2..], &text[1..])
             }
             Some('[') => {
-                let Some(close) = pattern.iter().skip(1).position(|ch| *ch == ']') else {
+                let mut content_start = 1;
+                if pattern
+                    .get(content_start)
+                    .is_some_and(|ch| matches!(ch, '!' | '^'))
+                {
+                    content_start += 1;
+                }
+                if pattern.get(content_start) == Some(&']') {
+                    content_start += 1;
+                }
+                let Some(close) = (content_start..pattern.len()).find(|&pos| pattern[pos] == ']')
+                else {
                     return text.first() == Some(&'[') && rec(&pattern[1..], &text[1..]);
                 };
-                let close = close + 1;
                 let Some(&ch) = text.first() else {
                     return false;
                 };
@@ -1658,6 +1810,7 @@ fn git_checkout_branch(
     let mut warnings = Vec::new();
     let dirty = git_dirty_paths(cwd);
     let changed_set: BTreeSet<String> = changed_paths.iter().cloned().collect();
+    let target_paths = git_tree_paths(cwd, &target_commit);
     let mut conflicts = Vec::new();
     for (path, status) in &dirty {
         if changed_set.contains(path) {
@@ -1666,7 +1819,9 @@ fn git_checkout_branch(
                 status,
                 shell_quote(path)
             ));
-        } else if status == "untracked" && git_tree_contains(cwd, &target_commit, path) {
+        } else if status == "untracked"
+            && untracked_overlaps_target(path, &changed_set, &target_paths)
+        {
             conflicts.push(format!(
                 "untracked file {} would be overwritten",
                 shell_quote(path)
@@ -1771,14 +1926,43 @@ fn git_switch_targets(cwd: &Path, target: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn git_tree_contains(cwd: &Path, commit: &str, path: &str) -> bool {
+fn git_tree_paths(cwd: &Path, commit: &str) -> Vec<String> {
     git_output(cwd, &["ls-tree", "-r", "--name-only", "-z", commit])
         .map(|bytes| {
             bytes
                 .split(|byte| *byte == 0)
-                .any(|entry| entry == path.as_bytes())
+                .filter(|entry| !entry.is_empty())
+                .map(|entry| String::from_utf8_lossy(entry).into_owned())
+                .collect()
         })
-        .unwrap_or(false)
+        .unwrap_or_default()
+}
+
+/// Whether two repository-relative paths are equal or one contains the other
+/// at a path-component boundary (`foo` vs `foo/bar`).
+fn paths_overlap(left: &str, right: &str) -> bool {
+    let prefix = |ancestor: &str, path: &str| {
+        path.len() > ancestor.len()
+            && path.starts_with(ancestor)
+            && path.as_bytes().get(ancestor.len()) == Some(&b'/')
+    };
+    left == right || prefix(left, right) || prefix(right, left)
+}
+
+/// An untracked path conflicts when the target tree adds the same path, a
+/// path below it, or one of its ancestor directories replaces an untracked
+/// file. Any overlapping path changed between the two commits is included too.
+fn untracked_overlaps_target(
+    path: &str,
+    changed_set: &BTreeSet<String>,
+    target_paths: &[String],
+) -> bool {
+    changed_set
+        .iter()
+        .any(|changed| paths_overlap(path, changed))
+        || target_paths
+            .iter()
+            .any(|target| paths_overlap(path, target))
 }
 
 /// Returns `(path, status)` for tracked changes and `"untracked"` for
@@ -2156,6 +2340,38 @@ mod tests {
             analyze("echo rm -rf /", Path::new(".")),
             PreviewAnalysis::NotApplicable
         );
+        assert_eq!(
+            analyze("git log | head", Path::new(".")),
+            PreviewAnalysis::NotApplicable
+        );
+        assert_eq!(
+            analyze("find . -name '*.rs' | head", Path::new(".")),
+            PreviewAnalysis::NotApplicable
+        );
+        assert_eq!(
+            analyze("git add *.rs", Path::new(".")),
+            PreviewAnalysis::NotApplicable
+        );
+        assert!(matches!(
+            analyze("git log | git checkout main", Path::new(".")),
+            PreviewAnalysis::Unsupported { .. }
+        ));
+    }
+
+    #[test]
+    fn find_rejects_unsupported_bracket_syntax() {
+        let dir = temp_dir("find-glob");
+        std::fs::write(dir.join("a1.tmp"), "x").unwrap();
+        for command in [
+            "find . -name '*[[:digit:]]*' -delete",
+            "find . -name '[[:alpha:]]*' -delete",
+        ] {
+            assert!(
+                matches!(analyze(command, &dir), PreviewAnalysis::Unsupported { .. }),
+                "{command}"
+            );
+        }
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
@@ -2373,11 +2589,75 @@ mod tests {
     }
 
     #[test]
+    fn git_checkout_warns_on_untracked_prefix_conflicts() {
+        let run = |dir: &Path, args: &[&str]| {
+            let status = Command::new("git")
+                .current_dir(dir)
+                .args(args)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("HOME", dir)
+                .env("GIT_AUTHOR_NAME", "Test")
+                .env("GIT_AUTHOR_EMAIL", "test@example.test")
+                .env("GIT_COMMITTER_NAME", "Test")
+                .env("GIT_COMMITTER_EMAIL", "test@example.test")
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {args:?}");
+        };
+
+        // Untracked file `foo` vs target adding `foo/bar`.
+        let dir = temp_dir("git-untracked-child");
+        init_git(&dir);
+        run(&dir, &["checkout", "-q", "-b", "feature"]);
+        std::fs::create_dir_all(dir.join("foo")).unwrap();
+        std::fs::write(dir.join("foo/bar"), "tracked\n").unwrap();
+        run(&dir, &["add", "foo/bar"]);
+        run(&dir, &["commit", "-q", "-m", "add foo/bar"]);
+        run(&dir, &["checkout", "-q", "main"]);
+        std::fs::write(dir.join("foo"), "untracked\n").unwrap();
+        let preview = ready("git checkout -f feature", &dir);
+        assert!(
+            preview
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("untracked file") && warning.contains("foo")),
+            "{:?}",
+            preview.warnings
+        );
+        std::fs::remove_dir_all(&dir).ok();
+
+        // Untracked directory file `foo/x` vs target adding file `foo`.
+        let dir = temp_dir("git-untracked-parent");
+        init_git(&dir);
+        run(&dir, &["checkout", "-q", "-b", "feature"]);
+        std::fs::write(dir.join("foo"), "tracked\n").unwrap();
+        run(&dir, &["add", "foo"]);
+        run(&dir, &["commit", "-q", "-m", "add foo"]);
+        run(&dir, &["checkout", "-q", "main"]);
+        std::fs::create_dir_all(dir.join("foo")).unwrap();
+        std::fs::write(dir.join("foo/x"), "untracked\n").unwrap();
+        let preview = ready("git checkout -f feature", &dir);
+        assert!(
+            preview
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("untracked file") && warning.contains("foo/x")),
+            "{:?}",
+            preview.warnings
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
     fn glob_matching_supports_wildcards_and_classes() {
         assert!(glob_match("*.tmp", "a.tmp"));
         assert!(!glob_match("*.tmp", "a.txt"));
         assert!(glob_match("file?.txt", "file1.txt"));
         assert!(glob_match("[ab]*.log", "b.log"));
         assert!(!glob_match("[!ab]*.log", "a.log"));
+        assert!(glob_match("[]a]*.tmp", "]x.tmp"));
+        assert!(glob_match("[]a]*.tmp", "ax.tmp"));
+        assert!(!glob_match("[!]]*", "].tmp"));
+        assert!(glob_match("[!]]*", "a.tmp"));
     }
 }
