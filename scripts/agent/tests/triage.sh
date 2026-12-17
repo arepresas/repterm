@@ -546,7 +546,7 @@ run_triage "publish-already-backlog" publish --issue 80 --title '[Bug]: stale ta
   --body-file "$TMP/bug-missing.md"
 if [ "$RC" -eq 0 ] \
   && logged "labels[]=needs-info" \
-  && ! logged "status=Backlog" \
+  && ! logged "-X PATCH" \
   && logged "comments"; then
   pass "publish treats an issue already in Backlog as parked and skips the status PATCH"
 else
