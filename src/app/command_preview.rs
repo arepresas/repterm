@@ -9,7 +9,7 @@ use std::path::PathBuf;
 pub(super) struct PendingCommandPreview {
     pub pane_id: u64,
     pub tab_id: u64,
-    pub cwd: PathBuf,
+    pub cwd: Option<PathBuf>,
     /// The exact text currently in the shell's editable buffer. Confirming
     /// sends Enter only; the command text is never rewritten.
     pub command: String,
@@ -17,22 +17,38 @@ pub(super) struct PendingCommandPreview {
     pub refresh_notice: Option<String>,
 }
 
-fn is_plain_enter(event: &egui::Event) -> bool {
-    matches!(
-        event,
+/// Every key egui_term maps to CR/LF and therefore treats as submitting the
+/// shell's current input line.
+fn is_submit_key(event: &egui::Event) -> bool {
+    match event {
         egui::Event::Key {
             key: egui::Key::Enter,
             pressed: true,
             modifiers,
             ..
-        } if modifiers.is_none()
-    )
+        } => {
+            !modifiers.alt && !modifiers.mac_cmd && (modifiers.is_none() || modifiers.shift_only())
+        }
+        egui::Event::Key {
+            key: egui::Key::M | egui::Key::J,
+            pressed: true,
+            modifiers,
+            ..
+        } => modifiers.ctrl && !modifiers.alt && !modifiers.mac_cmd,
+        _ => false,
+    }
 }
 
 impl App {
-    /// Intercepts a plain Enter at the active local shell prompt when command
-    /// preview is enabled and the submitted line belongs to the supported
-    /// risky set. The Enter event is removed so the analyzed command is not
+    fn verified_pane_cwd(&self, pane_id: u64) -> Option<PathBuf> {
+        self.tabs
+            .pane_verified_cwd(pane_id)
+            .map(|path| std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf()))
+    }
+
+    /// Intercepts an Enter submission at the active local shell prompt when
+    /// command preview is enabled and the submitted line belongs to the
+    /// supported risky set. The event is removed so the analyzed command is not
     /// executed until the user confirms.
     pub(super) fn maybe_intercept_command_preview(
         &mut self,
@@ -49,8 +65,22 @@ impl App {
         {
             return;
         }
+        // Prompt hooks carry the verified shell cwd. Drain pending markers
+        // before analyzing so a just-finished `cd` cannot leave it stale.
+        if let Some(pane_id) = self.tabs.active_pane_id() {
+            let threshold = self
+                .settings
+                .notify_threshold_secs
+                .map(std::time::Duration::from_secs);
+            for task in self
+                .tabs
+                .refresh_task_state(pane_id, threshold, std::time::Instant::now())
+            {
+                self.notify_task(task);
+            }
+        }
         let frame_input = ctx.input(|input| {
-            let enter = input.events.iter().any(is_plain_enter);
+            let enter = input.events.iter().any(is_submit_key);
             let editing = input.events.iter().any(|event| {
                 matches!(
                     event,
@@ -75,24 +105,33 @@ impl App {
         if command.trim().is_empty() {
             return;
         }
-        let Some(cwd) = self
-            .active_cwd()
-            .map(PathBuf::from)
-            .map(|path| std::fs::canonicalize(&path).unwrap_or(path))
-        else {
-            return;
+        let cwd = self.verified_pane_cwd(pane_id);
+        let analysis = match &cwd {
+            Some(cwd) => {
+                let analysis = command_preview::analyze(&command, cwd);
+                if !analysis.is_applicable() {
+                    return;
+                }
+                analysis
+            }
+            None => {
+                if !command_preview::mentions_risky_command(&command) {
+                    return;
+                }
+                PreviewAnalysis::Unsupported {
+                    command: command.clone(),
+                    cwd: PathBuf::new(),
+                    reason: "the shell working directory has not been reported yet; wait for the prompt and try again".to_owned(),
+                }
+            }
         };
-        let analysis = command_preview::analyze(&command, &cwd);
-        if !analysis.is_applicable() {
-            return;
-        }
         let Some(tab_id) = self.tabs.tab_for_pane(pane_id) else {
             return;
         };
-        // Consume the Enter so egui_term writes nothing to the PTY. The typed
-        // text stays in the shell's readline buffer, untouched.
+        // Consume the submission key so egui_term writes nothing to the PTY.
+        // The typed text stays in the shell's readline buffer, untouched.
         ctx.input_mut(|input| {
-            input.events.retain(|event| !is_plain_enter(event));
+            input.events.retain(|event| !is_submit_key(event));
         });
         self.pending_command_preview = Some(PendingCommandPreview {
             pane_id,
@@ -119,7 +158,14 @@ impl App {
         if self.tabs.has_pane(pending.pane_id) {
             if let PreviewAnalysis::Ready(preview) = &pending.analysis {
                 if let Err(reason) = command_preview::revalidate(preview) {
-                    let fresh = command_preview::analyze(&pending.command, &pending.cwd);
+                    let fresh = match &pending.cwd {
+                        Some(cwd) => command_preview::analyze(&pending.command, cwd),
+                        None => PreviewAnalysis::Unsupported {
+                            command: pending.command.clone(),
+                            cwd: PathBuf::new(),
+                            reason: "the shell working directory is still unknown".to_owned(),
+                        },
+                    };
                     pending.analysis = fresh;
                     pending.refresh_notice = Some(reason);
                     self.pending_command_preview = Some(pending);
@@ -132,6 +178,7 @@ impl App {
                 && self.tabs.active() == Some(pending.tab_id)
                 && self.tabs.active_pane_id() == Some(pending.pane_id)
                 && self.tabs.pane_remote(pending.pane_id).is_none()
+                && self.verified_pane_cwd(pending.pane_id) == pending.cwd
                 && self
                     .tabs
                     .pane_command_input_line(pending.pane_id)
@@ -175,7 +222,10 @@ impl App {
             });
             ui.horizontal(|ui| {
                 ui.strong("Directory");
-                ui.monospace(command_preview::quote_path(&pending.cwd));
+                ui.monospace(match &pending.cwd {
+                    Some(cwd) => command_preview::quote_path(cwd),
+                    None => "unknown (shell metadata unavailable)".to_owned(),
+                });
             });
             if let Some(notice) = &pending.refresh_notice {
                 ui.add_space(4.0);

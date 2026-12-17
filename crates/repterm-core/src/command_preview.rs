@@ -217,14 +217,24 @@ impl PreviewAnalysis {
     }
 }
 
+/// Whether the command line mentions a previewed program in any chained
+/// segment. This is deliberately coarser than [`analyze`] so a risky command
+/// hidden behind shell chaining or escaping is refused instead of executed
+/// without confirmation.
+pub fn mentions_risky_command(command: &str) -> bool {
+    command.split([';', '&', '|', '\n', '\r']).any(|segment| {
+        let first = segment.split_whitespace().next().unwrap_or("");
+        matches!(
+            program_base(first.trim_matches(['\'', '"', '\\'])),
+            "rm" | "find" | "git"
+        )
+    })
+}
+
 /// Analyzes a shell command without executing it.
 pub fn analyze(command: &str, cwd: &Path) -> PreviewAnalysis {
     let trimmed = command.trim();
-    if trimmed.is_empty() {
-        return PreviewAnalysis::NotApplicable;
-    }
-    let program = leading_program(trimmed);
-    if !matches!(program.as_str(), "rm" | "find" | "git") {
+    if trimmed.is_empty() || !mentions_risky_command(trimmed) {
         return PreviewAnalysis::NotApplicable;
     }
     let parsed = match parse_simple_command(trimmed) {
@@ -310,12 +320,6 @@ fn quote_os_str(value: &OsStr) -> String {
 
 fn program_base(program: &str) -> &str {
     program.rsplit('/').next().unwrap_or(program)
-}
-
-fn leading_program(command: &str) -> String {
-    let token = command.split_whitespace().next().unwrap_or("");
-    let token = token.trim_matches(['\'', '"']);
-    program_base(token).to_owned()
 }
 
 struct ParsedCommand {
@@ -951,6 +955,7 @@ fn analyze_find(
     let mut warnings = Vec::new();
     let mut snapshot = Vec::new();
     let mut target_count = 0usize;
+    let mut visited = 0usize;
     for raw_root in &roots {
         let root = resolve_path(cwd, raw_root)?;
         if std::fs::symlink_metadata(&root).is_err() {
@@ -969,6 +974,7 @@ fn analyze_find(
             &mut all_matches,
             &mut snapshot,
             &mut target_count,
+            &mut visited,
             &mut warnings,
         );
     }
@@ -1012,8 +1018,21 @@ fn walk_find(
     all_matches: &mut Vec<String>,
     snapshot: &mut Vec<String>,
     target_count: &mut usize,
+    visited: &mut usize,
     warnings: &mut Vec<String>,
 ) {
+    if *visited >= MAX_SCOPE_ENTRIES {
+        if !warnings
+            .iter()
+            .any(|warning| warning.contains("preview stopped after"))
+        {
+            warnings.push(format!(
+                "preview stopped after {MAX_SCOPE_ENTRIES} entries; scope may be larger"
+            ));
+        }
+        return;
+    }
+    *visited += 1;
     let metadata = match std::fs::symlink_metadata(path) {
         Ok(metadata) => metadata,
         Err(err) => {
@@ -1067,10 +1086,15 @@ fn walk_find(
         .collect();
     children.sort();
     for child in children {
-        if *target_count >= MAX_SCOPE_ENTRIES && targets.len() >= MAX_PREVIEW_TARGETS {
-            warnings.push(format!(
-                "preview stopped after {MAX_SCOPE_ENTRIES} matches; scope may be larger"
-            ));
+        if *visited >= MAX_SCOPE_ENTRIES {
+            if !warnings
+                .iter()
+                .any(|warning| warning.contains("preview stopped after"))
+            {
+                warnings.push(format!(
+                    "preview stopped after {MAX_SCOPE_ENTRIES} entries; scope may be larger"
+                ));
+            }
             return;
         }
         walk_find(
@@ -1081,6 +1105,7 @@ fn walk_find(
             all_matches,
             snapshot,
             target_count,
+            visited,
             warnings,
         );
     }
@@ -1862,9 +1887,9 @@ fn analyze_git_restore(
     let worktree_flag = flags
         .iter()
         .any(|flag| flag == "-W" || flag == "--worktree");
-    let default_both = !staged_flag && !worktree_flag;
-    let staged = staged_flag || default_both;
-    let worktree = worktree_flag || default_both;
+    let default_worktree = !staged_flag && !worktree_flag;
+    let staged = staged_flag;
+    let worktree = worktree_flag || default_worktree;
 
     let mut details = Vec::new();
     if worktree {
@@ -2065,6 +2090,10 @@ mod tests {
             "rm 'unterminated",
             "rm ../a",
             "rm --unknown a",
+            "echo hi; rm -rf build",
+            "cd dir && rm -rf .",
+            "rm;rm -rf x",
+            "\\rm -rf x",
             "git checkout a b",
             "git -C . checkout main",
             "find . -name '*.tmp' -exec rm {} +",
@@ -2127,6 +2156,43 @@ mod tests {
         let limited = ready("find . -maxdepth 2 -name '*.tmp' -delete", &dir);
         assert_eq!(limited.target_count, 1);
         assert_eq!(limited.targets[0].path, dir.join("one/a.tmp"));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn find_stops_after_visited_entry_cap() {
+        let dir = temp_dir("find-cap");
+        std::fs::create_dir_all(dir.join("one/two")).unwrap();
+        std::fs::write(dir.join("one/match.tmp"), "x").unwrap();
+        let spec = FindSpec {
+            name_patterns: vec![("*.tmp".to_owned(), false)],
+            types: Vec::new(),
+            min_depth: 0,
+            max_depth: None,
+            delete: true,
+        };
+        let mut targets = Vec::new();
+        let mut all_matches = Vec::new();
+        let mut snapshot = Vec::new();
+        let mut target_count = 0;
+        let mut visited = MAX_SCOPE_ENTRIES - 1;
+        let mut warnings = Vec::new();
+        walk_find(
+            &dir,
+            0,
+            &spec,
+            &mut targets,
+            &mut all_matches,
+            &mut snapshot,
+            &mut target_count,
+            &mut visited,
+            &mut warnings,
+        );
+        assert_eq!(visited, MAX_SCOPE_ENTRIES);
+        assert!(
+            warnings.iter().any(|warning| warning.contains("entries")),
+            "{warnings:?}"
+        );
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -2268,9 +2334,11 @@ mod tests {
         std::fs::write(dir.join("file.txt"), "changed\n").unwrap();
         let preview = ready("git restore file.txt", &dir);
         assert_eq!(preview.kind, PreviewKind::GitRestore);
+        assert!(preview.summary.contains("working tree"));
+        assert!(!preview.summary.contains("index"));
         assert!(preview.details.iter().any(|line| line.contains("changed")));
         let staged = ready("git restore --staged file.txt", &dir);
-        assert!(staged.summary.contains("index"));
+        assert!(staged.summary.contains("the index"));
         std::fs::remove_dir_all(&dir).ok();
     }
 

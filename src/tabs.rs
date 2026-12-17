@@ -79,6 +79,9 @@ pub struct Pane {
     /// Last known shell directory: the spawn directory, refreshed whenever a
     /// path-shaped OSC title arrives. Used by session snapshots and blocks.
     pub cwd: Option<PathBuf>,
+    /// Directory reported by the shell's own prompt hook (OSC 7), used for
+    /// command previews instead of the advisory OSC title.
+    verified_cwd: Option<PathBuf>,
     /// Set for SSH panes. Their directory is remote text, never a local path.
     pub remote: Option<RemoteSession>,
     /// Public source/state metadata for an explicitly loaded project
@@ -254,6 +257,7 @@ impl Tabs {
             title: format!("shell {id}"),
             running: true,
             cwd,
+            verified_cwd: None,
             remote: None,
             remote_cwd: None,
             environment: environment.map(LoadedEnvironment::active_environment),
@@ -339,6 +343,7 @@ impl Tabs {
             title: host.alias.clone(),
             running: true,
             cwd: None,
+            verified_cwd: None,
             remote: Some(host.session(markers)),
             remote_cwd: None,
             environment: None,
@@ -1122,6 +1127,13 @@ impl Tabs {
                 // Prompt boundaries are useful to shells without `C`/`D`
                 // markers; block capture already keys off command markers.
                 CommandMarker::PromptStart | CommandMarker::PromptEnd => {}
+                CommandMarker::Cwd(path) => {
+                    if let Some(pane) = self.pane_mut(pane_id) {
+                        if pane.remote.is_none() && path.is_absolute() {
+                            pane.verified_cwd = Some(path.clone());
+                        }
+                    }
+                }
                 CommandMarker::Finished(code) => {
                     let code = *code;
                     saw_finish = true;
@@ -1438,6 +1450,17 @@ impl Tabs {
             .flat_map(|tab| tab.panes.iter())
             .find(|pane| pane.backend.id == pane_id)
             .map(|pane| pane.title.as_str())
+    }
+
+    /// Working directory reported by the shell's prompt hook. This is separate
+    /// from the advisory OSC title and is absent until the shell reports it.
+    pub fn pane_verified_cwd(&self, pane_id: u64) -> Option<&Path> {
+        self.entries
+            .values()
+            .flat_map(|tab| tab.panes.iter())
+            .find(|pane| pane.backend.id == pane_id)
+            .filter(|pane| pane.remote.is_none())
+            .and_then(|pane| pane.verified_cwd.as_deref())
     }
 
     pub fn active_pane_id(&self) -> Option<u64> {
