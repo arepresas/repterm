@@ -150,6 +150,8 @@ impl ImageStore {
         }
         self.generation = self.generation.wrapping_add(1).max(1);
         self.total_bytes = new_total;
+        self.placements
+            .retain(|(stored_id, _), _| *stored_id != image_id);
         self.images.insert(
             image_id,
             StoredImage {
@@ -158,6 +160,14 @@ impl ImageStore {
             },
         );
         Ok(image_id)
+    }
+
+    fn next_placement_id(&self, image_id: u32) -> u32 {
+        let mut placement_id = 1;
+        while self.placements.contains_key(&(image_id, placement_id)) {
+            placement_id += 1;
+        }
+        placement_id
     }
 
     fn place(
@@ -170,6 +180,11 @@ impl ImageStore {
         if !self.images.contains_key(&image_id) {
             return Err("unknown image id");
         }
+        let placement_id = if placement_id == 0 {
+            self.next_placement_id(image_id)
+        } else {
+            placement_id
+        };
         let key = (image_id, placement_id);
         if !self.placements.contains_key(&key)
             && self.placements.len() >= MAX_PLACEMENTS
@@ -205,20 +220,6 @@ impl ImageStore {
 
     fn delete_placement(&mut self, image_id: u32, placement_id: u32) -> bool {
         self.placements.remove(&(image_id, placement_id)).is_some()
-    }
-
-    fn delete_matching(
-        &mut self,
-        image_id: Option<u32>,
-        placement_id: Option<u32>,
-    ) -> bool {
-        let before = self.placements.len();
-        self.placements.retain(|(id, pid), _| {
-            let id_match = image_id.is_none_or(|want| *id == want);
-            let placement_match = placement_id.is_none_or(|want| *pid == want);
-            !(id_match && placement_match)
-        });
-        before != self.placements.len()
     }
 
     /// Builds placements for the current viewport. `history_size` is the
@@ -523,7 +524,7 @@ impl ImageProtocol {
             self.reject(&mut reply, None, 2);
             return false;
         }
-        let control = match parse_control(control_bytes) {
+        let mut control = match parse_control(control_bytes) {
             Ok(control) => control,
             Err(_) => {
                 self.reject(&mut reply, None, control_quiet(control_bytes));
@@ -561,16 +562,23 @@ impl ImageProtocol {
         }
 
         if control.action.is_none() {
-            self.reject(&mut reply, reply_id, quiet);
-            return false;
+            control.action = Some('t');
         }
-        if self.pending.is_some() {
+        if control.action != Some('q') && self.pending.is_some() {
             self.pending = None;
         }
 
         match control.action {
             Some('q') => {
-                self.send_ok(&mut reply, control.id, quiet);
+                match validate_query(&control, data_bytes) {
+                    Ok(()) => {
+                        self.send_ok(&mut reply, control.id, quiet);
+                    },
+                    Err(error) => {
+                        self.rejected = self.rejected.saturating_add(1);
+                        self.send_error(&mut reply, reply_id, quiet, error);
+                    },
+                }
                 false
             },
             Some('d') => self.handle_delete(&control, store, &mut reply),
@@ -680,7 +688,7 @@ impl ImageProtocol {
                 },
             }
         }
-        self.send_ok(reply, Some(image_id), quiet);
+        self.send_ok(reply, control.id, quiet);
         true
     }
 
@@ -697,16 +705,18 @@ impl ImageProtocol {
                 true
             },
             'i' | 'I' => {
-                control.id.map(|id| store.delete_image(id)).unwrap_or(false)
+                match (control.image_id(), control.placement_id.filter(|p| *p != 0)) {
+                    (Some(id), Some(placement_id)) => {
+                        store.delete_placement(id, placement_id)
+                    },
+                    (Some(id), None) => store.delete_image(id),
+                    _ => false,
+                }
             },
-            'p' | 'P' => control
-                .image_id()
-                .map(|id| {
-                    store
-                        .delete_placement(id, control.placement_id.unwrap_or(0))
-                })
-                .unwrap_or(false),
-            _ => store.delete_matching(control.id, control.placement_id),
+            _ => {
+                self.reject(reply, control.id, control.quiet);
+                return false;
+            },
         };
         self.send_ok(reply, control.id, control.quiet);
         changed
@@ -731,7 +741,9 @@ impl ImageProtocol {
         if quiet >= 1 {
             return;
         }
-        let id = id.unwrap_or(0);
+        let Some(id) = id.filter(|id| *id != 0) else {
+            return;
+        };
         reply(format!("\x1b_Gi={id};OK\x1b\\").as_bytes());
     }
 
@@ -907,6 +919,48 @@ fn check_dimensions(width: u32, height: u32) -> Result<(), &'static str> {
         .ok_or("image dimensions overflow")?;
     if pixels > MAX_IMAGE_PIXELS {
         return Err("image pixel limit exceeded");
+    }
+    Ok(())
+}
+
+fn validate_query(
+    control: &KittyControl,
+    data: &[u8],
+) -> Result<(), &'static str> {
+    if control.transmission.unwrap_or('d') != 'd' {
+        return Err("only direct Kitty transmission is supported");
+    }
+    let format = control.format.unwrap_or(32);
+    match format {
+        100 => {
+            if control.compression.is_some() {
+                return Err("compressed PNG is not supported");
+            }
+        },
+        24 | 32 => {
+            if let Some(compression) = control.compression {
+                if compression != 'z' {
+                    return Err("unsupported image compression");
+                }
+            }
+            if let (Some(width), Some(height)) =
+                (control.width, control.height)
+            {
+                check_dimensions(width, height)?;
+            } else if let Some(width) = control.width {
+                if width == 0 || width > MAX_IMAGE_DIMENSION {
+                    return Err("image dimension limit exceeded");
+                }
+            } else if let Some(height) = control.height {
+                if height == 0 || height > MAX_IMAGE_DIMENSION {
+                    return Err("image dimension limit exceeded");
+                }
+            }
+        },
+        _ => return Err("unsupported image format"),
+    }
+    if !data.is_empty() {
+        decode_base64(data)?;
     }
     Ok(())
 }
@@ -1331,6 +1385,119 @@ mod tests {
             run(b"\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\", &mut store);
         assert!(!changed);
         assert_eq!(replies, vec!["\x1b_Gi=31;OK\x1b\\".to_owned()]);
+    }
+
+    #[test]
+    fn query_rejects_unsupported_and_malformed_requests() {
+        let mut store = ImageStore::new();
+        for command in [
+            b"\x1b_Gi=31,a=q,t=f,f=24;AAAA\x1b\\".as_slice(),
+            b"\x1b_Gi=31,a=q,t=d,f=99;AAAA\x1b\\".as_slice(),
+            b"\x1b_Gi=31,a=q,t=d,f=24;@@@@\x1b\\".as_slice(),
+        ] {
+            let (replies, changed) = run(command, &mut store);
+            assert!(!changed);
+            assert!(
+                replies.iter().any(|reply| reply.contains("EINVAL")),
+                "{replies:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn query_does_not_cancel_pending_transmission() {
+        let rgba = encode_base64(&[1, 2, 3, 255, 4, 5, 6, 255]);
+        let (first, rest) = rgba.split_at(8);
+        let mut data = Vec::new();
+        data.extend_from_slice(
+            format!("\x1b_Ga=T,f=32,t=d,i=3,s=2,v=1,m=1;{first}\x1b\\")
+                .as_bytes(),
+        );
+        data.extend_from_slice(b"\x1b_Gi=31,a=q,t=d,f=24;AAAA\x1b\\");
+        data.extend_from_slice(format!("\x1b_Gm=0;{rest}\x1b\\").as_bytes());
+        let mut store = ImageStore::new();
+        let (replies, changed) = run(&data, &mut store);
+        assert!(changed, "{replies:?}");
+        assert_eq!(store.image_count(), 1);
+    }
+
+    #[test]
+    fn id_less_commands_do_not_write_success_replies() {
+        let mut store = ImageStore::new();
+        let (replies, changed) = run(
+            b"\x1b_Ga=T,f=32,t=d,s=1,v=1;/////w==\x1b\\",
+            &mut store,
+        );
+        assert!(changed);
+        assert!(replies.is_empty(), "{replies:?}");
+        assert_eq!(store.image_count(), 1);
+
+        let (replies, changed) = run(b"\x1b_Ga=d,d=a\x1b\\", &mut store);
+        assert!(changed);
+        assert!(replies.is_empty(), "{replies:?}");
+        assert_eq!(store.image_count(), 0);
+    }
+
+    #[test]
+    fn omitted_action_defaults_to_transmit() {
+        let payload = encode_base64(&[255, 0, 0, 255, 0, 255, 0, 255]);
+        let command = format!(
+            "\x1b_Gf=32,t=d,i=8,s=2,v=1;{payload}\x1b\\"
+        );
+        let mut store = ImageStore::new();
+        let (replies, changed) = run(command.as_bytes(), &mut store);
+        assert!(changed, "{replies:?}");
+        assert_eq!(store.image_count(), 1);
+        assert_eq!(store.placement_count(), 0);
+        assert_eq!(replies, vec!["\x1b_Gi=8;OK\x1b\\".to_owned()]);
+    }
+
+    #[test]
+    fn placement_targets_and_default_placement_ids() {
+        let mut store = ImageStore::new();
+        let transport = encode_base64(&[255, 0, 0, 255]);
+        let transmit = format!(
+            "\x1b_Ga=t,f=32,t=d,i=10,s=1,v=1;{transport}\x1b\\"
+        );
+        let (_, changed) = run(transmit.as_bytes(), &mut store);
+        assert!(changed);
+        let (_, changed) = run(b"\x1b_Ga=p,i=10\x1b\\", &mut store);
+        assert!(changed);
+        let (_, changed) = run(b"\x1b_Ga=p,i=10\x1b\\", &mut store);
+        assert!(changed);
+        assert_eq!(store.placement_count(), 2);
+
+        let (_, changed) = run(b"\x1b_Ga=d,d=i,i=10,p=1\x1b\\", &mut store);
+        assert!(changed);
+        assert_eq!(store.image_count(), 1);
+        assert_eq!(store.placement_count(), 1);
+
+        let (replies, changed) = run(b"\x1b_Ga=d,d=c\x1b\\", &mut store);
+        assert!(!changed);
+        assert!(replies.iter().any(|reply| reply.contains("EINVAL")));
+        assert_eq!(store.image_count(), 1);
+        assert_eq!(store.placement_count(), 1);
+
+        let (_, changed) = run(b"\x1b_Ga=d,d=i,i=10\x1b\\", &mut store);
+        assert!(changed);
+        assert_eq!(store.image_count(), 0);
+        assert_eq!(store.placement_count(), 0);
+    }
+
+    #[test]
+    fn retransmission_clears_old_placements() {
+        let mut store = ImageStore::new();
+        let transport = encode_base64(&[255, 0, 0, 255]);
+        let transmit = format!(
+            "\x1b_Ga=t,f=32,t=d,i=10,s=1,v=1;{transport}\x1b\\"
+        );
+        let (_, changed) = run(transmit.as_bytes(), &mut store);
+        assert!(changed);
+        let (_, changed) = run(b"\x1b_Ga=p,i=10\x1b\\", &mut store);
+        assert!(changed);
+        let (_, changed) = run(transmit.as_bytes(), &mut store);
+        assert!(changed);
+        assert_eq!(store.placement_count(), 0);
     }
 
     #[test]
