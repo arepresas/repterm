@@ -227,7 +227,7 @@ pub fn mentions_risky_command(command: &str) -> bool {
             ch.is_whitespace()
                 || matches!(
                     ch,
-                    ';' | '&' | '|' | '\n' | '\r' | '(' | ')' | '{' | '}' | '$' | '`'
+                    ';' | '&' | '|' | '<' | '>' | '\n' | '\r' | '(' | ')' | '{' | '}' | '$' | '`'
                 )
         })
         .map(|token| token.replace(['\'', '"', '\\'], ""))
@@ -1600,6 +1600,7 @@ fn git_checkout_branch(
         cwd,
         &[
             "diff",
+            "--no-renames",
             "--no-ext-diff",
             "--no-textconv",
             "--no-color",
@@ -1675,16 +1676,25 @@ fn git_checkout_branch(
     if !conflicts.is_empty() {
         warnings.push("local changes overlap the checkout:".to_owned());
         warnings.extend(conflicts);
-        if flags.iter().any(|flag| flag == "-f" || flag == "--force") {
-            warnings.push("--force will discard overlapping local changes".to_owned());
-        }
+    }
+    if !dirty.is_empty()
+        && flags
+            .iter()
+            .any(|flag| matches!(flag.as_str(), "-f" | "--force" | "--discard-changes"))
+    {
+        warnings.push(
+            "--force/--discard-changes will discard local changes in the working tree".to_owned(),
+        );
     }
     if target_branch.is_none() {
         warnings.push("checkout will leave HEAD detached".to_owned());
     }
+    let repo_root = git_text(cwd, &["rev-parse", "--show-toplevel"])
+        .map(|root| PathBuf::from(root.trim()))
+        .unwrap_or_else(|_| cwd.to_path_buf());
     let mut targets = Vec::new();
     for path in changed_paths.iter().take(MAX_PREVIEW_TARGETS) {
-        if let Ok(resolved) = resolve_path(cwd, path) {
+        if let Ok(resolved) = resolve_path(&repo_root, path) {
             let mut target = probe_target(&resolved, false);
             target.note = Some("changed between the two commits".to_owned());
             targets.push(target);
@@ -1776,7 +1786,13 @@ fn git_tree_contains(cwd: &Path, commit: &str, path: &str) -> bool {
 fn git_dirty_paths(cwd: &Path) -> Vec<(String, String)> {
     let Ok(bytes) = git_output(
         cwd,
-        &["status", "--porcelain=v1", "-z", "--untracked-files=all"],
+        &[
+            "status",
+            "--no-renames",
+            "--porcelain=v1",
+            "-z",
+            "--untracked-files=all",
+        ],
     ) else {
         return Vec::new();
     };
@@ -2092,6 +2108,9 @@ mod tests {
         for command in [
             "rm a && rm b",
             "rm a | cat",
+            "rm>/tmp/out file",
+            "find<in . -delete",
+            "git>log checkout main",
             "rm *",
             "rm $FILE",
             "rm $(pwd)/a",
