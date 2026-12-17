@@ -399,6 +399,10 @@ fn pty_read<U: EventListener + Clone + Send + 'static>(
                         Ok(store) => store,
                         Err(poisoned) => poisoned.into_inner(),
                     };
+                    if !images_enabled.load(Ordering::Relaxed) {
+                        store.clear();
+                        return;
+                    }
                     let mut replies = Vec::new();
                     let changed =
                         protocol.handle(payload, anchor, &mut store, |reply| {

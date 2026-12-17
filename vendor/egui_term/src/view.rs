@@ -523,7 +523,9 @@ impl<'a> TerminalView<'a> {
                         TextureOptions::LINEAR,
                     )
                 });
-                let line = image.line + content.grid.display_offset() as i32;
+                let line = image
+                    .line
+                    .saturating_add(content.grid.display_offset() as i32);
                 let x = layout_min.x
                     + cell_width * image.column as f32
                     + image.offset_x as f32;

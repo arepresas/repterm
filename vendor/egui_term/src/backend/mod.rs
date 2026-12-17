@@ -329,10 +329,11 @@ impl TerminalBackend {
     /// Enables or disables opt-in Kitty graphics protocol handling. Disabling
     /// it also drops any decoded image data held by this pane.
     pub fn set_images_enabled(&mut self, enabled: bool) {
-        let previous = self.images_enabled.swap(enabled, Ordering::Relaxed);
-        if previous && !enabled {
-            if let Ok(mut store) = self.images.lock() {
-                store.clear();
+        self.images_enabled.store(enabled, Ordering::Relaxed);
+        if !enabled {
+            match self.images.lock() {
+                Ok(mut store) => store.clear(),
+                Err(poisoned) => poisoned.into_inner().clear(),
             }
             self.last_content.images.clear();
         }
