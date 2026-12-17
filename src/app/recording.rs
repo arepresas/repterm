@@ -1,18 +1,74 @@
 use super::App;
-use crate::recording::{self, parse_extra_terms, AsciicastRecorder, Recording, RedactionOptions};
+use crate::recording::{
+    self, parse_extra_terms, AsciicastRecorder, Recording, RedactionOptions,
+    DEFAULT_MAX_RECORDING_BYTES,
+};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const PREVIEW_MAX_CHARS: usize = 20_000;
 const NOTICE_SECONDS: f64 = 4.0;
+const OUTPUT_QUEUE_CAPACITY: usize = 64;
 
 pub(super) struct ActiveRecording {
     started: Instant,
     recorder: AsciicastRecorder,
     output_rx: Receiver<(Instant, Vec<u8>)>,
+    budget: Arc<OutputBudget>,
     last_size: (u16, u16),
+}
+
+struct OutputBudget {
+    remaining: AtomicUsize,
+    truncated: AtomicBool,
+}
+
+impl OutputBudget {
+    fn new(max_bytes: usize) -> Self {
+        Self {
+            remaining: AtomicUsize::new(max_bytes),
+            truncated: AtomicBool::new(false),
+        }
+    }
+
+    fn is_truncated(&self) -> bool {
+        self.truncated.load(Ordering::Acquire)
+    }
+
+    fn mark_truncated(&self) {
+        self.truncated.store(true, Ordering::Release);
+    }
+
+    fn reserve(&self, requested: usize) -> usize {
+        if self.is_truncated() {
+            return 0;
+        }
+        let mut remaining = self.remaining.load(Ordering::Acquire);
+        loop {
+            if remaining == 0 {
+                self.mark_truncated();
+                return 0;
+            }
+            let accepted = requested.min(remaining);
+            match self.remaining.compare_exchange_weak(
+                remaining,
+                remaining - accepted,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    if accepted < requested {
+                        self.mark_truncated();
+                    }
+                    return accepted;
+                }
+                Err(updated) => remaining = updated,
+            }
+        }
+    }
 }
 
 pub(super) struct RecordingReview {
@@ -64,14 +120,30 @@ impl App {
         if self.recordings.contains_key(&pane_id) {
             return;
         }
-        let (tx, rx) = mpsc::channel::<(Instant, Vec<u8>)>();
+        let (tx, rx) = mpsc::sync_channel::<(Instant, Vec<u8>)>(OUTPUT_QUEUE_CAPACITY);
+        let budget = Arc::new(OutputBudget::new(DEFAULT_MAX_RECORDING_BYTES));
         // `Sender` is not Sync, so the output callback (which must be Send +
-        // Sync) shares it behind a mutex. The callback only copies bytes and
-        // enqueues them for the UI thread.
+        // Sync) shares it behind a mutex. The callback reserves output budget
+        // before copying and uses a bounded non-blocking queue so a busy or
+        // hidden UI can never grow memory without bound.
         let tx = Arc::new(Mutex::new(tx));
+        let sink_budget = budget.clone();
         let sink = Arc::new(move |bytes: &[u8]| {
-            if let Ok(tx) = tx.lock() {
-                let _ = tx.send((Instant::now(), bytes.to_vec()));
+            if bytes.is_empty() || sink_budget.is_truncated() {
+                return;
+            }
+            let accepted = sink_budget.reserve(bytes.len());
+            if accepted == 0 {
+                sink_budget.mark_truncated();
+                return;
+            }
+            let chunk = bytes[..accepted].to_vec();
+            let sent = tx
+                .lock()
+                .ok()
+                .is_some_and(|tx| tx.try_send((Instant::now(), chunk)).is_ok());
+            if !sent {
+                sink_budget.mark_truncated();
             }
         });
         let Some(pane) = self.tabs.pane_mut(pane_id) else {
@@ -91,6 +163,7 @@ impl App {
                 started,
                 recorder,
                 output_rx: rx,
+                budget,
                 last_size: (cols, rows),
             },
         );
@@ -122,6 +195,9 @@ impl App {
                 }
                 Err(mpsc::TryRecvError::Disconnected) => break,
             }
+        }
+        if active.budget.is_truncated() {
+            active.recorder.mark_truncated();
         }
         let finished = active.recorder.finish();
         let pane_title = self.tabs.pane_title(pane_id).unwrap_or("shell").to_owned();
@@ -193,12 +269,14 @@ impl App {
             let Some(review) = self.recording_review.as_mut() else {
                 return;
             };
-            let options = RedactionOptions {
-                enabled: review.redact,
-                extra_terms: parse_extra_terms(&review.extra_terms),
-            };
             if review.preview_dirty {
-                review.preview = review.recording.preview(&options, PREVIEW_MAX_CHARS);
+                let preview_options = RedactionOptions {
+                    enabled: review.redact,
+                    extra_terms: parse_extra_terms(&review.extra_terms),
+                };
+                review.preview = review
+                    .recording
+                    .preview(&preview_options, PREVIEW_MAX_CHARS);
                 review.preview_dirty = false;
             }
             let preview = review.preview.clone();
@@ -278,6 +356,10 @@ impl App {
             }
 
             if save {
+                let options = RedactionOptions {
+                    enabled: review.redact,
+                    extra_terms: parse_extra_terms(&review.extra_terms),
+                };
                 match parse_destination(&review.path) {
                     Ok(path) => {
                         let content = review.recording.to_asciicast(&options);

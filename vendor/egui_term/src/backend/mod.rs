@@ -20,10 +20,8 @@ use egui::Modifiers;
 use settings::BackendSettings;
 use std::borrow::Cow;
 use std::cmp::min;
-use std::io::Result;
+use std::io::{Read, Result, Write};
 use std::ops::{Index, RangeInclusive};
-use std::io::Read;
-use std::marker::PhantomData;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{mpsc, Arc, Mutex};
@@ -934,12 +932,7 @@ impl OutputTap {
         if !self.inner.active.load(Ordering::Acquire) {
             return;
         }
-        let sink = self
-            .inner
-            .sink
-            .lock()
-            .ok()
-            .and_then(|guard| guard.clone());
+        let sink = self.inner.sink.lock().ok().and_then(|guard| guard.clone());
         if let Some(sink) = sink {
             sink(bytes);
         }
@@ -947,47 +940,43 @@ impl OutputTap {
 }
 
 /// Wraps an alacritty PTY so reads are observed before the terminal parser sees
-/// them. The wrapper delegates polling and child events to the underlying PTY.
+/// them. The wrapper delegates polling, writes and child events to the
+/// underlying PTY through a shared mutex instead of storing a self-referential
+/// pointer.
 struct TappedPty<P: tty::EventedReadWrite> {
-    inner: Box<P>,
-    _tap: OutputTap,
-    reader: TappedReader<P::Reader>,
+    inner: Arc<Mutex<P>>,
+    reader: TappedReader<P>,
+    writer: TappedWriter<P>,
 }
 
 impl<P: tty::EventedReadWrite> TappedPty<P> {
     fn new(inner: P, tap: OutputTap) -> Self {
+        let inner = Arc::new(Mutex::new(inner));
         Self {
-            inner: Box::new(inner),
             reader: TappedReader {
-                ptr: std::ptr::null_mut(),
-                tap: tap.clone(),
-                _marker: PhantomData,
+                inner: inner.clone(),
+                tap,
             },
-            _tap: tap,
+            writer: TappedWriter {
+                inner: inner.clone(),
+            },
+            inner,
         }
     }
 }
 
-struct TappedReader<R> {
-    ptr: *mut R,
+struct TappedReader<P: tty::EventedReadWrite> {
+    inner: Arc<Mutex<P>>,
     tap: OutputTap,
-    _marker: PhantomData<R>,
 }
 
-// The pointer refers to `TappedPty::inner`'s reader inside the same Box, which
-// keeps its address when the PTY is moved into the event-loop thread.
-unsafe impl<R: Send> Send for TappedReader<R> {}
-
-impl<R: Read> Read for TappedReader<R> {
+impl<P: tty::EventedReadWrite> Read for TappedReader<P> {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        if self.ptr.is_null() {
-            return Ok(0);
-        }
-        // Safety: `TappedPty::reader` sets this pointer to its boxed inner
-        // reader immediately before handing out this wrapper, and the inner
-        // reader lives until the event loop stops using the wrapper.
-        let inner = unsafe { &mut *self.ptr };
-        let read = inner.read(buf)?;
+        let mut inner = self
+            .inner
+            .lock()
+            .map_err(|_| std::io::Error::other("PTY reader lock poisoned"))?;
+        let read = inner.reader().read(buf)?;
         if read > 0 {
             self.tap.push(&buf[..read]);
         }
@@ -995,9 +984,31 @@ impl<R: Read> Read for TappedReader<R> {
     }
 }
 
+struct TappedWriter<P: tty::EventedReadWrite> {
+    inner: Arc<Mutex<P>>,
+}
+
+impl<P: tty::EventedReadWrite> Write for TappedWriter<P> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let mut inner = self
+            .inner
+            .lock()
+            .map_err(|_| std::io::Error::other("PTY writer lock poisoned"))?;
+        inner.writer().write(buf)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        let mut inner = self
+            .inner
+            .lock()
+            .map_err(|_| std::io::Error::other("PTY writer lock poisoned"))?;
+        inner.writer().flush()
+    }
+}
+
 impl<P: tty::EventedReadWrite> tty::EventedReadWrite for TappedPty<P> {
-    type Reader = TappedReader<P::Reader>;
-    type Writer = P::Writer;
+    type Reader = TappedReader<P>;
+    type Writer = TappedWriter<P>;
 
     unsafe fn register(
         &mut self,
@@ -1005,7 +1016,11 @@ impl<P: tty::EventedReadWrite> tty::EventedReadWrite for TappedPty<P> {
         interest: polling::Event,
         poll_opts: polling::PollMode,
     ) -> std::io::Result<()> {
-        unsafe { self.inner.register(poll, interest, poll_opts) }
+        let mut inner = self
+            .inner
+            .lock()
+            .map_err(|_| std::io::Error::other("PTY register lock poisoned"))?;
+        unsafe { inner.register(poll, interest, poll_opts) }
     }
 
     fn reregister(
@@ -1014,33 +1029,43 @@ impl<P: tty::EventedReadWrite> tty::EventedReadWrite for TappedPty<P> {
         interest: polling::Event,
         poll_opts: polling::PollMode,
     ) -> std::io::Result<()> {
-        self.inner.reregister(poll, interest, poll_opts)
+        let mut inner = self.inner.lock().map_err(|_| {
+            std::io::Error::other("PTY reregister lock poisoned")
+        })?;
+        inner.reregister(poll, interest, poll_opts)
     }
 
-    fn deregister(&mut self, poll: &Arc<polling::Poller>) -> std::io::Result<()> {
-        self.inner.deregister(poll)
+    fn deregister(
+        &mut self,
+        poll: &Arc<polling::Poller>,
+    ) -> std::io::Result<()> {
+        let mut inner = self.inner.lock().map_err(|_| {
+            std::io::Error::other("PTY deregister lock poisoned")
+        })?;
+        inner.deregister(poll)
     }
 
     fn reader(&mut self) -> &mut Self::Reader {
-        let ptr = self.inner.reader() as *mut P::Reader;
-        self.reader.ptr = ptr;
         &mut self.reader
     }
 
     fn writer(&mut self) -> &mut Self::Writer {
-        self.inner.writer()
+        &mut self.writer
     }
 }
 
 impl<P: tty::EventedPty> tty::EventedPty for TappedPty<P> {
     fn next_child_event(&mut self) -> Option<tty::ChildEvent> {
-        self.inner.next_child_event()
+        let mut inner = self.inner.lock().ok()?;
+        inner.next_child_event()
     }
 }
 
 impl<P: tty::EventedReadWrite + OnResize> OnResize for TappedPty<P> {
     fn on_resize(&mut self, window_size: WindowSize) {
-        self.inner.on_resize(window_size);
+        if let Ok(mut inner) = self.inner.lock() {
+            inner.on_resize(window_size);
+        }
     }
 }
 

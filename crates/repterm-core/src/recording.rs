@@ -77,6 +77,18 @@ impl Recording {
         self.truncated
     }
 
+    fn redacted_outputs(&self, redaction: &RedactionOptions) -> Vec<String> {
+        let outputs: Vec<&str> = self
+            .events
+            .iter()
+            .filter_map(|event| match &event.kind {
+                RecordingEventKind::Output(text) => Some(text.as_str()),
+                RecordingEventKind::Resize { .. } => None,
+            })
+            .collect();
+        redact_recorded_outputs(&outputs, redaction)
+    }
+
     /// Encodes the recording as a complete asciicast v2 file.
     pub fn to_asciicast(&self, redaction: &RedactionOptions) -> String {
         let mut out = String::new();
@@ -97,15 +109,19 @@ impl Recording {
             out.push_str(&format!(",\"timestamp\":{timestamp}"));
         }
         out.push_str("}\n");
+        let redacted = redaction.enabled.then(|| self.redacted_outputs(redaction));
+        let mut output_index = 0usize;
         for event in &self.events {
             let (code, data) = match &event.kind {
                 RecordingEventKind::Output(text) => {
-                    let text = if redaction.enabled {
-                        redact_output(text, redaction)
+                    let data = if let Some(redacted) = &redacted {
+                        let value = redacted.get(output_index).cloned().unwrap_or_default();
+                        output_index += 1;
+                        value
                     } else {
                         text.clone()
                     };
-                    ("o", text)
+                    ("o", data)
                 }
                 RecordingEventKind::Resize { cols, rows } => ("r", format!("{cols}x{rows}")),
             };
@@ -123,18 +139,19 @@ impl Recording {
     /// ANSI-stripped output preview, with the same optional redaction applied
     /// before export. `max_chars` bounds the returned text for the review UI.
     pub fn preview(&self, redaction: &RedactionOptions, max_chars: usize) -> String {
-        let mut output = String::new();
-        for event in &self.events {
-            if let RecordingEventKind::Output(text) = &event.kind {
-                let text = if redaction.enabled {
-                    redact_output(text, redaction)
-                } else {
-                    text.clone()
-                };
-                output.push_str(&strip_terminal_sequences(&text));
+        let mut raw = String::new();
+        if redaction.enabled {
+            for text in self.redacted_outputs(redaction) {
+                raw.push_str(&text);
+            }
+        } else {
+            for event in &self.events {
+                if let RecordingEventKind::Output(text) = &event.kind {
+                    raw.push_str(text);
+                }
             }
         }
-        let normalized = output;
+        let normalized = strip_terminal_sequences(&raw);
         if max_chars == 0 {
             return String::new();
         }
@@ -187,6 +204,12 @@ impl AsciicastRecorder {
 
     pub fn is_truncated(&self) -> bool {
         self.truncated
+    }
+
+    /// Marks the recording as truncated after a bounded output queue rejects a
+    /// chunk before it reaches the recorder.
+    pub fn mark_truncated(&mut self) {
+        self.truncated = true;
     }
 
     fn next_time(&mut self, elapsed: Duration) -> u64 {
@@ -368,7 +391,7 @@ static REDACTION_RULES: LazyLock<Vec<(Regex, &'static str)>> = LazyLock::new(|| 
         ),
         (
             Regex::new(
-                r#"(?i)("(?:[^"\\\x1b\x07]|\\.)*(?:TOKEN|SECRET|PASSWORD|PASSWD|PASSPHRASE|API_?KEY|ACCESS_KEY|PRIVATE_KEY|KEY|AUTH|AUTHORIZATION|CREDENTIALS?|COOKIE|SESSION|PWD|PASS|DATABASE_URL|CONNECTION_STRING)(?:[^"\\\x1b\x07]|\\.)*"\s*:\s*)"(?:[^"\\\x1b\x07]|\\.)*""#,
+                r#"(?i)("(?:(?:[^"\\\x1b\x07]|\\.)*[_-])?(?:TOKEN|SECRET|PASSWORD|PASSWD|PASSPHRASE|API_?KEY|ACCESS_KEY|PRIVATE_KEY|KEY|AUTH|AUTHORIZATION|CREDENTIALS?|COOKIE|SESSION|PWD|PASS|DATABASE_URL|CONNECTION_STRING)(?:[_-](?:[^"\\\x1b\x07]|\\.)*)?"\s*:\s*)"(?:[^"\\\x1b\x07]|\\.)*""#,
             )
             .unwrap(),
             "$1\"<redacted>\"",
@@ -404,25 +427,321 @@ static REDACTION_RULES: LazyLock<Vec<(Regex, &'static str)>> = LazyLock::new(|| 
     ]
 });
 
-/// Redacts common credential patterns and optional literal terms from one
-/// output event. Escape sequences outside a matched value are preserved; the
-/// pass is intentionally conservative and never sends data anywhere.
-pub fn redact_output(text: &str, options: &RedactionOptions) -> String {
-    if !options.enabled {
-        return text.to_owned();
+#[derive(Clone)]
+struct RedactionPiece {
+    text: String,
+    event: usize,
+    escape: bool,
+}
+
+struct RedactionEdit {
+    start: usize,
+    end: usize,
+    replacement: String,
+}
+
+fn push_redaction_piece(pieces: &mut Vec<RedactionPiece>, piece: RedactionPiece) {
+    if !piece.escape {
+        if let Some(last) = pieces.last_mut() {
+            if !last.escape && last.event == piece.event {
+                last.text.push_str(&piece.text);
+                return;
+            }
+        }
     }
-    let mut output = text.to_owned();
+    pieces.push(piece);
+}
+
+fn escape_sequence_len(text: &str) -> usize {
+    let mut chars = text.char_indices();
+    if chars.next().is_none() {
+        return 0;
+    }
+    let Some((_, kind)) = chars.next() else {
+        return 1;
+    };
+    match kind {
+        '[' => {
+            let mut end = 2;
+            for (index, ch) in chars {
+                end = index + ch.len_utf8();
+                if ('@'..='~').contains(&ch) {
+                    break;
+                }
+            }
+            end
+        }
+        ']' => {
+            let mut end = 2;
+            let mut after_esc = false;
+            for (index, ch) in chars {
+                end = index + ch.len_utf8();
+                if ch == '\x07' || (after_esc && ch == '\\') {
+                    break;
+                }
+                after_esc = ch == '\x1b';
+            }
+            end
+        }
+        'P' | '^' | '_' | 'X' => {
+            let mut end = 2;
+            let mut after_esc = false;
+            for (index, ch) in chars {
+                end = index + ch.len_utf8();
+                if after_esc && ch == '\\' {
+                    break;
+                }
+                after_esc = ch == '\x1b';
+            }
+            end
+        }
+        _ => 1 + kind.len_utf8(),
+    }
+}
+
+fn tokenize_redaction_stream(outputs: &[&str]) -> Vec<RedactionPiece> {
+    let mut raw = String::new();
+    let mut ranges = Vec::with_capacity(outputs.len());
+    for output in outputs {
+        let start = raw.len();
+        raw.push_str(output);
+        ranges.push((start, raw.len()));
+    }
+    let mut pieces = Vec::new();
+    let mut event = 0usize;
+    let mut byte = 0usize;
+    while byte < raw.len() && !ranges.is_empty() {
+        while event + 1 < ranges.len() && byte >= ranges[event].1 {
+            event += 1;
+        }
+        if byte >= ranges[event].1 {
+            // An empty trailing chunk; there is no later non-empty chunk to
+            // advance into.
+            break;
+        }
+        if raw[byte..].starts_with('\x1b') {
+            let end = byte + escape_sequence_len(&raw[byte..]);
+            push_redaction_piece(
+                &mut pieces,
+                RedactionPiece {
+                    text: raw[byte..end].to_owned(),
+                    event,
+                    escape: true,
+                },
+            );
+            byte = end;
+        } else {
+            let chunk_end = ranges[event].1;
+            let mut end = byte;
+            while end < chunk_end {
+                let ch = raw[end..]
+                    .chars()
+                    .next()
+                    .expect("byte index is on a char boundary");
+                if ch == '\x1b' {
+                    break;
+                }
+                end += ch.len_utf8();
+            }
+            push_redaction_piece(
+                &mut pieces,
+                RedactionPiece {
+                    text: raw[byte..end].to_owned(),
+                    event,
+                    escape: false,
+                },
+            );
+            byte = end;
+        }
+    }
+    pieces
+}
+
+fn visible_redaction_text(pieces: &[RedactionPiece]) -> String {
+    let mut visible = String::new();
+    for piece in pieces {
+        if !piece.escape {
+            visible.push_str(&piece.text);
+        }
+    }
+    visible
+}
+
+fn literal_edits(visible: &str, term: &str, replacement: &str) -> Vec<RedactionEdit> {
+    let mut edits = Vec::new();
+    let mut char_cursor = 0usize;
+    let mut byte_cursor = 0usize;
+    let term_chars = term.chars().count();
+    for (byte_start, _) in visible.match_indices(term) {
+        let start = char_cursor + visible[byte_cursor..byte_start].chars().count();
+        let end = start + term_chars;
+        edits.push(RedactionEdit {
+            start,
+            end,
+            replacement: replacement.to_owned(),
+        });
+        char_cursor = end;
+        byte_cursor = byte_start + term.len();
+    }
+    edits
+}
+
+fn regex_edits(visible: &str, regex: &Regex, replacement: &str) -> Vec<RedactionEdit> {
+    let mut edits = Vec::new();
+    let mut char_cursor = 0usize;
+    let mut byte_cursor = 0usize;
+    for captures in regex.captures_iter(visible) {
+        let Some(matched) = captures.get(0) else {
+            continue;
+        };
+        if matched.start() == matched.end() {
+            continue;
+        }
+        let start = char_cursor + visible[byte_cursor..matched.start()].chars().count();
+        let end = start + visible[matched.start()..matched.end()].chars().count();
+        let mut replacement_text = String::new();
+        captures.expand(replacement, &mut replacement_text);
+        edits.push(RedactionEdit {
+            start,
+            end,
+            replacement: replacement_text,
+        });
+        char_cursor = end;
+        byte_cursor = matched.end();
+    }
+    edits
+}
+
+fn apply_redaction_edits(pieces: &mut Vec<RedactionPiece>, edits: &[RedactionEdit]) {
+    if edits.is_empty() {
+        return;
+    }
+    let mut out = Vec::with_capacity(pieces.len());
+    let mut pos = 0usize;
+    let mut edit_idx = 0usize;
+    let mut replacement_emitted = false;
+    for piece in pieces.drain(..) {
+        if piece.escape {
+            push_redaction_piece(&mut out, piece);
+            continue;
+        }
+        let char_len = piece.text.chars().count();
+        if char_len == 0 {
+            continue;
+        }
+        let piece_start = pos;
+        let piece_end = pos + char_len;
+        pos = piece_end;
+        let event = piece.event;
+        let mut chars = piece.text.chars();
+        let mut local = 0usize;
+        let mut new_text = String::with_capacity(piece.text.len());
+        while local < char_len {
+            if edit_idx >= edits.len() {
+                for ch in chars.by_ref() {
+                    new_text.push(ch);
+                }
+                break;
+            }
+            let edit = &edits[edit_idx];
+            let global = piece_start + local;
+            if edit.end <= global {
+                edit_idx += 1;
+                replacement_emitted = false;
+                continue;
+            }
+            if edit.start >= piece_end {
+                for ch in chars.by_ref() {
+                    new_text.push(ch);
+                }
+                break;
+            }
+            if edit.start > global {
+                let until = edit.start.saturating_sub(piece_start).min(char_len);
+                while local < until {
+                    let Some(ch) = chars.next() else {
+                        break;
+                    };
+                    new_text.push(ch);
+                    local += 1;
+                }
+                continue;
+            }
+            if !replacement_emitted {
+                new_text.push_str(&edit.replacement);
+                replacement_emitted = true;
+            }
+            let skip_until = (edit.end.min(piece_end) - piece_start).max(local);
+            while local < skip_until {
+                if chars.next().is_none() {
+                    break;
+                }
+                local += 1;
+            }
+            if edit.end <= piece_end {
+                edit_idx += 1;
+                replacement_emitted = false;
+            }
+        }
+        if !new_text.is_empty() {
+            push_redaction_piece(
+                &mut out,
+                RedactionPiece {
+                    text: new_text,
+                    event,
+                    escape: false,
+                },
+            );
+        }
+    }
+    *pieces = out;
+}
+
+fn redact_recorded_outputs(outputs: &[&str], options: &RedactionOptions) -> Vec<String> {
+    if !options.enabled {
+        return outputs.iter().map(|output| (*output).to_owned()).collect();
+    }
+    let mut pieces = tokenize_redaction_stream(outputs);
     for term in &options.extra_terms {
         let term = term.trim();
         if term.is_empty() {
             continue;
         }
-        output = output.replace(term, REDACTED);
+        let visible = visible_redaction_text(&pieces);
+        if visible.is_empty() {
+            continue;
+        }
+        let edits = literal_edits(&visible, term, REDACTED);
+        apply_redaction_edits(&mut pieces, &edits);
     }
     for (regex, replacement) in REDACTION_RULES.iter() {
-        output = regex.replace_all(&output, *replacement).into_owned();
+        let visible = visible_redaction_text(&pieces);
+        if visible.is_empty() {
+            continue;
+        }
+        let edits = regex_edits(&visible, regex, replacement);
+        apply_redaction_edits(&mut pieces, &edits);
     }
-    output
+    let mut result = vec![String::new(); outputs.len()];
+    for piece in pieces {
+        if let Some(slot) = result.get_mut(piece.event) {
+            slot.push_str(&piece.text);
+        }
+    }
+    result
+}
+
+/// Redacts common credential patterns and optional literal terms from an
+/// output stream. Escape sequences are preserved and never rewritten; patterns
+/// can span output events because matching uses the concatenated text.
+pub fn redact_output(text: &str, options: &RedactionOptions) -> String {
+    if !options.enabled {
+        return text.to_owned();
+    }
+    redact_recorded_outputs(&[text], options)
+        .into_iter()
+        .next()
+        .unwrap_or_default()
 }
 
 /// Removes ANSI/VT escape sequences and non-printable control bytes for a
@@ -683,6 +1002,48 @@ mod tests {
             redact_output("monkey=banana keyboard", &options),
             "monkey=banana keyboard"
         );
+    }
+
+    #[test]
+    fn redaction_spans_events_and_preserves_escape_sequences() {
+        let mut recorder = AsciicastRecorder::new(80, 24, None);
+        recorder.record_output(ms(1), b"export API_");
+        recorder.record_output(ms(2), b"KEY=split-secret\r\n");
+        recorder.record_output(ms(3), b"API_KEY=\x1b[31mhidden\x1b[0m ok");
+        let recording = recorder.finish();
+        let cast = recording.to_asciicast(&RedactionOptions::secrets());
+        let lines = parse_lines(&cast);
+        let output: String = lines[1..]
+            .iter()
+            .filter(|line| line[1] == "o")
+            .map(|line| line[2].as_str().unwrap().to_owned())
+            .collect();
+        assert!(!output.contains("split-secret"), "{output:?}");
+        assert!(!output.contains("hidden"), "{output:?}");
+        assert!(output.contains("API_KEY=<redacted>"), "{output:?}");
+        assert!(output.contains("\x1b[31m"), "{output:?}");
+        assert!(output.contains("\x1b[0m"), "{output:?}");
+    }
+
+    #[test]
+    fn json_redaction_requires_whole_key_or_delimited_keywords() {
+        let options = RedactionOptions::secrets();
+        assert_eq!(
+            redact_output(r#"{"monkey":"banana","keyboard":"us"}"#, &options),
+            r#"{"monkey":"banana","keyboard":"us"}"#
+        );
+        assert_eq!(
+            redact_output(r#"{"access_token":"abc123"}"#, &options),
+            r#"{"access_token":"<redacted>"}"#
+        );
+    }
+
+    #[test]
+    fn custom_redaction_terms_do_not_rewrite_escape_sequences() {
+        let mut options = RedactionOptions::secrets();
+        options.extra_terms = parse_extra_terms("31, red");
+        let redacted = redact_output("a \x1b[31mred\x1b[0m b", &options);
+        assert_eq!(redacted, "a \x1b[31m<redacted>\x1b[0m b");
     }
 
     #[test]
