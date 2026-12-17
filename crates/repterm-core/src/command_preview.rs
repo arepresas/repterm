@@ -295,12 +295,29 @@ fn parsed_invocation_is_risky(program: &str, args: &[String]) -> bool {
     }
 }
 
+fn is_shell_keyword(word: &str) -> bool {
+    matches!(
+        word,
+        "!" | "if" | "then" | "else" | "elif" | "while" | "until" | "do" | "time"
+    )
+}
+
 fn segment_is_risky(segment: &str) -> bool {
     if let Ok(parsed) = parse_simple_command(segment) {
-        return parsed_invocation_is_risky(&parsed.program, &parsed.args);
+        if parsed_invocation_is_risky(&parsed.program, &parsed.args) {
+            return true;
+        }
+        if is_shell_keyword(&parsed.program) {
+            return parsed
+                .args
+                .iter()
+                .any(|arg| matches!(program_base(arg), "rm" | "find" | "git"));
+        }
+        return false;
     }
-    // Shell syntax or escapes make strict parsing fail. Inspect the leading
-    // word conservatively so chained/escaped risky invocations are refused.
+    // Shell syntax or escapes make strict parsing fail. Inspect every word
+    // conservatively so chained, escaped, or substituted risky invocations
+    // (including inside double-quoted command substitutions) are refused.
     let words: Vec<String> = segment
         .split(|ch: char| {
             ch.is_whitespace()
@@ -312,18 +329,19 @@ fn segment_is_risky(segment: &str) -> bool {
         .map(|token| token.replace('\\', ""))
         .filter(|token| !token.is_empty())
         .collect();
-    let Some(program) = words.first() else {
-        return false;
-    };
-    match program_base(program) {
-        "rm" => true,
-        "find" => words.iter().skip(1).any(|token| is_find_risky_token(token)),
-        "git" => words
-            .iter()
-            .skip(1)
-            .any(|token| matches!(token.as_str(), "checkout" | "switch" | "restore")),
-        _ => false,
-    }
+    words
+        .iter()
+        .enumerate()
+        .any(|(index, token)| match program_base(token) {
+            "rm" => true,
+            "find" => words[index + 1..]
+                .iter()
+                .any(|token| is_find_risky_token(token)),
+            "git" => words[index + 1..]
+                .iter()
+                .any(|token| matches!(token.as_str(), "checkout" | "switch" | "restore")),
+            _ => false,
+        })
 }
 
 /// Analyzes a shell command without executing it.
@@ -347,6 +365,10 @@ pub fn analyze(command: &str, cwd: &Path) -> PreviewAnalysis {
         "rm" => analyze_rm(trimmed, cwd, &parsed.args),
         "find" => analyze_find(trimmed, cwd, &parsed.args),
         "git" => analyze_git(trimmed, cwd, &parsed.args),
+        _ if is_shell_keyword(base) => Err(format!(
+            "shell keyword or prefix {:?} is not previewed",
+            base
+        )),
         _ => return PreviewAnalysis::NotApplicable,
     };
     match result {
@@ -1062,6 +1084,14 @@ fn analyze_find(
     let mut visited = 0usize;
     for raw_root in &roots {
         let root = resolve_path(cwd, raw_root)?;
+        if raw_root.ends_with('/')
+            && std::fs::symlink_metadata(&root).is_ok_and(|meta| meta.file_type().is_symlink())
+        {
+            return Err(format!(
+                "find starting path {:?} ends with '/' on a symlink; not previewed",
+                raw_root
+            ));
+        }
         if std::fs::symlink_metadata(&root).is_err() {
             warnings.push(format!(
                 "{} does not exist; find will report an error",
@@ -2313,6 +2343,10 @@ mod tests {
             "find . -name '*.tmp' -exec rm {} +",
             "find . -name '*.tmp' -delete -print",
             "find . -delete -name '*.tmp'",
+            "if true; then rm -rf build; fi",
+            "! rm -rf build",
+            "echo \"$(cd /; rm -rf build)\"",
+            "time rm -rf build",
         ] {
             assert!(
                 matches!(analyze(command, &dir), PreviewAnalysis::Unsupported { .. }),
@@ -2403,6 +2437,24 @@ mod tests {
         assert_eq!(limited.target_count, 1);
         assert_eq!(limited.targets[0].path, dir.join("one/a.tmp"));
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn find_refuses_trailing_slash_on_symlink_root() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let dir = temp_dir("find-symlink-root");
+            let outside = temp_dir("find-symlink-target");
+            std::fs::write(outside.join("a.tmp"), "x").unwrap();
+            symlink(&outside, dir.join("link")).unwrap();
+            assert!(matches!(
+                analyze("find link/ -delete", &dir),
+                PreviewAnalysis::Unsupported { .. }
+            ));
+            std::fs::remove_dir_all(&dir).ok();
+            std::fs::remove_dir_all(&outside).ok();
+        }
     }
 
     #[test]
