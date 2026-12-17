@@ -1328,8 +1328,9 @@ remains trackable).
 The helper checks `git status` after
 the agent and after the repro script, restores protected paths from the base
 commit, and downgrades any attempt that touched tracked or protected files to
-`NEEDS-INFO`. It parks only issues in `Todo` or an empty status and skips an
-issue already claimed as `In progress`/`In review`. The helper claims the same
+`NEEDS-INFO`. It parks only issues in `Todo` or an empty status, treats an
+issue already in `Backlog` as parked, and skips an issue already claimed as
+`In progress`/`In review`. The helper claims the same
 `refs/agent-locks/issue-N` compare-and-swap ref as `agent-todo` before it parks
 or publishes, so a status read followed by a PATCH cannot race a concurrent
 claim. The repro script runs in a throwaway checkout at `HEAD` under a

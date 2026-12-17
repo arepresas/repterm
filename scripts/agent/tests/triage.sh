@@ -538,6 +538,21 @@ else
   fail "publish updates the status before posting the comment (patch=${PATCH_LINE:-none} comment=${COMMENT_LINE:-none})"
 fi
 
+GH_STATUS="Backlog"
+GH_LABEL_MODE="ok"
+GH_STATUS_MODE="ok"
+GH_COMMENT_MODE="ok"
+run_triage "publish-already-backlog" publish --issue 80 --title '[Bug]: stale tab output' \
+  --body-file "$TMP/bug-missing.md"
+if [ "$RC" -eq 0 ] \
+  && logged "labels[]=needs-info" \
+  && ! logged "status=Backlog" \
+  && logged "comments"; then
+  pass "publish treats an issue already in Backlog as parked and skips the status PATCH"
+else
+  fail "publish does not skip the status PATCH for an issue already in Backlog (rc=$RC): $OUTPUT"
+fi
+
 GH_LABEL_MODE="fail"
 GH_STATUS="Todo"
 run_triage "label-fail" publish --issue 80 --title '[Bug]: stale tab output' \

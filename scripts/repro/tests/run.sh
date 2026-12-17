@@ -75,7 +75,6 @@ case "$args" in
     fi
     case "$args" in
       *"status=Todo"*) printf 'Todo\n' ;;
-      *"status=Backlog"*) printf 'Backlog\n' ;;
       *) printf 'Backlog\n' ;;
     esac
     ;;
