@@ -385,16 +385,14 @@ fn pty_read<U: EventListener + Clone + Send + 'static>(
             } = &mut *state;
             let term_ref: &mut Term<U> = guard;
             filter.feed(&buf[..unprocessed], |segment| match segment {
-                ImageSegment::Text(bytes) => parser.advance(term_ref, bytes),
+                ImageSegment::Text(bytes) => advance_text(
+                    parser,
+                    term_ref,
+                    images,
+                    images_enabled,
+                    bytes,
+                ),
                 ImageSegment::Kitty(payload) => {
-                    let anchor = {
-                        let grid = term_ref.grid();
-                        let cursor = grid.cursor.point;
-                        ImageAnchor {
-                            line: cursor.line.0 + grid.history_size() as i32,
-                            column: cursor.column.0,
-                        }
-                    };
                     let mut store = match images.lock() {
                         Ok(store) => store,
                         Err(poisoned) => poisoned.into_inner(),
@@ -403,6 +401,17 @@ fn pty_read<U: EventListener + Clone + Send + 'static>(
                         store.clear();
                         return;
                     }
+                    let scroll_offset = store.observe_grid(term_ref.grid());
+                    let anchor = {
+                        let grid = term_ref.grid();
+                        let cursor = grid.cursor.point;
+                        ImageAnchor {
+                            line: (scroll_offset + i64::from(cursor.line.0))
+                                .clamp(i32::MIN as i64, i32::MAX as i64)
+                                as i32,
+                            column: cursor.column.0,
+                        }
+                    };
                     let mut replies = Vec::new();
                     let changed =
                         protocol.handle(payload, anchor, &mut store, |reply| {
@@ -417,13 +426,14 @@ fn pty_read<U: EventListener + Clone + Send + 'static>(
                             let packed = cell_metrics.load(Ordering::Relaxed);
                             let cell_width = ((packed >> 32) as u32).max(1);
                             let cell_height = (packed as u32).max(1);
-                            let columns =
-                                advance.columns.unwrap_or_else(|| {
-                                    advance.image_width.div_ceil(cell_width)
-                                });
-                            let rows = advance.rows.unwrap_or_else(|| {
-                                advance.image_height.div_ceil(cell_height)
-                            });
+                            let (columns, rows) = crate::image::display_cells(
+                                advance.image_width,
+                                advance.image_height,
+                                advance.columns,
+                                advance.rows,
+                                cell_width,
+                                cell_height,
+                            );
                             advance_cursor(
                                 term_ref,
                                 columns as usize,
@@ -452,6 +462,76 @@ fn pty_read<U: EventListener + Clone + Send + 'static>(
         event_proxy.send_event(Event::Wakeup);
     }
     Ok(())
+}
+
+fn observe_images<U: EventListener>(
+    images: &Arc<Mutex<ImageStore>>,
+    images_enabled: &AtomicBool,
+    term: &Term<U>,
+) {
+    if !images_enabled.load(Ordering::Relaxed) {
+        return;
+    }
+    let mut store = match images.lock() {
+        Ok(store) => store,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    if images_enabled.load(Ordering::Relaxed) {
+        store.observe_grid(term.grid());
+    }
+}
+
+fn record_images_scroll<U: EventListener>(
+    images: &Arc<Mutex<ImageStore>>,
+    images_enabled: &AtomicBool,
+    term: &Term<U>,
+    lines: i64,
+) {
+    if !images_enabled.load(Ordering::Relaxed) {
+        return;
+    }
+    let mut store = match images.lock() {
+        Ok(store) => store,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    if images_enabled.load(Ordering::Relaxed) {
+        store.record_scroll(term.grid(), lines);
+    }
+}
+
+pub(crate) fn advance_text<U: EventListener>(
+    parser: &mut Processor<StdSyncHandler>,
+    term: &mut Term<U>,
+    images: &Arc<Mutex<ImageStore>>,
+    images_enabled: &AtomicBool,
+    bytes: &[u8],
+) {
+    let mut start = 0;
+    for (index, &byte) in bytes.iter().enumerate() {
+        if byte != b'\n' {
+            continue;
+        }
+        if index > start {
+            parser.advance(term, &bytes[start..index]);
+        }
+        // Observe the row content before and after a linefeed. This keeps the
+        // screen-row scroll comparison exact even when capped scrollback
+        // rotates lines that were just written. A linefeed on the bottom row
+        // is recorded directly so repeated identical rows still advance.
+        let scrolls = term.grid().cursor.point.line.0 + 1
+            >= term.screen_lines() as i32;
+        observe_images(images, images_enabled, term);
+        parser.advance(term, &bytes[index..index + 1]);
+        if scrolls {
+            record_images_scroll(images, images_enabled, term, 1);
+        } else {
+            observe_images(images, images_enabled, term);
+        }
+        start = index + 1;
+    }
+    if start < bytes.len() {
+        parser.advance(term, &bytes[start..]);
+    }
 }
 
 fn advance_cursor<U: EventListener>(

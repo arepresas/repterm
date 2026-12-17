@@ -186,6 +186,37 @@ fn queries_reply_and_delete_frees_memory() {
 }
 
 #[test]
+fn partial_cell_sizes_follow_image_aspect_ratio() {
+    let pixels = encode_base64(&[10; 4 * 2 * 4]);
+
+    let mut columns_store = ImageStore::new();
+    let columns_command = format!("\x1b_Ga=T,f=32,t=d,i=20,s=4,v=2,c=4;{pixels}\x1b\\");
+    let (_, changed, _) = run(columns_command.as_bytes(), &mut columns_store);
+    assert!(changed);
+    let rendered = columns_store.renderables(0, 10, 10);
+    assert_eq!(rendered.len(), 1);
+    assert_eq!((rendered[0].columns, rendered[0].rows), (4, 2));
+
+    let mut rows_store = ImageStore::new();
+    let rows_command = format!("\x1b_Ga=T,f=32,t=d,i=21,s=4,v=2,r=4;{pixels}\x1b\\");
+    let (_, changed, _) = run(rows_command.as_bytes(), &mut rows_store);
+    assert!(changed);
+    let rendered = rows_store.renderables(0, 10, 10);
+    assert_eq!(rendered.len(), 1);
+    assert_eq!((rendered[0].columns, rendered[0].rows), (8, 4));
+}
+
+#[test]
+fn renderables_subtract_monotonic_scroll_offset() {
+    let mut store = ImageStore::new();
+    let (_, changed, _) = run(&raw_command('T', 2, 1), &mut store);
+    assert!(changed);
+    let rendered = store.renderables(1, 10, 20);
+    assert_eq!(rendered.len(), 1);
+    assert_eq!(rendered[0].line, 1);
+}
+
+#[test]
 fn image_sequences_do_not_reach_terminal_selection_text() {
     let mut filter = ImageFilter::new();
     let mut text = Vec::new();

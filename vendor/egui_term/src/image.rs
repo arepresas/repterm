@@ -5,6 +5,10 @@
 //! parser sees it, so text layout, selection and input handling stay untouched.
 //! All limits are enforced while parsing and decoding untrusted output.
 
+use alacritty_terminal::grid::Dimensions;
+use alacritty_terminal::index::{Column, Line};
+use alacritty_terminal::term::cell::Cell;
+use alacritty_terminal::Grid;
 use std::collections::HashMap;
 use std::io::Read;
 use std::sync::Arc;
@@ -56,7 +60,7 @@ pub struct RenderableImage {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ImageAnchor {
-    /// Screen row plus the current scrollback history size.
+    /// Screen row plus the monotonic scroll offset at placement time.
     pub line: i32,
     pub column: usize,
 }
@@ -77,12 +81,20 @@ struct Placement {
 }
 
 #[derive(Default)]
+struct ScrollTracker {
+    history: usize,
+    rows: Vec<u64>,
+    offset: i64,
+}
+
+#[derive(Default)]
 pub struct ImageStore {
     images: HashMap<u32, StoredImage>,
     placements: HashMap<(u32, u32), Placement>,
     total_bytes: usize,
     next_id: u32,
     generation: u64,
+    scroll: ScrollTracker,
 }
 
 impl ImageStore {
@@ -254,39 +266,65 @@ impl ImageStore {
         true
     }
 
-    /// Builds placements for the current viewport. `history_size` is the
-    /// terminal's current scrollback length; the returned line excludes the
-    /// display offset, matching the grid lines used by the renderer.
+    /// Observes the terminal grid and returns the monotonic number of lines it
+    /// has scrolled. Unlike `history_size`, this keeps advancing after the
+    /// scrollback cap is reached.
+    pub(crate) fn observe_grid(&mut self, grid: &Grid<Cell>) -> i64 {
+        let history = grid.history_size();
+        let rows = screen_row_hashes(grid);
+        let delta = scroll_delta(
+            self.scroll.history,
+            &self.scroll.rows,
+            history,
+            &rows,
+        );
+        self.scroll.offset = self.scroll.offset.saturating_add(delta);
+        self.scroll.history = history;
+        self.scroll.rows = rows;
+        self.scroll.offset
+    }
+
+    /// Records a scroll known from the byte stream, such as a linefeed at the
+    /// bottom row, so repeated identical rows still advance the offset.
+    pub(crate) fn record_scroll(&mut self, grid: &Grid<Cell>, lines: i64) {
+        self.scroll.offset = self.scroll.offset.saturating_add(lines);
+        self.scroll.history = grid.history_size();
+        self.scroll.rows = screen_row_hashes(grid);
+    }
+
+    /// Builds placements for the current viewport. `scroll_offset` is the
+    /// monotonic scroll count from `observe_grid`; the returned line excludes
+    /// the display offset, matching the grid lines used by the renderer.
     pub fn renderables(
         &self,
-        history_size: i32,
+        scroll_offset: i64,
         cell_width: u16,
         cell_height: u16,
     ) -> Vec<RenderableImage> {
         let cell_width = cell_width.max(1) as u32;
         let cell_height = cell_height.max(1) as u32;
+        let scroll_offset =
+            scroll_offset.clamp(i32::MIN as i64, i32::MAX as i64) as i32;
         let mut out: Vec<RenderableImage> = self
             .placements
             .iter()
             .filter_map(|((image_id, placement_id), placement)| {
                 let stored = self.images.get(image_id)?;
                 let image = (*stored.data).clone();
-                let columns = placement
-                    .columns
-                    .unwrap_or_else(|| image.width.div_ceil(cell_width))
-                    .clamp(1, MAX_DISPLAY_CELLS);
-                let rows = placement
-                    .rows
-                    .unwrap_or_else(|| image.height.div_ceil(cell_height))
-                    .clamp(1, MAX_DISPLAY_CELLS);
+                let (columns, rows) = display_cells(
+                    image.width,
+                    image.height,
+                    placement.columns,
+                    placement.rows,
+                    cell_width,
+                    cell_height,
+                );
                 Some(RenderableImage {
                     image_id: *image_id,
                     placement_id: *placement_id,
                     generation: stored.generation,
                     image,
-                    line: placement
-                        .anchor_line
-                        .saturating_sub(history_size),
+                    line: placement.anchor_line.saturating_sub(scroll_offset),
                     column: placement.anchor_column,
                     columns,
                     rows,
@@ -301,6 +339,113 @@ impl ImageStore {
         });
         out
     }
+}
+
+/// Resolves the displayed size of a placement. When only one axis is given,
+/// the other follows the source image aspect ratio like the Kitty protocol.
+pub(crate) fn display_cells(
+    image_width: u32,
+    image_height: u32,
+    columns: Option<u32>,
+    rows: Option<u32>,
+    cell_width: u32,
+    cell_height: u32,
+) -> (u32, u32) {
+    let image_width = image_width.max(1);
+    let image_height = image_height.max(1);
+    let cell_width = cell_width.max(1) as u64;
+    let cell_height = cell_height.max(1) as u64;
+    let clamp_cells =
+        |value: u64| value.clamp(1, MAX_DISPLAY_CELLS as u64) as u32;
+    match (columns, rows) {
+        (Some(columns), Some(rows)) => {
+            (clamp_cells(columns as u64), clamp_cells(rows as u64))
+        },
+        (Some(columns), None) => {
+            let columns = clamp_cells(columns as u64) as u64;
+            let rows = (columns * cell_width * image_height as u64)
+                .div_ceil(image_width as u64 * cell_height);
+            (columns as u32, clamp_cells(rows))
+        },
+        (None, Some(rows)) => {
+            let rows = clamp_cells(rows as u64) as u64;
+            let columns = (rows * cell_height * image_width as u64)
+                .div_ceil(image_height as u64 * cell_width);
+            (clamp_cells(columns), rows as u32)
+        },
+        (None, None) => (
+            clamp_cells(image_width.div_ceil(cell_width as u32) as u64),
+            clamp_cells(image_height.div_ceil(cell_height as u32) as u64),
+        ),
+    }
+}
+
+/// Hashes the visible screen rows (line 0 through the last screen line) so a
+/// capped-scrollback rotation can be detected without cloning the whole grid.
+fn screen_row_hashes(grid: &Grid<Cell>) -> Vec<u64> {
+    let screen = grid.screen_lines();
+    let columns = grid.columns();
+    (0..screen as i32)
+        .map(|line| {
+            let row = &grid[Line(line)];
+            let mut hash = 0xcbf2_9ce4_8422_2325u64;
+            for column in 0..columns {
+                hash ^= u64::from(row[Column(column)].c as u32);
+                hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+            hash
+        })
+        .collect()
+}
+
+/// Advances the monotonic scroll offset by the number of lines the grid has
+/// scrolled since the previous snapshot. Before the scrollback cap, the change
+/// in `history_size` is exact. Once the cap is reached `history_size` stops
+/// changing while alacritty keeps rotating rows, so recover the shift by
+/// matching the live screen against the previous one.
+fn scroll_delta(
+    prev_history: usize,
+    prev_rows: &[u64],
+    history: usize,
+    rows: &[u64],
+) -> i64 {
+    if history > prev_history {
+        let by_history = (history - prev_history) as i64;
+        let by_screen = screen_scroll_delta(prev_rows, rows) as i64;
+        return by_history.max(by_screen);
+    }
+    if history < prev_history {
+        return history as i64 - prev_history as i64;
+    }
+    screen_scroll_delta(prev_rows, rows) as i64
+}
+
+/// Returns how many rows the live screen shifted up between two snapshots.
+/// Content moves up as new output scrolls in, so current row `i` matches
+/// previous row `i + shift`. Only a shift that aligns every overlapping row is
+/// accepted, which avoids treating a redrawn prompt as a scroll.
+fn screen_scroll_delta(prev: &[u64], current: &[u64]) -> usize {
+    let len = prev.len().min(current.len());
+    if len < 2 || prev[..len] == current[..len] {
+        return 0;
+    }
+    for shift in 1..len {
+        let overlap = len - shift;
+        if overlap < 2 {
+            break;
+        }
+        // Uniform rows (for example a blank screen with one new line) make
+        // every shift look aligned; they cannot prove a scroll, so leave
+        // those to the linefeed tracking in the PTY loop.
+        let first = current[0];
+        if current[..overlap].iter().all(|hash| *hash == first) {
+            continue;
+        }
+        if (0..overlap).all(|index| prev[index + shift] == current[index]) {
+            return shift;
+        }
+    }
+    0
 }
 
 pub enum ImageSegment<'a> {
@@ -1641,6 +1786,73 @@ mod tests {
         let (_, changed) = run(transmit.as_bytes(), &mut store);
         assert!(changed);
         assert_eq!(store.placement_count(), 0);
+    }
+
+    #[test]
+    fn monotonic_scroll_tracks_capped_scrollback() {
+        use alacritty_terminal::event::VoidListener;
+        use alacritty_terminal::term::{test::TermSize, Config, Term};
+        use alacritty_terminal::vte::ansi::{
+            Processor, StdSyncHandler,
+        };
+
+        let config = Config {
+            scrolling_history: 4,
+            ..Config::default()
+        };
+        let mut term =
+            Term::new(config, &TermSize::new(8, 4), VoidListener);
+        let mut parser = Processor::<StdSyncHandler>::new();
+        let images =
+            std::sync::Arc::new(std::sync::Mutex::new(ImageStore::new()));
+        let enabled = std::sync::atomic::AtomicBool::new(true);
+        crate::pty_loop::advance_text(
+            &mut parser,
+            &mut term,
+            &images,
+            &enabled,
+            b"l0\r\nl1\r\nl2\r\nl3\r\nl4\r\nl5\r\nl6\r\nl7\r\n",
+        );
+        assert_eq!(term.grid().history_size(), 4);
+
+        let mut store = ImageStore::new();
+        let offset = {
+            let mut shared = images.lock().unwrap();
+            shared.observe_grid(term.grid())
+        };
+        let cursor = term.grid().cursor.point;
+        let payload = format!(
+            "a=T,f=32,t=d,i=7,s=2,v=1;{}",
+            encode_base64(&[255, 0, 0, 255, 0, 255, 0, 255])
+        );
+        let mut protocol = ImageProtocol::new();
+        let changed = protocol.handle(
+            payload.as_bytes(),
+            ImageAnchor {
+                line: (offset + i64::from(cursor.line.0)) as i32,
+                column: cursor.column.0,
+            },
+            &mut store,
+            |_| {},
+        );
+        assert!(changed);
+        let before = store.renderables(offset, 10, 10);
+        assert_eq!(before[0].line, cursor.line.0);
+
+        crate::pty_loop::advance_text(
+            &mut parser,
+            &mut term,
+            &images,
+            &enabled,
+            b"x\r\nx\r\n",
+        );
+        assert_eq!(term.grid().history_size(), 4);
+        let offset = {
+            let mut shared = images.lock().unwrap();
+            shared.observe_grid(term.grid())
+        };
+        let after = store.renderables(offset, 10, 10);
+        assert_eq!(after[0].line, cursor.line.0 - 2);
     }
 
     #[test]

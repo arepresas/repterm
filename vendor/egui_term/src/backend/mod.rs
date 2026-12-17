@@ -310,18 +310,28 @@ impl TerminalBackend {
         self.last_content.cursor = cursor.clone();
         self.last_content.terminal_mode = *terminal.mode();
         self.last_content.terminal_size = self.size;
-        let history_size = terminal.grid().history_size() as i32;
-        self.last_content.images = match self.images.lock() {
-            Ok(store) => store.renderables(
-                history_size,
-                self.size.cell_width,
-                self.size.cell_height,
-            ),
-            Err(poisoned) => poisoned.into_inner().renderables(
-                history_size,
-                self.size.cell_width,
-                self.size.cell_height,
-            ),
+        self.last_content.images = if self.images_enabled.load(Ordering::Relaxed) {
+            match self.images.lock() {
+                Ok(mut store) => {
+                    let scroll_offset = store.observe_grid(terminal.grid());
+                    store.renderables(
+                        scroll_offset,
+                        self.size.cell_width,
+                        self.size.cell_height,
+                    )
+                },
+                Err(poisoned) => {
+                    let mut store = poisoned.into_inner();
+                    let scroll_offset = store.observe_grid(terminal.grid());
+                    store.renderables(
+                        scroll_offset,
+                        self.size.cell_width,
+                        self.size.cell_height,
+                    )
+                },
+            }
+        } else {
+            Vec::new()
         };
         self.last_content()
     }
