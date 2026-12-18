@@ -22,6 +22,7 @@
   "ssh_marker_channel": false,
   "history_suggestions": true,
   "terminal_images": false,
+  "command_preview": false,
   "palette_history": [],
   "agent_exec": false,
   "exec_allowlist": [

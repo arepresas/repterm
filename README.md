@@ -24,6 +24,7 @@ A fast, simple terminal emulator built with Rust, egui, and egui_term.
 - Optional agent execute mode with per-command approval cards and a conservative command policy
 - OSC 52 clipboard support
 - Local shell history ghost suggestions and `Ctrl+R` fuzzy history search
+- Opt-in, advisory confirmation previews for risky `rm`, `find -delete`, and Git checkout/restore commands
 - `Ctrl+K` (empty prompt) or `Ctrl+Shift+P` command palette for actions, tabs, branches, AI prompts and settings
 - Reusable YAML/JSON workflows with preview, parameters, per-step Run and import/export
 - Desktop notifications and red/green tab badges for long-running background commands
@@ -184,6 +185,53 @@ Click the branch chip to switch branches (writes `git checkout <branch>` into th
 ## Scrollback search
 
 Press `Ctrl+F` (`Ctrl+Shift+F` starts with regex enabled) to search the active pane's scrollback and visible screen. The search bar has toggles for case, regular expressions and whole words (whole word applies to plain-text searches), shows the current match count, highlights every match in yellow and the current one in orange, and adds match dots to a minimap gutter on the right edge. `Enter` and `Shift+Enter` (or `F3` and `Shift+F3`) cycle matches and scroll them into view; `Esc` closes the bar and returns focus to the terminal. The last query stays available for `Ctrl+F3` during the session. This version searches the active pane only.
+
+## Command previews
+
+**Preview risky shell commands** (`command_preview`) is **off by default**. When
+enabled, pressing Enter on the active local shell prompt with one of the
+supported risky commands does not send Enter until you confirm. The typed line
+stays in the shell's own input buffer: **Run command** sends the unchanged
+Enter for exactly that buffer, while **Cancel** (or Escape) sends nothing to
+the PTY and leaves the shell untouched. If files or the repository change while
+the card is open, confirming refreshes the preview and asks again instead of
+running against stale targets.
+
+Supported commands and preview semantics:
+
+- `rm`: explicit literal paths with the supported flags (`-r`/`-R`, `-f`,
+  `-i`, `-I`, `-d`, `-v`, and their long forms). The preview lists each exact
+  resolved target, whether it exists, and for recursive directory targets an
+  estimate of entries, files, directories, and bytes. Symlinks are counted as
+  links and never followed.
+- `find ... -delete`: an explicit starting path with supported tests `-name`,
+  `-iname`, `-type f|d|l`, `-maxdepth`, `-mindepth`, and `-print`, with
+  `-delete` last. The preview lists the exact matching paths without following
+  symlinks. `find` without `-delete` is not intercepted.
+- `git checkout` / `git switch` / `git restore`: branch or commit switches show
+  the changed paths, diff stat, and overlapping local or untracked files that
+  would be overwritten. Path restores require `git checkout -- <path>`,
+  `git checkout <tree-ish> -- <path>`, or `git restore` and show the relevant
+  worktree or staged diff. Git global options before the subcommand are not
+  previewed. Previews run only inside a Git work tree.
+
+The preview refuses to guess when shell input contains ambiguous expansion,
+quoting, or dynamic constructs: unquoted globs, variables, `~`, command or
+backticks substitution, pipes, redirections, command chaining, newlines,
+backslash escapes, `..` path components, wildcard Git pathspecs, and unknown
+flags or `find` expressions. A refused preview still requires explicit
+confirmation before the unchanged command can run. Preview mode only
+intercepts single-line local panes at an idle prompt with the cursor at the end
+of the line; remote SSH tabs, broadcast input, inline agent mode, multiline
+pastes, and commands already running are not intercepted, and previews do not
+apply to the agent execute policy or command palette.
+
+**Previews are advisory.** The shell still executes the original command
+unchanged, so shell aliases, functions, wrappers, PATH resolution, unsupported
+constructs, and filesystem changes after the final check can do more than the
+card shows. Only direct command names are recognized; prefixes such as `sudo`
+or `env`, aliases, and shell functions are not analyzed. Previews never execute
+the analyzed command, but they are not a sandbox or a guarantee of completeness.
 
 ## Ghost suggestions and history search
 
@@ -434,6 +482,7 @@ table, the sample, and the `Settings` struct stay in sync.
 | `ssh_marker_channel` | `false` | Opt-in remote command markers for SSH tabs over the encrypted SSH PTY |
 | `history_suggestions` | `true` | Local ghost suggestions and the `Ctrl+R` history palette |
 | `terminal_images` | `false` | Opt-in Kitty graphics protocol image rendering |
+| `command_preview` | `false` | Opt-in confirmation previews before risky shell commands are submitted |
 | `palette_history` | `[]` | Recent command-palette picks, newest first |
 | `agent_exec` | `false` | Enable the opt-in agent execute mode |
 | `exec_allowlist` | `["ls"]` | Commands that run without an approval prompt in agent execute mode |

@@ -57,6 +57,8 @@ pub struct Settings {
     pub history_suggestions: bool,
     /// Opt-in Kitty graphics protocol image rendering for terminal panes.
     pub terminal_images: bool,
+    /// Opt-in confirmation preview before risky shell commands are submitted.
+    pub command_preview: bool,
     /// Recent command-palette picks, newest first. Stable entry ids keep the
     /// file readable and let removed actions fail closed on load.
     pub palette_history: Vec<String>,
@@ -105,6 +107,7 @@ impl std::fmt::Debug for Settings {
             .field("ssh_marker_channel", &self.ssh_marker_channel)
             .field("history_suggestions", &self.history_suggestions)
             .field("terminal_images", &self.terminal_images)
+            .field("command_preview", &self.command_preview)
             .field("palette_history", &self.palette_history)
             .field("agent_exec", &self.agent_exec)
             .field("exec_allowlist", &self.exec_allowlist)
@@ -142,6 +145,7 @@ impl Default for Settings {
             ssh_marker_channel: false,
             history_suggestions: true,
             terminal_images: false,
+            command_preview: false,
             palette_history: Vec::new(),
             agent_exec: false,
             exec_allowlist: crate::exec::DEFAULT_EXEC_ALLOWLIST
@@ -261,6 +265,7 @@ mod tests {
         assert!(!s.ssh_marker_channel);
         assert!(s.history_suggestions);
         assert!(!s.terminal_images);
+        assert!(!s.command_preview);
         assert!(s.palette_history.is_empty());
         assert!(!s.agent_exec);
         assert_eq!(
@@ -329,6 +334,7 @@ mod tests {
             ssh_marker_channel: true,
             history_suggestions: false,
             terminal_images: true,
+            command_preview: true,
             palette_history: vec!["command.new-tab".into(), "git.branch.main".into()],
             agent_exec: true,
             exec_allowlist: vec!["make test".into(), "git status --short".into()],
@@ -362,6 +368,7 @@ mod tests {
         assert!(load_from(&path).ssh_marker_channel);
         assert!(!load_from(&path).history_suggestions);
         assert!(load_from(&path).terminal_images);
+        assert!(load_from(&path).command_preview);
         assert_eq!(
             load_from(&path).palette_history,
             vec!["command.new-tab".to_owned(), "git.branch.main".to_owned()]
@@ -408,6 +415,7 @@ mod tests {
         );
         assert_eq!(loaded.terminal_images, Settings::default().terminal_images);
         assert_eq!(loaded.exec_allowlist, Settings::default().exec_allowlist);
+        assert_eq!(loaded.command_preview, Settings::default().command_preview);
         assert_eq!(loaded.agent_sandbox, Settings::default().agent_sandbox);
         assert_eq!(
             loaded.agent_sandbox_network,

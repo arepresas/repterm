@@ -26,6 +26,7 @@ pub(super) struct SettingsForm {
     pub ssh_marker_channel: bool,
     pub history_suggestions: bool,
     pub terminal_images: bool,
+    pub command_preview: bool,
     pub palette_history: Vec<String>,
     pub include_terminal_context: bool,
     pub send_session_id: bool,
@@ -63,6 +64,7 @@ impl SettingsForm {
             ssh_marker_channel: settings.ssh_marker_channel,
             history_suggestions: settings.history_suggestions,
             terminal_images: settings.terminal_images,
+            command_preview: settings.command_preview,
             palette_history: settings.palette_history.clone(),
             include_terminal_context: settings.include_terminal_context,
             send_session_id: settings.send_session_id,
@@ -118,6 +120,7 @@ impl SettingsForm {
             ssh_marker_channel: self.ssh_marker_channel,
             history_suggestions: self.history_suggestions,
             terminal_images: self.terminal_images,
+            command_preview: self.command_preview,
             palette_history: self.palette_history.clone(),
             agent_exec: self.agent_exec,
             exec_allowlist: self
@@ -488,6 +491,13 @@ impl App {
                 ui.weak(
                     "Reads zsh, bash or fish history locally. Never sent to the assistant unless you type !question.",
                 );
+                ui.checkbox(&mut form.command_preview, "Preview risky shell commands")
+                    .on_hover_text(
+                        "Before running rm, find -delete, git checkout/switch or git restore, show the exact targets and require confirmation.",
+                    );
+                ui.weak(
+                    "Off by default. Advisory only; ambiguous expansion, quoting and dynamic shell input are refused instead of guessed.",
+                );
 
                 ui.checkbox(
                     &mut form.terminal_images,
@@ -769,6 +779,7 @@ mod tests {
             ssh_marker_channel: true,
             history_suggestions: false,
             terminal_images: true,
+            command_preview: true,
             palette_history: vec!["command.new-tab".into()],
             include_terminal_context: false,
             send_session_id: true,
@@ -797,6 +808,7 @@ mod tests {
         assert_eq!(settings.agent_max_rounds, 16);
         assert!(!settings.history_suggestions);
         assert!(settings.terminal_images);
+        assert!(settings.command_preview);
         assert_eq!(settings.palette_history, vec!["command.new-tab".to_owned()]);
         assert!(!settings.include_terminal_context);
         assert!(settings.send_session_id);
