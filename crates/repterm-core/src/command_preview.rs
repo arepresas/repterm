@@ -547,6 +547,16 @@ fn resolve_path(cwd: &Path, raw: &str) -> Result<PathBuf, String> {
     Ok(lexical_normalize(&joined))
 }
 
+/// A trailing `/` or `/.` (including repeated forms such as `link/./`) makes
+/// the real command dereference a final-component symlink and act inside its
+/// target, while lexical normalization would collapse the path back to the
+/// symlink itself and hide that scope. Refuse those spellings when the
+/// resolved final component is a symlink.
+fn trailing_syntax_dereferences_symlink(raw: &str, resolved: &Path) -> bool {
+    (raw.ends_with('/') || raw.ends_with("/."))
+        && std::fs::symlink_metadata(resolved).is_ok_and(|meta| meta.file_type().is_symlink())
+}
+
 fn lexical_normalize(path: &Path) -> PathBuf {
     let mut out = PathBuf::new();
     for component in path.components() {
@@ -871,6 +881,12 @@ fn analyze_rm(
     }
     for raw in &paths {
         let path = resolve_path(cwd, raw)?;
+        if trailing_syntax_dereferences_symlink(raw, &path) {
+            return Err(format!(
+                "path {:?} dereferences a symlink; not previewed",
+                raw
+            ));
+        }
         if !seen.insert(path.clone()) {
             continue;
         }
@@ -1084,11 +1100,9 @@ fn analyze_find(
     let mut visited = 0usize;
     for raw_root in &roots {
         let root = resolve_path(cwd, raw_root)?;
-        if raw_root.ends_with('/')
-            && std::fs::symlink_metadata(&root).is_ok_and(|meta| meta.file_type().is_symlink())
-        {
+        if trailing_syntax_dereferences_symlink(raw_root, &root) {
             return Err(format!(
-                "find starting path {:?} ends with '/' on a symlink; not previewed",
+                "find starting path {:?} dereferences a symlink; not previewed",
                 raw_root
             ));
         }
@@ -2452,6 +2466,38 @@ mod tests {
                 analyze("find link/ -delete", &dir),
                 PreviewAnalysis::Unsupported { .. }
             ));
+            assert!(matches!(
+                analyze("find link/. -delete", &dir),
+                PreviewAnalysis::Unsupported { .. }
+            ));
+            assert!(matches!(
+                analyze("find link/./. -delete", &dir),
+                PreviewAnalysis::Unsupported { .. }
+            ));
+            std::fs::remove_dir_all(&dir).ok();
+            std::fs::remove_dir_all(&outside).ok();
+        }
+    }
+
+    #[test]
+    fn rm_refuses_trailing_syntax_on_symlink() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let dir = temp_dir("rm-symlink-trailing");
+            let outside = temp_dir("rm-symlink-trailing-target");
+            std::fs::write(outside.join("secret.txt"), "secret").unwrap();
+            symlink(&outside, dir.join("link")).unwrap();
+            for command in ["rm -rf link/", "rm -rf link/.", "rm -rf link/./."] {
+                assert!(
+                    matches!(analyze(command, &dir), PreviewAnalysis::Unsupported { .. }),
+                    "{command}"
+                );
+            }
+            // A plain symlink (no trailing syntax) is still previewed and
+            // counted without following it.
+            let preview = ready("rm -r link", &dir);
+            assert_eq!(preview.targets[0].kind, TargetKind::Symlink);
             std::fs::remove_dir_all(&dir).ok();
             std::fs::remove_dir_all(&outside).ok();
         }
