@@ -3,6 +3,7 @@ mod block_ui;
 mod chat;
 mod chat_ui;
 mod command_explain;
+mod command_preview;
 mod container_panel;
 mod context;
 mod exec_run;
@@ -106,6 +107,7 @@ pub struct App {
     stats: SessionStats,
     pane_prefix: bool,
     pending_close_pane: Option<u64>,
+    pending_command_preview: Option<command_preview::PendingCommandPreview>,
     search: SearchState,
     search_anchor: Option<egui::Rect>,
     problems: problems::ProblemsState,
@@ -308,6 +310,7 @@ impl eframe::App for App {
 
         let pending_exec = self.chat.pending_exec.is_some();
         let permission_pending = permission_pending(self.chat.turn.as_ref()) || pending_exec;
+        let command_preview_pending = self.pending_command_preview.is_some();
         let pending_close = self.pending_close_pane.is_some();
         let workflow_preview_open = self.workflow_preview.is_some();
         let ssh_picker_open = self.ssh_picker.is_some();
@@ -328,6 +331,7 @@ impl eframe::App for App {
             && !workflow_preview_open
             && !system_open
             && !permission_pending
+            && !command_preview_pending
             && !pending_close
             && !log_follow_open
             && self.tabs.active().is_some();
@@ -343,6 +347,7 @@ impl eframe::App for App {
                 || system_open
                 || log_follow_open
                 || permission_pending
+                || command_preview_pending
                 || pending_close)
         {
             self.search.close();
@@ -355,7 +360,7 @@ impl eframe::App for App {
             ctx,
             &pre_key,
             search_open,
-            permission_pending,
+            permission_pending || command_preview_pending,
             pending_close,
             workflow_preview_open,
             ssh_picker_open,
@@ -369,6 +374,7 @@ impl eframe::App for App {
             && !ssh_picker_open
             && !project_env_open
             && !permission_pending
+            && !command_preview_pending
             && !pending_close
             && !search_open
             && !self.palette.open
@@ -391,6 +397,8 @@ impl eframe::App for App {
         if shortcut.close_window {
             return;
         }
+        self.maybe_intercept_command_preview(ctx, terminal_focused);
+        let command_preview_pending = self.pending_command_preview.is_some();
 
         self.poll_repo(ctx);
         self.poll_notifications(ctx);
@@ -480,6 +488,9 @@ impl eframe::App for App {
 
         self.show_permission(ctx);
         self.show_pending_exec(ctx);
+        self.show_command_preview(ctx);
+        let command_preview_pending =
+            command_preview_pending || self.pending_command_preview.is_some();
         self.show_system_panel(ctx);
         self.show_command_explain(ctx);
         self.show_ports_panel(ctx);
@@ -492,7 +503,7 @@ impl eframe::App for App {
                 ctx,
                 shortcut.ghost.as_ref(),
                 shortcut.exit_agent,
-                permission_pending,
+                permission_pending || command_preview_pending,
                 pending_close,
                 search_open,
                 log_follow_open,

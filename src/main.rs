@@ -22,6 +22,7 @@ mod workflows;
 // GUI-independent domain modules live in `repterm-core`. Re-export them at the
 // binary crate root so existing `crate::<module>` paths keep resolving.
 pub use repterm_core::blocks;
+pub use repterm_core::command_preview;
 pub use repterm_core::diagnostics;
 pub use repterm_core::exec;
 pub use repterm_core::gitinfo;

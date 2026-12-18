@@ -140,6 +140,25 @@ fn input_line_ignores_other_rows() {
 }
 
 #[test]
+fn input_line_joins_wrapped_rows() {
+    let cells = vec![
+        (0, 0, '$', false),
+        (0, 1, ' ', false),
+        (0, 2, 'r', false),
+        (0, 3, 'm', false),
+        (0, 4, ' ', false),
+        (1, 0, '-', false),
+        (1, 1, 'r', false),
+        (1, 2, 'f', false),
+        (1, 3, ' ', false),
+    ];
+    assert_eq!(
+        input_line_from_wrapped_cells(0, 1, 4, cells, true).as_deref(),
+        Some("$ rm -rf ")
+    );
+}
+
+#[test]
 fn restore_clamps_saved_tab_and_pane_indices() {
     assert_eq!(restored_active_tab(5, 3), Some(2));
     assert_eq!(restored_active_tab(0, 0), None);

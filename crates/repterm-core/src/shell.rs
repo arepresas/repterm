@@ -62,13 +62,13 @@ pub fn notification_setup_command(shell: &str, events: &Path) -> Option<String> 
     let path = shell_single_quote(&events.to_string_lossy());
     match shell_name(shell) {
         "bash" => Some(format!(
-            " REPTERM_EVENTS={path}; __repterm_in_command=0; __repterm_in_prompt=0; __repterm_last_status=0; __repterm_prev_debug=$(trap -p DEBUG); __repterm_prev_debug=${{__repterm_prev_debug#trap -- }}; __repterm_prev_debug=${{__repterm_prev_debug% DEBUG}}; __repterm_prev_debug=${{__repterm_prev_debug#\\'}}; __repterm_prev_debug=${{__repterm_prev_debug%\\'}}; __repterm_preexec() {{ if [ -n \"$__repterm_prev_debug\" ]; then eval \"$__repterm_prev_debug\"; fi; if [ \"$__repterm_in_prompt\" = 1 ]; then return; fi; if [ \"$__repterm_in_command\" = 0 ]; then __repterm_in_command=1; printf '\\033]133;C;%s\\007' \"$BASH_COMMAND\" >> \"$REPTERM_EVENTS\"; fi; }}; __repterm_precmd() {{ __repterm_last_status=$?; __repterm_in_prompt=1; if [ \"$__repterm_in_command\" = 1 ]; then __repterm_in_command=0; printf '\\033]133;D;%s\\007' \"$__repterm_last_status\" >> \"$REPTERM_EVENTS\"; fi; printf '\\033]133;A\\007' >> \"$REPTERM_EVENTS\"; return \"$__repterm_last_status\"; }}; __repterm_prompt_done() {{ __repterm_in_prompt=0; printf '\\033]133;B\\007' >> \"$REPTERM_EVENTS\"; return \"$__repterm_last_status\"; }}; if [[ \"$(declare -p PROMPT_COMMAND 2>/dev/null)\" == \"declare -a\"* ]]; then PROMPT_COMMAND=(__repterm_precmd \"${{PROMPT_COMMAND[@]}}\" __repterm_prompt_done); else PROMPT_COMMAND=\"__repterm_precmd\"$'\\n'\"${{PROMPT_COMMAND}}\"$'\\n\\n'__repterm_prompt_done; fi; __repterm_in_command=1; trap '__repterm_preexec' DEBUG\n"
+            " REPTERM_EVENTS={path}; __repterm_in_command=0; __repterm_in_prompt=0; __repterm_last_status=0; __repterm_prev_debug=$(trap -p DEBUG); __repterm_prev_debug=${{__repterm_prev_debug#trap -- }}; __repterm_prev_debug=${{__repterm_prev_debug% DEBUG}}; __repterm_prev_debug=${{__repterm_prev_debug#\\'}}; __repterm_prev_debug=${{__repterm_prev_debug%\\'}}; __repterm_preexec() {{ if [ -n \"$__repterm_prev_debug\" ]; then eval \"$__repterm_prev_debug\"; fi; if [ \"$__repterm_in_prompt\" = 1 ]; then return; fi; if [ \"$__repterm_in_command\" = 0 ]; then __repterm_in_command=1; printf '\\033]133;C;%s\\007' \"$BASH_COMMAND\" >> \"$REPTERM_EVENTS\"; fi; }}; __repterm_precmd() {{ __repterm_last_status=$?; __repterm_in_prompt=1; if [ \"$__repterm_in_command\" = 1 ]; then __repterm_in_command=0; printf '\\033]133;D;%s\\007' \"$__repterm_last_status\" >> \"$REPTERM_EVENTS\"; fi; printf '\\033]133;A\\007' >> \"$REPTERM_EVENTS\"; printf '\\033]7;file://localhost%s\\007' \"$PWD\" >> \"$REPTERM_EVENTS\"; return \"$__repterm_last_status\"; }}; __repterm_prompt_done() {{ __repterm_in_prompt=0; printf '\\033]133;B\\007' >> \"$REPTERM_EVENTS\"; return \"$__repterm_last_status\"; }}; if [[ \"$(declare -p PROMPT_COMMAND 2>/dev/null)\" == \"declare -a\"* ]]; then PROMPT_COMMAND=(__repterm_precmd \"${{PROMPT_COMMAND[@]}}\" __repterm_prompt_done); else PROMPT_COMMAND=\"__repterm_precmd\"$'\\n'\"${{PROMPT_COMMAND}}\"$'\\n\\n'__repterm_prompt_done; fi; __repterm_in_command=1; trap '__repterm_preexec' DEBUG\n"
         )),
         "zsh" => Some(format!(
-            " REPTERM_EVENTS={path}; __repterm_preexec() {{ printf '\\033]133;B\\007\\033]133;C;%s\\007' \"$1\" >> \"$REPTERM_EVENTS\"; }}; __repterm_precmd() {{ local __repterm_status=$?; printf '\\033]133;D;%s\\007\\033]133;A\\007' \"$__repterm_status\" >> \"$REPTERM_EVENTS\"; }}; preexec_functions+=(__repterm_preexec); precmd_functions+=(__repterm_precmd)\n"
+            " REPTERM_EVENTS={path}; __repterm_preexec() {{ printf '\\033]133;B\\007\\033]133;C;%s\\007' \"$1\" >> \"$REPTERM_EVENTS\"; }}; __repterm_precmd() {{ local __repterm_status=$?; printf '\\033]133;D;%s\\007\\033]133;A\\007' \"$__repterm_status\" >> \"$REPTERM_EVENTS\"; printf '\\033]7;file://localhost%s\\007' \"$PWD\" >> \"$REPTERM_EVENTS\"; }}; preexec_functions+=(__repterm_preexec); precmd_functions+=(__repterm_precmd)\n"
         )),
         "fish" => Some(format!(
-            " set -g REPTERM_EVENTS {path}; function __repterm_preexec --on-event fish_preexec; printf '\\033]133;B\\007\\033]133;C;%s\\007' $argv[1] >> $REPTERM_EVENTS; end; function __repterm_postexec --on-event fish_postexec; set -l __repterm_status $status; printf '\\033]133;D;%s\\007\\033]133;A\\007' $__repterm_status >> $REPTERM_EVENTS; end\n"
+            " set -g REPTERM_EVENTS {path}; function __repterm_preexec --on-event fish_preexec; printf '\\033]133;B\\007\\033]133;C;%s\\007' $argv[1] >> $REPTERM_EVENTS; end; function __repterm_postexec --on-event fish_postexec; set -l __repterm_status $status; printf '\\033]133;D;%s\\007\\033]133;A\\007' $__repterm_status >> $REPTERM_EVENTS; end; function __repterm_cwd --on-event fish_prompt; printf '\\033]7;file://localhost%s\\007' \"$PWD\" >> $REPTERM_EVENTS; end\n"
         )),
         _ => None,
     }
@@ -157,18 +157,21 @@ mod tests {
         assert!(bash.contains("$'\\n\\n'__repterm_prompt_done"));
         assert!(!bash.contains("&;"));
         assert!(bash.contains("'/tmp/repterm-events'"));
+        assert!(bash.contains("7;file://localhost%s"));
 
         let zsh = notification_setup_command("/usr/bin/zsh", path).unwrap();
         assert!(zsh.contains("133;D;"));
         assert!(zsh.contains("133;A"));
         assert!(zsh.contains("133;B"));
         assert!(zsh.contains("133;C;"));
+        assert!(zsh.contains("7;file://localhost%s"));
         assert!(zsh.contains("precmd_functions"));
 
         let fish = notification_setup_command("/usr/bin/fish", path).unwrap();
         assert!(fish.contains("133;D;"));
         assert!(fish.contains("133;A"));
         assert!(fish.contains("fish_postexec"));
+        assert!(fish.contains("7;file://localhost%s"));
 
         assert!(notification_setup_command("/bin/sh", path).is_none());
     }

@@ -128,6 +128,7 @@ impl App {
             stats: SessionStats::new(),
             pane_prefix: false,
             pending_close_pane: None,
+            pending_command_preview: None,
             search: SearchState::default(),
             search_anchor: None,
             problems: problems::ProblemsState::default(),

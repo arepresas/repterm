@@ -1,3 +1,4 @@
+use std::path::PathBuf;
 use std::time::Duration;
 
 /// Long-running commands finish quietly in background tabs unless they cross
@@ -134,6 +135,8 @@ pub enum CommandMarker {
     PromptEnd,
     Started(Option<String>),
     Finished(Option<i32>),
+    /// Working directory reported by the shell prompt hook (OSC 7).
+    Cwd(PathBuf),
 }
 
 /// Incremental reader for OSC 133/633 command markers. Shell hooks append the
@@ -179,6 +182,13 @@ impl MarkerBuffer {
 
 fn parse_marker(content: &[u8]) -> Option<CommandMarker> {
     let fields: Vec<&[u8]> = content.split(|byte| *byte == b';').collect();
+    if fields[0] == b"7" {
+        let uri = content.strip_prefix(b"7;")?;
+        let rest = uri.strip_prefix(b"file://")?;
+        let slash = rest.iter().position(|byte| *byte == b'/')?;
+        let path = String::from_utf8_lossy(&rest[slash..]).into_owned();
+        return (!path.is_empty()).then_some(CommandMarker::Cwd(PathBuf::from(path)));
+    }
     if fields.len() < 2 || (fields[0] != b"633" && fields[0] != b"133") {
         return None;
     }
@@ -350,6 +360,10 @@ mod tests {
                 CommandMarker::PromptEnd,
                 CommandMarker::Finished(Some(0)),
             ]
+        );
+        assert_eq!(
+            buffer.push(b"\x1b]7;file://localhost/tmp/work\x07"),
+            vec![CommandMarker::Cwd(PathBuf::from("/tmp/work"))]
         );
     }
 

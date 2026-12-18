@@ -12,6 +12,7 @@
 //! compiled as a dependency for integration tests.
 
 pub use repterm_core::blocks;
+pub use repterm_core::command_preview;
 pub use repterm_core::diagnostics;
 pub use repterm_core::exec;
 pub use repterm_core::gitinfo;
