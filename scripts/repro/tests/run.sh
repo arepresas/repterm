@@ -75,7 +75,7 @@ case "$args" in
     fi
     case "$args" in
       *"status=Todo"*) printf 'Todo\n' ;;
-      *) printf 'needs-info\n' ;;
+      *) printf 'Backlog\n' ;;
     esac
     ;;
   *"issues/"*"comments"*)
@@ -92,7 +92,7 @@ case "$args" in
     esac
     ;;
   *"repos/"*"issues/"*)
-    printf '%s\n' "${GH_STATUS:-needs-info}"
+    printf '%s\n' "${GH_STATUS:-Backlog}"
     ;;
   *)
     echo "unexpected gh call: $args" >&2
@@ -229,7 +229,7 @@ else
 fi
 
 if "$REPRO" publish --issue 84 --dir "$ART" --dry-run > "$TMP/publish-needs-info.txt" \
-  && contains "$(cat "$TMP/publish-needs-info.txt")" "Status: needs-info" \
+  && contains "$(cat "$TMP/publish-needs-info.txt")" "Status: Backlog" \
   && ! contains "$(cat "$TMP/publish-needs-info.txt")" "Status: Todo"; then
   pass "NEEDS-INFO stays out of Todo"
 else
@@ -248,7 +248,7 @@ export GH_LOG="$TMP/publish-label-fail.gh.log"
 : > "$GH_LOG"
 set +e
 LABEL_FAIL_OUT="$(PATH="$TMP/bin:$PATH" GITHUB_REPOSITORY="owner/repo" \
-  GH_STATUS="needs-info" GH_LABEL_MODE="fail" \
+  GH_STATUS="Backlog" GH_LABEL_MODE="fail" \
   "$REPRO" publish --issue 84 --verdict CONFIRMED --dir "$ART" 2>&1)"
 LABEL_FAIL_RC=$?
 set -e
@@ -264,7 +264,7 @@ export GH_LOG="$TMP/publish-status-fail.gh.log"
 : > "$GH_LOG"
 set +e
 STATUS_FAIL_OUT="$(PATH="$TMP/bin:$PATH" GITHUB_REPOSITORY="owner/repo" \
-  GH_STATUS="needs-info" GH_PATCH_MODE="fail" \
+  GH_STATUS="Backlog" GH_PATCH_MODE="fail" \
   "$REPRO" publish --issue 84 --verdict CONFIRMED --dir "$ART" 2>&1)"
 STATUS_FAIL_RC=$?
 set -e
@@ -500,7 +500,7 @@ RUN_RC=$?
 set -e
 if [ "$RUN_RC" -eq 0 ] \
   && logged "-X PATCH" \
-  && logged "status=needs-info" \
+  && logged "status=Backlog" \
   && logged "comments" \
   && ! logged "status=Todo" \
   && ! contains "$(cat "$RUN_DIR/notes.txt")" "correct horse"; then
@@ -526,7 +526,7 @@ DUP_RC=$?
 set -e
 if [ "$DUP_RC" -eq 0 ] \
   && [ "$(cat "$DUP_DIR/verdict.txt")" = "DUPLICATE" ] \
-  && logged "status=needs-info" \
+  && logged "status=Backlog" \
   && ! logged "status=Todo" \
   && ! logged "labels[]=agent:repro-confirmed"; then
   pass "DUPLICATE never reaches Todo and never claims a confirmed repro"
@@ -582,7 +582,7 @@ RUN_OUT="$(PATH="$TMP/bin:$PATH" \
 RUN_RC=$?
 set -e
 if [ "$RUN_RC" -eq 0 ] \
-  && logged "status=needs-info" \
+  && logged "status=Backlog" \
   && logged "status=Todo" \
   && logged "labels[]=agent:repro-confirmed" \
   && logged "comments"; then
@@ -598,7 +598,7 @@ export GH_LOG="$TMP/run-zero.gh.log"
 set +e
 ZERO_OUT="$(PATH="$TMP/bin:$PATH" \
   GITHUB_REPOSITORY="owner/repo" \
-  GH_STATUS="needs-info" \
+  GH_STATUS="Backlog" \
   DISPLAY=:0 \
   bash "$CONFIRMED_REPO/scripts/repro/repro.sh" run --issue 84 --body-file "$TMP/body.md" --dir "$RUN_DIR" --skip-agent --allow-unsafe 2>&1)"
 ZERO_RC=$?
@@ -618,7 +618,7 @@ export GH_LOG="$TMP/run-timeout.gh.log"
 set +e
 TIMEOUT_OUT="$(PATH="$TMP/bin:$PATH" \
   GITHUB_REPOSITORY="owner/repo" \
-  GH_STATUS="needs-info" \
+  GH_STATUS="Backlog" \
   DISPLAY=:0 \
   bash "$CONFIRMED_REPO/scripts/repro/repro.sh" run --issue 84 --body-file "$TMP/body.md" --dir "$RUN_DIR" --skip-agent --allow-unsafe 2>&1)"
 TIMEOUT_RC=$?
@@ -648,7 +648,7 @@ export GH_LOG="$TMP/run-infra.gh.log"
 set +e
 INFRA_OUT="$(PATH="$TMP/bin:$PATH" \
   GITHUB_REPOSITORY="owner/repo" \
-  GH_STATUS="needs-info" \
+  GH_STATUS="Backlog" \
   DISPLAY=:0 \
   bash "$CONFIRMED_REPO/scripts/repro/repro.sh" run --issue 84 --body-file "$TMP/body.md" --dir "$RUN_DIR" --skip-agent --allow-unsafe 2>&1)"
 INFRA_RC=$?
@@ -676,7 +676,7 @@ export GH_LOG="$TMP/run-assertion.gh.log"
 set +e
 ASSERT_OUT="$(PATH="$TMP/bin:$PATH" \
   GITHUB_REPOSITORY="owner/repo" \
-  GH_STATUS="needs-info" \
+  GH_STATUS="Backlog" \
   DISPLAY=:0 \
   bash "$CONFIRMED_REPO/scripts/repro/repro.sh" run --issue 84 --body-file "$TMP/body.md" --dir "$RUN_DIR" --skip-agent --allow-unsafe 2>&1)"
 ASSERT_RC=$?
@@ -696,7 +696,7 @@ export GH_LOG="$TMP/run-no-bwrap.gh.log"
 set +e
 BW_OUT="$(PATH="$NOBWRAP:$TMP/bin:$PATH" \
   GITHUB_REPOSITORY="owner/repo" \
-  GH_STATUS="needs-info" \
+  GH_STATUS="Backlog" \
   DISPLAY=:0 \
   bash "$CONFIRMED_REPO/scripts/repro/repro.sh" run --issue 84 --body-file "$TMP/body.md" --dir "$RUN_DIR" --skip-agent 2>&1)"
 BW_RC=$?
@@ -741,7 +741,7 @@ export GH_LOG="$TMP/publish-fail.gh.log"
 set +e
 FAIL_OUT="$(PATH="$TMP/bin:$PATH" \
   GITHUB_REPOSITORY="owner/repo" \
-  GH_STATUS="needs-info" \
+  GH_STATUS="Backlog" \
   GH_PATCH_MODE="fail" \
   bash "$REPRO" publish --issue 84 --dir "$FAIL_DIR" 2>&1)"
 FAIL_RC=$?
@@ -759,7 +759,7 @@ export GH_LOG="$TMP/publish-order.gh.log"
 : > "$GH_LOG"
 PATH="$TMP/bin:$PATH" \
   GITHUB_REPOSITORY="owner/repo" \
-  GH_STATUS="needs-info" \
+  GH_STATUS="Backlog" \
   bash "$REPRO" publish --issue 84 --dir "$ORDER_DIR" > /dev/null 2>&1
 PATCH_LINE="$(grep -n -- '-X PATCH' "$GH_LOG" | head -n 1 | cut -d: -f1 || true)"
 COMMENT_LINE="$(grep -n 'comments' "$GH_LOG" | head -n 1 | cut -d: -f1 || true)"
@@ -778,7 +778,7 @@ export GH_LOG="$TMP/label-needs-info.gh.log"
 set +e
 LABEL_OUT="$(PATH="$TMP/bin:$PATH" \
   GITHUB_REPOSITORY="owner/repo" \
-  GH_STATUS="needs-info" \
+  GH_STATUS="Backlog" \
   bash "$REPRO" publish --issue 84 --dir "$LABEL_DIR" 2>&1)"
 LABEL_RC=$?
 set -e
@@ -800,7 +800,7 @@ export GH_LOG="$TMP/label-confirmed.gh.log"
 set +e
 LABEL_OK_OUT="$(PATH="$TMP/bin:$PATH" \
   GITHUB_REPOSITORY="owner/repo" \
-  GH_STATUS="needs-info" \
+  GH_STATUS="Backlog" \
   bash "$REPRO" publish --issue 84 --dir "$LABEL_OK" 2>&1)"
 LABEL_OK_RC=$?
 set -e
@@ -822,7 +822,7 @@ export GH_LOG="$TMP/label-confirmed-order.gh.log"
 set +e
 LABEL_ORDER_OUT="$(PATH="$TMP/bin:$PATH" \
   GITHUB_REPOSITORY="owner/repo" \
-  GH_STATUS="needs-info" \
+  GH_STATUS="Backlog" \
   bash "$REPRO" publish --issue 84 --dir "$LABEL_ORDER" 2>&1)"
 LABEL_ORDER_RC=$?
 set -e
@@ -904,7 +904,7 @@ export GH_LOG="$TMP/tracked.gh.log"
 set +e
 TRACKED_OUT="$(PATH="$TMP/bin:$PATH" \
   GITHUB_REPOSITORY="owner/repo" \
-  GH_STATUS="needs-info" \
+  GH_STATUS="Backlog" \
   DISPLAY=:0 \
   STUB_ISSUE_DIR="$TRACKED_DIR" \
   STUB_REPO="$TRACKED_REPO" \

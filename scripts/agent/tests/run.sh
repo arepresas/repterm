@@ -163,7 +163,7 @@ fi
 
 run_case "needs-info" "same" "ok" "open" "needs-info"
 if [ "$RC" -eq 0 ] && logged "-X DELETE" && ! logged "-X PATCH" \
-  && logged "needs-info status left unchanged"; then
+  && logged "needs-info label left in place"; then
   pass "needs-info issue lock is released without a Todo reset"
 else
   fail "needs-info issue lock is released without a Todo reset (rc=$RC): $OUTPUT"

@@ -775,7 +775,7 @@ publish_result() {
     cat "$comment"
     printf '\nLabels: %s\n' "$(target_labels | paste -sd, -)"
     if [ "$NEEDS_INFO" -eq 1 ]; then
-      printf 'Status: needs-info\n'
+      printf 'Status: Backlog\n'
     else
       printf 'Status: unchanged\n'
     fi
@@ -807,12 +807,12 @@ publish_result() {
         die "could not read the status of #${issue}; refusing to publish"
       fi
       case "$current" in
-        ""|Todo|needs-info)
-          if [ "$current" != "needs-info" ]; then
+        ""|Todo|Backlog)
+          if [ "$current" != "Backlog" ]; then
             if ! gh_api -X PATCH "repos/${REPO}/issues/${issue}" \
-                -f status=needs-info --jq '.status.name' >/dev/null; then
+                -f status=Backlog --jq '.status.name' >/dev/null; then
               remove_label "$issue" needs-info || true
-              die "could not update #${issue} status to needs-info; refusing to post a comment"
+              die "could not update #${issue} status to Backlog; refusing to post a comment"
             fi
           fi
           ;;
@@ -1059,7 +1059,7 @@ case "$COMMAND" in
     ensure_workdir
     # Claim the agent lock before the issue fetch, duplicate search, and agent
     # run so a concurrent issues.opened claim cannot take a Todo issue while
-    # triage is still deciding whether to park it in needs-info. The lock stays
+    # triage is still deciding whether to park it in Backlog. The lock stays
     # held through the label writes, status update, and comment below.
     if [ "$OPT_DRY_RUN" -eq 0 ]; then
       GATE_SHA="$(git -C "$REPO_ROOT" rev-parse HEAD 2>/dev/null || true)"
