@@ -117,13 +117,26 @@ jobs:
           fail_issue() {
             local issue="$1"
             local reason="$2"
+            local prior_failures next_status="Todo"
             echo "::error::Issue #$issue: $reason"
             scripts/agent/labels.sh apply "$issue" failed || true
             scripts/agent/metrics.sh record --file agent-metrics.json --issue "$issue" --status failed || true
             release_lock "$issue"
+            # Park in Backlog after repeated failures instead of returning to
+            # Todo, where the 15-minute poll would retry the same issue
+            # forever. Count prior failure comments before posting this one:
+            # the third failure parks the issue for a human to requeue by
+            # moving it back to Todo. Any counting error falls back to Todo.
+            prior_failures="$(gh_api "repos/$GITHUB_REPOSITORY/issues/$issue/comments" --paginate --slurp --jq 'map([.[] | select(.body | startswith("OpenCode Go agent failed:"))] | length) | add // 0' 2>/dev/null || echo 0)"
+            case "$prior_failures" in
+              ''|*[!0-9]*) prior_failures=0 ;;
+            esac
+            if [ "$prior_failures" -ge 2 ]; then
+              next_status="Backlog"
+            fi
             gh_api "repos/$GITHUB_REPOSITORY/issues/$issue/comments" \
-              -f body="OpenCode Go agent failed: $reason. Status returned to Todo." >/dev/null
-            set_status "$issue" "Todo"
+              -f body="OpenCode Go agent failed: $reason. Status returned to $next_status." >/dev/null
+            set_status "$issue" "$next_status"
             exit 1
           }
 
