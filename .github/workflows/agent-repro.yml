@@ -25,7 +25,7 @@ concurrency:
 jobs:
   dispatch:
     # Status changes emit no `issues` event; poll Todo bugs and dispatch the
-    # repro job once per issue. The repro job parks each issue in `needs-info`
+    # repro job once per issue. The repro job parks each issue in `Backlog`
     # before installing tools, so later polls do not redispatch it.
     if: github.event_name == 'schedule'
     runs-on: ubuntu-latest
@@ -123,10 +123,10 @@ jobs:
           fi
 
           STATUS="$(jq -r '.status.name // ""' <<<"$ISSUE_JSON")"
-          # `needs-info` is accepted so a workflow_dispatch retry can recover an
-          # issue that was parked before a failed install. The lock below still
-          # prevents a concurrent claim.
-          if [ "$STATUS" != "Todo" ] && [ "$STATUS" != "needs-info" ]; then
+          # Only Todo bugs run. A failed install leaves the issue in Backlog;
+          # move it back to Todo to retry. The lock below still prevents a
+          # concurrent claim.
+          if [ "$STATUS" != "Todo" ]; then
             echo "#$ISSUE_NUMBER status is '$STATUS'; repro is not needed"
             exit 0
           fi
@@ -155,7 +155,7 @@ jobs:
             --jq '.status.name // ""')"
           if [ "$CURRENT" = "Todo" ]; then
             gh api -X PATCH "repos/$GITHUB_REPOSITORY/issues/$ISSUE_NUMBER" \
-              -H "X-GitHub-Api-Version: 2026-03-10" -f status=needs-info >/dev/null
+              -H "X-GitHub-Api-Version: 2026-03-10" -f status=Backlog >/dev/null
           fi
 
       - name: Install Rust toolchain
@@ -225,7 +225,7 @@ jobs:
           # REPRO_MAX_ARTIFACT_BYTES; this caps what reaches storage anyway.
           retention-days: 7
 
-      # A failed install leaves the issue parked in needs-info; surface the run
+      # A failed install leaves the issue parked in Backlog; surface the run
       # instead of failing silently so a maintainer can retry.
       - name: Comment on the issue when the run fails
         if: failure() && steps.gate.outputs.run == 'true'
@@ -237,4 +237,4 @@ jobs:
           set -euo pipefail
           gh api -X POST "repos/$GITHUB_REPOSITORY/issues/$ISSUE_NUMBER/comments" \
             -H "X-GitHub-Api-Version: 2026-03-10" \
-            -f body="The repro run failed before it could publish a verdict; see $RUN_URL. The issue stays in \`needs-info\`." >/dev/null
+            -f body="The repro run failed before it could publish a verdict; see $RUN_URL. The issue stays in \`Backlog\`; move it back to \`Todo\` to retry." >/dev/null
