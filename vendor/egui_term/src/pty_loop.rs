@@ -393,6 +393,14 @@ fn pty_read<U: EventListener + Clone + Send + 'static>(
                     bytes,
                 ),
                 ImageSegment::Kitty(payload) => {
+                    // Alternate-screen programs do not own the main screen's
+                    // image store; ignoring their graphics avoids leaving
+                    // images behind after they exit full screen.
+                    if term_ref.mode().contains(
+                        alacritty_terminal::term::TermMode::ALT_SCREEN,
+                    ) {
+                        return;
+                    }
                     let mut store = match images.lock() {
                         Ok(store) => store,
                         Err(poisoned) => poisoned.into_inner(),
@@ -506,6 +514,15 @@ pub(crate) fn advance_text<U: EventListener>(
     images_enabled: &AtomicBool,
     bytes: &[u8],
 ) {
+    // Full-screen applications own the alternate screen and must not move
+    // the main screen's image scroll offset or placements.
+    if term
+        .mode()
+        .contains(alacritty_terminal::term::TermMode::ALT_SCREEN)
+    {
+        parser.advance(term, bytes);
+        return;
+    }
     let mut start = 0;
     for (index, &byte) in bytes.iter().enumerate() {
         if byte != b'\n' {
@@ -514,27 +531,26 @@ pub(crate) fn advance_text<U: EventListener>(
         if index > start {
             parser.advance(term, &bytes[start..index]);
         }
-        // Observe the row content before and after a linefeed. This keeps the
-        // screen-row scroll comparison exact even when capped scrollback
-        // rotates lines that were just written. A linefeed on the bottom row
-        // is recorded directly so repeated identical rows still advance.
+        // Observe the grid once at the end of the text segment instead of
+        // before and after every newline: that keeps the image lock and
+        // full-screen row hashing off the per-newline hot path. A linefeed
+        // on the bottom row is recorded directly so repeated identical rows
+        // still advance even with capped scrollback.
         let scrolls = term.grid().cursor.point.line.0 + 1
             >= term.screen_lines() as i32;
-        observe_images(images, images_enabled, term);
         parser.advance(term, &bytes[index..index + 1]);
         if scrolls {
             record_images_scroll(images, images_enabled, term, 1);
-        } else {
-            observe_images(images, images_enabled, term);
         }
         start = index + 1;
     }
     if start < bytes.len() {
         parser.advance(term, &bytes[start..]);
     }
+    observe_images(images, images_enabled, term);
 }
 
-fn advance_cursor<U: EventListener>(
+pub(crate) fn advance_cursor<U: EventListener>(
     term: &mut Term<U>,
     columns: usize,
     rows: usize,
@@ -543,12 +559,13 @@ fn advance_cursor<U: EventListener>(
     let rows = rows.clamp(1, crate::image::MAX_DISPLAY_CELLS as usize);
     let start = term.grid().cursor.point.column.0;
     let screen_columns = term.columns();
-    if start.saturating_add(columns) < screen_columns {
-        Handler::goto_col(term, start + columns);
+    let next_column = start.saturating_add(columns);
+    if next_column < screen_columns {
+        Handler::goto_col(term, next_column);
     } else {
         Handler::carriage_return(term);
-        for _ in 0..rows {
-            Handler::linefeed(term);
-        }
+    }
+    for _ in 0..rows {
+        Handler::linefeed(term);
     }
 }

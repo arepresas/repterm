@@ -165,6 +165,9 @@ impl Tabs {
 
     /// Enables or disables opt-in Kitty graphics on existing and future panes.
     pub fn set_terminal_images(&mut self, enabled: bool) {
+        if self.terminal_images == enabled {
+            return;
+        }
         self.terminal_images = enabled;
         for tab in self.entries.values_mut() {
             for pane in &mut tab.panes {

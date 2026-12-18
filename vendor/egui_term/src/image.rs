@@ -722,8 +722,8 @@ impl ImageProtocol {
                 self.rejected = self.rejected.saturating_add(1);
                 self.send_error(
                     &mut reply,
-                    reply_id,
-                    quiet,
+                    pending.control.id,
+                    pending.control.quiet,
                     "image payload too large",
                 );
                 return false;
@@ -1853,6 +1853,56 @@ mod tests {
         };
         let after = store.renderables(offset, 10, 10);
         assert_eq!(after[0].line, cursor.line.0 - 2);
+    }
+
+    #[test]
+    fn image_cursor_advance_moves_down_when_fitting_horizontally() {
+        use alacritty_terminal::event::VoidListener;
+        use alacritty_terminal::term::{test::TermSize, Config, Term};
+        use alacritty_terminal::vte::ansi::{Processor, StdSyncHandler};
+
+        let mut term =
+            Term::new(Config::default(), &TermSize::new(20, 10), VoidListener);
+        let mut parser = Processor::<StdSyncHandler>::new();
+
+        // A 3-column, 2-row placement fits on the current row, so the
+        // cursor must move right by the columns and down by the rows.
+        parser.advance(&mut term, b"\x1b[1;1H");
+        crate::pty_loop::advance_cursor(&mut term, 3, 2);
+        let point = term.grid().cursor.point;
+        assert_eq!(point.column.0, 3);
+        assert_eq!(point.line.0, 2);
+
+        // Overflowing the row wraps to column 0 and still moves down.
+        parser.advance(&mut term, b"\x1b[3;18H");
+        crate::pty_loop::advance_cursor(&mut term, 5, 2);
+        let point = term.grid().cursor.point;
+        assert_eq!(point.column.0, 0);
+        assert_eq!(point.line.0, 4);
+    }
+
+    #[test]
+    fn alt_screen_text_does_not_move_image_scroll_offset() {
+        use alacritty_terminal::event::VoidListener;
+        use alacritty_terminal::term::{test::TermSize, Config, Term};
+        use alacritty_terminal::vte::ansi::{Processor, StdSyncHandler};
+
+        let mut term =
+            Term::new(Config::default(), &TermSize::new(8, 4), VoidListener);
+        let mut parser = Processor::<StdSyncHandler>::new();
+        let images = std::sync::Arc::new(std::sync::Mutex::new(ImageStore::new()));
+        let enabled = std::sync::atomic::AtomicBool::new(true);
+
+        parser.advance(&mut term, b"\x1b[?1049h");
+        crate::pty_loop::advance_text(
+            &mut parser,
+            &mut term,
+            &images,
+            &enabled,
+            b"l0\r\nl1\r\nl2\r\nl3\r\nl4\r\nl5\r\n",
+        );
+        let shared = images.lock().unwrap();
+        assert_eq!(shared.scroll.offset, 0);
     }
 
     #[test]
