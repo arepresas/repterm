@@ -4,7 +4,7 @@ use super::palette::PaletteState;
 use super::project_env::ProjectEnvState;
 use super::search::SearchState;
 use super::settings::SettingsForm;
-use super::{container_panel, ports_panel, problems, system_panel, App};
+use super::{command_explain, container_panel, ports_panel, problems, system_panel, App};
 use crate::fonts::FontCatalog;
 use crate::llm::new_session_id;
 use crate::persistence::{self, SessionState};
@@ -146,6 +146,7 @@ impl App {
             workflow_preview: None,
             ssh_picker: None,
             system: system_panel::SystemState::new(),
+            command_explain: command_explain::CommandExplainState::new(),
             ports: ports_panel::PortsState::new(),
             containers: container_panel::ContainerState::new(),
             project_env: ProjectEnvState::new(),

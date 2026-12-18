@@ -149,6 +149,48 @@ enum SettingsAction {
     Refresh,
 }
 
+fn settings_window<R, F>(
+    ctx: &egui::Context,
+    open: &mut bool,
+    add_body: impl FnOnce(&mut egui::Ui) -> R,
+    add_footer: impl FnOnce(&mut egui::Ui) -> F,
+) -> Option<egui::InnerResponse<Option<(R, F)>>> {
+    let viewport = ctx.content_rect();
+    let max_size = egui::vec2(
+        (viewport.width() - 16.0).max(1.0),
+        (viewport.height() - 16.0).max(1.0),
+    );
+    egui::Window::new("Settings")
+        .resizable(true)
+        .default_size(egui::vec2(560.0, 680.0))
+        .max_size(max_size)
+        .constrain_to(viewport)
+        .open(open)
+        .show(ctx, |ui| {
+            let footer = egui::Panel::bottom("settings-footer")
+                .frame(egui::Frame::NONE)
+                .show_separator_line(false)
+                .show(ui, |ui| {
+                    ui.add_space(4.0);
+                    ui.separator();
+                    let result = add_footer(ui);
+                    ui.add_space(2.0);
+                    result
+                })
+                .inner;
+            let body = egui::CentralPanel::default()
+                .frame(egui::Frame::NONE)
+                .show(ui, |ui| {
+                    egui::ScrollArea::vertical()
+                        .auto_shrink([false, false])
+                        .show(ui, add_body)
+                        .inner
+                })
+                .inner;
+            (body, footer)
+        })
+}
+
 impl App {
     pub(super) fn open_settings(&mut self, ctx: &egui::Context) {
         self.picker = None;
@@ -264,7 +306,8 @@ impl App {
 
         let mut form = self.settings_form.clone();
         let mut clear_session = false;
-        let mut action = SettingsAction::None;
+        let mut body_action = SettingsAction::None;
+        let mut footer_action = SettingsAction::None;
         let save_error = form.save_error.clone().unwrap_or_default();
         let models = self.model_list.clone();
         let loading = self.models_loading;
@@ -274,11 +317,10 @@ impl App {
         let warn = self.theme.warn();
         let del = self.theme.del();
 
-        egui::Window::new("Settings")
-            .resizable(true)
-            .default_size(egui::vec2(560.0, 680.0))
-            .open(&mut self.settings_open)
-            .show(ctx, |ui| {
+        let _ = settings_window(
+            ctx,
+            &mut self.settings_open,
+            |ui| {
                 ui.label("Base URL");
                 ui.text_edit_singleline(&mut form.base_url);
 
@@ -304,7 +346,7 @@ impl App {
                         .on_hover_text("Reload models")
                         .clicked()
                     {
-                        action = SettingsAction::Refresh;
+                        body_action = SettingsAction::Refresh;
                     }
                 });
                 let selected = if form.model.is_empty() {
@@ -334,9 +376,10 @@ impl App {
                     ui.weak("Loading models…");
                 }
                 if let Some(err) = &model_error {
-                    ui.colored_label(warn, "No models available").on_hover_text(err);
+                    ui.colored_label(warn, "No models available")
+                        .on_hover_text(err);
                     if ui.small_button("Retry").clicked() {
-                        action = SettingsAction::Refresh;
+                        body_action = SettingsAction::Refresh;
                     }
                 }
 
@@ -349,9 +392,7 @@ impl App {
                     &mut form.send_session_id,
                     "Include session ID in chat requests",
                 );
-                ui.weak(
-                    "Sends a random per-session identifier. No user data, and never logged.",
-                );
+                ui.weak("Sends a random per-session identifier. No user data, and never logged.");
                 ui.checkbox(
                     &mut form.selection_requires_shift,
                     "Selection requires Shift",
@@ -383,7 +424,9 @@ impl App {
                         &mut form.agent_sandbox_network,
                         "Allow network in the agent sandbox",
                     )
-                    .on_hover_text("Off by default. Enabling this shares the host network namespace.");
+                    .on_hover_text(
+                        "Off by default. Enabling this shares the host network namespace.",
+                    );
                     ui.label("Sandbox environment passthrough (one name per line)");
                     ui.add(
                         egui::TextEdit::multiline(&mut form.agent_sandbox_env)
@@ -412,7 +455,9 @@ impl App {
                         });
                 });
                 ui.checkbox(&mut form.show_footer, "Show session footer")
-                    .on_hover_text("Shows directory, shell, tab, CPU/RAM, model and clock at the bottom.");
+                    .on_hover_text(
+                        "Shows directory, shell, tab, CPU/RAM, model and clock at the bottom.",
+                    );
                 ui.horizontal(|ui| {
                     ui.label("Notify on long tasks");
                     let selected = notifications::threshold_label(form.notify_threshold_secs);
@@ -589,11 +634,7 @@ impl App {
                                     .monospace()
                                     .color(preview.add()),
                             );
-                            ui.label(
-                                egui::RichText::new(" -3 ")
-                                    .monospace()
-                                    .color(preview.del()),
-                            );
+                            ui.label(egui::RichText::new(" -3 ").monospace().color(preview.del()));
                             ui.label(
                                 egui::RichText::new(" warning ")
                                     .monospace()
@@ -601,19 +642,26 @@ impl App {
                             );
                         });
                     });
-
+            },
+            |ui| {
                 if !save_error.is_empty() {
                     ui.colored_label(del, &save_error);
                 }
                 ui.horizontal(|ui| {
                     if ui.button("Save").clicked() {
-                        action = SettingsAction::Save;
+                        footer_action = SettingsAction::Save;
                     }
                     if ui.button("Cancel").clicked() {
-                        action = SettingsAction::Cancel;
+                        footer_action = SettingsAction::Cancel;
                     }
                 });
-            });
+            },
+        );
+        let action = if footer_action == SettingsAction::None {
+            body_action
+        } else {
+            footer_action
+        };
 
         self.settings_form = form;
         self.settings_form.save_error = if save_error.is_empty() {
@@ -808,5 +856,54 @@ mod tests {
                 expected
             );
         }
+    }
+
+    #[test]
+    fn settings_window_fits_small_viewport_and_keeps_footer_inside() {
+        let ctx = egui::Context::default();
+        let viewport = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(320.0, 240.0));
+        let mut open = true;
+        let mut window_rect = None;
+        let mut footer_rect = None;
+
+        for _ in 0..4 {
+            let input = egui::RawInput {
+                screen_rect: Some(viewport),
+                ..Default::default()
+            };
+            let output = ctx.run_pass(input, |ctx| {
+                let output = super::settings_window(
+                    ctx,
+                    &mut open,
+                    |ui| {
+                        for row in 0..80 {
+                            ui.label(format!("Setting {row}"));
+                        }
+                    },
+                    |ui| {
+                        footer_rect = Some(ui.button("Save").rect);
+                    },
+                );
+                let output = output.expect("settings window stays visible");
+                window_rect = Some(output.response.rect);
+            });
+            output.drop_without_applying_deltas();
+        }
+
+        let window = window_rect.expect("window rect was recorded");
+        let footer = footer_rect.expect("footer rect was recorded");
+        assert!(
+            viewport.contains_rect(window),
+            "window {window:?} must fit inside viewport {viewport:?}"
+        );
+        assert!(
+            window.contains_rect(footer),
+            "footer button {footer:?} must stay inside window {window:?}"
+        );
+        assert!(
+            window.height() <= viewport.height() - 16.0 + 0.5,
+            "window height {} must respect the viewport margin",
+            window.height()
+        );
     }
 }

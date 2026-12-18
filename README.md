@@ -30,6 +30,7 @@ A fast, simple terminal emulator built with Rust, egui, and egui_term.
 - Command blocks with grouped output, copy, re-run, test-result summaries and targeted reruns, failure explanations, and bookmarks
 - View-only log follow mode with severity/regex filters, pause/resume, relative timestamps, and line bookmarks
 - Local structured compiler, test-runner and linter diagnostics in a problems panel
+- Offline command explanations from installed `man` pages and an optional cached `tldr` client
 - Linux process, systemd service and journal panel with explicit confirmation for mutating actions
 - Linux listening-ports view with process, pane/project association, URL opening and confirmed termination
 - Linux Docker/Podman container and Kubernetes workflow panel with explicit targets and confirmation
@@ -261,6 +262,33 @@ a prompt-line fallback also recognizes that theme for output cleanup when
 markers are unavailable. SSH tabs use the opt-in remote marker channel described
 in [SSH connections](#ssh-connections); without it, remote blocks stay disabled
 instead of pretending the local marker file describes a remote shell.
+
+## Local command explanations
+
+Open the command palette and choose **Explain command locally…** to look up a
+command without leaving repterm or sending anything over the network. If text
+is selected in the active terminal pane it is used as the initial command;
+otherwise type a command (arguments such as `ls -la` are allowed and only the
+command name is looked up). Press `Enter` or **Explain locally** to request the
+lookup. The panel shows the matching man page summary (NAME, SYNOPSIS,
+DESCRIPTION and an OPTIONS excerpt) with the documentation source and tool
+version when the tool reports one.
+
+Local requirements are the system `man` command (for example man-db) with the
+desired man pages installed, plus optionally a `tldr` client such as tealdeer
+with cached pages. `tldr` is invoked in its client's cache-only mode
+(`--no-auto-update` for tealdeer, `--offline` for tlrc), so it reads its local
+cache and never refreshes over the network; clients that support neither flag
+are skipped. Lookups never execute the selected command, reject shell
+operators and control characters, and run the documentation tools directly
+without a shell. Output is sanitized and bounded before it is rendered.
+
+Missing tools or missing pages show actionable install/search guidance instead
+of failing silently. AI explanation remains a separate explicit action: the
+panel's **Ask AI…** button opens the normal chat with the command prefilled,
+and nothing is sent to the model until you send that chat message. No new
+keyboard shortcut is added; use the command palette (`Ctrl+Shift+P`) to open the
+panel.
 
 ## Log follow
 
