@@ -593,6 +593,12 @@ run_notes() {
     printf '%s\n' "${breaking_changes[@]}"
   fi
   echo
+  echo "### Platform support"
+  echo
+  echo "- Linux is the fully supported platform; macOS and Windows are build-only release targets."
+  echo "- Desktop notifications, session CPU/RAM sampling, and the Linux process, port, container and systemd panels are Linux-only; unsupported footer values and panels show explicit n/a or unavailable states."
+  echo "- Tab badges and cross-platform terminal, workspace, Git and AI features remain available on macOS and Windows."
+  echo
   echo "### Upgrade steps"
   echo
   if [ "${#breaking_changes[@]}" -eq 0 ]; then

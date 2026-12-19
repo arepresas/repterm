@@ -10,6 +10,16 @@ pub const SAMPLE_INTERVAL: Duration = Duration::from_secs(1);
 #[cfg(target_os = "linux")]
 const DEFAULT_CLOCK_TICKS: f64 = 100.0;
 
+/// Process CPU/RAM sampling reads `/proc/self` and is Linux-only.
+pub const PROCESS_METRICS_SUPPORTED: bool = cfg!(target_os = "linux");
+
+/// Local wall-clock formatting uses `localtime_r` and is Unix-only.
+pub const CLOCK_SUPPORTED: bool = cfg!(unix);
+
+const CPU_UNSUPPORTED_LABEL: &str = "CPU n/a (Linux only)";
+const RAM_UNSUPPORTED_LABEL: &str = "RAM n/a (Linux only)";
+const CLOCK_UNSUPPORTED_LABEL: &str = "clock n/a (Unix only)";
+
 #[derive(Default)]
 pub struct SessionStats {
     last_sample: Option<Instant>,
@@ -43,7 +53,7 @@ impl SessionStats {
 
     fn refresh(&mut self, now: Instant) {
         self.last_sample = Some(now);
-        self.clock = local_clock();
+        self.clock = clock_label(CLOCK_SUPPORTED);
 
         let cpu_ticks = process_cpu_ticks();
         if let (Some(previous_ticks), Some(previous_at), Some(current_ticks)) =
@@ -65,17 +75,39 @@ impl SessionStats {
     }
 
     pub fn cpu_label(&self) -> String {
-        match self.cpu_percent {
-            Some(percent) => format!("CPU {percent:.0}%"),
-            None => "CPU --".to_owned(),
-        }
+        cpu_label(self.cpu_percent, PROCESS_METRICS_SUPPORTED)
     }
 
     pub fn ram_label(&self) -> String {
-        match self.ram_bytes {
-            Some(bytes) => format!("RAM {:.0} MB", bytes as f64 / (1024.0 * 1024.0)),
-            None => "RAM --".to_owned(),
-        }
+        ram_label(self.ram_bytes, PROCESS_METRICS_SUPPORTED)
+    }
+}
+
+fn cpu_label(percent: Option<f32>, supported: bool) -> String {
+    if !supported {
+        return CPU_UNSUPPORTED_LABEL.to_owned();
+    }
+    match percent {
+        Some(percent) => format!("CPU {percent:.0}%"),
+        None => "CPU --".to_owned(),
+    }
+}
+
+fn ram_label(bytes: Option<u64>, supported: bool) -> String {
+    if !supported {
+        return RAM_UNSUPPORTED_LABEL.to_owned();
+    }
+    match bytes {
+        Some(bytes) => format!("RAM {:.0} MB", bytes as f64 / (1024.0 * 1024.0)),
+        None => "RAM --".to_owned(),
+    }
+}
+
+fn clock_label(supported: bool) -> String {
+    if supported {
+        local_clock()
+    } else {
+        CLOCK_UNSUPPORTED_LABEL.to_owned()
     }
 }
 
@@ -102,7 +134,7 @@ fn local_clock() -> String {
 
 #[cfg(not(unix))]
 fn local_clock() -> String {
-    "--:--:--".to_owned()
+    CLOCK_UNSUPPORTED_LABEL.to_owned()
 }
 
 #[cfg(target_os = "linux")]
@@ -184,19 +216,48 @@ mod tests {
     }
 
     #[test]
-    fn cpu_label_shows_percent_or_placeholder() {
-        let mut stats = SessionStats::default();
-        assert_eq!(stats.cpu_label(), "CPU --");
-        stats.cpu_percent = Some(12.6);
-        assert_eq!(stats.cpu_label(), "CPU 13%");
+    fn cpu_label_shows_percent_or_pending_value() {
+        #[cfg(target_os = "linux")]
+        {
+            let mut stats = SessionStats::default();
+            assert_eq!(stats.cpu_label(), "CPU --");
+            stats.cpu_percent = Some(12.6);
+            assert_eq!(stats.cpu_label(), "CPU 13%");
+        }
+        assert_eq!(cpu_label(Some(12.6), true), "CPU 13%");
+        assert_eq!(cpu_label(None, true), "CPU --");
+        assert_eq!(cpu_label(Some(12.6), false), "CPU n/a (Linux only)");
+        assert_eq!(cpu_label(None, false), "CPU n/a (Linux only)");
     }
 
     #[test]
-    fn ram_label_uses_megabytes_or_placeholder() {
-        let mut stats = SessionStats::default();
-        assert_eq!(stats.ram_label(), "RAM --");
-        stats.ram_bytes = Some(64 * 1024 * 1024);
-        assert_eq!(stats.ram_label(), "RAM 64 MB");
+    fn ram_label_uses_megabytes_or_pending_value() {
+        #[cfg(target_os = "linux")]
+        {
+            let mut stats = SessionStats::default();
+            assert_eq!(stats.ram_label(), "RAM --");
+            stats.ram_bytes = Some(64 * 1024 * 1024);
+            assert_eq!(stats.ram_label(), "RAM 64 MB");
+        }
+        assert_eq!(ram_label(Some(64 * 1024 * 1024), true), "RAM 64 MB");
+        assert_eq!(ram_label(None, true), "RAM --");
+        assert_eq!(
+            ram_label(Some(64 * 1024 * 1024), false),
+            "RAM n/a (Linux only)"
+        );
+        assert_eq!(ram_label(None, false), "RAM n/a (Linux only)");
+    }
+
+    #[test]
+    fn clock_fallback_is_explicit_when_unsupported() {
+        assert_eq!(clock_label(false), "clock n/a (Unix only)");
+        assert!(!clock_label(true).is_empty());
+    }
+
+    #[test]
+    fn platform_capabilities_match_the_target() {
+        assert_eq!(PROCESS_METRICS_SUPPORTED, cfg!(target_os = "linux"));
+        assert_eq!(CLOCK_SUPPORTED, cfg!(unix));
     }
 
     #[cfg(target_os = "linux")]

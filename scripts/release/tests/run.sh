@@ -201,10 +201,13 @@ if [ "$RC" -eq 0 ] && contains "$NOTES" "### Highlights" \
   && contains "$NOTES" "add release readiness" \
   && contains "$NOTES" "handle startup" \
   && contains "$NOTES" "### Breaking" \
+  && contains "$NOTES" "### Platform support" \
+  && contains "$NOTES" "build-only release targets" \
+  && contains "$NOTES" "Linux-only" \
   && contains "$NOTES" "### Upgrade steps"; then
-  pass "notes drafts Highlights, Breaking and Upgrade steps"
+  pass "notes drafts Highlights, Breaking, Platform support and Upgrade steps"
 else
-  fail "notes drafts Highlights, Breaking and Upgrade steps (rc=$RC): $NOTES"
+  fail "notes drafts Highlights, Breaking, Platform support and Upgrade steps (rc=$RC): $NOTES"
 fi
 
 git -C "$REPO_DIR" commit -q --allow-empty -m "feat(ci)!: drop legacy config"
