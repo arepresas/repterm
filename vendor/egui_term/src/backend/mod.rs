@@ -310,7 +310,9 @@ impl TerminalBackend {
         self.last_content.cursor = cursor.clone();
         self.last_content.terminal_mode = *terminal.mode();
         self.last_content.terminal_size = self.size;
-        self.last_content.images = if self.images_enabled.load(Ordering::Relaxed) {
+        let images_visible = self.images_enabled.load(Ordering::Relaxed)
+            && !terminal.mode().contains(TermMode::ALT_SCREEN);
+        self.last_content.images = if images_visible {
             match self.images.lock() {
                 Ok(mut store) => {
                     let scroll_offset = store.observe_grid(terminal.grid());

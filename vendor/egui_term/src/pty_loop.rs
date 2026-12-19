@@ -13,9 +13,14 @@ use alacritty_terminal::event::{
 };
 use alacritty_terminal::grid::Dimensions;
 use alacritty_terminal::sync::FairMutex;
-use alacritty_terminal::term::Term;
+use alacritty_terminal::term::{Term, TermMode};
 use alacritty_terminal::tty::{self, ChildEvent, EventedPty, EventedReadWrite};
-use alacritty_terminal::vte::ansi::{Handler, Processor, StdSyncHandler};
+use alacritty_terminal::vte::ansi::{
+    Attr, CharsetIndex, ClearMode, CursorShape, CursorStyle, Handler,
+    Hyperlink, KeyboardModes, KeyboardModesApplyBehavior, LineClearMode, Mode,
+    NamedPrivateMode, PrivateMode, Processor, Rgb, StandardCharset,
+    StdSyncHandler, TabulationClearMode,
+};
 use polling::{Event as PollingEvent, Events, PollMode, Poller};
 use std::borrow::Cow;
 use std::collections::VecDeque;
@@ -132,12 +137,50 @@ impl Writing {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct ScrollRegion {
+    start: i32,
+    end: i32,
+    lines: usize,
+    columns: usize,
+}
+
+impl ScrollRegion {
+    fn sync(&mut self, lines: usize, columns: usize) {
+        if self.lines != lines || self.columns != columns {
+            self.lines = lines;
+            self.columns = columns;
+            self.reset();
+        }
+    }
+
+    fn reset(&mut self) {
+        self.start = 0;
+        self.end = self.lines as i32;
+    }
+
+    fn set(&mut self, top: usize, bottom: Option<usize>) {
+        let bottom = bottom.unwrap_or(self.lines);
+        if top >= bottom {
+            return;
+        }
+        let lines = self.lines as i32;
+        self.start = (top as i32 - 1).min(lines);
+        self.end = (bottom as i32).min(lines);
+    }
+
+    fn is_full_screen(&self) -> bool {
+        self.start == 0 && self.end == self.lines as i32
+    }
+}
+
 struct LoopState {
     write_list: VecDeque<Cow<'static, [u8]>>,
     writing: Option<Writing>,
     parser: Processor<StdSyncHandler>,
     filter: ImageFilter,
     protocol: ImageProtocol,
+    scroll_region: ScrollRegion,
 }
 
 impl Default for LoopState {
@@ -148,6 +191,7 @@ impl Default for LoopState {
             parser: Processor::new(),
             filter: ImageFilter::new(),
             protocol: ImageProtocol::new(),
+            scroll_region: ScrollRegion::default(),
         }
     }
 }
@@ -381,6 +425,7 @@ fn pty_read<U: EventListener + Clone + Send + 'static>(
                 parser,
                 filter,
                 protocol,
+                scroll_region,
                 ..
             } = &mut *state;
             let term_ref: &mut Term<U> = guard;
@@ -390,6 +435,7 @@ fn pty_read<U: EventListener + Clone + Send + 'static>(
                     term_ref,
                     images,
                     images_enabled,
+                    scroll_region,
                     bytes,
                 ),
                 ImageSegment::Kitty(payload) => {
@@ -447,9 +493,23 @@ fn pty_read<U: EventListener + Clone + Send + 'static>(
                 },
             });
         } else {
-            state.filter.reset();
-            state.protocol.reset_pending();
-            state.parser.advance(&mut **guard, &buf[..unprocessed]);
+            let LoopState {
+                parser,
+                filter,
+                protocol,
+                scroll_region,
+                ..
+            } = &mut *state;
+            filter.reset();
+            protocol.reset_pending();
+            advance_text(
+                parser,
+                &mut **guard,
+                images,
+                images_enabled,
+                scroll_region,
+                &buf[..unprocessed],
+            );
         }
         if image_changed {
             event_proxy.send_event(Event::Wakeup);
@@ -501,47 +561,193 @@ fn record_images_scroll<U: EventListener>(
     }
 }
 
+struct ScrollHandler<'a, U: EventListener> {
+    term: &'a mut Term<U>,
+    images: &'a Arc<Mutex<ImageStore>>,
+    images_enabled: &'a AtomicBool,
+    region: &'a mut ScrollRegion,
+    scrolls: i64,
+}
+
+impl<U: EventListener> ScrollHandler<'_, U> {
+    fn flush_scrolls(&mut self) {
+        if self.scrolls != 0 {
+            record_images_scroll(
+                self.images,
+                self.images_enabled,
+                self.term,
+                self.scrolls,
+            );
+            self.scrolls = 0;
+        }
+    }
+
+    fn linefeed_scrolls(&self) -> bool {
+        !self.term.mode().contains(TermMode::ALT_SCREEN)
+            && self.region.is_full_screen()
+            && self.term.grid().cursor.point.line.0 + 1 == self.region.end
+    }
+}
+
+macro_rules! forward_handler {
+    ($($name:ident($($arg:ident: $ty:ty),*);)*) => {
+        $(
+            fn $name(&mut self, $($arg: $ty),*) {
+                Handler::$name(self.term, $($arg),*);
+            }
+        )*
+    };
+}
+
+impl<U: EventListener> Handler for ScrollHandler<'_, U> {
+    fn linefeed(&mut self) {
+        if self.linefeed_scrolls() {
+            self.scrolls += 1;
+        }
+        Handler::linefeed(self.term);
+    }
+
+    fn newline(&mut self) {
+        if self.linefeed_scrolls() {
+            self.scrolls += 1;
+        }
+        Handler::newline(self.term);
+    }
+
+    fn set_scrolling_region(&mut self, top: usize, bottom: Option<usize>) {
+        Handler::set_scrolling_region(self.term, top, bottom);
+        self.region.set(top, bottom);
+    }
+
+    fn set_private_mode(&mut self, mode: PrivateMode) {
+        let entering_alt = matches!(
+            mode,
+            PrivateMode::Named(NamedPrivateMode::SwapScreenAndSetRestoreCursor)
+        ) && !self
+            .term
+            .mode()
+            .contains(TermMode::ALT_SCREEN);
+        if entering_alt {
+            self.flush_scrolls();
+            observe_images(self.images, self.images_enabled, self.term);
+        }
+        Handler::set_private_mode(self.term, mode);
+        if matches!(mode, PrivateMode::Named(NamedPrivateMode::ColumnMode)) {
+            self.region.reset();
+        }
+    }
+
+    fn unset_private_mode(&mut self, mode: PrivateMode) {
+        Handler::unset_private_mode(self.term, mode);
+        if matches!(mode, PrivateMode::Named(NamedPrivateMode::ColumnMode)) {
+            self.region.reset();
+        }
+    }
+
+    fn reset_state(&mut self) {
+        if !self.term.mode().contains(TermMode::ALT_SCREEN) {
+            self.flush_scrolls();
+        }
+        Handler::reset_state(self.term);
+        self.region.reset();
+        self.scrolls = 0;
+    }
+
+    forward_handler! {
+        input(c: char);
+        decaln();
+        goto(line: i32, column: usize);
+        goto_line(line: i32);
+        goto_col(column: usize);
+        insert_blank(count: usize);
+        move_up(lines: usize);
+        move_down(lines: usize);
+        move_forward(columns: usize);
+        move_backward(columns: usize);
+        identify_terminal(intermediate: Option<char>);
+        report_keyboard_mode();
+        push_keyboard_mode(mode: KeyboardModes);
+        pop_keyboard_modes(count: u16);
+        set_keyboard_mode(
+            mode: KeyboardModes,
+            behavior: KeyboardModesApplyBehavior
+        );
+        device_status(arg: usize);
+        move_down_and_cr(lines: usize);
+        move_up_and_cr(lines: usize);
+        put_tab(count: u16);
+        backspace();
+        carriage_return();
+        bell();
+        substitute();
+        set_horizontal_tabstop();
+        scroll_up(lines: usize);
+        scroll_down(lines: usize);
+        insert_blank_lines(count: usize);
+        delete_lines(count: usize);
+        erase_chars(count: usize);
+        delete_chars(count: usize);
+        move_backward_tabs(count: u16);
+        move_forward_tabs(count: u16);
+        save_cursor_position();
+        restore_cursor_position();
+        clear_line(mode: LineClearMode);
+        clear_screen(mode: ClearMode);
+        clear_tabs(mode: TabulationClearMode);
+        reverse_index();
+        set_hyperlink(link: Option<Hyperlink>);
+        terminal_attribute(attr: Attr);
+        set_mode(mode: Mode);
+        unset_mode(mode: Mode);
+        report_mode(mode: Mode);
+        report_private_mode(mode: PrivateMode);
+        set_keypad_application_mode();
+        unset_keypad_application_mode();
+        configure_charset(index: CharsetIndex, charset: StandardCharset);
+        set_active_charset(index: CharsetIndex);
+        set_color(index: usize, color: Rgb);
+        dynamic_color_sequence(
+            prefix: String,
+            index: usize,
+            terminator: &str
+        );
+        reset_color(index: usize);
+        clipboard_store(byte: u8, data: &[u8]);
+        clipboard_load(byte: u8, text: &str);
+        set_cursor_style(style: Option<CursorStyle>);
+        set_cursor_shape(shape: CursorShape);
+        set_title(title: Option<String>);
+        push_title();
+        pop_title();
+        text_area_size_pixels();
+        text_area_size_chars();
+    }
+}
+
 pub(crate) fn advance_text<U: EventListener>(
     parser: &mut Processor<StdSyncHandler>,
     term: &mut Term<U>,
     images: &Arc<Mutex<ImageStore>>,
     images_enabled: &AtomicBool,
+    scroll_region: &mut ScrollRegion,
     bytes: &[u8],
 ) {
+    scroll_region.sync(term.screen_lines(), term.columns());
+    let mut handler = ScrollHandler {
+        term,
+        images,
+        images_enabled,
+        region: scroll_region,
+        scrolls: 0,
+    };
+    parser.advance(&mut handler, bytes);
     // Full-screen applications own the alternate screen and must not move
-    // the main screen's image scroll offset or placements.
-    if term
-        .mode()
-        .contains(alacritty_terminal::term::TermMode::ALT_SCREEN)
-    {
-        parser.advance(term, bytes);
-        return;
+    // the main screen's image scroll offset or placements. Pending
+    // main-screen scrolls were flushed before any alternate-screen swap.
+    if !handler.term.mode().contains(TermMode::ALT_SCREEN) {
+        handler.flush_scrolls();
+        observe_images(handler.images, handler.images_enabled, handler.term);
     }
-    let mut start = 0;
-    for (index, &byte) in bytes.iter().enumerate() {
-        if byte != b'\n' {
-            continue;
-        }
-        if index > start {
-            parser.advance(term, &bytes[start..index]);
-        }
-        // Observe the grid once at the end of the text segment instead of
-        // before and after every newline: that keeps the image lock and
-        // full-screen row hashing off the per-newline hot path. A linefeed
-        // on the bottom row is recorded directly so repeated identical rows
-        // still advance even with capped scrollback.
-        let scrolls = term.grid().cursor.point.line.0 + 1
-            >= term.screen_lines() as i32;
-        parser.advance(term, &bytes[index..index + 1]);
-        if scrolls {
-            record_images_scroll(images, images_enabled, term, 1);
-        }
-        start = index + 1;
-    }
-    if start < bytes.len() {
-        parser.advance(term, &bytes[start..]);
-    }
-    observe_images(images, images_enabled, term);
 }
 
 /// Applies a Kitty cursor movement once real cell metrics are known. Before

@@ -436,7 +436,10 @@ fn scroll_delta(
         return (history - prev_history) as i64;
     }
     if history < prev_history {
-        return history as i64 - prev_history as i64;
+        // Clearing scrollback can shrink history even though the live
+        // viewport did not scroll back up; the monotonic offset never goes
+        // backwards.
+        return 0;
     }
     screen_scroll_delta(prev_rows, rows) as i64
 }
@@ -1853,11 +1856,13 @@ mod tests {
         let images =
             std::sync::Arc::new(std::sync::Mutex::new(ImageStore::new()));
         let enabled = std::sync::atomic::AtomicBool::new(true);
+        let mut region = crate::pty_loop::ScrollRegion::default();
         crate::pty_loop::advance_text(
             &mut parser,
             &mut term,
             &images,
             &enabled,
+            &mut region,
             b"l0\r\nl1\r\nl2\r\nl3\r\nl4\r\nl5\r\nl6\r\nl7\r\n",
         );
         assert_eq!(term.grid().history_size(), 4);
@@ -1891,6 +1896,7 @@ mod tests {
             &mut term,
             &images,
             &enabled,
+            &mut region,
             b"x\r\nx\r\n",
         );
         assert_eq!(term.grid().history_size(), 4);
@@ -1941,11 +1947,13 @@ mod tests {
         let enabled = std::sync::atomic::AtomicBool::new(true);
 
         parser.advance(&mut term, b"\x1b[?1049h");
+        let mut region = crate::pty_loop::ScrollRegion::default();
         crate::pty_loop::advance_text(
             &mut parser,
             &mut term,
             &images,
             &enabled,
+            &mut region,
             b"l0\r\nl1\r\nl2\r\nl3\r\nl4\r\nl5\r\n",
         );
         let shared = images.lock().unwrap();
@@ -2059,6 +2067,111 @@ mod tests {
         let current = vec![3u64, 4, 3, 4];
         assert_eq!(screen_scroll_delta(&prev, &current), 2);
         assert_eq!(scroll_delta(0, &prev, 1, &current), 1);
+    }
+
+    #[test]
+    fn scroll_delta_never_goes_negative_when_history_shrinks() {
+        let rows = vec![1u64, 2, 3, 4];
+        assert_eq!(scroll_delta(4, &rows, 1, &rows), 0);
+    }
+
+    #[test]
+    fn newlines_in_control_strings_do_not_scroll_images() {
+        use alacritty_terminal::event::VoidListener;
+        use alacritty_terminal::term::{test::TermSize, Config, Term};
+        use alacritty_terminal::vte::ansi::{Processor, StdSyncHandler};
+
+        let mut term =
+            Term::new(Config::default(), &TermSize::new(16, 4), VoidListener);
+        let mut parser = Processor::<StdSyncHandler>::new();
+        let images =
+            std::sync::Arc::new(std::sync::Mutex::new(ImageStore::new()));
+        let enabled = std::sync::atomic::AtomicBool::new(true);
+        let mut region = crate::pty_loop::ScrollRegion::default();
+        crate::pty_loop::advance_text(
+            &mut parser,
+            &mut term,
+            &images,
+            &enabled,
+            &mut region,
+            b"\x1b[4;1H\x1b]0;title\nstill title\x07\x1bPq\npayload\x1b\\",
+        );
+        let shared = images.lock().unwrap();
+        assert_eq!(shared.scroll.offset, 0);
+        assert_eq!(term.grid().history_size(), 0);
+    }
+
+    #[test]
+    fn partial_scroll_region_does_not_move_full_screen_offset() {
+        use alacritty_terminal::event::VoidListener;
+        use alacritty_terminal::term::{test::TermSize, Config, Term};
+        use alacritty_terminal::vte::ansi::{Processor, StdSyncHandler};
+
+        let mut term =
+            Term::new(Config::default(), &TermSize::new(8, 4), VoidListener);
+        let mut parser = Processor::<StdSyncHandler>::new();
+        let images =
+            std::sync::Arc::new(std::sync::Mutex::new(ImageStore::new()));
+        let enabled = std::sync::atomic::AtomicBool::new(true);
+        let mut region = crate::pty_loop::ScrollRegion::default();
+        crate::pty_loop::advance_text(
+            &mut parser,
+            &mut term,
+            &images,
+            &enabled,
+            &mut region,
+            b"\x1b[2;4r\x1b[4;1H\n",
+        );
+        let offset = images.lock().unwrap().scroll.offset;
+        assert_eq!(offset, 0);
+
+        crate::pty_loop::advance_text(
+            &mut parser,
+            &mut term,
+            &images,
+            &enabled,
+            &mut region,
+            b"\x1b[r\x1b[4;1H\n",
+        );
+        let offset = images.lock().unwrap().scroll.offset;
+        assert_eq!(offset, 1);
+    }
+
+    #[test]
+    fn mid_chunk_alt_screen_transitions_isolate_image_scroll() {
+        use alacritty_terminal::event::VoidListener;
+        use alacritty_terminal::term::{test::TermSize, Config, Term};
+        use alacritty_terminal::vte::ansi::{Processor, StdSyncHandler};
+
+        let mut term =
+            Term::new(Config::default(), &TermSize::new(8, 4), VoidListener);
+        let mut parser = Processor::<StdSyncHandler>::new();
+        let images =
+            std::sync::Arc::new(std::sync::Mutex::new(ImageStore::new()));
+        let enabled = std::sync::atomic::AtomicBool::new(true);
+        let mut region = crate::pty_loop::ScrollRegion::default();
+        crate::pty_loop::advance_text(
+            &mut parser,
+            &mut term,
+            &images,
+            &enabled,
+            &mut region,
+            b"\x1b[4;1H\n\x1b[?1049h\n\n\n\n\n",
+        );
+        assert_eq!(images.lock().unwrap().scroll.offset, 1);
+        assert!(term
+            .mode()
+            .contains(alacritty_terminal::term::TermMode::ALT_SCREEN));
+
+        crate::pty_loop::advance_text(
+            &mut parser,
+            &mut term,
+            &images,
+            &enabled,
+            &mut region,
+            b"\x1b[?1049l\x1b[4;1H\n",
+        );
+        assert_eq!(images.lock().unwrap().scroll.offset, 2);
     }
 
     #[test]
