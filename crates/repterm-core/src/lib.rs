@@ -6,11 +6,13 @@
 //! modules below so existing headless integration tests keep working.
 
 pub mod blocks;
+pub mod command_preview;
 pub mod diagnostics;
 pub mod exec;
 pub mod gitinfo;
 pub mod jobs;
 pub mod llm;
+pub mod manpages;
 pub mod notifications;
 pub mod recording;
 pub mod safe_fs;

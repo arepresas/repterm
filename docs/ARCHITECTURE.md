@@ -31,6 +31,7 @@ targets and lets its tests run in a crate with no GUI dependencies.
 | `crates/repterm-core/src/gitinfo.rs` | `repterm-core` | Git probes, branch/diff commands, repository types, URL/path helpers |
 | `crates/repterm-core/src/jobs.rs` | `repterm-core` | Bounded non-PTY background workers, cancellation, queue saturation, and shutdown |
 | `crates/repterm-core/src/llm.rs` | `repterm-core` | LLM request building, streaming, and provider transport |
+| `crates/repterm-core/src/manpages.rs` | `repterm-core` | Offline command explanations from local man pages and cached tldr |
 | `crates/repterm-core/src/notifications.rs` | `repterm-core` | Desktop notification policy and delivery helpers |
 | `crates/repterm-core/src/recording.rs` | `repterm-core` | Opt-in asciicast v2 recording events, streaming UTF-8, redaction and private file writes |
 | `crates/repterm-core/src/safe_fs.rs` | `repterm-core` | No-follow filesystem operations for agent tools |
@@ -40,7 +41,7 @@ targets and lets its tests run in a crate with no GUI dependencies.
 | `crates/repterm-core/src/test_results.rs` | `repterm-core` | Test-result parsing, summaries, targeted rerun commands |
 | `crates/repterm-core/src/tools.rs` | `repterm-core` | Agent tool definitions, path policy, and execution |
 | `src/log_follow.rs` | `repterm` | Log filters/bookmarks; depends on `egui_term` renderable content |
-| `src/persistence.rs` | `repterm` | Session snapshots, workspaces, secret filtering, crash detection; tied to tab/pane state |
+| `src/persistence.rs` | `repterm` | Session snapshots, workspaces, version validation/migration and recovery preservation, secret filtering, crash detection; tied to tab/pane state |
 | `src/tabs.rs`, `src/tabs/` | `repterm` | PTY tabs/panes, terminal backends, markers, and layout state |
 | `src/settings.rs` | `repterm` | Settings persistence and defaults shared with the settings UI |
 | `src/cli.rs`, `src/workflows.rs` | `repterm` | CLI parsing and workflow import/export; uses persistence/settings |
@@ -58,7 +59,8 @@ All non-PTY background work is bounded and documented in
   dedicated worker thread with a bounded queue of 8 waiting jobs
   (`GIT_QUEUE_CAPACITY`).
 - **Other short tasks** (model discovery, chat requests, system/ports/container
-  panel refreshes, and project environment loading) share a fixed pool of 4
+  panel refreshes, project environment loading, and local command
+  explanations) share a fixed pool of 4
   worker threads with a bounded queue of 16 waiting jobs (`TASK_WORKERS`,
   `TASK_QUEUE_CAPACITY`).
 
@@ -102,6 +104,7 @@ commands cannot keep the process alive.
 | `src/app/ssh_picker.rs` | SSH host picker, startup command, remote marker opt-in | SSH selection or connection UI changes |
 | `src/app/container_panel/` | Container and Kubernetes panel state, tabs, confirmations, and command-tab opening | Container/kubectl workflow changes |
 | `src/app/recording.rs` | Active pane recording lifecycle, review/redaction dialog and save notice | Recording UI or storage flow changes |
+| `src/app/command_explain.rs` | Local offline command-explanation panel, lookup job polling, and AI handoff | Command-explanation UI or lookup flow changes |
 
 Supporting modules outside `src/app/` keep their existing responsibilities:
 
@@ -123,7 +126,7 @@ Supporting modules outside `src/app/` keep their existing responsibilities:
 - `crates/repterm-core/src/diagnostics.rs` owns diagnostic parsing and prompt formatting.
 - `crates/repterm-core/src/notifications.rs` owns desktop notification delivery and thresholds.
 - `src/chat_view.rs` owns markdown/code-block rendering helpers.
-- `src/persistence.rs` owns session snapshots, workspaces, secret filtering and crash detection.
+- `src/persistence.rs` owns session snapshots, workspaces, version validation and migration, recovery preservation, secret filtering and crash detection.
 - `src/session.rs` owns CPU/RAM/clock sampling.
 - `src/settings.rs` owns settings persistence.
 - `crates/repterm-core/src/ssh.rs` owns `~/.ssh/config` parsing, SSH argument construction and the

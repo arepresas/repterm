@@ -5,6 +5,28 @@
 
 A fast, simple terminal emulator built with Rust, egui, and egui_term.
 
+## Platform support
+
+Linux is the fully supported platform. macOS and Windows are **build-only
+release targets**: CI compiles them and releases publish archives, but the test
+suite runs on Linux, so the cross-platform terminal/UI and basic workflows are
+available without end-to-end platform testing or native integration promises.
+
+| Feature | Linux | macOS | Windows |
+| --- | --- | --- | --- |
+| Terminal, tabs, panes, workspaces, SSH, workflows, Git and AI chat | Supported | Build-only | Build-only |
+| Desktop notifications on long tasks | Supported via XDG/zbus (`notify-rust`); a missing notification service logs a warning and tab badges still update | Unsupported; tab badges still update | Unsupported; tab badges still update |
+| Session footer CPU/RAM sampling | Supported from `/proc/self` | Unsupported; footer shows `CPU n/a (Linux only)` and `RAM n/a (Linux only)` | Unsupported; footer shows `CPU n/a (Linux only)` and `RAM n/a (Linux only)` |
+| Session footer clock | Supported (Unix local time) | Supported (Unix local time) | Unsupported; footer shows `clock n/a (Unix only)` |
+| Process/services/journal, listening-ports and container/Kubernetes panels | Supported (with their tool requirements) | Unavailable; panel reports Linux-only | Unavailable; panel reports Linux-only |
+| Agent kernel sandbox (`agent_sandbox`) | Supported with Bubblewrap; a required sandbox fails closed when unavailable | Unsupported; required sandbox fails closed | Unsupported; required sandbox fails closed |
+| Agent filesystem TOCTOU protection | Supported (`openat2`, with `openat` fallback) | Supported (`openat` fallback) | Unsupported; filesystem tools fail closed |
+| Agent execute mode | Supported for bash and zsh with prompt hooks | Supported for bash and zsh with prompt hooks | Unsupported; exec reports that agent execute mode requires bash or zsh with prompt hooks |
+
+The Settings window states when desktop notifications are unavailable on the
+current platform, and unsupported footer measurements use explicit `n/a`
+labels instead of placeholder values.
+
 ## Features
 
 - Multiple tabs with keyboard and mouse controls
@@ -14,7 +36,7 @@ A fast, simple terminal emulator built with Rust, egui, and egui_term.
 - Project environment detection for `.envrc`, mise and Nix with explicit loading, redacted change previews and a footer/palette source indicator
 - Built-in Dark, Light, Solarized, Dracula, Catppuccin and Warp themes, plus custom JSON themes
 - Font family/size, line height, ligatures, cursor style and terminal opacity controls with live preview
-- A compact bottom footer with the active directory, shell, tab/pane, CPU/RAM, model, clock and shortcut hints
+- A compact bottom footer with the active directory, shell, tab/pane, model, clock and shortcut hints, plus CPU/RAM sampling on Linux
 - Git and GitHub status in a bar below the tabs
 - Optional Ctrl/Cmd+Click links for `file:line`, URLs, GitHub PRs and `#issue` references in scrollback
 - Clickable branch chip with a searchable local/remote branch picker
@@ -23,13 +45,15 @@ A fast, simple terminal emulator built with Rust, egui, and egui_term.
 - Optional agent execute mode with per-command approval cards and a conservative command policy
 - OSC 52 clipboard support
 - Local shell history ghost suggestions and `Ctrl+R` fuzzy history search
+- Opt-in, advisory confirmation previews for risky `rm`, `find -delete`, and Git checkout/restore commands
 - `Ctrl+K` (empty prompt) or `Ctrl+Shift+P` command palette for actions, tabs, branches, AI prompts and settings
 - Reusable YAML/JSON workflows with preview, parameters, per-step Run and import/export
-- Desktop notifications and red/green tab badges for long-running background commands
+- Desktop notifications (Linux-only) and red/green tab badges for long-running background commands
 - Command blocks with grouped output, copy, re-run, test-result summaries and targeted reruns, failure explanations, and bookmarks
 - View-only log follow mode with severity/regex filters, pause/resume, relative timestamps, and line bookmarks
 - Explicit opt-in asciicast v2 terminal session recording with review, redaction and local-only saving
 - Local structured compiler, test-runner and linter diagnostics in a problems panel
+- Offline command explanations from installed `man` pages and an optional cached `tldr` client
 - Linux process, systemd service and journal panel with explicit confirmation for mutating actions
 - Linux listening-ports view with process, pane/project association, URL opening and confirmed termination
 - Linux Docker/Podman container and Kubernetes workflow panel with explicit targets and confirmation
@@ -174,7 +198,7 @@ Panes form a mixed-orientation split tree: `Ctrl+D`, `V` splits the focused pane
 
 ## Sessions and workspaces
 
-repterm autosaves the open tabs, pane split tree (mixed orientations and divider sizes), active pane, directories and titles every 10 seconds and on a normal exit to per-workspace files under `$XDG_DATA_HOME/repterm/workspaces/` (or `~/.local/share/repterm/workspaces/`). Each workspace has its own file and a process lock, so instances started with different `--workspace` names never overwrite each other. The next launch restores the layout and starts each shell in its saved directory when the shell reports a path-shaped title. Older single-axis session files are migrated to the split tree on load. Session persistence never saves or replays shell command history; the optional local history feature only reads the shell's own history and keeps current-session commands in memory. Titles or paths containing common credential names or token prefixes such as `AWS_SECRET`, `*_TOKEN`, `*_KEY`, `ghp_*`, `github_pat_*`, `sk-*` and `DATABASE_URL` are filtered before anything is written.
+repterm autosaves the open tabs, pane split tree (mixed orientations and divider sizes), active pane, directories and titles every 10 seconds and on a normal exit to per-workspace files under `$XDG_DATA_HOME/repterm/workspaces/` (or `~/.local/share/repterm/workspaces/`). Each workspace has its own file and a process lock, so instances started with different `--workspace` names never overwrite each other. The next launch restores the layout and starts each shell in its saved directory when the shell reports a path-shaped title. Each workspace file records a schema version: Version 2 is the current format, while unversioned and Version 1 single-axis session files are migrated deterministically to the split tree on load with their workspace, pane, bookmark and clean-exit fields preserved. Files with an unsupported newer version or corrupt JSON are not loaded: repterm shows a saved-session warning, keeps a byte-for-byte recovery copy (`<file>.json.bak`) beside the original, and refuses to overwrite the unreadable file on autosave. Clear session removes saved workspace files but leaves recovery copies in place. Session persistence never saves or replays shell command history; the optional local history feature only reads the shell's own history and keeps current-session commands in memory. Titles or paths containing common credential names or token prefixes such as `AWS_SECRET`, `*_TOKEN`, `*_KEY`, `ghp_*`, `github_pat_*`, `sk-*` and `DATABASE_URL` are filtered before anything is written.
 
 Named workspaces keep separate tab sets. Press `Ctrl+Shift+P` to open the palette, type a name to create it or select an existing one, or start directly with `repterm --workspace backend`. If repterm exits unexpectedly, the next launch shows a **Previous session crashed** banner with **Restore** and **Discard** buttons. Enable persistence with **Settings → Session → Remember session**, and delete the saved workspaces immediately with **Clear session** (which also disables **Remember session**).
 
@@ -183,6 +207,53 @@ Click the branch chip to switch branches (writes `git checkout <branch>` into th
 ## Scrollback search
 
 Press `Ctrl+F` (`Ctrl+Shift+F` starts with regex enabled) to search the active pane's scrollback and visible screen. The search bar has toggles for case, regular expressions and whole words (whole word applies to plain-text searches), shows the current match count, highlights every match in yellow and the current one in orange, and adds match dots to a minimap gutter on the right edge. `Enter` and `Shift+Enter` (or `F3` and `Shift+F3`) cycle matches and scroll them into view; `Esc` closes the bar and returns focus to the terminal. The last query stays available for `Ctrl+F3` during the session. This version searches the active pane only.
+
+## Command previews
+
+**Preview risky shell commands** (`command_preview`) is **off by default**. When
+enabled, pressing Enter on the active local shell prompt with one of the
+supported risky commands does not send Enter until you confirm. The typed line
+stays in the shell's own input buffer: **Run command** sends the unchanged
+Enter for exactly that buffer, while **Cancel** (or Escape) sends nothing to
+the PTY and leaves the shell untouched. If files or the repository change while
+the card is open, confirming refreshes the preview and asks again instead of
+running against stale targets.
+
+Supported commands and preview semantics:
+
+- `rm`: explicit literal paths with the supported flags (`-r`/`-R`, `-f`,
+  `-i`, `-I`, `-d`, `-v`, and their long forms). The preview lists each exact
+  resolved target, whether it exists, and for recursive directory targets an
+  estimate of entries, files, directories, and bytes. Symlinks are counted as
+  links and never followed.
+- `find ... -delete`: an explicit starting path with supported tests `-name`,
+  `-iname`, `-type f|d|l`, `-maxdepth`, `-mindepth`, and `-print`, with
+  `-delete` last. The preview lists the exact matching paths without following
+  symlinks. `find` without `-delete` is not intercepted.
+- `git checkout` / `git switch` / `git restore`: branch or commit switches show
+  the changed paths, diff stat, and overlapping local or untracked files that
+  would be overwritten. Path restores require `git checkout -- <path>`,
+  `git checkout <tree-ish> -- <path>`, or `git restore` and show the relevant
+  worktree or staged diff. Git global options before the subcommand are not
+  previewed. Previews run only inside a Git work tree.
+
+The preview refuses to guess when shell input contains ambiguous expansion,
+quoting, or dynamic constructs: unquoted globs, variables, `~`, command or
+backticks substitution, pipes, redirections, command chaining, newlines,
+backslash escapes, `..` path components, wildcard Git pathspecs, and unknown
+flags or `find` expressions. A refused preview still requires explicit
+confirmation before the unchanged command can run. Preview mode only
+intercepts single-line local panes at an idle prompt with the cursor at the end
+of the line; remote SSH tabs, broadcast input, inline agent mode, multiline
+pastes, and commands already running are not intercepted, and previews do not
+apply to the agent execute policy or command palette.
+
+**Previews are advisory.** The shell still executes the original command
+unchanged, so shell aliases, functions, wrappers, PATH resolution, unsupported
+constructs, and filesystem changes after the final check can do more than the
+card shows. Only direct command names are recognized; prefixes such as `sudo`
+or `env`, aliases, and shell functions are not analyzed. Previews never execute
+the analyzed command, but they are not a sandbox or a guarantee of completeness.
 
 ## Ghost suggestions and history search
 
@@ -214,6 +285,33 @@ a prompt-line fallback also recognizes that theme for output cleanup when
 markers are unavailable. SSH tabs use the opt-in remote marker channel described
 in [SSH connections](#ssh-connections); without it, remote blocks stay disabled
 instead of pretending the local marker file describes a remote shell.
+
+## Local command explanations
+
+Open the command palette and choose **Explain command locally…** to look up a
+command without leaving repterm or sending anything over the network. If text
+is selected in the active terminal pane it is used as the initial command;
+otherwise type a command (arguments such as `ls -la` are allowed and only the
+command name is looked up). Press `Enter` or **Explain locally** to request the
+lookup. The panel shows the matching man page summary (NAME, SYNOPSIS,
+DESCRIPTION and an OPTIONS excerpt) with the documentation source and tool
+version when the tool reports one.
+
+Local requirements are the system `man` command (for example man-db) with the
+desired man pages installed, plus optionally a `tldr` client such as tealdeer
+with cached pages. `tldr` is invoked in its client's cache-only mode
+(`--no-auto-update` for tealdeer, `--offline` for tlrc), so it reads its local
+cache and never refreshes over the network; clients that support neither flag
+are skipped. Lookups never execute the selected command, reject shell
+operators and control characters, and run the documentation tools directly
+without a shell. Output is sanitized and bounded before it is rendered.
+
+Missing tools or missing pages show actionable install/search guidance instead
+of failing silently. AI explanation remains a separate explicit action: the
+panel's **Ask AI…** button opens the normal chat with the command prefilled,
+and nothing is sent to the model until you send that chat message. No new
+keyboard shortcut is added; use the command palette (`Ctrl+Shift+P`) to open the
+panel.
 
 ## Log follow
 
@@ -303,13 +401,13 @@ again.
 
 A thin footer at the bottom of the window shows the active tab's directory (`$HOME` abbreviated to `~`), shell name, tab index, active pane position and title, CPU and RAM usage, the AI model while chat is open, the local clock, and the `Ctrl+T` / `Ctrl+W` / `Ctrl+D` hints. It also shows a `BROADCAST` marker while broadcast input is enabled and a project environment label such as `env mise loaded` or `env direnv (.envrc) not loaded`. It is visible by default, never takes focus from the terminal, and hides automatically when the window is narrower than 700 px. Disable it with **Show session footer** in Settings; the choice is stored as `show_footer` in the settings file.
 
-CPU and resident memory are sampled once per second from `/proc/self` on Linux. Other platforms show placeholders; the clock is also a placeholder on non-Unix targets.
+CPU and resident memory are sampled once per second from `/proc/self` on Linux. macOS and Windows do not sample process resources; the footer explicitly shows `CPU n/a (Linux only)` and `RAM n/a (Linux only)` instead of a value. The clock uses local time on Unix and shows `clock n/a (Unix only)` on Windows.
 
 ## Long-task notifications
 
 When a command takes longer than the configured threshold and finishes in a background tab, repterm sends a desktop notification and marks the tab with a red (failure) or green (success) dot until you focus it. A focused tab only notifies for failures. Choose 10, 30 or 60 seconds, or **Never** to disable notifications and badges, under **Notify on long tasks** in Settings; the value is stored as `notify_threshold_secs` (`null` means never). **Focus terminal on notification click** is stored as `focus_on_notification_click`.
 
-Prompt and command markers come from lightweight bash, zsh and fish prompt hooks stored as OSC 133 sequences in a per-tab runtime file; the user's shell and prompt are not replaced. SSH tabs publish the same markers as title sequences over the encrypted SSH PTY when `ssh_marker_channel` is enabled or the picker enables them for that connection. Linux uses `notify-rust` over the XDG/zbus notification backend. macOS and Windows currently log a placeholder, like the non-Linux CPU/RAM placeholders.
+Prompt and command markers come from lightweight bash, zsh and fish prompt hooks stored as OSC 133 sequences in a per-tab runtime file; the user's shell and prompt are not replaced. SSH tabs publish the same markers as title sequences over the encrypted SSH PTY when `ssh_marker_channel` is enabled or the picker enables them for that connection. Desktop notifications are Linux-only: Linux uses `notify-rust` over the XDG/zbus notification backend and logs a warning if the service is unavailable, while macOS and Windows skip desktop notifications (the tab badge still updates) and Settings states that notifications are Linux-only. See [Platform support](#platform-support) for the full policy.
 
 ## Linux process and service panel
 
@@ -378,6 +476,7 @@ table, the sample, and the `Settings` struct stay in sync.
 | `remember_session` | `false` | Autosave and restore tabs, panes, and directories |
 | `ssh_marker_channel` | `false` | Opt-in remote command markers for SSH tabs over the encrypted SSH PTY |
 | `history_suggestions` | `true` | Local ghost suggestions and the `Ctrl+R` history palette |
+| `command_preview` | `false` | Opt-in confirmation previews before risky shell commands are submitted |
 | `palette_history` | `[]` | Recent command-palette picks, newest first |
 | `agent_exec` | `false` | Enable the opt-in agent execute mode |
 | `exec_allowlist` | `["ls"]` | Commands that run without an approval prompt in agent execute mode |

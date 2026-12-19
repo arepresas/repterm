@@ -213,6 +213,26 @@ impl App {
         });
     }
 
+    pub(super) fn show_session_notice(&mut self, ui: &mut egui::Ui) {
+        let Some(message) = self.session_warning.clone() else {
+            return;
+        };
+        let warn = self.theme.warn();
+        let mut dismiss = false;
+        egui::Panel::top("session-load-warning").show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.colored_label(warn, "Saved session warning:");
+                ui.label(&message);
+                if ui.small_button("Dismiss").clicked() {
+                    dismiss = true;
+                }
+            });
+        });
+        if dismiss {
+            self.session_warning = None;
+        }
+    }
+
     pub(super) fn show_crash_banner(&mut self, ui: &mut egui::Ui) {
         let Some(snapshot) = self.crash_snapshot.as_ref() else {
             return;

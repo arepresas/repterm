@@ -1,0 +1,48 @@
+{
+  "version": 1,
+  "name": "migrated",
+  "clean_exit": true,
+  "workspace": {
+    "active_tab": 0,
+    "tabs": [
+      {
+        "cwd": "/tmp/workspace-root",
+        "title": "backend",
+        "split": "vertical",
+        "active_pane": 1,
+        "panes": [
+          {
+            "cwd": "/tmp/pane-a",
+            "title": "editor",
+            "bookmarks": [
+              {
+                "id": 7,
+                "command": "cargo test",
+                "cwd": "/tmp/pane-a",
+                "exit_code": 0,
+                "started_ms": 100,
+                "ended_ms": 250,
+                "output": "test result: ok",
+                "output_lines": 1,
+                "displayed_lines": 1,
+                "bookmarked": true
+              }
+            ]
+          },
+          {
+            "cwd": "/tmp/pane-b",
+            "title": "runner",
+            "remote": {
+              "alias": "devbox",
+              "host_name": "devbox.example",
+              "user": "dev",
+              "port": 2222,
+              "marker_channel": true,
+              "connected": false
+            }
+          }
+        ]
+      }
+    ]
+  }
+}

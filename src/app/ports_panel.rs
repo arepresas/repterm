@@ -75,6 +75,7 @@ impl App {
         self.history.palette.open = false;
         self.system.open = false;
         self.containers.open = false;
+        self.command_explain.open = false;
         if self.search.open {
             self.search.close();
         }

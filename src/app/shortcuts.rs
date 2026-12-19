@@ -142,6 +142,13 @@ impl App {
         project_env_open: bool,
         system_open: bool,
     ) -> TerminalShortcuts {
+        if self.pending_command_preview.is_some() {
+            return TerminalShortcuts {
+                ghost: None,
+                exit_agent: false,
+                close_window: false,
+            };
+        }
         let ghost = self.handle_history_keys(ctx, terminal_focused);
         let needs_clipboard = ctx.input(|input| {
             input.events.iter().any(is_clipboard_paste_shortcut)

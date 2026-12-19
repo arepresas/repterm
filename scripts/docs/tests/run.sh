@@ -203,6 +203,24 @@ else
 fi
 cp "$TMP/README.good" "$FIXTURE/README.md"
 
+sed_i 's/unsupported newer version/unsupported new version/g' "$FIXTURE/README.md"
+run_check
+if [ "$RC" -ne 0 ] && contains "$OUTPUT" "Sessions and workspaces section is missing: unsupported newer version"; then
+  pass "missing session version recovery docs are reported"
+else
+  fail "missing session version recovery docs are reported (rc=$RC): $OUTPUT"
+fi
+cp "$TMP/README.good" "$FIXTURE/README.md"
+
+sed_i 's/recovery copy/recovery file/g' "$FIXTURE/README.md"
+run_check
+if [ "$RC" -ne 0 ] && contains "$OUTPUT" "Sessions and workspaces section is missing: recovery copy"; then
+  pass "missing session recovery copy docs are reported"
+else
+  fail "missing session recovery copy docs are reported (rc=$RC): $OUTPUT"
+fi
+cp "$TMP/README.good" "$FIXTURE/README.md"
+
 sed_i '/### Project environments/d' "$FIXTURE/README.md"
 run_check
 if [ "$RC" -ne 0 ] && contains "$OUTPUT" "missing the '### Project environments' section"; then

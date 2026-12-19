@@ -74,7 +74,7 @@ case "$args" in
       exit 1
     fi
     case "$args" in
-      *"status=needs-info"*) printf 'needs-info\n' ;;
+      *"status=Backlog"*) printf 'Backlog\n' ;;
       *"status=Todo"*) printf 'Todo\n' ;;
       *) printf 'ok\n' ;;
     esac
@@ -498,7 +498,7 @@ run_triage "dry-run" publish --issue 80 --title '[Bug]: stale tab output' \
 if [ "$RC" -eq 0 ] \
   && contains "$OUTPUT" "## Agent triage" \
   && contains "$OUTPUT" "Labels: agent:triaged,area:tabs,needs-info" \
-  && contains "$OUTPUT" "Status: needs-info" \
+  && contains "$OUTPUT" "Status: Backlog" \
   && ! contains "$OUTPUT" "Status: Todo" \
   && [ ! -s "$GH_LOG" ]; then
   pass "the dry-run gate never writes and never sets Todo"
@@ -516,7 +516,7 @@ if [ "$RC" -eq 0 ] \
   && logged "labels[]=agent:triaged" \
   && logged "labels[]=area:tabs" \
   && logged "labels[]=needs-info" \
-  && logged "status=needs-info" \
+  && logged "status=Backlog" \
   && logged "comments" \
   && ! logged "status=Todo" \
   && ! logged "state=closed" \
@@ -524,12 +524,12 @@ if [ "$RC" -eq 0 ] \
   && ! logged "labels/security" \
   && contains "$(cat "$GH_COMMENT_OUT")" "### Needs info" \
   && contains "$(cat "$GH_COMMENT_OUT")" "Steps to reproduce"; then
-  pass "publish applies intake labels, parks in needs-info, and posts one comment"
+  pass "publish applies intake labels, parks in Backlog, and posts one comment"
 else
-  fail "publish applies intake labels, parks in needs-info, and posts one comment (rc=$RC): $OUTPUT"
+  fail "publish applies intake labels, parks in Backlog, and posts one comment (rc=$RC): $OUTPUT"
 fi
 
-PATCH_LINE="$(grep -n -- 'status=needs-info' "$GH_LOG" | head -n 1 | cut -d: -f1 || true)"
+PATCH_LINE="$(grep -n -- 'status=Backlog' "$GH_LOG" | head -n 1 | cut -d: -f1 || true)"
 COMMENT_LINE="$(grep -n 'comments' "$GH_LOG" | head -n 1 | cut -d: -f1 || true)"
 if [ -n "$PATCH_LINE" ] && [ -n "$COMMENT_LINE" ] \
   && [ "$PATCH_LINE" -lt "$COMMENT_LINE" ]; then
@@ -538,12 +538,27 @@ else
   fail "publish updates the status before posting the comment (patch=${PATCH_LINE:-none} comment=${COMMENT_LINE:-none})"
 fi
 
+GH_STATUS="Backlog"
+GH_LABEL_MODE="ok"
+GH_STATUS_MODE="ok"
+GH_COMMENT_MODE="ok"
+run_triage "publish-already-backlog" publish --issue 80 --title '[Bug]: stale tab output' \
+  --body-file "$TMP/bug-missing.md"
+if [ "$RC" -eq 0 ] \
+  && logged "labels[]=needs-info" \
+  && ! logged "-X PATCH" \
+  && logged "comments"; then
+  pass "publish treats an issue already in Backlog as parked and skips the status PATCH"
+else
+  fail "publish does not skip the status PATCH for an issue already in Backlog (rc=$RC): $OUTPUT"
+fi
+
 GH_LABEL_MODE="fail"
 GH_STATUS="Todo"
 run_triage "label-fail" publish --issue 80 --title '[Bug]: stale tab output' \
   --body-file "$TMP/bug-missing.md"
 if [ "$RC" -ne 0 ] \
-  && ! logged "status=needs-info" \
+  && ! logged "status=Backlog" \
   && ! logged "comments"; then
   pass "a failed label write stops before the status update and comment"
 else
@@ -571,7 +586,7 @@ run_triage "lock-fail" publish --issue 80 --title '[Bug]: stale tab output' \
 GH_LOCK_MODE="ok"
 if [ "$RC" -eq 0 ] \
   && logged "labels[]=needs-info" \
-  && ! logged "status=needs-info" \
+  && ! logged "status=Backlog" \
   && logged "comments"; then
   pass "an unavailable agent lock leaves the status unchanged"
 else
@@ -625,7 +640,7 @@ run_triage "run-lock" run --issue 80 --title '[Bug]: stale tab output' \
   --body-file "$TMP/bug-missing.md" --skip-agent
 GATE_LOCK_LINE="$(grep -n 'ref=refs/agent-locks/issue-80' "$GH_LOG" | head -n 1 | cut -d: -f1 || true)"
 GATE_LABEL_LINE="$(grep -n 'labels\[\]=agent:triaged' "$GH_LOG" | head -n 1 | cut -d: -f1 || true)"
-GATE_STATUS_LINE="$(grep -n 'status=needs-info' "$GH_LOG" | head -n 1 | cut -d: -f1 || true)"
+GATE_STATUS_LINE="$(grep -n 'status=Backlog' "$GH_LOG" | head -n 1 | cut -d: -f1 || true)"
 GATE_COMMENT_LINE="$(grep -n 'comments' "$GH_LOG" | head -n 1 | cut -d: -f1 || true)"
 GATE_RELEASE_LINE="$(grep -n -- '-X DELETE.*agent-locks' "$GH_LOG" | head -n 1 | cut -d: -f1 || true)"
 if [ "$RC" -eq 0 ] \
@@ -648,7 +663,7 @@ run_triage "run-lock-busy" run --issue 80 --title '[Bug]: stale tab output' \
 GH_LOCK_MODE="ok"
 if [ "$RC" -eq 0 ] \
   && logged "labels[]=needs-info" \
-  && ! logged "status=needs-info" \
+  && ! logged "status=Backlog" \
   && logged "comments"; then
   pass "run leaves the status alone when a concurrent claim already holds the lock"
 else

@@ -1,3 +1,4 @@
+use std::path::PathBuf;
 use std::time::Duration;
 
 /// Long-running commands finish quietly in background tabs unless they cross
@@ -134,6 +135,8 @@ pub enum CommandMarker {
     PromptEnd,
     Started(Option<String>),
     Finished(Option<i32>),
+    /// Working directory reported by the shell prompt hook (OSC 7).
+    Cwd(PathBuf),
 }
 
 /// Incremental reader for OSC 133/633 command markers. Shell hooks append the
@@ -179,6 +182,13 @@ impl MarkerBuffer {
 
 fn parse_marker(content: &[u8]) -> Option<CommandMarker> {
     let fields: Vec<&[u8]> = content.split(|byte| *byte == b';').collect();
+    if fields[0] == b"7" {
+        let uri = content.strip_prefix(b"7;")?;
+        let rest = uri.strip_prefix(b"file://")?;
+        let slash = rest.iter().position(|byte| *byte == b'/')?;
+        let path = String::from_utf8_lossy(&rest[slash..]).into_owned();
+        return (!path.is_empty()).then_some(CommandMarker::Cwd(PathBuf::from(path)));
+    }
     if fields.len() < 2 || (fields[0] != b"633" && fields[0] != b"133") {
         return None;
     }
@@ -227,6 +237,24 @@ fn find_osc_end(bytes: &[u8]) -> Option<(usize, usize)> {
     None
 }
 
+/// Desktop notifications are implemented only on Linux through XDG/zbus
+/// (`notify-rust`). Other targets still update tab badges but never pretend a
+/// desktop notification was delivered.
+pub const DESKTOP_NOTIFICATIONS_SUPPORTED: bool = cfg!(target_os = "linux");
+
+/// Settings text describing the desktop-notification contract for a platform.
+pub fn settings_note(supported: bool) -> &'static str {
+    if supported {
+        "Desktop notifications and tab badges for commands that finish in the background."
+    } else {
+        "Tab badges work on this platform; desktop notifications are Linux-only and are not sent here."
+    }
+}
+
+pub fn settings_note_for_current_platform() -> &'static str {
+    settings_note(DESKTOP_NOTIFICATIONS_SUPPORTED)
+}
+
 #[cfg(target_os = "linux")]
 pub fn show(
     task: TaskFinished,
@@ -269,10 +297,10 @@ pub fn show(
     _focus_on_click: bool,
     _focus_tx: std::sync::mpsc::Sender<u64>,
 ) {
-    // macOS and Windows use the same placeholder pattern as CPU/RAM until a
-    // native backend is wired up.
-    log::info!(
-        "notification placeholder: {} ({})",
+    // macOS and Windows degrade gracefully: the tab badge is still updated by
+    // the UI, but no desktop notification is sent or reported as delivered.
+    log::debug!(
+        "desktop notifications are unsupported on this platform; skipping {} ({})",
         task.title(),
         task.body(detail.as_deref())
     );
@@ -281,6 +309,17 @@ pub fn show(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn settings_note_describes_supported_and_unsupported_platforms() {
+        assert!(settings_note(true).contains("Desktop notifications"));
+        assert!(settings_note(false).contains("Linux-only"));
+        assert!(settings_note(false).contains("Tab badges work"));
+        assert_eq!(
+            settings_note_for_current_platform(),
+            settings_note(cfg!(target_os = "linux"))
+        );
+    }
 
     #[test]
     fn threshold_defaults_to_thirty_seconds() {
@@ -350,6 +389,10 @@ mod tests {
                 CommandMarker::PromptEnd,
                 CommandMarker::Finished(Some(0)),
             ]
+        );
+        assert_eq!(
+            buffer.push(b"\x1b]7;file://localhost/tmp/work\x07"),
+            vec![CommandMarker::Cwd(PathBuf::from("/tmp/work"))]
         );
     }
 

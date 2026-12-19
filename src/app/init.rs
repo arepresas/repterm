@@ -4,7 +4,7 @@ use super::palette::PaletteState;
 use super::project_env::ProjectEnvState;
 use super::search::SearchState;
 use super::settings::SettingsForm;
-use super::{container_panel, ports_panel, problems, system_panel, App};
+use super::{command_explain, container_panel, ports_panel, problems, system_panel, App};
 use crate::fonts::FontCatalog;
 use crate::llm::new_session_id;
 use crate::persistence::{self, SessionState};
@@ -22,7 +22,20 @@ impl App {
         // Command blocks rely on the same OSC prompt hooks as execute mode and
         // notifications, so install them for every supported shell.
         let prompt_hooks = true;
-        let loaded = settings.remember_session.then(persistence::load).flatten();
+        let load_report = if settings.remember_session {
+            persistence::load_report()
+        } else {
+            persistence::SessionLoadReport::default()
+        };
+        let session_warning = (!load_report.warnings.is_empty()).then(|| {
+            load_report
+                .warnings
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join("\n")
+        });
+        let loaded = load_report.state;
         let mut session = loaded.clone().unwrap_or_else(SessionState::new);
         let workspace = cli_workspace
             .or_else(|| Some(session.active_workspace.clone()))
@@ -128,6 +141,7 @@ impl App {
             stats: SessionStats::new(),
             pane_prefix: false,
             pending_close_pane: None,
+            pending_command_preview: None,
             search: SearchState::default(),
             search_anchor: None,
             problems: problems::ProblemsState::default(),
@@ -136,6 +150,7 @@ impl App {
             crash_snapshot,
             restore_failed,
             lock_notice: None,
+            session_warning,
             instance_lock,
             last_autosave: None,
             exit_saved: false,
@@ -145,6 +160,7 @@ impl App {
             workflow_preview: None,
             ssh_picker: None,
             system: system_panel::SystemState::new(),
+            command_explain: command_explain::CommandExplainState::new(),
             ports: ports_panel::PortsState::new(),
             containers: container_panel::ContainerState::new(),
             project_env: ProjectEnvState::new(),

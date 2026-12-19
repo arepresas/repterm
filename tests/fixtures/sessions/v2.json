@@ -1,0 +1,74 @@
+{
+  "version": 2,
+  "name": "current",
+  "clean_exit": false,
+  "workspace": {
+    "active_tab": 1,
+    "tabs": [
+      {
+        "cwd": "/tmp/current-a",
+        "title": "shell",
+        "active_pane": 0,
+        "layout": {
+          "type": "pane",
+          "pane": 0
+        },
+        "panes": [
+          {
+            "cwd": "/tmp/current-a",
+            "title": "one"
+          }
+        ]
+      },
+      {
+        "cwd": "/tmp/current-b",
+        "title": "mixed",
+        "active_pane": 1,
+        "layout": {
+          "type": "split",
+          "axis": "vertical",
+          "ratio": 0.6,
+          "first": {
+            "type": "pane",
+            "pane": 0
+          },
+          "second": {
+            "type": "split",
+            "axis": "horizontal",
+            "ratio": 0.4,
+            "first": {
+              "type": "pane",
+              "pane": 1
+            },
+            "second": {
+              "type": "pane",
+              "pane": 2
+            }
+          }
+        },
+        "panes": [
+          {
+            "title": "a"
+          },
+          {
+            "title": "b",
+            "bookmarks": [
+              {
+                "id": 3,
+                "command": "cargo build",
+                "cwd": "/tmp/current-b",
+                "exit_code": 0,
+                "started_ms": 10,
+                "ended_ms": 20,
+                "bookmarked": true
+              }
+            ]
+          },
+          {
+            "title": "c"
+          }
+        ]
+      }
+    ]
+  }
+}

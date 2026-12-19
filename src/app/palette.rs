@@ -64,6 +64,7 @@ enum PaletteAction {
     GenerateCommitMessage,
     OpenSettings,
     OpenSystemPanel,
+    ExplainCommandLocal,
     OpenPortsPanel,
     OpenContainerPanel,
     ToggleLogFollow,
@@ -232,6 +233,14 @@ impl App {
             "Workflow panel",
             "linux container docker podman kubernetes kube pod exec logs shell cluster namespace",
             PaletteAction::OpenContainerPanel,
+        );
+        add(
+            "command.explain-local",
+            PaletteSection::Commands,
+            "Explain command locally…".to_owned(),
+            "man / tldr",
+            "command help explain man page manpage tldr flags offline local documentation",
+            PaletteAction::ExplainCommandLocal,
         );
         add(
             "command.log-follow",
@@ -511,6 +520,7 @@ impl App {
             }
             PaletteAction::OpenSettings => self.open_settings(ctx),
             PaletteAction::OpenSystemPanel => self.open_system_panel(ctx),
+            PaletteAction::ExplainCommandLocal => self.open_command_explain(ctx),
             PaletteAction::OpenPortsPanel => self.open_ports_panel(ctx),
             PaletteAction::OpenContainerPanel => self.open_container_panel(ctx),
             PaletteAction::ToggleLogFollow => self.toggle_log_follow(ctx),
