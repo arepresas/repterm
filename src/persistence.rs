@@ -233,6 +233,9 @@ impl std::fmt::Display for SessionFileProblem {
 fn parse_workspace_bytes(bytes: &[u8]) -> Result<ParsedWorkspaceFile, SessionFileProblem> {
     let stored: StoredWorkspaceFile = serde_json::from_slice(bytes)
         .map_err(|error| SessionFileProblem::InvalidJson(error.to_string()))?;
+    if !(MIN_SUPPORTED_SESSION_VERSION..=SESSION_VERSION).contains(&stored.version) {
+        return Err(SessionFileProblem::UnsupportedVersion(stored.version));
+    }
     let name = stored.name.trim();
     if name.is_empty() {
         return Err(SessionFileProblem::EmptyName);
