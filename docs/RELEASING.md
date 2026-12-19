@@ -45,10 +45,13 @@ Generate the read-only notes from the same commit range:
 scripts/release/release-check.sh notes --base-ref v<previous> --version <X.Y.Z>
 ```
 
-The draft has `Highlights`, `Breaking`, and `Upgrade steps` sections. In CI the
-`publish` command posts the same draft as a PR comment. A human reviews it and
-copies the approved text into the GitHub Release body; nothing is generated on
-the published release automatically.
+The draft has `Highlights`, `Breaking`, `Platform support`, and `Upgrade steps`
+sections. The `Platform support` section repeats the Linux-first platform
+policy from [README.md](../README.md#platform-support) in every release note,
+including that macOS and Windows are build-only targets and which features are
+Linux-only. In CI the `publish` command posts the same draft as a PR comment. A
+human reviews it and copies the approved text into the GitHub Release body;
+nothing is generated on the published release automatically.
 
 ### 3. Verify local gates, audit, and artifacts
 
