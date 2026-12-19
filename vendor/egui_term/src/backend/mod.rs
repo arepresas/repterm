@@ -21,7 +21,7 @@ use egui::Modifiers;
 use settings::BackendSettings;
 use std::borrow::Cow;
 use std::cmp::min;
-use std::io::Result;
+use std::io::{Read, Result, Write};
 use std::ops::{Index, RangeInclusive};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::Sender;
@@ -34,6 +34,7 @@ const SEARCH_CHUNK_LINES: i32 = 512;
 pub type TerminalMode = TermMode;
 pub type PtyEvent = Event;
 pub type SelectionType = AlacrittySelectionType;
+pub type OutputSink = Arc<dyn Fn(&[u8]) + Send + Sync>;
 
 #[derive(Debug, Clone)]
 pub enum BackendCommand {
@@ -166,6 +167,7 @@ pub struct TerminalBackend {
     images_enabled: Arc<AtomicBool>,
     cell_metrics: Arc<AtomicU64>,
     last_content: RenderableContent,
+    output_tap: OutputTap,
 }
 
 impl TerminalBackend {
@@ -184,6 +186,8 @@ impl TerminalBackend {
         let config = term::Config::default();
         let terminal_size = TerminalSize::default();
         let pty = tty::new(&pty_config, terminal_size.into(), id)?;
+        let output_tap = OutputTap::default();
+        let tapped_pty = TappedPty::new(pty, output_tap.clone());
         let (event_sender, event_receiver) = mpsc::channel();
         let event_proxy = EventProxy(event_sender);
         let mut term = Term::new(config, &terminal_size, event_proxy.clone());
@@ -204,7 +208,7 @@ impl TerminalBackend {
             format!("pty_event_loop_{id}"),
             term.clone(),
             event_proxy,
-            pty,
+            tapped_pty,
             images.clone(),
             images_enabled.clone(),
             cell_metrics.clone(),
@@ -236,7 +240,19 @@ impl TerminalBackend {
             images_enabled,
             cell_metrics,
             last_content: initial_content,
+            output_tap,
         })
+    }
+
+    /// Receives a copy of every raw byte read from the PTY. The sink runs on
+    /// the PTY reader thread, so it should hand data off without blocking.
+    pub fn set_output_sink(&self, sink: Option<OutputSink>) {
+        self.output_tap.set_sink(sink);
+    }
+
+    /// Current terminal grid size as `(columns, rows)`.
+    pub fn terminal_size(&self) -> (u16, u16) {
+        (self.size.num_cols, self.size.num_lines)
     }
 
     pub fn process_command(&mut self, cmd: BackendCommand) {
@@ -939,6 +955,177 @@ impl Default for RenderableContent {
 impl Drop for TerminalBackend {
     fn drop(&mut self) {
         let _ = self.notifier.send(LoopMsg::Shutdown);
+    }
+}
+
+/// Optional copy of raw PTY output for repterm's asciicast recorder. The tap
+/// is idle (one atomic load per read) unless a recording is active.
+#[derive(Clone, Default)]
+struct OutputTap {
+    inner: Arc<OutputTapInner>,
+}
+
+struct OutputTapInner {
+    sink: Mutex<Option<OutputSink>>,
+    active: AtomicBool,
+}
+
+impl Default for OutputTapInner {
+    fn default() -> Self {
+        Self {
+            sink: Mutex::new(None),
+            active: AtomicBool::new(false),
+        }
+    }
+}
+
+impl OutputTap {
+    fn set_sink(&self, sink: Option<OutputSink>) {
+        let active = sink.is_some();
+        if let Ok(mut guard) = self.inner.sink.lock() {
+            *guard = sink;
+        }
+        self.inner.active.store(active, Ordering::Release);
+    }
+
+    fn push(&self, bytes: &[u8]) {
+        if !self.inner.active.load(Ordering::Acquire) {
+            return;
+        }
+        let sink = self.inner.sink.lock().ok().and_then(|guard| guard.clone());
+        if let Some(sink) = sink {
+            sink(bytes);
+        }
+    }
+}
+
+/// Wraps an alacritty PTY so reads are observed before the terminal parser sees
+/// them. The wrapper delegates polling, writes and child events to the
+/// underlying PTY through a shared mutex instead of storing a self-referential
+/// pointer.
+struct TappedPty<P: tty::EventedReadWrite> {
+    inner: Arc<Mutex<P>>,
+    reader: TappedReader<P>,
+    writer: TappedWriter<P>,
+}
+
+impl<P: tty::EventedReadWrite> TappedPty<P> {
+    fn new(inner: P, tap: OutputTap) -> Self {
+        let inner = Arc::new(Mutex::new(inner));
+        Self {
+            reader: TappedReader {
+                inner: inner.clone(),
+                tap,
+            },
+            writer: TappedWriter {
+                inner: inner.clone(),
+            },
+            inner,
+        }
+    }
+}
+
+struct TappedReader<P: tty::EventedReadWrite> {
+    inner: Arc<Mutex<P>>,
+    tap: OutputTap,
+}
+
+impl<P: tty::EventedReadWrite> Read for TappedReader<P> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let mut inner = self
+            .inner
+            .lock()
+            .map_err(|_| std::io::Error::other("PTY reader lock poisoned"))?;
+        let read = inner.reader().read(buf)?;
+        if read > 0 {
+            self.tap.push(&buf[..read]);
+        }
+        Ok(read)
+    }
+}
+
+struct TappedWriter<P: tty::EventedReadWrite> {
+    inner: Arc<Mutex<P>>,
+}
+
+impl<P: tty::EventedReadWrite> Write for TappedWriter<P> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let mut inner = self
+            .inner
+            .lock()
+            .map_err(|_| std::io::Error::other("PTY writer lock poisoned"))?;
+        inner.writer().write(buf)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        let mut inner = self
+            .inner
+            .lock()
+            .map_err(|_| std::io::Error::other("PTY writer lock poisoned"))?;
+        inner.writer().flush()
+    }
+}
+
+impl<P: tty::EventedReadWrite> tty::EventedReadWrite for TappedPty<P> {
+    type Reader = TappedReader<P>;
+    type Writer = TappedWriter<P>;
+
+    unsafe fn register(
+        &mut self,
+        poll: &Arc<polling::Poller>,
+        interest: polling::Event,
+        poll_opts: polling::PollMode,
+    ) -> std::io::Result<()> {
+        let mut inner = self
+            .inner
+            .lock()
+            .map_err(|_| std::io::Error::other("PTY register lock poisoned"))?;
+        unsafe { inner.register(poll, interest, poll_opts) }
+    }
+
+    fn reregister(
+        &mut self,
+        poll: &Arc<polling::Poller>,
+        interest: polling::Event,
+        poll_opts: polling::PollMode,
+    ) -> std::io::Result<()> {
+        let mut inner = self.inner.lock().map_err(|_| {
+            std::io::Error::other("PTY reregister lock poisoned")
+        })?;
+        inner.reregister(poll, interest, poll_opts)
+    }
+
+    fn deregister(
+        &mut self,
+        poll: &Arc<polling::Poller>,
+    ) -> std::io::Result<()> {
+        let mut inner = self.inner.lock().map_err(|_| {
+            std::io::Error::other("PTY deregister lock poisoned")
+        })?;
+        inner.deregister(poll)
+    }
+
+    fn reader(&mut self) -> &mut Self::Reader {
+        &mut self.reader
+    }
+
+    fn writer(&mut self) -> &mut Self::Writer {
+        &mut self.writer
+    }
+}
+
+impl<P: tty::EventedPty> tty::EventedPty for TappedPty<P> {
+    fn next_child_event(&mut self) -> Option<tty::ChildEvent> {
+        let mut inner = self.inner.lock().ok()?;
+        inner.next_child_event()
+    }
+}
+
+impl<P: tty::EventedReadWrite + OnResize> OnResize for TappedPty<P> {
+    fn on_resize(&mut self, window_size: WindowSize) {
+        if let Ok(mut inner) = self.inner.lock() {
+            inner.on_resize(window_size);
+        }
     }
 }
 

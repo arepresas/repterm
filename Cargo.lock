@@ -1316,6 +1316,7 @@ dependencies = [
  "open",
  "png",
  "polling",
+ "unicode-width",
 ]
 
 [[package]]

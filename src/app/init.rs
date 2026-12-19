@@ -165,6 +165,9 @@ impl App {
             ports: ports_panel::PortsState::new(),
             containers: container_panel::ContainerState::new(),
             project_env: ProjectEnvState::new(),
+            recordings: HashMap::new(),
+            recording_review: None,
+            recording_notice: None,
             git_jobs: crate::jobs::SingleWorker::new(
                 "repterm-git",
                 crate::jobs::GIT_QUEUE_CAPACITY,

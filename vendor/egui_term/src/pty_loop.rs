@@ -14,7 +14,7 @@ use alacritty_terminal::event::{
 use alacritty_terminal::grid::Dimensions;
 use alacritty_terminal::sync::FairMutex;
 use alacritty_terminal::term::{Term, TermMode};
-use alacritty_terminal::tty::{self, ChildEvent, EventedPty, EventedReadWrite};
+use alacritty_terminal::tty::{self, ChildEvent};
 use alacritty_terminal::vte::ansi::{
     Attr, CharsetIndex, ClearMode, CursorShape, CursorStyle, Handler,
     Hyperlink, KeyboardModes, KeyboardModesApplyBehavior, LineClearMode, Mode,
@@ -30,6 +30,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
+use unicode_width::UnicodeWidthChar;
 
 const READ_BUFFER_SIZE: usize = 0x10_0000;
 const MAX_LOCKED_READ: usize = u16::MAX as usize;
@@ -212,15 +213,19 @@ impl LoopState {
     }
 }
 
-pub(crate) fn spawn<U: EventListener + Clone + Send + 'static>(
+pub(crate) fn spawn<U, P>(
     name: String,
     term: Arc<FairMutex<Term<U>>>,
     event_proxy: U,
-    mut pty: tty::Pty,
+    mut pty: P,
     images: Arc<Mutex<ImageStore>>,
     images_enabled: Arc<AtomicBool>,
     cell_metrics: Arc<AtomicU64>,
-) -> io::Result<LoopNotifier> {
+) -> io::Result<LoopNotifier>
+where
+    U: EventListener + Clone + Send + 'static,
+    P: tty::EventedPty + OnResize + Send + 'static,
+{
     let poll = Arc::new(Poller::new()?);
     let (tx, rx) = mpsc::channel();
     let notifier = LoopNotifier {
@@ -254,7 +259,7 @@ pub(crate) fn spawn<U: EventListener + Clone + Send + 'static>(
                 break;
             }
             if events.is_empty() && !rx.has_pending() {
-                state.parser.stop_sync(&mut *term.lock());
+                stop_sync(&mut state, &term, &images, &images_enabled);
                 event_proxy.send_event(Event::Wakeup);
                 continue;
             }
@@ -329,10 +334,10 @@ pub(crate) fn spawn<U: EventListener + Clone + Send + 'static>(
     Ok(notifier)
 }
 
-fn drain_channel(
+fn drain_channel<P: tty::EventedPty + OnResize>(
     state: &mut LoopState,
     rx: &mut LoopReceiver,
-    pty: &mut tty::Pty,
+    pty: &mut P,
 ) -> bool {
     while let Some(msg) = rx.recv() {
         match msg {
@@ -351,7 +356,10 @@ fn write_closed(err: &io::Error) -> bool {
     )
 }
 
-fn pty_write(state: &mut LoopState, pty: &mut tty::Pty) -> io::Result<()> {
+fn pty_write<P: tty::EventedPty + OnResize>(
+    state: &mut LoopState,
+    pty: &mut P,
+) -> io::Result<()> {
     state.ensure_next();
     'write_many: while let Some(mut current) = state.take_current() {
         loop {
@@ -381,9 +389,9 @@ fn pty_write(state: &mut LoopState, pty: &mut tty::Pty) -> io::Result<()> {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn pty_read<U: EventListener + Clone + Send + 'static>(
+fn pty_read<U, P>(
     state: &mut LoopState,
-    pty: &mut tty::Pty,
+    pty: &mut P,
     term: &Arc<FairMutex<Term<U>>>,
     event_proxy: &U,
     buf: &mut [u8],
@@ -391,7 +399,11 @@ fn pty_read<U: EventListener + Clone + Send + 'static>(
     images_enabled: &Arc<AtomicBool>,
     cell_metrics: &Arc<AtomicU64>,
     notifier: &LoopNotifier,
-) -> io::Result<()> {
+) -> io::Result<()>
+where
+    U: EventListener + Clone + Send + 'static,
+    P: tty::EventedPty + OnResize,
+{
     let mut unprocessed = 0;
     let mut processed = 0;
     let _lease = Some(term.lease());
@@ -420,97 +432,92 @@ fn pty_read<U: EventListener + Clone + Send + 'static>(
         let guard = terminal_guard.as_mut().expect("terminal lock initialized");
         let mut image_changed = false;
         let enabled = images_enabled.load(Ordering::Relaxed);
-        if enabled {
-            let LoopState {
-                parser,
-                filter,
-                protocol,
-                scroll_region,
-                ..
-            } = &mut *state;
-            let term_ref: &mut Term<U> = guard;
-            filter.feed(&buf[..unprocessed], |segment| match segment {
-                ImageSegment::Text(bytes) => advance_text(
-                    parser,
-                    term_ref,
-                    images,
-                    images_enabled,
-                    scroll_region,
-                    bytes,
-                ),
-                ImageSegment::Kitty(payload) => {
-                    // Alternate-screen programs do not own the main screen's
-                    // image store. Reject their graphics so the main screen
-                    // keeps its images and clients get an explicit error.
-                    if term_ref.mode().contains(
-                        alacritty_terminal::term::TermMode::ALT_SCREEN,
-                    ) {
-                        let mut replies = Vec::new();
-                        protocol.reject_alt_screen(payload, |reply| {
-                            replies.push(reply.to_vec());
-                        });
-                        for reply in replies {
-                            notifier.notify(reply);
-                        }
-                        return;
-                    }
-                    let mut store = match images.lock() {
-                        Ok(store) => store,
-                        Err(poisoned) => poisoned.into_inner(),
-                    };
-                    if !images_enabled.load(Ordering::Relaxed) {
-                        store.clear();
-                        return;
-                    }
-                    let scroll_offset = store.observe_grid(term_ref.grid());
-                    let anchor = {
-                        let grid = term_ref.grid();
-                        let cursor = grid.cursor.point;
-                        ImageAnchor {
-                            line: (scroll_offset + i64::from(cursor.line.0))
-                                .clamp(i32::MIN as i64, i32::MAX as i64)
-                                as i32,
-                            column: cursor.column.0,
-                        }
-                    };
-                    let mut replies = Vec::new();
-                    let changed =
-                        protocol.handle(payload, anchor, &mut store, |reply| {
-                            replies.push(reply.to_vec());
-                        });
-                    drop(store);
-                    for reply in replies {
-                        notifier.notify(reply);
-                    }
-                    if let Some(advance) = protocol.take_cursor_advance() {
-                        apply_cursor_advance(
-                            term_ref,
-                            advance,
-                            cell_metrics.load(Ordering::Relaxed),
-                        );
-                    }
-                    image_changed |= changed;
-                },
-            });
-        } else {
-            let LoopState {
-                parser,
-                filter,
-                protocol,
-                scroll_region,
-                ..
-            } = &mut *state;
-            filter.reset();
+        let LoopState {
+            parser,
+            filter,
+            protocol,
+            scroll_region,
+            ..
+        } = &mut *state;
+        let term_ref: &mut Term<U> = guard;
+        if !enabled {
+            // Keep the APC filter state across reads so a Kitty sequence split
+            // around a disable/enable boundary cannot leak its payload into the
+            // terminal grid. Only protocol transmissions need resetting.
             protocol.reset_pending();
-            advance_text(
+        }
+        filter.feed(&buf[..unprocessed], |segment| match segment {
+            ImageSegment::Text(bytes) => advance_text(
                 parser,
-                &mut **guard,
+                term_ref,
                 images,
                 images_enabled,
                 scroll_region,
-                &buf[..unprocessed],
-            );
-        }
+                bytes,
+            ),
+            ImageSegment::Kitty(payload) => {
+                // Disabled graphics are still consumed by the filter, but their
+                // payloads never reach the VTE parser or the image protocol.
+                if !images_enabled.load(Ordering::Relaxed) {
+                    return;
+                }
+                // Alternate-screen programs do not own the main screen's
+                // image store. Reject their graphics so the main screen
+                // keeps its images and clients get an explicit error.
+                if term_ref
+                    .mode()
+                    .contains(alacritty_terminal::term::TermMode::ALT_SCREEN)
+                {
+                    let mut replies = Vec::new();
+                    protocol.reject_alt_screen(payload, |reply| {
+                        replies.push(reply.to_vec());
+                    });
+                    for reply in replies {
+                        notifier.notify(reply);
+                    }
+                    return;
+                }
+                let mut store = match images.lock() {
+                    Ok(store) => store,
+                    Err(poisoned) => poisoned.into_inner(),
+                };
+                if !images_enabled.load(Ordering::Relaxed) {
+                    store.clear();
+                    return;
+                }
+                let scroll_offset = store.observe_grid(term_ref.grid());
+                let anchor = {
+                    let grid = term_ref.grid();
+                    let cursor = grid.cursor.point;
+                    ImageAnchor {
+                        line: (scroll_offset + i64::from(cursor.line.0))
+                            .clamp(i32::MIN as i64, i32::MAX as i64)
+                            as i32,
+                        column: cursor.column.0,
+                    }
+                };
+                let mut replies = Vec::new();
+                let changed =
+                    protocol.handle(payload, anchor, &mut store, |reply| {
+                        replies.push(reply.to_vec());
+                    });
+                drop(store);
+                for reply in replies {
+                    notifier.notify(reply);
+                }
+                if let Some(advance) = protocol.take_cursor_advance() {
+                    apply_cursor_advance_tracked(
+                        term_ref,
+                        advance,
+                        cell_metrics.load(Ordering::Relaxed),
+                        images,
+                        images_enabled,
+                        scroll_region,
+                    );
+                }
+                image_changed |= changed;
+            },
+        });
         if image_changed {
             event_proxy.send_event(Event::Wakeup);
         }
@@ -557,7 +564,38 @@ fn record_images_scroll<U: EventListener>(
         Err(poisoned) => poisoned.into_inner(),
     };
     if images_enabled.load(Ordering::Relaxed) {
-        store.record_scroll(term.grid(), lines);
+        if lines >= 0 {
+            store.record_scroll(term.grid(), lines);
+        } else {
+            store.record_scroll_down(term.grid(), -lines);
+        }
+    }
+}
+
+fn stop_sync<U: EventListener>(
+    state: &mut LoopState,
+    term: &Arc<FairMutex<Term<U>>>,
+    images: &Arc<Mutex<ImageStore>>,
+    images_enabled: &AtomicBool,
+) {
+    let LoopState {
+        parser,
+        scroll_region,
+        ..
+    } = state;
+    let mut guard = term.lock();
+    scroll_region.sync(guard.screen_lines(), guard.columns());
+    let mut handler = ScrollHandler {
+        term: &mut *guard,
+        images,
+        images_enabled,
+        region: scroll_region,
+        scrolls: 0,
+    };
+    parser.stop_sync(&mut handler);
+    if !handler.term.mode().contains(TermMode::ALT_SCREEN) {
+        handler.flush_scrolls();
+        observe_images(handler.images, handler.images_enabled, handler.term);
     }
 }
 
@@ -587,6 +625,29 @@ impl<U: EventListener> ScrollHandler<'_, U> {
             && self.region.is_full_screen()
             && self.term.grid().cursor.point.line.0 + 1 == self.region.end
     }
+
+    fn input_wrap_scrolls(&self, c: char) -> bool {
+        let width = c.width();
+        let wraps = width.is_some_and(|width| width > 0)
+            && (self.term.grid().cursor.input_needs_wrap
+                || (width == Some(2)
+                    && self.term.grid().cursor.point.column.0 + 1
+                        >= self.term.columns()));
+        wraps
+            && self.term.mode().contains(TermMode::LINE_WRAP)
+            && !self.term.mode().contains(TermMode::ALT_SCREEN)
+            && self.region.is_full_screen()
+            && self.term.grid().cursor.point.line.0 + 1 == self.region.end
+    }
+
+    fn full_screen_scrolls(&self, lines: usize) -> i64 {
+        if self.term.mode().contains(TermMode::ALT_SCREEN)
+            || !self.region.is_full_screen()
+        {
+            return 0;
+        }
+        lines.min((self.region.end - self.region.start) as usize) as i64
+    }
 }
 
 macro_rules! forward_handler {
@@ -607,14 +668,53 @@ impl<U: EventListener> Handler for ScrollHandler<'_, U> {
         Handler::linefeed(self.term);
     }
 
-    fn newline(&mut self) {
-        if self.linefeed_scrolls() {
+    fn input(&mut self, c: char) {
+        if self.input_wrap_scrolls(c) {
             self.scrolls += 1;
         }
-        Handler::newline(self.term);
+        Handler::input(self.term, c);
+    }
+
+    fn put_tab(&mut self, count: u16) {
+        if self.term.grid().cursor.input_needs_wrap && self.linefeed_scrolls() {
+            self.scrolls += 1;
+        }
+        Handler::put_tab(self.term, count);
+    }
+
+    fn scroll_up(&mut self, lines: usize) {
+        self.scrolls += self.full_screen_scrolls(lines);
+        Handler::scroll_up(self.term, lines);
+    }
+
+    fn scroll_down(&mut self, lines: usize) {
+        self.scrolls -= self.full_screen_scrolls(lines);
+        Handler::scroll_down(self.term, lines);
+    }
+
+    fn insert_blank_lines(&mut self, lines: usize) {
+        if self.term.grid().cursor.point.line.0 == self.region.start {
+            self.scrolls -= self.full_screen_scrolls(lines);
+        }
+        Handler::insert_blank_lines(self.term, lines);
+    }
+
+    fn delete_lines(&mut self, lines: usize) {
+        if self.term.grid().cursor.point.line.0 == self.region.start {
+            self.scrolls += self.full_screen_scrolls(lines);
+        }
+        Handler::delete_lines(self.term, lines);
+    }
+
+    fn reverse_index(&mut self) {
+        if self.term.grid().cursor.point.line.0 == self.region.start {
+            self.scrolls -= self.full_screen_scrolls(1);
+        }
+        Handler::reverse_index(self.term);
     }
 
     fn set_scrolling_region(&mut self, top: usize, bottom: Option<usize>) {
+        self.flush_scrolls();
         Handler::set_scrolling_region(self.term, top, bottom);
         self.region.set(top, bottom);
     }
@@ -654,7 +754,6 @@ impl<U: EventListener> Handler for ScrollHandler<'_, U> {
     }
 
     forward_handler! {
-        input(c: char);
         decaln();
         goto(line: i32, column: usize);
         goto_line(line: i32);
@@ -675,16 +774,11 @@ impl<U: EventListener> Handler for ScrollHandler<'_, U> {
         device_status(arg: usize);
         move_down_and_cr(lines: usize);
         move_up_and_cr(lines: usize);
-        put_tab(count: u16);
         backspace();
         carriage_return();
         bell();
         substitute();
         set_horizontal_tabstop();
-        scroll_up(lines: usize);
-        scroll_down(lines: usize);
-        insert_blank_lines(count: usize);
-        delete_lines(count: usize);
         erase_chars(count: usize);
         delete_chars(count: usize);
         move_backward_tabs(count: u16);
@@ -694,7 +788,6 @@ impl<U: EventListener> Handler for ScrollHandler<'_, U> {
         clear_line(mode: LineClearMode);
         clear_screen(mode: ClearMode);
         clear_tabs(mode: TabulationClearMode);
-        reverse_index();
         set_hyperlink(link: Option<Hyperlink>);
         terminal_attribute(attr: Attr);
         set_mode(mode: Mode);
@@ -753,13 +846,25 @@ pub(crate) fn advance_text<U: EventListener>(
 /// Applies a Kitty cursor movement once real cell metrics are known. Before
 /// the first resize the packed metrics are zero, so the cursor is left alone
 /// instead of assuming a 1x1 cell size.
+#[cfg(test)]
 pub(crate) fn apply_cursor_advance<U: EventListener>(
     term: &mut Term<U>,
     advance: crate::image::CursorAdvance,
     packed_cell_metrics: u64,
 ) {
+    if let Some((columns, rows)) =
+        cursor_advance_cells(advance, packed_cell_metrics)
+    {
+        advance_cursor(term, columns, rows);
+    }
+}
+
+fn cursor_advance_cells(
+    advance: crate::image::CursorAdvance,
+    packed_cell_metrics: u64,
+) -> Option<(usize, usize)> {
     if advance.cursor_control == Some(1) || packed_cell_metrics == 0 {
-        return;
+        return None;
     }
     let cell_width = ((packed_cell_metrics >> 32) as u32).max(1);
     let cell_height = (packed_cell_metrics as u32).max(1);
@@ -771,9 +876,48 @@ pub(crate) fn apply_cursor_advance<U: EventListener>(
         cell_width,
         cell_height,
     );
-    advance_cursor(term, columns as usize, rows as usize);
+    Some((columns as usize, rows as usize))
 }
 
+pub(crate) fn apply_cursor_advance_tracked<U: EventListener>(
+    term: &mut Term<U>,
+    advance: crate::image::CursorAdvance,
+    packed_cell_metrics: u64,
+    images: &Arc<Mutex<ImageStore>>,
+    images_enabled: &AtomicBool,
+    scroll_region: &mut ScrollRegion,
+) {
+    let Some((columns, rows)) =
+        cursor_advance_cells(advance, packed_cell_metrics)
+    else {
+        return;
+    };
+    scroll_region.sync(term.screen_lines(), term.columns());
+    let mut handler = ScrollHandler {
+        term,
+        images,
+        images_enabled,
+        region: scroll_region,
+        scrolls: 0,
+    };
+    let start = handler.term.grid().cursor.point.column.0;
+    let screen_columns = handler.term.columns();
+    let next_column = start.saturating_add(columns);
+    if next_column < screen_columns {
+        handler.goto_col(next_column);
+    } else {
+        handler.carriage_return();
+    }
+    for _ in 0..rows {
+        handler.linefeed();
+    }
+    if !handler.term.mode().contains(TermMode::ALT_SCREEN) {
+        handler.flush_scrolls();
+        observe_images(handler.images, handler.images_enabled, handler.term);
+    }
+}
+
+#[cfg(test)]
 pub(crate) fn advance_cursor<U: EventListener>(
     term: &mut Term<U>,
     columns: usize,
@@ -791,5 +935,137 @@ pub(crate) fn advance_cursor<U: EventListener>(
     }
     for _ in 0..rows {
         Handler::linefeed(term);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alacritty_terminal::event::VoidListener;
+    use alacritty_terminal::term::{test::TermSize, Config, Term};
+    use alacritty_terminal::vte::ansi::{Processor, StdSyncHandler};
+
+    fn capped_term() -> Term<VoidListener> {
+        let config = Config {
+            scrolling_history: 4,
+            ..Config::default()
+        };
+        Term::new(config, &TermSize::new(8, 4), VoidListener)
+    }
+
+    fn fill_scrollback<U: EventListener>(
+        parser: &mut Processor<StdSyncHandler>,
+        term: &mut Term<U>,
+        images: &Arc<Mutex<ImageStore>>,
+        enabled: &AtomicBool,
+        region: &mut ScrollRegion,
+    ) {
+        advance_text(
+            parser,
+            term,
+            images,
+            enabled,
+            region,
+            b"l0\r\nl1\r\nl2\r\nl3\r\nl4\r\nl5\r\nl6\r\nl7\r\n",
+        );
+    }
+
+    fn place_bottom_image<U: EventListener>(
+        term: &Term<U>,
+        store: &mut ImageStore,
+    ) {
+        let offset = store.observe_grid(term.grid());
+        let cursor = term.grid().cursor.point;
+        assert!(ImageProtocol::new().handle(
+            b"a=T,f=32,t=d,i=7,s=1,v=1;/////w==",
+            ImageAnchor {
+                line: (offset + i64::from(cursor.line.0)) as i32,
+                column: cursor.column.0,
+            },
+            store,
+            |_| {},
+        ));
+    }
+
+    #[test]
+    fn synchronized_update_flush_counts_bottom_row_wrap() {
+        let mut term = capped_term();
+        let mut parser = Processor::<StdSyncHandler>::new();
+        let store = ImageStore::new();
+        let images = Arc::new(Mutex::new(store));
+        let enabled = AtomicBool::new(true);
+        let mut region = ScrollRegion::default();
+        fill_scrollback(&mut parser, &mut term, &images, &enabled, &mut region);
+        parser.advance(&mut term, b"\x1b[4;8H");
+        {
+            let mut store = images.lock().unwrap();
+            place_bottom_image(&term, &mut store);
+        }
+        let initial_offset = images.lock().unwrap().observe_grid(term.grid());
+        let term = Arc::new(FairMutex::new(term));
+        let mut state = LoopState::default();
+        {
+            let mut guard = term.lock();
+            advance_text(
+                &mut state.parser,
+                &mut *guard,
+                &images,
+                &enabled,
+                &mut region,
+                b"\x1b[?2026h",
+            );
+            advance_text(
+                &mut state.parser,
+                &mut *guard,
+                &images,
+                &enabled,
+                &mut region,
+                b"ab",
+            );
+        }
+        stop_sync(&mut state, &term, &images, &enabled);
+        let guard = term.lock();
+        assert_eq!(guard.grid().history_size(), 4);
+        assert_eq!(guard.grid().cursor.point.column.0, 1);
+        let mut store = images.lock().unwrap();
+        let offset = store.observe_grid(guard.grid());
+        assert_eq!(offset, initial_offset + 1);
+        assert_eq!(store.renderables(offset, 10, 10)[0].line, 2);
+    }
+
+    #[test]
+    fn kitty_cursor_advance_counts_linefeed_scrolls() {
+        let mut term = capped_term();
+        let mut parser = Processor::<StdSyncHandler>::new();
+        let store = ImageStore::new();
+        let images = Arc::new(Mutex::new(store));
+        let enabled = AtomicBool::new(true);
+        let mut region = ScrollRegion::default();
+        fill_scrollback(&mut parser, &mut term, &images, &enabled, &mut region);
+        parser.advance(&mut term, b"\x1b[4;1H");
+        {
+            let mut store = images.lock().unwrap();
+            place_bottom_image(&term, &mut store);
+        }
+        let initial_offset = images.lock().unwrap().observe_grid(term.grid());
+        apply_cursor_advance_tracked(
+            &mut term,
+            crate::image::CursorAdvance {
+                columns: Some(1),
+                rows: Some(5),
+                image_width: 0,
+                image_height: 0,
+                cursor_control: None,
+            },
+            1,
+            &images,
+            &enabled,
+            &mut region,
+        );
+        assert_eq!(term.grid().history_size(), 4);
+        let mut store = images.lock().unwrap();
+        let offset = store.observe_grid(term.grid());
+        assert_eq!(offset, initial_offset + 5);
+        assert_eq!(store.renderables(offset, 10, 10)[0].line, -2);
     }
 }

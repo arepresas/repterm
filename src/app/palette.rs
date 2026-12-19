@@ -69,6 +69,7 @@ enum PaletteAction {
     OpenContainerPanel,
     ToggleLogFollow,
     OpenProjectEnvironment,
+    ToggleRecording,
     OpenWorkflow(Workflow),
 }
 
@@ -256,6 +257,23 @@ impl App {
             "direnv / mise / nix",
             "project environment env direnv envrc mise nix load",
             PaletteAction::OpenProjectEnvironment,
+        );
+        let recording_active = self.active_pane_recording();
+        add(
+            "command.recording-toggle",
+            PaletteSection::Commands,
+            if recording_active {
+                "Stop recording active pane".to_owned()
+            } else {
+                "Start recording active pane".to_owned()
+            },
+            if recording_active {
+                "Review and save"
+            } else {
+                "asciicast v2, local only"
+            },
+            "record recording asciicast cast terminal session pane capture save export",
+            PaletteAction::ToggleRecording,
         );
         add(
             "command.api-key",
@@ -507,6 +525,7 @@ impl App {
             PaletteAction::OpenContainerPanel => self.open_container_panel(ctx),
             PaletteAction::ToggleLogFollow => self.toggle_log_follow(ctx),
             PaletteAction::OpenProjectEnvironment => self.open_project_env(ctx),
+            PaletteAction::ToggleRecording => self.toggle_active_recording(ctx),
             PaletteAction::OpenWorkflow(workflow) => {
                 self.open_workflow_preview(workflow, None, ctx)
             }

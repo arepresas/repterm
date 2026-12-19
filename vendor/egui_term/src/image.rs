@@ -313,6 +313,21 @@ impl ImageStore {
         self.scroll.rows = screen_row_hashes(grid);
     }
 
+    /// Moves placements down when the terminal scrolls its content down. The
+    /// monotonic offset only tracks upward scrolling, so adjust the anchors
+    /// directly to keep images attached to the same cells.
+    pub(crate) fn record_scroll_down(&mut self, grid: &Grid<Cell>, lines: i64) {
+        if lines <= 0 {
+            return;
+        }
+        let lines = lines.clamp(i32::MIN as i64, i32::MAX as i64) as i32;
+        for placement in self.placements.values_mut() {
+            placement.anchor_line = placement.anchor_line.saturating_add(lines);
+        }
+        self.scroll.history = grid.history_size();
+        self.scroll.rows = screen_row_hashes(grid);
+    }
+
     /// Builds placements for the current viewport. `scroll_offset` is the
     /// monotonic scroll count from `observe_grid`; the returned line excludes
     /// the display offset, matching the grid lines used by the renderer.
@@ -1556,6 +1571,22 @@ mod tests {
     }
 
     #[test]
+    fn disabled_graphics_keep_apc_state_across_reads() {
+        let mut filter = ImageFilter::new();
+        let mut text = Vec::new();
+        for part in [
+            b"before\x1b_Ga=T;secret".as_slice(),
+            b"-payload\x1b\\after".as_slice(),
+        ] {
+            filter.feed(part, |segment| match segment {
+                ImageSegment::Text(bytes) => text.extend_from_slice(bytes),
+                ImageSegment::Kitty(_) => {},
+            });
+        }
+        assert_eq!(text, b"beforeafter");
+    }
+
+    #[test]
     fn transmits_and_places_raw_rgba_image() {
         let mut store = ImageStore::new();
         let (replies, changed) = run(&raw_command('T', 2, 1), &mut store);
@@ -1850,8 +1881,7 @@ mod tests {
             scrolling_history: 4,
             ..Config::default()
         };
-        let mut term =
-            Term::new(config, &TermSize::new(8, 4), VoidListener);
+        let mut term = Term::new(config, &TermSize::new(8, 4), VoidListener);
         let mut parser = Processor::<StdSyncHandler>::new();
         let images =
             std::sync::Arc::new(std::sync::Mutex::new(ImageStore::new()));
@@ -1906,6 +1936,222 @@ mod tests {
         };
         let after = store.renderables(offset, 10, 10);
         assert_eq!(after[0].line, cursor.line.0 - 2);
+    }
+
+    #[test]
+    fn bottom_row_wrap_advances_image_anchors_with_capped_scrollback() {
+        use alacritty_terminal::event::VoidListener;
+        use alacritty_terminal::term::{test::TermSize, Config, Term};
+        use alacritty_terminal::vte::ansi::{Processor, StdSyncHandler};
+
+        let config = Config {
+            scrolling_history: 4,
+            ..Config::default()
+        };
+        let mut term = Term::new(config, &TermSize::new(8, 4), VoidListener);
+        let mut parser = Processor::<StdSyncHandler>::new();
+        let images =
+            std::sync::Arc::new(std::sync::Mutex::new(ImageStore::new()));
+        let enabled = std::sync::atomic::AtomicBool::new(true);
+        let mut region = crate::pty_loop::ScrollRegion::default();
+        crate::pty_loop::advance_text(
+            &mut parser,
+            &mut term,
+            &images,
+            &enabled,
+            &mut region,
+            b"l0\r\nl1\r\nl2\r\nl3\r\nl4\r\nl5\r\nl6\r\nl7\r\n",
+        );
+        parser.advance(&mut term, b"\x1b[4;8H");
+        let initial_offset = {
+            let mut store = images.lock().unwrap();
+            let offset = store.observe_grid(term.grid());
+            let cursor = term.grid().cursor.point;
+            assert!(ImageProtocol::new().handle(
+                b"a=T,f=32,t=d,i=7,s=1,v=1;/////w==",
+                ImageAnchor {
+                    line: (offset + i64::from(cursor.line.0)) as i32,
+                    column: cursor.column.0,
+                },
+                &mut store,
+                |_| {},
+            ));
+            offset
+        };
+        assert_eq!(
+            images.lock().unwrap().renderables(initial_offset, 10, 10)[0].line,
+            3
+        );
+
+        crate::pty_loop::advance_text(
+            &mut parser,
+            &mut term,
+            &images,
+            &enabled,
+            &mut region,
+            b"ab",
+        );
+        assert_eq!(term.grid().history_size(), 4);
+        let mut shared = images.lock().unwrap();
+        let offset = shared.observe_grid(term.grid());
+        assert_eq!(offset, initial_offset + 1);
+        assert_eq!(shared.renderables(offset, 10, 10)[0].line, 2);
+    }
+
+    #[test]
+    fn csi_scroll_commands_advance_image_anchors_with_capped_scrollback() {
+        use alacritty_terminal::event::VoidListener;
+        use alacritty_terminal::term::{test::TermSize, Config, Term};
+        use alacritty_terminal::vte::ansi::{Processor, StdSyncHandler};
+
+        let config = Config {
+            scrolling_history: 4,
+            ..Config::default()
+        };
+        let mut term = Term::new(config, &TermSize::new(8, 4), VoidListener);
+        let mut parser = Processor::<StdSyncHandler>::new();
+        let images =
+            std::sync::Arc::new(std::sync::Mutex::new(ImageStore::new()));
+        let enabled = std::sync::atomic::AtomicBool::new(true);
+        let mut region = crate::pty_loop::ScrollRegion::default();
+        crate::pty_loop::advance_text(
+            &mut parser,
+            &mut term,
+            &images,
+            &enabled,
+            &mut region,
+            b"l0\r\nl1\r\nl2\r\nl3\r\nl4\r\nl5\r\nl6\r\nl7\r\n",
+        );
+        parser.advance(&mut term, b"\x1b[4;1H");
+        let initial_offset = {
+            let mut store = images.lock().unwrap();
+            let offset = store.observe_grid(term.grid());
+            let cursor = term.grid().cursor.point;
+            assert!(ImageProtocol::new().handle(
+                b"a=T,f=32,t=d,i=7,s=1,v=1;/////w==",
+                ImageAnchor {
+                    line: (offset + i64::from(cursor.line.0)) as i32,
+                    column: cursor.column.0,
+                },
+                &mut store,
+                |_| {},
+            ));
+            offset
+        };
+
+        crate::pty_loop::advance_text(
+            &mut parser,
+            &mut term,
+            &images,
+            &enabled,
+            &mut region,
+            b"\x1b[S",
+        );
+        {
+            let mut shared = images.lock().unwrap();
+            let offset = shared.observe_grid(term.grid());
+            assert_eq!(offset, initial_offset + 1);
+            assert_eq!(shared.renderables(offset, 10, 10)[0].line, 2);
+        }
+        crate::pty_loop::advance_text(
+            &mut parser,
+            &mut term,
+            &images,
+            &enabled,
+            &mut region,
+            b"\x1b[T",
+        );
+        let mut shared = images.lock().unwrap();
+        let offset = shared.observe_grid(term.grid());
+        assert_eq!(offset, initial_offset + 1);
+        assert_eq!(shared.renderables(offset, 10, 10)[0].line, 3);
+        assert_eq!(term.grid().history_size(), 4);
+    }
+
+    #[test]
+    fn csi_insert_delete_reverse_advance_image_anchors_with_capped_scrollback()
+    {
+        use alacritty_terminal::event::VoidListener;
+        use alacritty_terminal::term::{test::TermSize, Config, Term};
+        use alacritty_terminal::vte::ansi::{Processor, StdSyncHandler};
+
+        let config = Config {
+            scrolling_history: 4,
+            ..Config::default()
+        };
+        let mut term = Term::new(config, &TermSize::new(8, 4), VoidListener);
+        let mut parser = Processor::<StdSyncHandler>::new();
+        let images =
+            std::sync::Arc::new(std::sync::Mutex::new(ImageStore::new()));
+        let enabled = std::sync::atomic::AtomicBool::new(true);
+        let mut region = crate::pty_loop::ScrollRegion::default();
+        crate::pty_loop::advance_text(
+            &mut parser,
+            &mut term,
+            &images,
+            &enabled,
+            &mut region,
+            b"l0\r\nl1\r\nl2\r\nl3\r\nl4\r\nl5\r\nl6\r\nl7\r\n",
+        );
+        parser.advance(&mut term, b"\x1b[4;1H");
+        let initial_offset = {
+            let mut store = images.lock().unwrap();
+            let offset = store.observe_grid(term.grid());
+            let cursor = term.grid().cursor.point;
+            assert!(ImageProtocol::new().handle(
+                b"a=T,f=32,t=d,i=7,s=1,v=1;/////w==",
+                ImageAnchor {
+                    line: (offset + i64::from(cursor.line.0)) as i32,
+                    column: cursor.column.0,
+                },
+                &mut store,
+                |_| {},
+            ));
+            offset
+        };
+        parser.advance(&mut term, b"\x1b[1;1H");
+
+        crate::pty_loop::advance_text(
+            &mut parser,
+            &mut term,
+            &images,
+            &enabled,
+            &mut region,
+            b"\x1b[L",
+        );
+        {
+            let mut store = images.lock().unwrap();
+            let offset = store.observe_grid(term.grid());
+            assert_eq!(offset, initial_offset);
+            assert_eq!(store.renderables(offset, 10, 10)[0].line, 4);
+        }
+        crate::pty_loop::advance_text(
+            &mut parser,
+            &mut term,
+            &images,
+            &enabled,
+            &mut region,
+            b"\x1b[M",
+        );
+        {
+            let mut store = images.lock().unwrap();
+            let offset = store.observe_grid(term.grid());
+            assert_eq!(offset, initial_offset + 1);
+            assert_eq!(store.renderables(offset, 10, 10)[0].line, 3);
+        }
+        crate::pty_loop::advance_text(
+            &mut parser,
+            &mut term,
+            &images,
+            &enabled,
+            &mut region,
+            b"\x1bM",
+        );
+        let mut store = images.lock().unwrap();
+        let offset = store.observe_grid(term.grid());
+        assert_eq!(offset, initial_offset + 1);
+        assert_eq!(store.renderables(offset, 10, 10)[0].line, 4);
+        assert_eq!(term.grid().history_size(), 4);
     }
 
     #[test]
