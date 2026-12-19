@@ -196,8 +196,13 @@ impl TerminalBackend {
             hovered_hyperlink: None,
         };
         let term = Arc::new(FairMutex::new(term));
-        let pty_event_loop =
-            EventLoop::new(term.clone(), event_proxy, tapped_pty, false, false)?;
+        let pty_event_loop = EventLoop::new(
+            term.clone(),
+            event_proxy,
+            tapped_pty,
+            false,
+            false,
+        )?;
         let notifier = Notifier(pty_event_loop.channel());
         let url_regex = RegexSearch::new(r#"(ipfs:|ipns:|magnet:|mailto:|gemini://|gopher://|https://|http://|news:|file://|git://|ssh:|ftp://)[^\u{0000}-\u{001F}\u{007F}-\u{009F}<>"\s{-}\^⟨⟩`]+"#).unwrap();
         let _pty_event_loop_thread = pty_event_loop.spawn();
@@ -230,10 +235,7 @@ impl TerminalBackend {
 
     /// Receives a copy of every raw byte read from the PTY. The sink runs on
     /// the PTY reader thread, so it should hand data off without blocking.
-    pub fn set_output_sink(
-        &self,
-        sink: Option<OutputSink>,
-    ) {
+    pub fn set_output_sink(&self, sink: Option<OutputSink>) {
         self.output_tap.set_sink(sink);
     }
 

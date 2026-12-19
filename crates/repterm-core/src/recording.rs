@@ -980,13 +980,14 @@ mod tests {
     #[test]
     fn redaction_covers_common_secret_shapes_without_breaking_escapes() {
         let options = RedactionOptions::secrets();
+        let github_token = concat!("ghp_", "abcdefghijklmnopqrstuvwxyz");
         let cases = [
             "export API_KEY=super-secret-value",
             "password: hunter2",
             "{\"token\":\"abc123\",\"user\":\"me\"}",
             "Authorization: Bearer abc.def-123",
             "https://alice:s3cr3t@example.com/path",
-            "ghp_abcdefghijklmnopqrstuvwxyz",
+            github_token,
             "sk-live-1234567890",
             "mysql -u root -psecretpass",
             "mysql --password hunter2",
@@ -1003,7 +1004,7 @@ mod tests {
             assert!(!redacted.contains("abc123"));
             assert!(!redacted.contains("abc.def-123"));
             assert!(!redacted.contains("s3cr3t"));
-            assert!(!redacted.contains("ghp_abcdefghijklmnopqrstuvwxyz"));
+            assert!(!redacted.contains(github_token));
             assert!(!redacted.contains("sk-live-1234567890"));
             assert!(!redacted.contains("secretpass"));
             assert!(!redacted.contains("secretpw"));
