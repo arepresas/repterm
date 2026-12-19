@@ -10,6 +10,32 @@ use crate::tabs::{PaneTree, SplitAxis, MAX_PANES};
 
 pub const DEFAULT_WORKSPACE: &str = "default";
 pub const SESSION_VERSION: u32 = 2;
+/// Versions 0 (files written before `version` existed) and 1 share the legacy
+/// single-axis tab layout and are migrated to [`SESSION_VERSION`] on load.
+pub const MIN_SUPPORTED_SESSION_VERSION: u32 = 0;
+
+/// One readable problem found while loading saved workspace files. `message`
+/// explains the outcome and includes any recovery-copy path.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SessionWarning {
+    pub path: PathBuf,
+    pub message: String,
+}
+
+impl std::fmt::Display for SessionWarning {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}: {}", self.path.display(), self.message)
+    }
+}
+
+/// Result of loading saved workspaces. Warnings are returned separately from
+/// the optional state so an unrestorable file is still reported when no other
+/// valid workspace exists.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SessionLoadReport {
+    pub state: Option<SessionState>,
+    pub warnings: Vec<SessionWarning>,
+}
 
 /// In-memory view of the saved workspaces. Each workspace is stored in its own
 /// file so two instances started with different `--workspace` names never
@@ -166,6 +192,127 @@ impl LegacyWorkspace {
     }
 }
 
+#[derive(Debug)]
+struct ParsedWorkspaceFile {
+    name: String,
+    clean_exit: bool,
+    workspace: Workspace,
+}
+
+#[derive(Debug)]
+enum SessionFileProblem {
+    InvalidJson(String),
+    EmptyName,
+    UnsupportedVersion(u32),
+    InvalidWorkspace { version: u32, error: String },
+}
+
+impl std::fmt::Display for SessionFileProblem {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::InvalidJson(error) => write!(f, "invalid session JSON: {error}"),
+            Self::EmptyName => write!(f, "saved workspace has no name"),
+            Self::UnsupportedVersion(version) if *version > SESSION_VERSION => write!(
+                f,
+                "unsupported newer session version {version} (this build supports up to version {SESSION_VERSION})"
+            ),
+            Self::UnsupportedVersion(version) => write!(
+                f,
+                "unsupported session version {version} (supported versions are {MIN_SUPPORTED_SESSION_VERSION}..={SESSION_VERSION})"
+            ),
+            Self::InvalidWorkspace { version, error } => {
+                write!(f, "invalid version {version} session workspace: {error}")
+            }
+        }
+    }
+}
+
+/// Validates the stored version and migrates every supported older schema to
+/// the current [`Workspace`] shape. Unknown/newer versions are rejected before
+/// attempting to deserialize their possibly changed layout.
+fn parse_workspace_bytes(bytes: &[u8]) -> Result<ParsedWorkspaceFile, SessionFileProblem> {
+    let stored: StoredWorkspaceFile = serde_json::from_slice(bytes)
+        .map_err(|error| SessionFileProblem::InvalidJson(error.to_string()))?;
+    let name = stored.name.trim();
+    if name.is_empty() {
+        return Err(SessionFileProblem::EmptyName);
+    }
+    let workspace = match stored.version {
+        // Version 0 predates `version` and uses the same legacy single-axis
+        // layout as version 1. Both migrate deterministically to the split
+        // tree while preserving workspace, pane, bookmark and clean-exit data.
+        0 | 1 => serde_json::from_value::<LegacyWorkspace>(stored.workspace)
+            .map(LegacyWorkspace::migrate)
+            .map_err(|error| SessionFileProblem::InvalidWorkspace {
+                version: stored.version,
+                error: error.to_string(),
+            })?,
+        SESSION_VERSION => {
+            serde_json::from_value::<Workspace>(stored.workspace).map_err(|error| {
+                SessionFileProblem::InvalidWorkspace {
+                    version: stored.version,
+                    error: error.to_string(),
+                }
+            })?
+        }
+        version => return Err(SessionFileProblem::UnsupportedVersion(version)),
+    };
+    Ok(ParsedWorkspaceFile {
+        name: name.to_owned(),
+        clean_exit: stored.clean_exit,
+        workspace,
+    })
+}
+
+/// Keeps a byte-for-byte recovery copy beside an unreadable workspace file.
+/// An identical existing backup is reused; a different one gets a suffix so
+/// earlier recovery data is never overwritten.
+fn preserve_recovery_copy(path: &Path) -> std::io::Result<PathBuf> {
+    let original = std::fs::read(path)?;
+    let file_name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "workspace.json".to_owned());
+    let base_name = format!("{file_name}.bak");
+    let mut candidate = path.with_file_name(&base_name);
+    let mut suffix = 1u32;
+    loop {
+        match std::fs::read(&candidate) {
+            Ok(existing) if existing == original => return Ok(candidate),
+            Ok(_) => {
+                candidate = path.with_file_name(format!("{base_name}.{suffix}"));
+                suffix += 1;
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                std::fs::copy(path, &candidate)?;
+                return Ok(candidate);
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+/// Refuses to overwrite an existing session file this build cannot load, so a
+/// newer or corrupt file stays recoverable instead of being silently replaced
+/// by the next autosave.
+fn ensure_existing_file_is_writable(path: &Path) -> std::io::Result<()> {
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    match parse_workspace_bytes(&bytes) {
+        Ok(_) => Ok(()),
+        Err(problem) => Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            format!(
+                "refusing to overwrite saved workspace {} ({problem}); the existing file was preserved",
+                path.display()
+            ),
+        )),
+    }
+}
+
 /// `$XDG_DATA_HOME/repterm`, falling back to `~/.local/share/repterm`.
 pub fn data_dir() -> PathBuf {
     let base = std::env::var_os("XDG_DATA_HOME")
@@ -226,45 +373,71 @@ fn encode_name(name: &str) -> String {
 }
 
 /// Loads every saved workspace. Returns `None` when nothing has been saved yet.
+// Kept public for integration tests; the GUI startup uses `load_report` so it
+// can surface warnings even when no workspace could be restored.
+#[allow(dead_code)]
 pub fn load() -> Option<SessionState> {
-    load_in(&data_dir())
+    load_report().state
 }
 
+/// Loads saved workspaces and returns diagnostics for files that could not be
+/// restored, even when no valid workspace remains.
+pub fn load_report() -> SessionLoadReport {
+    load_report_in(&data_dir())
+}
+
+#[cfg(test)]
 fn load_in(dir: &Path) -> Option<SessionState> {
+    load_report_in(dir).state
+}
+
+fn load_report_in(dir: &Path) -> SessionLoadReport {
     let mut workspaces = BTreeMap::new();
     let mut clean = BTreeMap::new();
-    let entries = std::fs::read_dir(workspaces_dir_in(dir)).ok()?;
+    let mut warnings = Vec::new();
+    let Ok(entries) = std::fs::read_dir(workspaces_dir_in(dir)) else {
+        return SessionLoadReport::default();
+    };
     for entry in entries.flatten() {
         let path = entry.path();
         if path.extension().and_then(|extension| extension.to_str()) != Some("json") {
             continue;
         }
-        let Ok(file) = File::open(&path) else {
-            continue;
+        let bytes = match std::fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                let message = format!(
+                    "could not read saved workspace: {error}; the file was preserved and will not be overwritten"
+                );
+                warnings.push(SessionWarning { path, message });
+                continue;
+            }
         };
-        let Ok(stored) = serde_json::from_reader::<_, StoredWorkspaceFile>(file) else {
-            continue;
-        };
-        let name = stored.name.trim();
-        if name.is_empty() {
-            continue;
+        match parse_workspace_bytes(&bytes) {
+            Ok(parsed) => {
+                clean.insert(parsed.name.clone(), parsed.clean_exit);
+                workspaces.insert(parsed.name, parsed.workspace);
+            }
+            Err(problem) => {
+                let recovery = match preserve_recovery_copy(&path) {
+                    Ok(backup) => format!("; recovery copy kept at {}", backup.display()),
+                    Err(error) => format!("; could not create recovery copy: {error}"),
+                };
+                let message = format!(
+                    "{problem}{recovery}; the file was preserved and will not be overwritten"
+                );
+                warnings.push(SessionWarning { path, message });
+            }
         }
-        let workspace = if stored.version < SESSION_VERSION {
-            let Ok(legacy) = serde_json::from_value::<LegacyWorkspace>(stored.workspace) else {
-                continue;
-            };
-            legacy.migrate()
-        } else {
-            let Ok(workspace) = serde_json::from_value::<Workspace>(stored.workspace) else {
-                continue;
-            };
-            workspace
-        };
-        clean.insert(name.to_owned(), stored.clean_exit);
-        workspaces.insert(name.to_owned(), workspace);
+    }
+    for warning in &warnings {
+        log::warn!("session warning: {warning}");
     }
     if workspaces.is_empty() {
-        return None;
+        return SessionLoadReport {
+            state: None,
+            warnings,
+        };
     }
 
     let marked = std::fs::read_to_string(active_file_in(dir))
@@ -275,12 +448,16 @@ fn load_in(dir: &Path) -> Option<SessionState> {
         .filter(|name| workspaces.contains_key(name))
         .or_else(|| workspaces.keys().next().cloned())
         .unwrap_or_else(|| DEFAULT_WORKSPACE.to_owned());
-    Some(SessionState {
+    let state = SessionState {
         version: SESSION_VERSION,
         active_workspace,
         workspaces,
         clean,
-    })
+    };
+    SessionLoadReport {
+        state: Some(state),
+        warnings,
+    }
 }
 
 /// Writes one workspace file atomically. Autosaves pass `clean_exit = false`;
@@ -296,6 +473,7 @@ fn save_workspace_in(
     clean_exit: bool,
 ) -> std::io::Result<()> {
     let path = workspace_file_in(dir, name);
+    ensure_existing_file_is_writable(&path)?;
     if let Some(parent) = path.parent() {
         create_private_dir(parent)?;
     }
@@ -552,6 +730,23 @@ mod tests {
         path
     }
 
+    fn write_fixture(dir: &Path, file_name: &str, contents: &str) -> PathBuf {
+        let workspaces = workspaces_dir_in(dir);
+        std::fs::create_dir_all(&workspaces).unwrap();
+        let path = workspaces.join(file_name);
+        std::fs::write(&path, contents).unwrap();
+        path
+    }
+
+    fn write_workspace_fixture(dir: &Path, name: &str, contents: &str) -> PathBuf {
+        let path = workspace_file_in(dir, name);
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::write(&path, contents).unwrap();
+        path
+    }
+
     #[test]
     fn workspace_roundtrip_keeps_layout() {
         let dir = temp_path("roundtrip");
@@ -658,6 +853,227 @@ mod tests {
         assert_eq!(tab.active_pane, 2);
         assert_eq!(tab.layout, PaneTree::even_split(SplitAxis::Horizontal, 3));
         assert!(tab.layout.sanitized(tab.panes.len()).is_some());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn versioned_v1_fixture_migrates_workspace_pane_bookmark_and_clean_exit() {
+        let dir = temp_path("v1-fixture");
+        let path = write_fixture(
+            &dir,
+            "v1.json",
+            include_str!("../tests/fixtures/sessions/v1.json"),
+        );
+        let original = std::fs::read(&path).unwrap();
+
+        let report = load_report_in(&dir);
+        assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+        let loaded = report.state.expect("v1 workspace should migrate");
+        assert_eq!(loaded.version, SESSION_VERSION);
+        assert_eq!(loaded.clean.get("migrated"), Some(&true));
+
+        let workspace = &loaded.workspaces["migrated"];
+        assert_eq!(workspace.active_tab, 0);
+        let tab = &workspace.tabs[0];
+        assert_eq!(tab.cwd.as_deref(), Some("/tmp/workspace-root"));
+        assert_eq!(tab.title.as_deref(), Some("backend"));
+        assert_eq!(tab.active_pane, 1);
+        assert_eq!(tab.panes.len(), 2);
+        assert_eq!(tab.layout, PaneTree::even_split(SplitAxis::Vertical, 2));
+        assert!(tab.layout.sanitized(tab.panes.len()).is_some());
+
+        assert_eq!(tab.panes[0].cwd.as_deref(), Some("/tmp/pane-a"));
+        assert_eq!(tab.panes[0].title.as_deref(), Some("editor"));
+        assert_eq!(tab.panes[0].bookmarks.len(), 1);
+        let bookmark = &tab.panes[0].bookmarks[0];
+        assert_eq!(bookmark.id, 7);
+        assert_eq!(bookmark.command, "cargo test");
+        assert_eq!(bookmark.cwd.as_deref(), Some("/tmp/pane-a"));
+        assert_eq!(bookmark.exit_code, Some(0));
+        assert_eq!(bookmark.ended_ms, Some(250));
+        assert!(bookmark.bookmarked);
+        assert_eq!(bookmark.output, "test result: ok");
+
+        assert_eq!(tab.panes[1].cwd.as_deref(), Some("/tmp/pane-b"));
+        assert_eq!(tab.panes[1].title.as_deref(), Some("runner"));
+        let remote = tab.panes[1].remote.as_ref().expect("remote metadata");
+        assert_eq!(remote.alias, "devbox");
+        assert_eq!(remote.host_name, "devbox.example");
+        assert_eq!(remote.user.as_deref(), Some("dev"));
+        assert_eq!(remote.port, Some(2222));
+        assert!(remote.marker_channel);
+        assert!(!remote.connected);
+
+        // Migration is read-only and deterministic: loading again yields the
+        // same workspace, and no recovery copy is made for a supported file.
+        let again = load_report_in(&dir).state.unwrap();
+        assert_eq!(again.workspaces["migrated"], *workspace);
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+        assert!(!path.with_file_name("v1.json.bak").exists());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn versioned_v2_fixture_loads_as_current_schema() {
+        let dir = temp_path("v2-fixture");
+        let path = write_fixture(
+            &dir,
+            "v2.json",
+            include_str!("../tests/fixtures/sessions/v2.json"),
+        );
+
+        let report = load_report_in(&dir);
+        assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+        let loaded = report.state.expect("v2 workspace should load");
+        assert_eq!(loaded.version, SESSION_VERSION);
+        assert_eq!(loaded.clean.get("current"), Some(&false));
+        let workspace = &loaded.workspaces["current"];
+        assert_eq!(workspace.active_tab, 1);
+        assert_eq!(workspace.tabs.len(), 2);
+        assert_eq!(workspace.tabs[0].title.as_deref(), Some("shell"));
+        let mixed = &workspace.tabs[1];
+        assert_eq!(mixed.active_pane, 1);
+        assert_eq!(mixed.panes.len(), 3);
+        assert_eq!(mixed.panes[1].bookmarks.len(), 1);
+        assert_eq!(mixed.panes[1].bookmarks[0].command, "cargo build");
+        assert_eq!(
+            mixed.layout,
+            PaneTree::split(
+                SplitAxis::Vertical,
+                0.6,
+                PaneTree::pane(0),
+                PaneTree::split(
+                    SplitAxis::Horizontal,
+                    0.4,
+                    PaneTree::pane(1),
+                    PaneTree::pane(2),
+                ),
+            )
+        );
+        assert!(!path.with_file_name("v2.json.bak").exists());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn newer_version_fixture_is_reported_preserved_and_not_overwritten() {
+        let dir = temp_path("v3-fixture");
+        let original = include_str!("../tests/fixtures/sessions/v3.json");
+        let path = write_workspace_fixture(&dir, "future", original);
+
+        let report = load_report_in(&dir);
+        assert_eq!(report.state, None);
+        assert_eq!(report.warnings.len(), 1);
+        let warning = &report.warnings[0];
+        assert_eq!(warning.path, path);
+        assert!(
+            warning
+                .message
+                .contains("unsupported newer session version 3"),
+            "{}",
+            warning.message
+        );
+        assert!(
+            warning.message.contains("supports up to version 2"),
+            "{}",
+            warning.message
+        );
+        assert!(
+            warning.message.contains("recovery copy kept at"),
+            "{}",
+            warning.message
+        );
+
+        let backup = path.with_file_name(format!(
+            "{}.bak",
+            path.file_name().unwrap().to_string_lossy()
+        ));
+        assert_eq!(std::fs::read(&path).unwrap(), original.as_bytes());
+        assert_eq!(std::fs::read(&backup).unwrap(), original.as_bytes());
+
+        let error = save_workspace_in(&dir, "future", &Workspace::default(), true).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
+        assert!(error.to_string().contains("refusing to overwrite"));
+        assert_eq!(std::fs::read(&path).unwrap(), original.as_bytes());
+        assert_eq!(std::fs::read(&backup).unwrap(), original.as_bytes());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn corrupt_fixture_is_reported_recoverable_and_not_overwritten() {
+        let dir = temp_path("corrupt-fixture");
+        let original = include_str!("../tests/fixtures/sessions/corrupt.json");
+        let path = write_workspace_fixture(&dir, "broken", original);
+
+        let report = load_report_in(&dir);
+        assert_eq!(report.state, None);
+        assert_eq!(report.warnings.len(), 1);
+        let warning = &report.warnings[0];
+        assert_eq!(warning.path, path);
+        assert!(
+            warning.message.contains("invalid session JSON"),
+            "{}",
+            warning.message
+        );
+        assert!(
+            warning.message.contains("recovery copy kept at"),
+            "{}",
+            warning.message
+        );
+
+        let backup = path.with_file_name(format!(
+            "{}.bak",
+            path.file_name().unwrap().to_string_lossy()
+        ));
+        assert_eq!(std::fs::read(&path).unwrap(), original.as_bytes());
+        assert_eq!(std::fs::read(&backup).unwrap(), original.as_bytes());
+
+        let error = save_workspace_in(&dir, "broken", &Workspace::default(), true).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read(&path).unwrap(), original.as_bytes());
+        assert_eq!(std::fs::read(&backup).unwrap(), original.as_bytes());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn invalid_file_warning_does_not_hide_valid_workspaces() {
+        let dir = temp_path("mixed-valid");
+        write_fixture(
+            &dir,
+            "v2.json",
+            include_str!("../tests/fixtures/sessions/v2.json"),
+        );
+        write_workspace_fixture(
+            &dir,
+            "future",
+            include_str!("../tests/fixtures/sessions/v3.json"),
+        );
+
+        let report = load_report_in(&dir);
+        let loaded = report.state.expect("valid workspace should still load");
+        assert!(loaded.workspaces.contains_key("current"));
+        assert!(!loaded.workspaces.contains_key("future"));
+        assert_eq!(report.warnings.len(), 1);
+        assert!(report.warnings[0].message.contains("version 3"));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn preserved_recovery_copies_do_not_overwrite_earlier_backups() {
+        let dir = temp_path("backup-suffix");
+        let path = write_fixture(&dir, "future.json", "{ first corrupt");
+        let first = preserve_recovery_copy(&path).unwrap();
+        assert_eq!(std::fs::read(&first).unwrap(), b"{ first corrupt");
+
+        std::fs::write(&path, "{ second corrupt").unwrap();
+        let second = preserve_recovery_copy(&path).unwrap();
+        assert_ne!(second, first);
+        assert_eq!(second.file_name().unwrap(), "future.json.bak.1");
+        assert_eq!(
+            std::fs::read(&first).unwrap(),
+            b"{ first corrupt",
+            "older recovery data must not be overwritten"
+        );
+        assert_eq!(std::fs::read(&second).unwrap(), b"{ second corrupt");
         std::fs::remove_dir_all(&dir).ok();
     }
 

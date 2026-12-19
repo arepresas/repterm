@@ -40,7 +40,7 @@ targets and lets its tests run in a crate with no GUI dependencies.
 | `crates/repterm-core/src/test_results.rs` | `repterm-core` | Test-result parsing, summaries, targeted rerun commands |
 | `crates/repterm-core/src/tools.rs` | `repterm-core` | Agent tool definitions, path policy, and execution |
 | `src/log_follow.rs` | `repterm` | Log filters/bookmarks; depends on `egui_term` renderable content |
-| `src/persistence.rs` | `repterm` | Session snapshots, workspaces, secret filtering, crash detection; tied to tab/pane state |
+| `src/persistence.rs` | `repterm` | Session snapshots, workspaces, version validation/migration and recovery preservation, secret filtering, crash detection; tied to tab/pane state |
 | `src/tabs.rs`, `src/tabs/` | `repterm` | PTY tabs/panes, terminal backends, markers, and layout state |
 | `src/settings.rs` | `repterm` | Settings persistence and defaults shared with the settings UI |
 | `src/cli.rs`, `src/workflows.rs` | `repterm` | CLI parsing and workflow import/export; uses persistence/settings |
@@ -124,7 +124,7 @@ Supporting modules outside `src/app/` keep their existing responsibilities:
 - `crates/repterm-core/src/diagnostics.rs` owns diagnostic parsing and prompt formatting.
 - `crates/repterm-core/src/notifications.rs` owns desktop notification delivery and thresholds.
 - `src/chat_view.rs` owns markdown/code-block rendering helpers.
-- `src/persistence.rs` owns session snapshots, workspaces, secret filtering and crash detection.
+- `src/persistence.rs` owns session snapshots, workspaces, version validation and migration, recovery preservation, secret filtering and crash detection.
 - `src/session.rs` owns CPU/RAM/clock sampling.
 - `src/settings.rs` owns settings persistence.
 - `crates/repterm-core/src/ssh.rs` owns `~/.ssh/config` parsing, SSH argument construction and the
