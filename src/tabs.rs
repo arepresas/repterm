@@ -1,4 +1,4 @@
-use crate::blocks::{now_millis, BlockStore, CommandBlock};
+use crate::blocks::{now_millis, BlockStore};
 use crate::notifications::{
     first_error_line, CommandMarker, MarkerBuffer, TaskBadge, TaskFinished,
 };
@@ -29,6 +29,8 @@ const LIVE_TEST_TAIL_LINES: i32 = 400;
 const REMOTE_PROBE_INITIAL_DELAY: Duration = Duration::from_millis(800);
 const REMOTE_PROBE_RETRY_INTERVAL: Duration = Duration::from_millis(750);
 const REMOTE_PROBE_MAX_ATTEMPTS: u8 = 20;
+/// Wait before retrying a zsh hook fallback when the pane is busy.
+const ZSH_WRAPPER_RETRY_INTERVAL: Duration = Duration::from_secs(2);
 
 struct RunningTask {
     started: Instant,
@@ -859,6 +861,20 @@ impl Tabs {
                 let Some(pending) = pane.pending_hooks.take() else {
                     continue;
                 };
+                let alt_screen = pane
+                    .backend
+                    .last_content()
+                    .terminal_mode
+                    .contains(alacritty_terminal::term::TermMode::ALT_SCREEN);
+                if pane.input_since_finish || pane.task.is_some() || alt_screen {
+                    let retry = ZSH_WRAPPER_RETRY_INTERVAL;
+                    pane.pending_hooks = Some(PendingHookCheck {
+                        deadline: now + retry,
+                        ..pending
+                    });
+                    next = Some(next.map_or(retry, |current| current.min(retry)));
+                    continue;
+                }
                 pane.backend
                     .process_command(BackendCommand::Write(pending.fallback.into_bytes()));
                 pane.notification_hooks = true;
@@ -1664,7 +1680,6 @@ struct RestoredPane {
     cwd: Option<PathBuf>,
     remote: Option<RemoteSession>,
     title: Option<String>,
-    bookmarks: Vec<CommandBlock>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -1692,7 +1707,6 @@ fn restore_plan(workspace: &Workspace) -> Vec<RestoredTab> {
             },
             remote: first.remote.clone(),
             title: first.title.clone().filter(|title| !title.is_empty()),
-            bookmarks: first.bookmarks.clone(),
         }];
         for pane_snapshot in snapshot.panes.iter().skip(1).take(MAX_PANES - 1) {
             panes.push(RestoredPane {
@@ -1706,7 +1720,6 @@ fn restore_plan(workspace: &Workspace) -> Vec<RestoredTab> {
                     .title
                     .clone()
                     .filter(|title| !title.is_empty()),
-                bookmarks: pane_snapshot.bookmarks.clone(),
             });
         }
         let pane_count = panes.len();
@@ -1752,7 +1765,6 @@ fn restore_transactional(
             if let Some(title) = first.title.filter(|_| pane.remote.is_none()) {
                 pane.title = title;
             }
-            pane.blocks.restore_bookmarks(first.bookmarks);
             let mut tab = Tab {
                 panes: vec![pane],
                 layout: restored.layout,
@@ -1766,7 +1778,6 @@ fn restore_transactional(
                 if let Some(title) = restored_pane.title.filter(|_| pane.remote.is_none()) {
                     pane.title = title;
                 }
-                pane.blocks.restore_bookmarks(restored_pane.bookmarks);
                 tab.panes.push(pane);
             }
             tab.active_pane = restored.active_pane;

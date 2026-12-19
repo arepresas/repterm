@@ -687,6 +687,11 @@ fn zsh_wrapper_uses_project_home() {
     let zshenv = std::fs::read_to_string(path.parent().unwrap().join(".zshenv")).unwrap();
     assert!(zshenv.contains("__repterm_initial_zdotdir='/project/home'"));
     assert!(zshenv.contains("__repterm_zdotdir_was_set=0"));
+    assert!(!zshenv.contains(".repterm-ready"));
+    let zshrc = std::fs::read_to_string(path.parent().unwrap().join(".zshrc")).unwrap();
+    let hooks_at = zshrc.find("precmd_functions").unwrap();
+    let ready_at = zshrc.find(".repterm-ready").unwrap();
+    assert!(hooks_at < ready_at);
     std::fs::remove_dir_all(path.parent().unwrap()).ok();
 }
 

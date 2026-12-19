@@ -69,6 +69,12 @@ pub(super) fn show(
         .iter()
         .filter_map(|block| BlockView::new(block, top_line, bottom_line))
         .collect();
+    if views.is_empty() {
+        pane.block_hover = None;
+        pane.block_toolbar = None;
+        pane.block_failures_open = None;
+        return None;
+    }
 
     // Keep the toolbar reachable while the pointer is over it, otherwise pick
     // the newest block whose row range contains the pointer.

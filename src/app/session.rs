@@ -39,7 +39,10 @@ impl App {
                     cwd,
                     title: safe_title(&pane.title),
                     remote: pane.remote.clone(),
-                    bookmarks: pane.blocks.bookmarks().cloned().collect(),
+                    // Command-block bookmarks have no terminal coordinates
+                    // after a restart, so keep them in memory for the active
+                    // session instead of persisting invisible entries.
+                    bookmarks: Vec::new(),
                 });
             }
             tabs.push(TabSnapshot {
