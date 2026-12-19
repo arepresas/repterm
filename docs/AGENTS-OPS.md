@@ -250,6 +250,13 @@ unconditionally, and the job's `fail_publish` path keeps the issue
 posts `OpenCode Go agent produced no changes. Manual review required.` and
 returns the issue to `Todo` without consuming the failure count.
 
+> **Known retry-policy gaps:** the resolve no-changes branch and the publish
+> job's `fail_issue` bypass the inline failure count and `Backlog` cap, so an
+> issue that repeatedly produces no changes or repeatedly fails to push still
+> retries every 15 minutes forever. Fix or route both branches through
+> `scripts/agent/todo-retry.sh` with `|| true` (and keep `FAILED=1` in publish)
+> before relying on the cap to stop every retry loop.
+
 `scripts/agent/todo-retry.sh` remains available as a marker-based helper for a
 future maintainer wiring of the workflow. It counts comments by configured
 marker authors (`github-actions[bot]` by default, override with
