@@ -11,7 +11,6 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const PREVIEW_MAX_CHARS: usize = 20_000;
 const NOTICE_SECONDS: f64 = 4.0;
-const OUTPUT_QUEUE_CAPACITY: usize = 64;
 
 pub(super) struct ActiveRecording {
     started: Instant,
@@ -71,6 +70,25 @@ impl OutputBudget {
     }
 }
 
+fn enqueue_output_chunk(
+    tx: &Mutex<mpsc::Sender<(Instant, Vec<u8>)>>,
+    budget: &OutputBudget,
+    bytes: &[u8],
+) {
+    if bytes.is_empty() || budget.is_truncated() {
+        return;
+    }
+    let accepted = budget.reserve(bytes.len());
+    if accepted == 0 {
+        budget.mark_truncated();
+        return;
+    }
+    let chunk = bytes[..accepted].to_vec();
+    if let Ok(tx) = tx.lock() {
+        let _ = tx.send((Instant::now(), chunk));
+    }
+}
+
 pub(super) struct RecordingReview {
     recording: Recording,
     pane_title: String,
@@ -120,31 +138,17 @@ impl App {
         if self.recordings.contains_key(&pane_id) {
             return;
         }
-        let (tx, rx) = mpsc::sync_channel::<(Instant, Vec<u8>)>(OUTPUT_QUEUE_CAPACITY);
+        let (tx, rx) = mpsc::channel::<(Instant, Vec<u8>)>();
         let budget = Arc::new(OutputBudget::new(DEFAULT_MAX_RECORDING_BYTES));
         // `Sender` is not Sync, so the output callback (which must be Send +
-        // Sync) shares it behind a mutex. The callback reserves output budget
-        // before copying and uses a bounded non-blocking queue so a busy or
-        // hidden UI can never grow memory without bound.
+        // Sync) shares it behind a mutex. Reserving bytes from the 16 MiB
+        // budget before queueing bounds queued memory while letting bursts
+        // exceed any small slot limit; only budget exhaustion marks the
+        // recording truncated.
         let tx = Arc::new(Mutex::new(tx));
         let sink_budget = budget.clone();
         let sink = Arc::new(move |bytes: &[u8]| {
-            if bytes.is_empty() || sink_budget.is_truncated() {
-                return;
-            }
-            let accepted = sink_budget.reserve(bytes.len());
-            if accepted == 0 {
-                sink_budget.mark_truncated();
-                return;
-            }
-            let chunk = bytes[..accepted].to_vec();
-            let sent = tx
-                .lock()
-                .ok()
-                .is_some_and(|tx| tx.try_send((Instant::now(), chunk)).is_ok());
-            if !sent {
-                sink_budget.mark_truncated();
-            }
+            enqueue_output_chunk(&tx, &sink_budget, bytes);
         });
         let Some(pane) = self.tabs.pane_mut(pane_id) else {
             return;
@@ -444,7 +448,8 @@ fn parse_destination(raw: &str) -> Result<PathBuf, &'static str> {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_destination, OutputBudget};
+    use super::{enqueue_output_chunk, parse_destination, OutputBudget};
+    use std::sync::{mpsc, Mutex};
 
     #[test]
     fn empty_save_path_is_rejected() {
@@ -459,5 +464,37 @@ mod tests {
         assert_eq!(budget.reserve(3), 1);
         assert!(budget.is_truncated());
         assert_eq!(budget.reserve(1), 0);
+    }
+
+    #[test]
+    fn output_queue_accepts_bursts_until_byte_budget_is_exhausted() {
+        let (tx, rx) = mpsc::channel();
+        let tx = Mutex::new(tx);
+        let budget = OutputBudget::new(80);
+        for index in 0..80u8 {
+            enqueue_output_chunk(&tx, &budget, &[index]);
+        }
+        assert!(!budget.is_truncated());
+        let received: Vec<_> = rx.try_iter().collect();
+        assert_eq!(received.len(), 80);
+        assert!(!received.iter().any(|(_, bytes)| bytes.is_empty()));
+        enqueue_output_chunk(&tx, &budget, b"x");
+        assert!(budget.is_truncated());
+        assert_eq!(rx.try_iter().count(), 0);
+    }
+
+    #[test]
+    fn output_queue_partially_accepts_chunk_at_budget_boundary() {
+        let (tx, rx) = mpsc::channel();
+        let tx = Mutex::new(tx);
+        let budget = OutputBudget::new(5);
+        enqueue_output_chunk(&tx, &budget, b"abc");
+        assert!(!budget.is_truncated());
+        enqueue_output_chunk(&tx, &budget, b"defg");
+        assert!(budget.is_truncated());
+        let received: Vec<Vec<u8>> = rx.try_iter().map(|(_, bytes)| bytes).collect();
+        assert_eq!(received, vec![b"abc".to_vec(), b"de".to_vec()]);
+        enqueue_output_chunk(&tx, &budget, b"more");
+        assert_eq!(rx.try_iter().count(), 0);
     }
 }

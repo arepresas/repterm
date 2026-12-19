@@ -7,8 +7,9 @@
 //! recording.
 //!
 //! Assumptions for the simplest predictable behaviour:
-//! - Recording is output-only. Shell echo covers normal typing while avoiding
-//!   passwords or other non-echoed input.
+//! - Recording is output-only: input events are not stored, but normal shell
+//!   echo of typed commands appears as terminal output while un-echoed
+//!   password input does not.
 //! - Timestamps are monotonic microseconds from the start of the recording.
 //! - Output bytes are decoded as a streaming UTF-8 sequence so a multibyte
 //!   character split across PTY reads is preserved; malformed bytes become
@@ -452,50 +453,157 @@ fn push_redaction_piece(pieces: &mut Vec<RedactionPiece>, piece: RedactionPiece)
     pieces.push(piece);
 }
 
-fn escape_sequence_len(text: &str) -> usize {
-    let mut chars = text.char_indices();
-    if chars.next().is_none() {
-        return 0;
+#[derive(Clone, Copy, Debug)]
+struct EscapeSequence {
+    prefix_end: usize,
+    payload_end: usize,
+    end: usize,
+}
+
+impl EscapeSequence {
+    fn protected(end: usize) -> Self {
+        Self {
+            prefix_end: end,
+            payload_end: end,
+            end,
+        }
     }
-    let Some((_, kind)) = chars.next() else {
-        return 1;
+}
+
+/// Upper bound for a single escape sequence, so a malformed or truncated
+/// introducer cannot swallow the rest of the recording.
+const MAX_ESCAPE_SEQUENCE_BYTES: usize = 4096;
+
+/// Protects an OSC command identifier (`Ps;`) while leaving the following
+/// payload text visible to redaction.
+fn osc_command_prefix_end(text: &str, start: usize, body_end: usize) -> usize {
+    let body = &text[start..body_end];
+    let mut prefix_end = start;
+    let mut saw_command = false;
+    for (offset, ch) in body.char_indices() {
+        let abs = start + offset;
+        if ch.is_ascii_digit() || ch == '?' {
+            saw_command = true;
+            prefix_end = abs + ch.len_utf8();
+        } else if ch == ';' && saw_command {
+            return abs + ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    if saw_command {
+        prefix_end
+    } else {
+        start
+    }
+}
+
+/// Scans one escape sequence at the start of `text`. Terminal string payloads
+/// (OSC/DCS/SOS/PM/APC) are split into protected framing and a redactable
+/// payload span. Malformed or overlong sequences keep only their introducer
+/// protected so later bytes stay visible to redaction and preview.
+fn scan_escape_sequence(text: &str) -> EscapeSequence {
+    let mut chars = text.char_indices();
+    let Some((_, first)) = chars.next() else {
+        return EscapeSequence::protected(0);
     };
+    if first != '\x1b' {
+        return EscapeSequence::protected(first.len_utf8());
+    }
+    let Some((kind_index, kind)) = chars.next() else {
+        return EscapeSequence::protected(1);
+    };
+    let introducer_end = kind_index + kind.len_utf8();
     match kind {
         '[' => {
-            let mut end = 2;
-            for (index, ch) in chars {
-                end = index + ch.len_utf8();
+            for (offset, ch) in text[introducer_end..].char_indices() {
+                let abs = introducer_end + offset;
+                if abs >= MAX_ESCAPE_SEQUENCE_BYTES || ch == '\n' || ch == '\r' {
+                    return EscapeSequence::protected(introducer_end);
+                }
                 if ('@'..='~').contains(&ch) {
-                    break;
+                    return EscapeSequence::protected(abs + ch.len_utf8());
                 }
             }
-            end
+            EscapeSequence::protected(introducer_end)
         }
-        ']' => {
-            let mut end = 2;
+        ']' | 'P' | '^' | '_' | 'X' => {
+            let is_osc = kind == ']';
+            let start = introducer_end;
+            let mut body_end = start;
             let mut after_esc = false;
-            for (index, ch) in chars {
-                end = index + ch.len_utf8();
-                if ch == '\x07' || (after_esc && ch == '\\') {
+            let mut termination = None;
+            for (offset, ch) in text[start..].char_indices() {
+                let abs = start + offset;
+                if abs >= MAX_ESCAPE_SEQUENCE_BYTES || ch == '\n' || ch == '\r' {
                     break;
                 }
-                after_esc = ch == '\x1b';
-            }
-            end
-        }
-        'P' | '^' | '_' | 'X' => {
-            let mut end = 2;
-            let mut after_esc = false;
-            for (index, ch) in chars {
-                end = index + ch.len_utf8();
+                if is_osc && ch == '\x07' {
+                    termination = Some((abs, abs + ch.len_utf8()));
+                    body_end = abs;
+                    break;
+                }
                 if after_esc && ch == '\\' {
+                    termination = Some((abs - 1, abs + ch.len_utf8()));
+                    body_end = abs - 1;
                     break;
                 }
+                body_end = abs + ch.len_utf8();
                 after_esc = ch == '\x1b';
             }
-            end
+            let (payload_end, end) = match termination {
+                Some((payload_end, end)) => (payload_end, end),
+                None => (body_end, body_end),
+            };
+            let prefix_end = if is_osc {
+                osc_command_prefix_end(text, start, payload_end)
+            } else {
+                start
+            };
+            EscapeSequence {
+                prefix_end: prefix_end.min(payload_end),
+                payload_end,
+                end,
+            }
         }
-        _ => 1 + kind.len_utf8(),
+        _ => EscapeSequence::protected(introducer_end),
+    }
+}
+
+fn push_piece_range(
+    pieces: &mut Vec<RedactionPiece>,
+    raw: &str,
+    ranges: &[(usize, usize)],
+    start: usize,
+    end: usize,
+    escape: bool,
+) {
+    if start >= end || ranges.is_empty() {
+        return;
+    }
+    let mut event = ranges.partition_point(|&(_, range_end)| range_end <= start);
+    let mut cursor = start;
+    while cursor < end && event < ranges.len() {
+        let range_end = ranges[event].1;
+        if cursor >= range_end {
+            event += 1;
+            continue;
+        }
+        let piece_end = end.min(range_end);
+        if piece_end > cursor {
+            push_redaction_piece(
+                pieces,
+                RedactionPiece {
+                    text: raw[cursor..piece_end].to_owned(),
+                    event,
+                    escape,
+                },
+            );
+            cursor = piece_end;
+        }
+        if cursor >= range_end {
+            event += 1;
+        }
     }
 }
 
@@ -508,32 +616,21 @@ fn tokenize_redaction_stream(outputs: &[&str]) -> Vec<RedactionPiece> {
         ranges.push((start, raw.len()));
     }
     let mut pieces = Vec::new();
-    let mut event = 0usize;
     let mut byte = 0usize;
-    while byte < raw.len() && !ranges.is_empty() {
-        while event + 1 < ranges.len() && byte >= ranges[event].1 {
-            event += 1;
-        }
-        if byte >= ranges[event].1 {
-            // An empty trailing chunk; there is no later non-empty chunk to
-            // advance into.
-            break;
-        }
+    while byte < raw.len() {
         if raw[byte..].starts_with('\x1b') {
-            let end = byte + escape_sequence_len(&raw[byte..]);
-            push_redaction_piece(
-                &mut pieces,
-                RedactionPiece {
-                    text: raw[byte..end].to_owned(),
-                    event,
-                    escape: true,
-                },
-            );
-            byte = end;
+            let scan = scan_escape_sequence(&raw[byte..]);
+            let sequence_start = byte;
+            let prefix_end = sequence_start + scan.prefix_end;
+            let payload_end = sequence_start + scan.payload_end;
+            let sequence_end = (sequence_start + scan.end).max(sequence_start + 1);
+            push_piece_range(&mut pieces, &raw, &ranges, sequence_start, prefix_end, true);
+            push_piece_range(&mut pieces, &raw, &ranges, prefix_end, payload_end, false);
+            push_piece_range(&mut pieces, &raw, &ranges, payload_end, sequence_end, true);
+            byte = sequence_end;
         } else {
-            let chunk_end = ranges[event].1;
             let mut end = byte;
-            while end < chunk_end {
+            while end < raw.len() {
                 let ch = raw[end..]
                     .chars()
                     .next()
@@ -543,14 +640,7 @@ fn tokenize_redaction_stream(outputs: &[&str]) -> Vec<RedactionPiece> {
                 }
                 end += ch.len_utf8();
             }
-            push_redaction_piece(
-                &mut pieces,
-                RedactionPiece {
-                    text: raw[byte..end].to_owned(),
-                    event,
-                    escape: false,
-                },
-            );
+            push_piece_range(&mut pieces, &raw, &ranges, byte, end, false);
             byte = end;
         }
     }
@@ -732,8 +822,9 @@ fn redact_recorded_outputs(outputs: &[&str], options: &RedactionOptions) -> Vec<
 }
 
 /// Redacts common credential patterns and optional literal terms from an
-/// output stream. Escape sequences are preserved and never rewritten; patterns
-/// can span output events because matching uses the concatenated text.
+/// output stream. Escape framing is preserved and never rewritten, while
+/// OSC/DCS string payloads are redacted; patterns can span output events
+/// because matching uses the concatenated visible text.
 pub fn redact_output(text: &str, options: &RedactionOptions) -> String {
     if !options.enabled {
         return text.to_owned();
@@ -748,58 +839,16 @@ pub fn redact_output(text: &str, options: &RedactionOptions) -> String {
 /// readable review preview. Malformed or unterminated sequences are consumed
 /// safely instead of panicking or leaving raw escape bytes in the preview.
 pub fn strip_terminal_sequences(text: &str) -> String {
-    let chars: Vec<char> = text.chars().collect();
     let mut out = String::new();
     let mut index = 0;
-    while index < chars.len() {
-        let ch = chars[index];
+    while index < text.len() {
+        let ch = text[index..]
+            .chars()
+            .next()
+            .expect("index is on a char boundary");
         if ch == '\x1b' {
-            index += 1;
-            match chars.get(index).copied() {
-                Some('[') => {
-                    // CSI: parameters/intermediates until a final byte.
-                    index += 1;
-                    while index < chars.len() {
-                        let current = chars[index];
-                        index += 1;
-                        if ('@'..='~').contains(&current) {
-                            break;
-                        }
-                    }
-                }
-                Some(']') => {
-                    // OSC: ends at BEL or ST (ESC \).
-                    index += 1;
-                    while index < chars.len() {
-                        let current = chars[index];
-                        index += 1;
-                        if current == '\x07' {
-                            break;
-                        }
-                        if current == '\x1b' && chars.get(index) == Some(&'\\') {
-                            index += 1;
-                            break;
-                        }
-                    }
-                }
-                Some('P' | '^' | '_' | 'X') => {
-                    // DCS/SOS/PM/APC strings end at ST.
-                    index += 1;
-                    while index < chars.len() {
-                        let current = chars[index];
-                        index += 1;
-                        if current == '\x1b' && chars.get(index) == Some(&'\\') {
-                            index += 1;
-                            break;
-                        }
-                    }
-                }
-                Some(_) => {
-                    // Two-character escape sequences.
-                    index += 1;
-                }
-                None => {}
-            }
+            let scan = scan_escape_sequence(&text[index..]);
+            index += scan.end.max(1);
             continue;
         }
         if ch == '\n' || ch == '\t' {
@@ -807,13 +856,13 @@ pub fn strip_terminal_sequences(text: &str) -> String {
         } else if ch == '\r' {
             // Keep CRLF as one newline; a lone carriage return acts as a line
             // break in the preview instead of rendering as a raw control byte.
-            if chars.get(index + 1).copied() != Some('\n') {
+            if !text[index + 1..].starts_with('\n') {
                 out.push('\n');
             }
         } else if !ch.is_control() {
             out.push(ch);
         }
-        index += 1;
+        index += ch.len_utf8();
     }
     out
 }
@@ -1039,6 +1088,65 @@ mod tests {
         assert!(output.contains("API_KEY=<redacted>"), "{output:?}");
         assert!(output.contains("\x1b[31m"), "{output:?}");
         assert!(output.contains("\x1b[0m"), "{output:?}");
+    }
+
+    #[test]
+    fn redaction_covers_osc_hyperlink_titles_and_dcs_payloads() {
+        let options = RedactionOptions::secrets();
+        let link = "\x1b]8;;https://alice:s3cr3t@example.com/path\x07click\x1b]8;;\x07";
+        let redacted = redact_output(link, &options);
+        assert!(!redacted.contains("s3cr3t"), "{redacted:?}");
+        assert!(
+            redacted.contains("\x1b]8;;https://alice:<redacted>@example.com/path\x07"),
+            "{redacted:?}"
+        );
+        assert!(redacted.contains("click"), "{redacted:?}");
+
+        let title = "\x1b]0;password: hunter2\x07";
+        assert_eq!(
+            redact_output(title, &options),
+            "\x1b]0;password: <redacted>\x07"
+        );
+
+        let dcs = "\x1bPAPI_KEY=secret\x1b\\";
+        assert_eq!(
+            redact_output(dcs, &options),
+            "\x1bPAPI_KEY=<redacted>\x1b\\"
+        );
+    }
+
+    #[test]
+    fn malformed_escape_sequences_do_not_hide_later_output() {
+        let options = RedactionOptions::secrets();
+        let malformed_osc = "before\x1b]0;unterminated\nAPI_KEY=secret\nafter";
+        let redacted = redact_output(malformed_osc, &options);
+        assert!(!redacted.contains("secret"), "{redacted:?}");
+        assert!(redacted.contains("API_KEY=<redacted>"), "{redacted:?}");
+        assert!(redacted.contains("after"), "{redacted:?}");
+
+        let malformed_csi = "before\x1b[31;\nAPI_KEY=secret";
+        let redacted = redact_output(malformed_csi, &options);
+        assert!(!redacted.contains("secret"), "{redacted:?}");
+        assert!(redacted.contains("API_KEY=<redacted>"), "{redacted:?}");
+
+        let long = format!(
+            "\x1b]0;{}\nAPI_KEY=secret",
+            "x".repeat(MAX_ESCAPE_SEQUENCE_BYTES + 16)
+        );
+        let redacted = redact_output(&long, &options);
+        assert!(!redacted.contains("secret"), "{redacted:?}");
+        assert!(redacted.contains("API_KEY=<redacted>"), "{redacted:?}");
+
+        let mut recorder = AsciicastRecorder::new(80, 24, None);
+        recorder.record_output(ms(1), b"\x1b]0;title\n");
+        recorder.record_output(ms(2), b"API_KEY=secret\r\n");
+        let recording = recorder.finish();
+        let cast = recording.to_asciicast(&options);
+        assert!(!cast.contains("secret"), "{cast:?}");
+        assert!(cast.contains("API_KEY=<redacted>"), "{cast:?}");
+        let preview = recording.preview(&options, 200);
+        assert!(preview.contains("API_KEY=<redacted>"), "{preview:?}");
+        assert!(!preview.contains("secret"), "{preview:?}");
     }
 
     #[test]
