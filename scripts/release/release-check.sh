@@ -65,8 +65,9 @@ Usage:
 Commands:
   check    Verify the Release PR title, versions, changelog and commits.
            Exits 1 when a check fails; prints a Markdown report.
-  notes    Draft user-facing notes (`Highlights`, `Breaking`, `Upgrade
-           steps`) from the commits since --base-ref. Read-only.
+  notes    Draft user-facing notes (`Highlights`, `Breaking`, `Platform
+           support`, `Upgrade steps`) from the commits since --base-ref.
+           Read-only.
   smoke    Verify a built binary, .deb, SHA256SUMS and SBOM. With --deb and
            --container, install the .deb in ubuntu:24.04 and run --help.
   publish  Run `check` plus `notes`, post them as a PR comment, and apply or

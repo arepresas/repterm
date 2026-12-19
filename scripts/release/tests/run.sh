@@ -217,7 +217,7 @@ NOTES="$(bash "$HELPER" notes --repo-root "$REPO_DIR" --base-ref v0.7.0 \
 RC=$?
 set -e
 BREAKING_SECTION="$(printf '%s\n' "$NOTES" \
-  | awk '/^### Breaking$/{inside=1; next} /^### Upgrade steps$/{inside=0} inside')"
+  | awk '/^### Breaking$/{inside=1; next} /^### (Platform support|Upgrade steps)$/{inside=0} inside')"
 if [ "$RC" -eq 0 ] && contains "$BREAKING_SECTION" "drop legacy config"; then
   pass "notes lists breaking commits under Breaking"
 else
