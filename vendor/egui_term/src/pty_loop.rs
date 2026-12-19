@@ -15,11 +15,13 @@ use alacritty_terminal::grid::Dimensions;
 use alacritty_terminal::sync::FairMutex;
 use alacritty_terminal::term::{Term, TermMode};
 use alacritty_terminal::tty::{self, ChildEvent};
+use alacritty_terminal::vte::ansi::cursor_icon::CursorIcon;
 use alacritty_terminal::vte::ansi::{
     Attr, CharsetIndex, ClearMode, CursorShape, CursorStyle, Handler,
     Hyperlink, KeyboardModes, KeyboardModesApplyBehavior, LineClearMode, Mode,
-    NamedPrivateMode, PrivateMode, Processor, Rgb, StandardCharset,
-    StdSyncHandler, TabulationClearMode,
+    ModifyOtherKeys, NamedPrivateMode, PrivateMode, Processor, Rgb,
+    ScpCharPath, ScpUpdateMode, StandardCharset, StdSyncHandler,
+    TabulationClearMode,
 };
 use polling::{Event as PollingEvent, Events, PollMode, Poller};
 use std::borrow::Cow;
@@ -668,6 +670,13 @@ impl<U: EventListener> Handler for ScrollHandler<'_, U> {
         Handler::linefeed(self.term);
     }
 
+    fn newline(&mut self) {
+        if self.linefeed_scrolls() {
+            self.scrolls += 1;
+        }
+        Handler::newline(self.term);
+    }
+
     fn input(&mut self, c: char) {
         if self.input_wrap_scrolls(c) {
             self.scrolls += 1;
@@ -771,6 +780,9 @@ impl<U: EventListener> Handler for ScrollHandler<'_, U> {
             mode: KeyboardModes,
             behavior: KeyboardModesApplyBehavior
         );
+        set_modify_other_keys(mode: ModifyOtherKeys);
+        report_modify_other_keys();
+        set_scp(char_path: ScpCharPath, update_mode: ScpUpdateMode);
         device_status(arg: usize);
         move_down_and_cr(lines: usize);
         move_up_and_cr(lines: usize);
@@ -788,7 +800,9 @@ impl<U: EventListener> Handler for ScrollHandler<'_, U> {
         clear_line(mode: LineClearMode);
         clear_screen(mode: ClearMode);
         clear_tabs(mode: TabulationClearMode);
+        set_tabs(interval: u16);
         set_hyperlink(link: Option<Hyperlink>);
+        set_mouse_cursor_icon(icon: CursorIcon);
         terminal_attribute(attr: Attr);
         set_mode(mode: Mode);
         unset_mode(mode: Mode);
@@ -985,6 +999,53 @@ mod tests {
             store,
             |_| {},
         ));
+    }
+
+    #[test]
+    fn next_line_is_forwarded_when_images_are_disabled() {
+        let mut term = capped_term();
+        let mut parser = Processor::<StdSyncHandler>::new();
+        let images = Arc::new(Mutex::new(ImageStore::new()));
+        let enabled = AtomicBool::new(false);
+        let mut region = ScrollRegion::default();
+        advance_text(
+            &mut parser,
+            &mut term,
+            &images,
+            &enabled,
+            &mut region,
+            b"\x1b[1;1H\x1bE",
+        );
+        assert_eq!(term.grid().cursor.point.line.0, 1);
+    }
+
+    #[test]
+    fn next_line_scrolls_image_anchors_with_capped_scrollback() {
+        let mut term = capped_term();
+        let mut parser = Processor::<StdSyncHandler>::new();
+        let images = Arc::new(Mutex::new(ImageStore::new()));
+        let enabled = AtomicBool::new(true);
+        let mut region = ScrollRegion::default();
+        fill_scrollback(&mut parser, &mut term, &images, &enabled, &mut region);
+        parser.advance(&mut term, b"\x1b[4;8H");
+        {
+            let mut store = images.lock().unwrap();
+            place_bottom_image(&term, &mut store);
+        }
+        let initial_offset = images.lock().unwrap().observe_grid(term.grid());
+        advance_text(
+            &mut parser,
+            &mut term,
+            &images,
+            &enabled,
+            &mut region,
+            b"\x1bE",
+        );
+        assert_eq!(term.grid().history_size(), 4);
+        let mut store = images.lock().unwrap();
+        let offset = store.observe_grid(term.grid());
+        assert_eq!(offset, initial_offset + 1);
+        assert_eq!(store.renderables(offset, 10, 10)[0].line, 2);
     }
 
     #[test]
