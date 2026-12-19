@@ -2,12 +2,16 @@ use super::Pane;
 use crate::notifications::{CommandMarker, MarkerBuffer};
 use crate::shell::{
     bash_wrapper_rcfile, history_setup_command, notification_setup_command, shell_name,
-    zsh_wrapper_files,
+    zsh_wrapper_files, ZSH_WRAPPER_READY_FILE,
 };
 use std::collections::HashMap;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
+use std::time::{Duration, Instant, SystemTime};
+
+/// How long a zsh pane waits for the spawn-time wrapper to prove it loaded
+/// before typing the hook setup into the PTY as a fallback.
+const ZSH_WRAPPER_VERIFY_TIMEOUT: Duration = Duration::from_secs(2);
 
 pub(super) fn prepare_event_file(id: u64) -> Option<PathBuf> {
     let base = std::env::var_os("XDG_RUNTIME_DIR")
@@ -50,8 +54,17 @@ pub(super) struct SpawnSetup {
     pub setup_dir: Option<PathBuf>,
     /// History + hook setup are fully handled at spawn; skip the PTY writes.
     pub setup_at_spawn: bool,
-    /// The OSC 133 hooks are part of the spawn-time setup.
+    /// The OSC 133 hooks are active as soon as the pane is spawned.
     pub hooks_at_spawn: bool,
+    /// A zsh wrapper still needs to prove it loaded before hooks are active.
+    pub pending_hooks: Option<PendingHookCheck>,
+}
+
+#[derive(Clone)]
+pub(super) struct PendingHookCheck {
+    pub marker: PathBuf,
+    pub deadline: Instant,
+    pub fallback: String,
 }
 
 pub(super) fn initial_zdotdir(
@@ -59,19 +72,16 @@ pub(super) fn initial_zdotdir(
     home_unset: bool,
 ) -> (PathBuf, bool) {
     if let Some(value) = backend_env.get("ZDOTDIR") {
-        if !value.is_empty() {
-            return (PathBuf::from(value), true);
-        }
-        // An explicit empty project ZDOTDIR must not fall through to the
-        // parent process ZDOTDIR.
-    } else if let Some(value) = std::env::var_os("ZDOTDIR").filter(|value| !value.is_empty()) {
+        return (PathBuf::from(value), true);
+    } else if let Some(value) = std::env::var_os("ZDOTDIR") {
         return (PathBuf::from(value), true);
     }
     if !home_unset {
-        if let Some(value) = backend_env.get("HOME").filter(|value| !value.is_empty()) {
-            return (PathBuf::from(value), false);
-        }
-        if let Some(value) = std::env::var_os("HOME").filter(|value| !value.is_empty()) {
+        if let Some(value) = backend_env.get("HOME") {
+            if !value.is_empty() {
+                return (PathBuf::from(value), false);
+            }
+        } else if let Some(value) = std::env::var_os("HOME").filter(|value| !value.is_empty()) {
             return (PathBuf::from(value), false);
         }
     }
@@ -158,7 +168,11 @@ pub(super) fn prepare_spawn_setup(
                     .env
                     .insert("ZDOTDIR".to_owned(), dir.to_string_lossy().into_owned());
                 setup.setup_at_spawn = true;
-                setup.hooks_at_spawn = true;
+                setup.pending_hooks = Some(PendingHookCheck {
+                    marker: dir.join(ZSH_WRAPPER_READY_FILE),
+                    deadline: Instant::now() + ZSH_WRAPPER_VERIFY_TIMEOUT,
+                    fallback: hooks,
+                });
             }
         }
         "fish" => {
@@ -229,7 +243,13 @@ pub(super) fn create_private_event_file(path: &Path) -> std::io::Result<()> {
     }
 }
 
-const WRAPPER_FILES: [&str; 4] = [".zshenv", ".zprofile", ".zshrc", "bashrc.repterm"];
+const WRAPPER_FILES: [&str; 5] = [
+    ".zshenv",
+    ".zprofile",
+    ".zshrc",
+    "bashrc.repterm",
+    ZSH_WRAPPER_READY_FILE,
+];
 
 fn remove_wrapper_files(dir: &Path) {
     for name in WRAPPER_FILES {

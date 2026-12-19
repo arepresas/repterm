@@ -641,7 +641,7 @@ fn event_directories_and_files_are_private() {
 fn removing_event_file_cleans_wrapper_files_and_directory() {
     let path = prepare_event_file(11).unwrap();
     let dir = path.parent().unwrap().to_path_buf();
-    for name in [".zshenv", ".zprofile", ".zshrc"] {
+    for name in [".zshenv", ".zprofile", ".zshrc", ".repterm-ready"] {
         std::fs::write(dir.join(name), "wrapper").unwrap();
     }
     remove_event_file(&path);
@@ -666,6 +666,7 @@ fn zsh_wrapper_is_skipped_when_project_env_unsets_zdotdir() {
     let setup = prepare_spawn_setup("/bin/zsh", Some(&path), &HashMap::new(), true, false);
     assert!(!setup.setup_at_spawn);
     assert!(!setup.hooks_at_spawn);
+    assert!(setup.pending_hooks.is_none());
     assert!(!setup.env.contains_key("ZDOTDIR"));
     assert!(!path.parent().unwrap().join(".zshenv").exists());
     std::fs::remove_dir_all(path.parent().unwrap()).ok();
@@ -677,6 +678,12 @@ fn zsh_wrapper_uses_project_home() {
     let env = HashMap::from([("HOME".to_owned(), "/project/home".to_owned())]);
     let setup = prepare_spawn_setup("/bin/zsh", Some(&path), &env, false, false);
     assert!(setup.setup_at_spawn);
+    assert!(!setup.hooks_at_spawn);
+    let marker = path.parent().unwrap().join(".repterm-ready");
+    assert_eq!(
+        setup.pending_hooks.as_ref().map(|pending| &pending.marker),
+        Some(&marker)
+    );
     let zshenv = std::fs::read_to_string(path.parent().unwrap().join(".zshenv")).unwrap();
     assert!(zshenv.contains("__repterm_initial_zdotdir='/project/home'"));
     assert!(zshenv.contains("__repterm_zdotdir_was_set=0"));
@@ -684,16 +691,24 @@ fn zsh_wrapper_uses_project_home() {
 }
 
 #[test]
-fn zsh_wrapper_ignores_parent_zdotdir_when_project_sets_empty_value() {
+fn zsh_wrapper_preserves_explicit_empty_zdotdir() {
     let env = HashMap::from([
         ("ZDOTDIR".to_owned(), String::new()),
         ("HOME".to_owned(), "/project/home".to_owned()),
     ]);
     let (initial, was_set) = initial_zdotdir(&env, false);
-    assert_eq!(initial, PathBuf::from("/project/home"));
-    assert!(!was_set);
+    assert_eq!(initial, PathBuf::new());
+    assert!(was_set);
 
     let (initial, was_set) = initial_zdotdir(&env, true);
+    assert_eq!(initial, PathBuf::new());
+    assert!(was_set);
+}
+
+#[test]
+fn zsh_wrapper_does_not_fall_back_to_parent_home_when_project_home_is_empty() {
+    let env = HashMap::from([("HOME".to_owned(), String::new())]);
+    let (initial, was_set) = initial_zdotdir(&env, false);
     assert_eq!(initial, PathBuf::new());
     assert!(!was_set);
 }

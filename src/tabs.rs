@@ -104,6 +104,8 @@ pub struct Pane {
     /// Private wrapper directory created for this pane when no event file
     /// directory exists (bash with prompt hooks disabled).
     setup_dir: Option<PathBuf>,
+    /// Pending verification of zsh spawn-time hooks with a PTY fallback.
+    pending_hooks: Option<PendingHookCheck>,
     event_offset: u64,
     event_buffer: MarkerBuffer,
     pub blocks: BlockStore,
@@ -305,6 +307,7 @@ impl Tabs {
             notification_hooks: false,
             event_path: event_path.clone(),
             setup_dir: spawn_setup.setup_dir.clone(),
+            pending_hooks: spawn_setup.pending_hooks.clone(),
             event_offset: 0,
             event_buffer: MarkerBuffer::default(),
             blocks: BlockStore::default(),
@@ -399,6 +402,7 @@ impl Tabs {
             notification_hooks: false,
             event_path,
             setup_dir: None,
+            pending_hooks: None,
             event_offset: 0,
             event_buffer: MarkerBuffer::default(),
             blocks: BlockStore::default(),
@@ -818,6 +822,50 @@ impl Tabs {
                 pane.probe_due = Some(now + REMOTE_PROBE_RETRY_INTERVAL);
                 next = Some(REMOTE_PROBE_RETRY_INTERVAL);
             }
+        }
+        next
+    }
+
+    /// Verifies zsh panes whose spawn-time `ZDOTDIR` wrapper may have been
+    /// bypassed by `/etc/zshenv`. The ready marker makes hooks active; if it
+    /// never appears before the deadline, the hook setup is written into the
+    /// PTY as a fallback. Returns how long until the next check.
+    pub fn pump_pending_hooks(&mut self, now: Instant) -> Option<Duration> {
+        let mut next: Option<Duration> = None;
+        let pane_ids: Vec<u64> = self
+            .entries
+            .values()
+            .flat_map(|tab| tab.panes.iter().map(|pane| pane.backend.id))
+            .collect();
+        for pane_id in pane_ids {
+            let Some(pane) = self.pane_mut(pane_id) else {
+                continue;
+            };
+            let Some(pending) = pane.pending_hooks.as_ref() else {
+                continue;
+            };
+            if !pane.running {
+                pane.pending_hooks = None;
+                continue;
+            }
+            let marker = pending.marker.clone();
+            let deadline = pending.deadline;
+            if marker.is_file() {
+                pane.notification_hooks = true;
+                pane.pending_hooks = None;
+                continue;
+            }
+            if now >= deadline {
+                let Some(pending) = pane.pending_hooks.take() else {
+                    continue;
+                };
+                pane.backend
+                    .process_command(BackendCommand::Write(pending.fallback.into_bytes()));
+                pane.notification_hooks = true;
+                continue;
+            }
+            let wait = deadline.saturating_duration_since(now);
+            next = Some(next.map_or(wait, |current| current.min(wait)));
         }
         next
     }
