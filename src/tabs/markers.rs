@@ -45,6 +45,9 @@ pub(super) fn prepare_event_file(id: u64) -> Option<PathBuf> {
 pub(super) struct SpawnSetup {
     pub args: Vec<String>,
     pub env: HashMap<String, String>,
+    /// Private wrapper directory owned by the pane when there is no event
+    /// directory to place it in.
+    pub setup_dir: Option<PathBuf>,
     /// History + hook setup are fully handled at spawn; skip the PTY writes.
     pub setup_at_spawn: bool,
     /// The OSC 133 hooks are part of the spawn-time setup.
@@ -64,12 +67,12 @@ fn initial_zdotdir(backend_env: &HashMap<String, String>) -> (PathBuf, bool) {
     (PathBuf::new(), false)
 }
 
-fn bash_rcfile_dir(event_path: Option<&Path>) -> Option<PathBuf> {
+fn bash_rcfile_dir(event_path: Option<&Path>) -> Option<(PathBuf, bool)> {
     if let Some(dir) = event_path.and_then(|path| path.parent()) {
-        return Some(dir.to_path_buf());
+        return Some((dir.to_path_buf(), false));
     }
     // No event file (prompt hooks off): the rcfile still needs a private
-    // directory. It is left for the OS temp cleaner, like other leftovers.
+    // directory, which the pane owns and removes on close.
     let base = std::env::var_os("XDG_RUNTIME_DIR")
         .map(PathBuf::from)
         .filter(|path| !path.as_os_str().is_empty())
@@ -81,7 +84,7 @@ fn bash_rcfile_dir(event_path: Option<&Path>) -> Option<PathBuf> {
             event_dir_suffix()
         ));
         match create_private_dir(&dir) {
-            Ok(()) => return Some(dir),
+            Ok(()) => return Some((dir, true)),
             Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(_) => return None,
         }
@@ -96,13 +99,14 @@ pub(super) fn prepare_spawn_setup(
     shell: &str,
     event_path: Option<&Path>,
     backend_env: &HashMap<String, String>,
+    zdotdir_unset: bool,
 ) -> SpawnSetup {
     let mut setup = SpawnSetup::default();
     match shell_name(shell) {
         "bash" => {
             let hooks = event_path.and_then(|path| notification_setup_command(shell, path));
             let history = history_setup_command(shell);
-            let Some(dir) = bash_rcfile_dir(event_path) else {
+            let Some((dir, private)) = bash_rcfile_dir(event_path) else {
                 return setup;
             };
             let rcfile = dir.join("bashrc.repterm");
@@ -111,9 +115,21 @@ pub(super) fn prepare_spawn_setup(
                 setup.args = vec!["--rcfile".to_owned(), rcfile.to_string_lossy().into_owned()];
                 setup.setup_at_spawn = true;
                 setup.hooks_at_spawn = hooks.is_some();
+                if private {
+                    setup.setup_dir = Some(dir);
+                }
+            } else if private {
+                remove_setup_dir(&dir);
             }
         }
         "zsh" => {
+            // A project environment may unset ZDOTDIR, which `env -u`
+            // applies after our injected environment. Let the PTY fallback
+            // install the hooks instead of reporting a wrapper that never
+            // loads.
+            if zdotdir_unset {
+                return setup;
+            }
             let Some(path) = event_path else { return setup };
             let Some(hooks) = notification_setup_command(shell, path) else {
                 return setup;
@@ -201,10 +217,33 @@ pub(super) fn create_private_event_file(path: &Path) -> std::io::Result<()> {
     }
 }
 
+const WRAPPER_FILES: [&str; 4] = [".zshenv", ".zprofile", ".zshrc", "bashrc.repterm"];
+
+fn remove_wrapper_files(dir: &Path) {
+    for name in WRAPPER_FILES {
+        let _ = std::fs::remove_file(dir.join(name));
+    }
+}
+
 pub(super) fn remove_event_file(path: &Path) {
     let _ = std::fs::remove_file(path);
     if let Some(dir) = path.parent() {
+        remove_wrapper_files(dir);
         let _ = std::fs::remove_dir(dir);
+    }
+}
+
+pub(super) fn remove_setup_dir(dir: &Path) {
+    remove_wrapper_files(dir);
+    let _ = std::fs::remove_dir(dir);
+}
+
+pub(super) fn cleanup_pane_files(event_path: Option<&Path>, setup_dir: Option<&Path>) {
+    if let Some(path) = event_path {
+        remove_event_file(path);
+    }
+    if let Some(dir) = setup_dir {
+        remove_setup_dir(dir);
     }
 }
 

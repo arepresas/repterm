@@ -637,6 +637,40 @@ fn event_directories_and_files_are_private() {
     std::fs::remove_dir_all(dir).ok();
 }
 
+#[test]
+fn removing_event_file_cleans_wrapper_files_and_directory() {
+    let path = prepare_event_file(11).unwrap();
+    let dir = path.parent().unwrap().to_path_buf();
+    for name in [".zshenv", ".zprofile", ".zshrc"] {
+        std::fs::write(dir.join(name), "wrapper").unwrap();
+    }
+    remove_event_file(&path);
+    assert!(!dir.exists());
+}
+
+#[test]
+fn spawn_setup_tracks_private_bash_wrapper_dir_for_cleanup() {
+    let setup = prepare_spawn_setup("/bin/bash", None, &HashMap::new(), false);
+    assert!(setup.setup_at_spawn);
+    assert!(!setup.hooks_at_spawn);
+    assert_eq!(setup.args.first().map(String::as_str), Some("--rcfile"));
+    let dir = setup.setup_dir.expect("private wrapper dir");
+    assert!(dir.join("bashrc.repterm").is_file());
+    cleanup_pane_files(None, Some(&dir));
+    assert!(!dir.exists());
+}
+
+#[test]
+fn zsh_wrapper_is_skipped_when_project_env_unsets_zdotdir() {
+    let path = temp_event_path("zdotdir-unset");
+    let setup = prepare_spawn_setup("/bin/zsh", Some(&path), &HashMap::new(), true);
+    assert!(!setup.setup_at_spawn);
+    assert!(!setup.hooks_at_spawn);
+    assert!(!setup.env.contains_key("ZDOTDIR"));
+    assert!(!path.parent().unwrap().join(".zshenv").exists());
+    std::fs::remove_dir_all(path.parent().unwrap()).ok();
+}
+
 /// Builds renderable content by feeding text to a headless alacritty grid,
 /// mirroring what the PTY parser sees between marker polls.
 fn grid_content(text: &str) -> RenderableContent {

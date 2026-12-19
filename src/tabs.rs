@@ -101,6 +101,9 @@ pub struct Pane {
     last_input: Option<SystemTime>,
     badge: Option<TaskBadge>,
     event_path: Option<PathBuf>,
+    /// Private wrapper directory created for this pane when no event file
+    /// directory exists (bash with prompt hooks disabled).
+    setup_dir: Option<PathBuf>,
     event_offset: u64,
     event_buffer: MarkerBuffer,
     pub blocks: BlockStore,
@@ -248,7 +251,10 @@ impl Tabs {
         } else {
             None
         };
-        let spawn_setup = prepare_spawn_setup(&shell, event_path.as_deref(), &backend_env);
+        let zdotdir_unset =
+            environment.is_some_and(|env| env.unset.iter().any(|key| key == "ZDOTDIR"));
+        let spawn_setup =
+            prepare_spawn_setup(&shell, event_path.as_deref(), &backend_env, zdotdir_unset);
         backend_env.extend(spawn_setup.env.clone());
         launch_args.extend(spawn_setup.args.iter().cloned());
         let backend = TerminalBackend::new(
@@ -264,6 +270,7 @@ impl Tabs {
             },
         )
         .map_err(|err| {
+            cleanup_pane_files(event_path.as_deref(), spawn_setup.setup_dir.as_deref());
             Box::new(std::io::Error::new(
                 err.kind(),
                 format!("failed to spawn terminal backend: {err}"),
@@ -291,6 +298,7 @@ impl Tabs {
             badge: None,
             notification_hooks: false,
             event_path: event_path.clone(),
+            setup_dir: spawn_setup.setup_dir.clone(),
             event_offset: 0,
             event_buffer: MarkerBuffer::default(),
             blocks: BlockStore::default(),
@@ -384,6 +392,7 @@ impl Tabs {
             badge: None,
             notification_hooks: false,
             event_path,
+            setup_dir: None,
             event_offset: 0,
             event_buffer: MarkerBuffer::default(),
             blocks: BlockStore::default(),
@@ -556,9 +565,7 @@ impl Tabs {
     pub fn remove(&mut self, id: u64) {
         if let Some(tab) = self.entries.remove(&id) {
             for pane in &tab.panes {
-                if let Some(path) = pane.event_path.as_deref() {
-                    remove_event_file(path);
-                }
+                cleanup_pane_files(pane.event_path.as_deref(), pane.setup_dir.as_deref());
             }
         }
         self.active = select_active_after_removal(&self.ids(), id, self.active);
@@ -583,9 +590,7 @@ impl Tabs {
                 true
             } else {
                 let pane = tab.panes.remove(index);
-                if let Some(path) = pane.event_path.as_deref() {
-                    remove_event_file(path);
-                }
+                cleanup_pane_files(pane.event_path.as_deref(), pane.setup_dir.as_deref());
                 if !tab.layout.remove_pane(index) {
                     tab.layout = PaneTree::even_split(SplitAxis::Vertical, tab.panes.len());
                 }
@@ -598,9 +603,7 @@ impl Tabs {
         if remove_tab {
             if let Some(tab) = self.entries.remove(&tab_id) {
                 for pane in &tab.panes {
-                    if let Some(path) = pane.event_path.as_deref() {
-                        remove_event_file(path);
-                    }
+                    cleanup_pane_files(pane.event_path.as_deref(), pane.setup_dir.as_deref());
                 }
             }
             self.active = select_active_after_removal(&self.ids(), tab_id, self.active);
@@ -613,9 +616,7 @@ impl Tabs {
     pub fn clear(&mut self) {
         for tab in self.entries.values() {
             for pane in &tab.panes {
-                if let Some(path) = pane.event_path.as_deref() {
-                    remove_event_file(path);
-                }
+                cleanup_pane_files(pane.event_path.as_deref(), pane.setup_dir.as_deref());
             }
         }
         self.entries.clear();
@@ -1685,7 +1686,7 @@ fn restore_transactional(
     let mut pending: Vec<(u64, Tab)> = Vec::new();
     // Every pane spawned during staging, including panes of a tab that is
     // still being built when a later spawn fails.
-    let mut staged_events: Vec<PathBuf> = Vec::new();
+    let mut staged_files: Vec<(Option<PathBuf>, Option<PathBuf>)> = Vec::new();
     let mut stage = || -> Result<(), BoxError> {
         for restored in restore_plan(workspace) {
             let mut panes = restored.panes.into_iter();
@@ -1693,9 +1694,7 @@ fn restore_transactional(
                 continue;
             };
             let mut pane = spawn(tabs, first.cwd, first.remote, prompt_hooks)?;
-            if let Some(path) = pane.event_path.clone() {
-                staged_events.push(path);
-            }
+            staged_files.push((pane.event_path.clone(), pane.setup_dir.clone()));
             if let Some(title) = first.title.filter(|_| pane.remote.is_none()) {
                 pane.title = title;
             }
@@ -1709,9 +1708,7 @@ fn restore_transactional(
             };
             for restored_pane in panes {
                 let mut pane = spawn(tabs, restored_pane.cwd, restored_pane.remote, prompt_hooks)?;
-                if let Some(path) = pane.event_path.clone() {
-                    staged_events.push(path);
-                }
+                staged_files.push((pane.event_path.clone(), pane.setup_dir.clone()));
                 if let Some(title) = restored_pane.title.filter(|_| pane.remote.is_none()) {
                     pane.title = title;
                 }
@@ -1724,9 +1721,7 @@ fn restore_transactional(
         }
         if pending.is_empty() {
             let pane = spawn(tabs, None, None, prompt_hooks)?;
-            if let Some(path) = pane.event_path.clone() {
-                staged_events.push(path);
-            }
+            staged_files.push((pane.event_path.clone(), pane.setup_dir.clone()));
             let id = pane.backend.id;
             pending.push((
                 id,
@@ -1742,8 +1737,8 @@ fn restore_transactional(
         Ok(())
     };
     if let Err(err) = stage() {
-        for path in &staged_events {
-            remove_event_file(path);
+        for (event_path, setup_dir) in &staged_files {
+            cleanup_pane_files(event_path.as_deref(), setup_dir.as_deref());
         }
         return Err(err);
     }
