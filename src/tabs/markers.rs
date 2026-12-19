@@ -1,5 +1,10 @@
 use super::Pane;
 use crate::notifications::{CommandMarker, MarkerBuffer};
+use crate::shell::{
+    bash_wrapper_rcfile, history_setup_command, notification_setup_command, shell_name,
+    zsh_wrapper_files,
+};
+use std::collections::HashMap;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
@@ -31,6 +36,114 @@ pub(super) fn prepare_event_file(id: u64) -> Option<PathBuf> {
         return None;
     }
     None
+}
+
+/// Shell startup setup prepared before the PTY process starts, so the hook
+/// commands load at shell startup instead of being typed into the terminal
+/// (where the shell echoes them above the first prompt).
+#[derive(Default)]
+pub(super) struct SpawnSetup {
+    pub args: Vec<String>,
+    pub env: HashMap<String, String>,
+    /// History + hook setup are fully handled at spawn; skip the PTY writes.
+    pub setup_at_spawn: bool,
+    /// The OSC 133 hooks are part of the spawn-time setup.
+    pub hooks_at_spawn: bool,
+}
+
+fn initial_zdotdir(backend_env: &HashMap<String, String>) -> (PathBuf, bool) {
+    if let Some(value) = backend_env.get("ZDOTDIR").filter(|value| !value.is_empty()) {
+        return (PathBuf::from(value), true);
+    }
+    if let Some(value) = std::env::var_os("ZDOTDIR").filter(|value| !value.is_empty()) {
+        return (PathBuf::from(value), true);
+    }
+    if let Some(value) = std::env::var_os("HOME").filter(|value| !value.is_empty()) {
+        return (PathBuf::from(value), false);
+    }
+    (PathBuf::new(), false)
+}
+
+fn bash_rcfile_dir(event_path: Option<&Path>) -> Option<PathBuf> {
+    if let Some(dir) = event_path.and_then(|path| path.parent()) {
+        return Some(dir.to_path_buf());
+    }
+    // No event file (prompt hooks off): the rcfile still needs a private
+    // directory. It is left for the OS temp cleaner, like other leftovers.
+    let base = std::env::var_os("XDG_RUNTIME_DIR")
+        .map(PathBuf::from)
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or_else(std::env::temp_dir);
+    for _ in 0..8 {
+        let dir = base.join(format!(
+            "repterm-{}-{:016x}",
+            std::process::id(),
+            event_dir_suffix()
+        ));
+        match create_private_dir(&dir) {
+            Ok(()) => return Some(dir),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(_) => return None,
+        }
+    }
+    None
+}
+
+/// Prepares spawn-time setup for a pane: zsh gets a wrapper `ZDOTDIR` dir,
+/// bash gets `--rcfile`, fish gets `-C`. On any failure the defaults are
+/// returned and the caller falls back to writing the setup to the PTY.
+pub(super) fn prepare_spawn_setup(
+    shell: &str,
+    event_path: Option<&Path>,
+    backend_env: &HashMap<String, String>,
+) -> SpawnSetup {
+    let mut setup = SpawnSetup::default();
+    match shell_name(shell) {
+        "bash" => {
+            let hooks = event_path.and_then(|path| notification_setup_command(shell, path));
+            let history = history_setup_command(shell);
+            let Some(dir) = bash_rcfile_dir(event_path) else {
+                return setup;
+            };
+            let rcfile = dir.join("bashrc.repterm");
+            let contents = bash_wrapper_rcfile(history.as_deref(), hooks.as_deref());
+            if std::fs::write(&rcfile, contents).is_ok() {
+                setup.args = vec!["--rcfile".to_owned(), rcfile.to_string_lossy().into_owned()];
+                setup.setup_at_spawn = true;
+                setup.hooks_at_spawn = hooks.is_some();
+            }
+        }
+        "zsh" => {
+            let Some(path) = event_path else { return setup };
+            let Some(hooks) = notification_setup_command(shell, path) else {
+                return setup;
+            };
+            let Some(dir) = path.parent() else {
+                return setup;
+            };
+            let (initial, was_set) = initial_zdotdir(backend_env);
+            let written = zsh_wrapper_files(dir, &initial, was_set, &hooks)
+                .iter()
+                .all(|(name, contents)| std::fs::write(dir.join(name), contents).is_ok());
+            if written {
+                setup
+                    .env
+                    .insert("ZDOTDIR".to_owned(), dir.to_string_lossy().into_owned());
+                setup.setup_at_spawn = true;
+                setup.hooks_at_spawn = true;
+            }
+        }
+        "fish" => {
+            if let Some(hooks) = event_path.and_then(|path| notification_setup_command(shell, path))
+            {
+                setup.args = vec!["-C".to_owned(), hooks];
+                setup.setup_at_spawn = true;
+                setup.hooks_at_spawn = true;
+            }
+        }
+        _ => {}
+    }
+    setup
 }
 
 pub(super) fn event_dir_suffix() -> u64 {

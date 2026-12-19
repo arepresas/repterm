@@ -243,6 +243,14 @@ impl Tabs {
                 }
             }
         }
+        let event_path = if prompt_hooks {
+            prepare_event_file(id)
+        } else {
+            None
+        };
+        let spawn_setup = prepare_spawn_setup(&shell, event_path.as_deref(), &backend_env);
+        backend_env.extend(spawn_setup.env.clone());
+        launch_args.extend(spawn_setup.args.iter().cloned());
         let backend = TerminalBackend::new(
             id,
             ctx.clone(),
@@ -263,11 +271,6 @@ impl Tabs {
         })?;
 
         self.next_id += 1;
-        let event_path = if prompt_hooks {
-            prepare_event_file(id)
-        } else {
-            None
-        };
         let mut pane = Pane {
             backend,
             title: format!("shell {id}"),
@@ -301,15 +304,21 @@ impl Tabs {
             block_jump_end: None,
             block_failures_open: None,
         };
-        if let Some(setup) = history_setup_command(&shell) {
-            pane.backend
-                .process_command(BackendCommand::Write(setup.into_bytes()));
-        }
-        if let Some(path) = event_path.as_deref() {
-            if let Some(setup) = notification_setup_command(&shell, path) {
-                pane.notification_hooks = true;
+        if spawn_setup.setup_at_spawn {
+            pane.notification_hooks = spawn_setup.hooks_at_spawn;
+        } else {
+            // Fallback only when spawn-time wrapper creation failed: typing
+            // the setup into the PTY makes the shell echo it above the prompt.
+            if let Some(setup) = history_setup_command(&shell) {
                 pane.backend
                     .process_command(BackendCommand::Write(setup.into_bytes()));
+            }
+            if let Some(path) = event_path.as_deref() {
+                if let Some(setup) = notification_setup_command(&shell, path) {
+                    pane.notification_hooks = true;
+                    pane.backend
+                        .process_command(BackendCommand::Write(setup.into_bytes()));
+                }
             }
         }
         Ok(pane)
