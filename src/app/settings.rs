@@ -475,11 +475,22 @@ impl App {
                         });
                 });
 
-                ui.weak("Desktop notifications and tab badges for commands that finish in the background.");
-                ui.checkbox(
-                    &mut form.focus_on_notification_click,
-                    "Focus terminal on notification click",
-                );
+                ui.weak(notifications::settings_note_for_current_platform());
+                if notifications::DESKTOP_NOTIFICATIONS_SUPPORTED {
+                    ui.checkbox(
+                        &mut form.focus_on_notification_click,
+                        "Focus terminal on notification click",
+                    );
+                } else {
+                    ui.add_enabled(
+                        false,
+                        egui::Checkbox::new(
+                            &mut form.focus_on_notification_click,
+                            "Focus terminal on notification click",
+                        ),
+                    )
+                    .on_disabled_hover_text("Desktop notifications are Linux-only on this build.");
+                }
 
                 ui.checkbox(&mut form.history_suggestions, "Local history suggestions")
                     .on_hover_text(

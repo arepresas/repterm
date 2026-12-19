@@ -5,6 +5,28 @@
 
 A fast, simple terminal emulator built with Rust, egui, and egui_term.
 
+## Platform support
+
+Linux is the fully supported platform. macOS and Windows are **build-only
+release targets**: CI compiles them and releases publish archives, but the test
+suite runs on Linux, so the cross-platform terminal/UI and basic workflows are
+available without end-to-end platform testing or native integration promises.
+
+| Feature | Linux | macOS | Windows |
+| --- | --- | --- | --- |
+| Terminal, tabs, panes, workspaces, SSH, workflows, Git and AI chat | Supported | Build-only | Build-only |
+| Desktop notifications on long tasks | Supported via XDG/zbus (`notify-rust`); a missing notification service logs a warning and tab badges still update | Unsupported; tab badges still update | Unsupported; tab badges still update |
+| Session footer CPU/RAM sampling | Supported from `/proc/self` | Unsupported; footer shows `CPU n/a (Linux only)` and `RAM n/a (Linux only)` | Unsupported; footer shows `CPU n/a (Linux only)` and `RAM n/a (Linux only)` |
+| Session footer clock | Supported (Unix local time) | Supported (Unix local time) | Unsupported; footer shows `clock n/a (Unix only)` |
+| Process/services/journal, listening-ports and container/Kubernetes panels | Supported (with their tool requirements) | Unavailable; panel reports Linux-only | Unavailable; panel reports Linux-only |
+| Agent kernel sandbox (`agent_sandbox`) | Supported with Bubblewrap; a required sandbox fails closed when unavailable | Unsupported; required sandbox fails closed | Unsupported; required sandbox fails closed |
+| Agent filesystem TOCTOU protection | Supported (`openat2`, with `openat` fallback) | Supported (`openat` fallback) | Unsupported; filesystem tools fail closed |
+| Agent execute mode | Supported for bash and zsh with prompt hooks | Supported for bash and zsh with prompt hooks | Unsupported; exec reports that agent execute mode requires bash or zsh with prompt hooks |
+
+The Settings window states when desktop notifications are unavailable on the
+current platform, and unsupported footer measurements use explicit `n/a`
+labels instead of placeholder values.
+
 ## Features
 
 - Multiple tabs with keyboard and mouse controls
@@ -14,7 +36,7 @@ A fast, simple terminal emulator built with Rust, egui, and egui_term.
 - Project environment detection for `.envrc`, mise and Nix with explicit loading, redacted change previews and a footer/palette source indicator
 - Built-in Dark, Light, Solarized, Dracula, Catppuccin and Warp themes, plus custom JSON themes
 - Font family/size, line height, ligatures, cursor style and terminal opacity controls with live preview
-- A compact bottom footer with the active directory, shell, tab/pane, CPU/RAM, model, clock and shortcut hints
+- A compact bottom footer with the active directory, shell, tab/pane, model, clock and shortcut hints, plus CPU/RAM sampling on Linux
 - Git and GitHub status in a bar below the tabs
 - Optional Ctrl/Cmd+Click links for `file:line`, URLs, GitHub PRs and `#issue` references in scrollback
 - Clickable branch chip with a searchable local/remote branch picker
@@ -26,7 +48,7 @@ A fast, simple terminal emulator built with Rust, egui, and egui_term.
 - Opt-in, advisory confirmation previews for risky `rm`, `find -delete`, and Git checkout/restore commands
 - `Ctrl+K` (empty prompt) or `Ctrl+Shift+P` command palette for actions, tabs, branches, AI prompts and settings
 - Reusable YAML/JSON workflows with preview, parameters, per-step Run and import/export
-- Desktop notifications and red/green tab badges for long-running background commands
+- Desktop notifications (Linux-only) and red/green tab badges for long-running background commands
 - Command blocks with grouped output, copy, re-run, test-result summaries and targeted reruns, failure explanations, and bookmarks
 - View-only log follow mode with severity/regex filters, pause/resume, relative timestamps, and line bookmarks
 - Local structured compiler, test-runner and linter diagnostics in a problems panel
@@ -368,13 +390,13 @@ again.
 
 A thin footer at the bottom of the window shows the active tab's directory (`$HOME` abbreviated to `~`), shell name, tab index, active pane position and title, CPU and RAM usage, the AI model while chat is open, the local clock, and the `Ctrl+T` / `Ctrl+W` / `Ctrl+D` hints. It also shows a `BROADCAST` marker while broadcast input is enabled and a project environment label such as `env mise loaded` or `env direnv (.envrc) not loaded`. It is visible by default, never takes focus from the terminal, and hides automatically when the window is narrower than 700 px. Disable it with **Show session footer** in Settings; the choice is stored as `show_footer` in the settings file.
 
-CPU and resident memory are sampled once per second from `/proc/self` on Linux. Other platforms show placeholders; the clock is also a placeholder on non-Unix targets.
+CPU and resident memory are sampled once per second from `/proc/self` on Linux. macOS and Windows do not sample process resources; the footer explicitly shows `CPU n/a (Linux only)` and `RAM n/a (Linux only)` instead of a value. The clock uses local time on Unix and shows `clock n/a (Unix only)` on Windows.
 
 ## Long-task notifications
 
 When a command takes longer than the configured threshold and finishes in a background tab, repterm sends a desktop notification and marks the tab with a red (failure) or green (success) dot until you focus it. A focused tab only notifies for failures. Choose 10, 30 or 60 seconds, or **Never** to disable notifications and badges, under **Notify on long tasks** in Settings; the value is stored as `notify_threshold_secs` (`null` means never). **Focus terminal on notification click** is stored as `focus_on_notification_click`.
 
-Prompt and command markers come from lightweight bash, zsh and fish prompt hooks stored as OSC 133 sequences in a per-tab runtime file; the user's shell and prompt are not replaced. SSH tabs publish the same markers as title sequences over the encrypted SSH PTY when `ssh_marker_channel` is enabled or the picker enables them for that connection. Linux uses `notify-rust` over the XDG/zbus notification backend. macOS and Windows currently log a placeholder, like the non-Linux CPU/RAM placeholders.
+Prompt and command markers come from lightweight bash, zsh and fish prompt hooks stored as OSC 133 sequences in a per-tab runtime file; the user's shell and prompt are not replaced. SSH tabs publish the same markers as title sequences over the encrypted SSH PTY when `ssh_marker_channel` is enabled or the picker enables them for that connection. Desktop notifications are Linux-only: Linux uses `notify-rust` over the XDG/zbus notification backend and logs a warning if the service is unavailable, while macOS and Windows skip desktop notifications (the tab badge still updates) and Settings states that notifications are Linux-only. See [Platform support](#platform-support) for the full policy.
 
 ## Linux process and service panel
 
