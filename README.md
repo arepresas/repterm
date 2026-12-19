@@ -21,7 +21,7 @@ available without end-to-end platform testing or native integration promises.
 | Process/services/journal, listening-ports and container/Kubernetes panels | Supported (with their tool requirements) | Unavailable; panel reports Linux-only | Unavailable; panel reports Linux-only |
 | Agent kernel sandbox (`agent_sandbox`) | Supported with Bubblewrap; a required sandbox fails closed when unavailable | Unsupported; required sandbox fails closed | Unsupported; required sandbox fails closed |
 | Agent filesystem TOCTOU protection | Supported (`openat2`, with `openat` fallback) | Supported (`openat` fallback) | Unsupported; filesystem tools fail closed |
-| Agent execute mode | Supported for bash and zsh with prompt hooks | Supported for bash and zsh with prompt hooks | Unsupported; exec reports unavailable |
+| Agent execute mode | Supported for bash and zsh with prompt hooks | Supported for bash and zsh with prompt hooks | Unsupported; exec reports that agent execute mode requires bash or zsh with prompt hooks |
 
 The Settings window states when desktop notifications are unavailable on the
 current platform, and unsupported footer measurements use explicit `n/a`

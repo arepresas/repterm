@@ -111,8 +111,9 @@ fn clock_label(supported: bool) -> String {
     }
 }
 
-/// Local wall-clock time as `HH:MM:SS`. Unix uses `localtime_r`; other targets
-/// keep the placeholder instead of showing a misleading UTC time.
+/// Local wall-clock time as `HH:MM:SS`, or `clock n/a` if `localtime_r` fails.
+/// Unix uses `localtime_r`; unsupported targets return an explicit n/a label
+/// instead of a placeholder or misleading UTC time.
 #[cfg(unix)]
 fn local_clock() -> String {
     let seconds = std::time::SystemTime::now()
@@ -128,7 +129,7 @@ fn local_clock() -> String {
         let tm = unsafe { tm.assume_init() };
         format!("{:02}:{:02}:{:02}", tm.tm_hour, tm.tm_min, tm.tm_sec)
     } else {
-        "--:--:--".to_owned()
+        "clock n/a".to_owned()
     }
 }
 
