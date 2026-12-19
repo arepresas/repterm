@@ -12,6 +12,8 @@
 #   - the footer minimum width in README.md matches FOOTER_MIN_WIDTH;
 #   - README.md documents mouse divider resizing and persisted split layout
 #     trees in the pane and session sections.
+#   - README.md documents session schema versions, legacy migration, and
+#     recovery of unsupported or corrupt workspace files.
 #   - SSH connection docs exist and cover the config source, marker setting and
 #     system-client credential boundary.
 #   - project environment docs cover supported files, explicit loading,
@@ -363,6 +365,12 @@ if [ -f "$readme" ]; then
     grep -Eiq 'split tree'; then
     fail "README.md Sessions and workspaces section must document persisted split trees"
   fi
+  session_docs="$(sed -n '/^## Sessions and workspaces/,/^## /p' "$readme")"
+  for needle in 'schema version' 'Version 1' 'unsupported newer version' 'recovery copy' 'refuses to overwrite'; do
+    if ! printf '%s\n' "$session_docs" | grep -Fq -- "$needle"; then
+      fail "README.md Sessions and workspaces section is missing: $needle"
+    fi
+  done
 fi
 
 # 6. SSH workflow docs: host picker, marker opt-in and credential boundary.

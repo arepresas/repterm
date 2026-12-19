@@ -116,6 +116,7 @@ pub struct App {
     crash_snapshot: Option<SessionState>,
     restore_failed: bool,
     lock_notice: Option<String>,
+    session_warning: Option<String>,
     instance_lock: Option<std::fs::File>,
     last_autosave: Option<std::time::Instant>,
     exit_saved: bool,
@@ -278,6 +279,7 @@ impl eframe::App for App {
             self.tabs.clear();
         }
         self.show_crash_banner(ui);
+        self.show_session_notice(ui);
         self.show_lock_notice(ui);
 
         let pre_key = self.capture_pre_key_prompt(ctx);

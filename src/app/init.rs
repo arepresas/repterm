@@ -22,7 +22,20 @@ impl App {
         // Command blocks rely on the same OSC prompt hooks as execute mode and
         // notifications, so install them for every supported shell.
         let prompt_hooks = true;
-        let loaded = settings.remember_session.then(persistence::load).flatten();
+        let load_report = if settings.remember_session {
+            persistence::load_report()
+        } else {
+            persistence::SessionLoadReport::default()
+        };
+        let session_warning = (!load_report.warnings.is_empty()).then(|| {
+            load_report
+                .warnings
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join("\n")
+        });
+        let loaded = load_report.state;
         let mut session = loaded.clone().unwrap_or_else(SessionState::new);
         let workspace = cli_workspace
             .or_else(|| Some(session.active_workspace.clone()))
@@ -137,6 +150,7 @@ impl App {
             crash_snapshot,
             restore_failed,
             lock_notice: None,
+            session_warning,
             instance_lock,
             last_autosave: None,
             exit_saved: false,

@@ -679,6 +679,7 @@ impl App {
                     self.session.active_workspace = self.workspace.clone();
                     self.crash_snapshot = None;
                     self.restore_failed = false;
+                    self.session_warning = None;
                     self.last_autosave = Some(std::time::Instant::now());
                     // Persist the opt-out immediately; Cancel must not
                     // re-enable autosave and recreate the file we just deleted.

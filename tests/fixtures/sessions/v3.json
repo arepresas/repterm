@@ -1,0 +1,28 @@
+{
+  "version": 3,
+  "name": "future",
+  "clean_exit": true,
+  "workspace": {
+    "active_tab": 0,
+    "future_layout": {
+      "grid": "2x2"
+    },
+    "tabs": [
+      {
+        "cwd": "/tmp/future",
+        "title": "future",
+        "active_pane": 0,
+        "layout": {
+          "type": "pane",
+          "pane": 0
+        },
+        "panes": [
+          {
+            "cwd": "/tmp/future",
+            "title": "future-pane"
+          }
+        ]
+      }
+    ]
+  }
+}
