@@ -264,7 +264,33 @@ scripts/agent/todo-retry.sh fail --issue 65 --reason "validation failed"
 ```
 
 It is not called by the current `agent-todo.yml`, which uses the inline
-comment count and `Backlog` park described above.
+comment count and `Backlog` park described above. Before wiring it, apply these
+operational prerequisites:
+
+- `TODO_MARKER_AUTHOR` accepts a comma-separated list; include every identity
+  that posts the marker (for example
+  `github-actions[bot],my-agent-bot`) or failures posted by the omitted
+  identity are not counted. Match the exact marker line rather than the
+  `OpenCode Go agent failed` prefix: the legacy publish message
+  `OpenCode Go agent failed to publish` must not consume the budget, and an
+  untrusted commenter must not be able to post the marker and force an early
+  "stuck" result.
+- Create the `stuck` status option before enabling the helper. At the cap the
+  helper sets status `stuck` and does not silently fall back to
+  `In progress`.
+- Restore `agent:repro-confirmed` for `bug` issues after `labels.sh` replaces
+  the `agent:*` labels. Below the cap, if the bug repro labels cannot be read
+  or the handoff cannot be restored, the helper leaves the issue
+  `In progress`, does not queue a retry or dispatch, and exits nonzero. Fix the
+  label API access and retry manually; never return an unlabelled bug to
+  `Todo`, because the poll filter will never claim it. If the failure comment
+  itself cannot be recorded, the helper parks the issue as
+  `agent:stuck`/`stuck` instead so an uncounted attempt is not retried.
+- Add `actions: write` to the job permissions so the immediate
+  `workflow_dispatch` retry works. If the job uses `AGENT_PAT`, include that
+  account in `TODO_MARKER_AUTHOR` so the shared budget counts both comment
+  identities, and ensure the PAT also has Actions write; the job permission
+  only covers `GITHUB_TOKEN`.
 
 The resolve job's `fail_issue` runs after the trusted helper restore and token
 handling so agent-modified helper code never executes with `GH_TOKEN` in the
