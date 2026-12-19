@@ -265,6 +265,7 @@ impl eframe::App for App {
         let ctx = ui.ctx().clone();
         let ctx = &ctx;
         self.apply_appearance(ctx);
+        self.tabs.set_terminal_images(self.settings.terminal_images);
         if ctx.input(|i| i.viewport().close_requested()) {
             if !self.exit_saved {
                 if self.crash_snapshot.is_none() {

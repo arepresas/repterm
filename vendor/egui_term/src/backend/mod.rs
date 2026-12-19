@@ -1,10 +1,11 @@
 pub mod settings;
 
+use crate::image::{ImageStore, RenderableImage};
+use crate::pty_loop::{self, LoopMsg, LoopNotifier};
 use crate::types::Size;
 use alacritty_terminal::event::{
     Event, EventListener, Notify, OnResize, WindowSize,
 };
-use alacritty_terminal::event_loop::{EventLoop, Msg, Notifier};
 use alacritty_terminal::grid::{Dimensions, Scroll};
 use alacritty_terminal::index::{Column, Direction, Line, Point, Side};
 use alacritty_terminal::selection::{
@@ -22,9 +23,9 @@ use std::borrow::Cow;
 use std::cmp::min;
 use std::io::Result;
 use std::ops::{Index, RangeInclusive};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::Sender;
-use std::sync::{mpsc, Arc};
+use std::sync::{mpsc, Arc, Mutex};
 
 /// Number of scrollback lines scanned while holding the terminal lock. The
 /// worker releases the lock between chunks so rendering can interleave.
@@ -160,7 +161,10 @@ pub struct TerminalBackend {
     pub url_regex: RegexSearch,
     term: Arc<FairMutex<Term<EventProxy>>>,
     size: TerminalSize,
-    notifier: Notifier,
+    notifier: LoopNotifier,
+    images: Arc<Mutex<ImageStore>>,
+    images_enabled: Arc<AtomicBool>,
+    cell_metrics: Arc<AtomicU64>,
     last_content: RenderableContent,
 }
 
@@ -190,13 +194,22 @@ impl TerminalBackend {
             terminal_size,
             cursor: term.grid_mut().cursor_cell().clone(),
             hovered_hyperlink: None,
+            images: Vec::new(),
         };
         let term = Arc::new(FairMutex::new(term));
-        let pty_event_loop =
-            EventLoop::new(term.clone(), event_proxy, pty, false, false)?;
-        let notifier = Notifier(pty_event_loop.channel());
+        let images = Arc::new(Mutex::new(ImageStore::new()));
+        let images_enabled = Arc::new(AtomicBool::new(settings.images_enabled));
+        let cell_metrics = Arc::new(AtomicU64::new(0));
+        let notifier = pty_loop::spawn(
+            format!("pty_event_loop_{id}"),
+            term.clone(),
+            event_proxy,
+            pty,
+            images.clone(),
+            images_enabled.clone(),
+            cell_metrics.clone(),
+        )?;
         let url_regex = RegexSearch::new(r#"(ipfs:|ipns:|magnet:|mailto:|gemini://|gopher://|https://|http://|news:|file://|git://|ssh:|ftp://)[^\u{0000}-\u{001F}\u{007F}-\u{009F}<>"\s{-}\^⟨⟩`]+"#).unwrap();
-        let _pty_event_loop_thread = pty_event_loop.spawn();
         let _pty_event_subscription = std::thread::Builder::new()
             .name(format!("pty_event_subscription_{}", id))
             .spawn(move || loop {
@@ -219,6 +232,9 @@ impl TerminalBackend {
             term: term.clone(),
             size: terminal_size,
             notifier,
+            images,
+            images_enabled,
+            cell_metrics,
             last_content: initial_content,
         })
     }
@@ -294,7 +310,43 @@ impl TerminalBackend {
         self.last_content.cursor = cursor.clone();
         self.last_content.terminal_mode = *terminal.mode();
         self.last_content.terminal_size = self.size;
+        self.last_content.images = if self.images_enabled.load(Ordering::Relaxed) {
+            match self.images.lock() {
+                Ok(mut store) => {
+                    let scroll_offset = store.observe_grid(terminal.grid());
+                    store.renderables(
+                        scroll_offset,
+                        self.size.cell_width,
+                        self.size.cell_height,
+                    )
+                },
+                Err(poisoned) => {
+                    let mut store = poisoned.into_inner();
+                    let scroll_offset = store.observe_grid(terminal.grid());
+                    store.renderables(
+                        scroll_offset,
+                        self.size.cell_width,
+                        self.size.cell_height,
+                    )
+                },
+            }
+        } else {
+            Vec::new()
+        };
         self.last_content()
+    }
+
+    /// Enables or disables opt-in Kitty graphics protocol handling. Disabling
+    /// it also drops any decoded image data held by this pane.
+    pub fn set_images_enabled(&mut self, enabled: bool) {
+        let previous = self.images_enabled.swap(enabled, Ordering::Relaxed);
+        if previous && !enabled {
+            match self.images.lock() {
+                Ok(mut store) => store.clear(),
+                Err(poisoned) => poisoned.into_inner().clear(),
+            }
+            self.last_content.images.clear();
+        }
     }
 
     pub fn last_content(&self) -> &RenderableContent {
@@ -576,6 +628,10 @@ impl TerminalBackend {
                 num_cols: cols,
             };
 
+            self.cell_metrics.store(
+                ((self.size.cell_width as u64) << 32) | self.size.cell_height as u64,
+                Ordering::Relaxed,
+            );
             self.notifier.on_resize(self.size.into());
             terminal.resize(TermSize::new(
                 self.size.num_cols as usize,
@@ -859,6 +915,9 @@ pub struct RenderableContent {
     pub cursor: Cell,
     pub terminal_mode: TermMode,
     pub terminal_size: TerminalSize,
+    /// Decoded, positioned images for the current viewport. Empty unless the
+    /// host opted in to Kitty graphics support.
+    pub images: Vec<RenderableImage>,
 }
 
 impl Default for RenderableContent {
@@ -870,13 +929,14 @@ impl Default for RenderableContent {
             cursor: Cell::default(),
             terminal_mode: TermMode::empty(),
             terminal_size: TerminalSize::default(),
+            images: Vec::new(),
         }
     }
 }
 
 impl Drop for TerminalBackend {
     fn drop(&mut self) {
-        let _ = self.notifier.0.send(Msg::Shutdown);
+        let _ = self.notifier.send(LoopMsg::Shutdown);
     }
 }
 

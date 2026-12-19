@@ -11,6 +11,8 @@ pub struct BackendSettings {
     /// Extra environment variables passed to the spawned PTY shell. Used by
     /// repterm to start a tab inside an explicitly loaded project environment.
     pub env: HashMap<String, String>,
+    /// Opt-in Kitty graphics protocol support. Disabled by default.
+    pub images_enabled: bool,
 }
 
 impl Default for BackendSettings {
@@ -20,6 +22,7 @@ impl Default for BackendSettings {
             args: vec![],
             working_directory: None,
             env: HashMap::new(),
+            images_enabled: false,
         }
     }
 }
