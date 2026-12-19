@@ -2,6 +2,14 @@
 
 All notable changes to this project are documented here.
 
+## [0.10.0](https://github.com/arepresas/repterm/compare/v0.9.0...v0.10.0) (2026-12-19)
+
+
+### Features
+
+* **ci:** low define and implement platform support policy ([#163](https://github.com/arepresas/repterm/issues/163)) ([#214](https://github.com/arepresas/repterm/issues/214)) ([e7babf3](https://github.com/arepresas/repterm/commit/e7babf3cfdb85e34ff1a2e047651df9715e0d43d))
+* **tabs:** low add session schema validation and migrations ([#161](https://github.com/arepresas/repterm/issues/161)) ([#215](https://github.com/arepresas/repterm/issues/215)) ([e3636f0](https://github.com/arepresas/repterm/commit/e3636f05e0aca45f85333199f810d10d3c796789))
+
 ## [0.9.0](https://github.com/arepresas/repterm/compare/v0.8.0...v0.9.0) (2026-12-18)
 
 
