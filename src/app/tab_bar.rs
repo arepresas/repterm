@@ -44,6 +44,13 @@ impl App {
                             .color(self.theme.warn()),
                     );
                 }
+                if let Some(recording) = self.recording_indicator() {
+                    ui.label(
+                        egui::RichText::new(recording)
+                            .small()
+                            .color(self.theme.warn()),
+                    );
+                }
             });
         });
     }

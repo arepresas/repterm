@@ -51,6 +51,7 @@ labels instead of placeholder values.
 - Desktop notifications (Linux-only) and red/green tab badges for long-running background commands
 - Command blocks with grouped output, copy, re-run, test-result summaries and targeted reruns, failure explanations, and bookmarks
 - View-only log follow mode with severity/regex filters, pause/resume, relative timestamps, and line bookmarks
+- Explicit opt-in asciicast v2 terminal session recording with review, redaction and local-only saving
 - Local structured compiler, test-runner and linter diagnostics in a problems panel
 - Offline command explanations from installed `man` pages and an optional cached `tldr` client
 - Linux process, systemd service and journal panel with explicit confirmation for mutating actions
@@ -324,6 +325,16 @@ The panel provides:
 - **Relative timestamps** measured from when follow mode started, and **bookmarks** (`☆`/`★`) attached to whole logical lines. Long lines are joined across terminal soft wraps into one entry, so filtering and bookmarks apply to the complete line. Click a row to jump back to its position in the pane's terminal scrollback; **★ only** shows bookmarked lines.
 
 Filtering is view-only: it never writes files, alters scrollback, or sends input to the command. Memory and rendering are bounded per pane at 5,000 lines, 1 MiB of text, and 4 KiB per line; oldest lines (and any bookmarks on them) are dropped first. Bookmarks and captured lines are in memory only and are not persisted across restarts. The initial capture includes existing scrollback up to the cursor, so prompt or earlier command lines may appear until hidden by the filters. High-volume output that scrolls past the terminal's own scrollback between updates, and full-screen alternate-screen apps, may not be captured completely.
+
+## Terminal session recording
+
+Open the command palette and choose **Start recording active pane** to record the active pane's raw terminal output. While a recording is running the tab bar and session footer show `REC` with the elapsed time, and the palette entry changes to **Stop recording active pane**. Recording never starts implicitly, is output-only (input events and un-echoed password input are not stored; normal shell echo appears as terminal output), and never uploads or contacts a network service.
+
+Stopping opens a review dialog before anything is written. The dialog shows the pane title, event and byte counts, a suggested file path, an ANSI-stripped text preview, and the redaction state that will be saved. **Redact credential-like output and custom terms before saving** is enabled by default; it replaces common token prefixes (`ghp_`, `github_pat_`, `sk-`, `AKIA`, `xox`, `glpat-`, `npm_`), bearer tokens, URL userinfo passwords, sensitive `NAME=value`/JSON fields, and password flags with `<redacted>`. You can add comma-separated custom terms. Disable the checkbox to save the raw output instead, then choose **Save recording** or **Discard**. Nothing is stored until you explicitly click Save; closing a pane discards its unsaved in-memory recording.
+
+The saved file uses the [asciicast v2](https://docs.asciinema.org/manual/asciicast/v2/) JSON-lines format and is playable with standard asciinema-compatible tools such as `asciinema play session.cast`. The header records the pane's initial `width` and `height` and the start timestamp; output events (`"o"`) contain the raw PTY stream, including colors, cursor movement, alternate-screen switches, clear-screen sequences such as `ESC[2J`, and Unicode text. UTF-8 sequences split across PTY reads are reassembled, and malformed bytes are replaced with U+FFFD rather than failing the recording. Window/pane resizes are stored as asciicast `"r"` events (for example `"120x40"`) so players replay the layout changes. Input events (`"i"`) and markers (`"m"`) are not recorded.
+
+The path field is required and accepts an absolute path, a relative path, or a `~/` path; its parent directory must already exist. On Unix the file is created with mode `0600` (and repaired to `0600` when overwriting) because terminal output can contain sensitive data. Each recording is capped at 16 MiB of captured output; when the limit is reached the dialog reports that later output was dropped. Saved recordings stay wherever you put them; repterm keeps no recording index and no default upload destination.
 
 ## Test results
 
