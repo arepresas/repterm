@@ -1,0 +1,471 @@
+name: agent-todo
+
+on:
+  schedule:
+    - cron: '*/15 * * * *'
+  workflow_dispatch:
+  # GitHub starts `schedule` runs best-effort and has been observed to drop
+  # most of them (issue #103). New and reopened issues trigger a poll
+  # immediately so fresh Todo work does not wait for the next schedule slot.
+  issues:
+    types: [opened, reopened]
+
+permissions: {}
+
+# actionlint v1.7.12 rejects concurrency.queue (rhysd/actionlint#657), so
+# queue: max cannot serialize schedule runs without dropping the pending
+# slot. Overlap is bounded by the per-issue compare-and-swap ref below.
+jobs:
+  resolve:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: write
+      pull-requests: write
+      issues: write
+    defaults:
+      run:
+        shell: bash
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      AGENT_PAT_CONFIGURED: ${{ secrets.AGENT_PAT != '' }}
+      OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
+      MODEL_SELECTOR: ${{ vars.OPENCODE_MODEL_SELECTOR }}
+      HOME: /tmp
+      XDG_CONFIG_HOME: /tmp/opencode-config
+      OPENCODE_DISABLE_PROJECT_CONFIG: "1"
+      OPENCODE_DISABLE_EXTERNAL_SKILLS: "1"
+      OPENCODE_DISABLE_CLAUDE_CODE_SKILLS: "1"
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Warn when AGENT_PAT is missing
+        if: env.AGENT_PAT_CONFIGURED == 'false'
+        run: echo "::warning::AGENT_PAT is unset; falling back to GITHUB_TOKEN. Agent PRs will need manual workflow approval."
+
+      - name: Setup OpenCode CLI
+        run: |
+          set -euo pipefail
+          npm install --global @opencode/cli@2.4.2
+          opencode --version
+          if [ -z "${MODEL_SELECTOR:-}" ]; then
+            echo "::error::OPENCODE_MODEL_SELECTOR repository variable is unset"
+            exit 1
+          fi
+          opencode --standalone models | grep -Fq "$MODEL_SELECTOR"
+
+      - name: Resolve Todo issues
+        run: |
+          set -euo pipefail
+
+          gh_api() {
+            gh api -H "X-GitHub-Api-Version: 2026-03-10" "$@"
+          }
+
+          set_status() {
+            local issue="$1"
+            local status="$2"
+            gh_api -X PATCH "repos/$GITHUB_REPOSITORY/issues/$issue" \
+              -f status="$status" --jq '.status.name' >/dev/null
+          }
+
+          release_lock() {
+            local issue="$1"
+            gh_api -X DELETE "repos/$GITHUB_REPOSITORY/git/refs/agent-locks/issue-${issue}" >/dev/null || true
+          }
+
+          # Compare-and-swap claim. Creating the ref fails with 422 if another
+          # run already holds it. A lock older than the 70-minute stale-lock
+          # threshold (4200s) is stolen so a killed run cannot pin the issue
+          # at Todo forever.
+          claim_issue() {
+            local issue="$1"
+            local tree lock_sha held held_date held_epoch now age
+            tree=$(gh_api "repos/$GITHUB_REPOSITORY/git/commits/${MAIN_SHA}" --jq .tree.sha)
+            lock_sha=$(gh_api -X POST "repos/$GITHUB_REPOSITORY/git/commits" \
+              -f message="agent-lock issue ${issue} run ${GITHUB_RUN_ID:-0}" \
+              -f tree="$tree" \
+              --jq .sha)
+            if gh_api -X POST "repos/$GITHUB_REPOSITORY/git/refs" \
+                -f ref="refs/agent-locks/issue-${issue}" \
+                -f sha="$lock_sha" >/dev/null; then
+              return 0
+            fi
+            held=$(gh_api "repos/$GITHUB_REPOSITORY/git/ref/agent-locks/issue-${issue}" --jq .object.sha)
+            held_date=$(gh_api "repos/$GITHUB_REPOSITORY/git/commits/${held}" --jq .committer.date)
+            held_epoch=$(date -d "$held_date" +%s)
+            now=$(date -u +%s)
+            age=$((now - held_epoch))
+            if [ "$age" -lt 4200 ]; then
+              echo "Lock for #$issue is ${age}s old; skip"
+              return 1
+            fi
+            echo "Stealing stale lock for #$issue (${age}s)"
+            release_lock "$issue"
+            if gh_api -X POST "repos/$GITHUB_REPOSITORY/git/refs" \
+                -f ref="refs/agent-locks/issue-${issue}" \
+                -f sha="$lock_sha" >/dev/null; then
+              return 0
+            fi
+            echo "Could not steal lock for #$issue"
+            return 1
+          }
+
+          fail_issue() {
+            local issue="$1"
+            local reason="$2"
+            echo "::error::Issue #$issue: $reason"
+            scripts/agent/labels.sh apply "$issue" failed || true
+            scripts/agent/metrics.sh record --file agent-metrics.json --issue "$issue" --status failed || true
+            release_lock "$issue"
+            gh_api "repos/$GITHUB_REPOSITORY/issues/$issue/comments" \
+              -f body="OpenCode Go agent failed: $reason. Status returned to Todo." >/dev/null
+            set_status "$issue" "Todo"
+            exit 1
+          }
+
+          poll_todo_issues() {
+            # A bug may only enter Todo through the repro gate, which applies
+            # agent:repro-confirmed before the status PATCH. Never claim a bug
+            # in Todo without that handoff.
+            gh_api "repos/$GITHUB_REPOSITORY/issues" --paginate \
+              -q '.[] | select(.pull_request == null) | select(.status.name == "Todo")
+                  | select(((.labels // []) | map(.name) | index("bug")) == null
+                           or ((.labels // []) | map(.name) | index("agent:repro-confirmed")) != null)
+                  | "\(.number)\t\(.title)"'
+          }
+
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          MAIN_SHA="$(git rev-parse HEAD)"
+
+          chmod +x scripts/agent/*.sh || true
+          scripts/agent/labels.sh sync || true
+          : > agent-metrics.json
+
+          mkdir -p /tmp/agent-publish
+          : > /tmp/agent-publish/queue.jsonl
+
+          poll_todo_issues > /tmp/todo.tsv
+          echo "Todo issues: $(wc -l < /tmp/todo.tsv)"
+          if [ ! -s /tmp/todo.tsv ]; then
+            exit 0
+          fi
+
+          while IFS=$'\t' read -r ISSUE_NUMBER TITLE; do
+            echo "=== Processing #$ISSUE_NUMBER: $TITLE ==="
+            BRANCH="agent/issue-$ISSUE_NUMBER"
+
+            EXISTING_PR="$(gh pr list --head "$BRANCH" --state open --json number --jq '.[0].number // empty')"
+            if [ -n "$EXISTING_PR" ]; then
+              echo "Open PR #$EXISTING_PR already exists for $BRANCH; mark In review"
+              set_status "$ISSUE_NUMBER" "In review"
+              scripts/agent/labels.sh apply "$ISSUE_NUMBER" "In review" || true
+              scripts/agent/labels.sh apply "$EXISTING_PR" "In review" || true
+              release_lock "$ISSUE_NUMBER"
+              continue
+            fi
+
+            ISSUE_JSON="$(gh_api "repos/$GITHUB_REPOSITORY/issues/$ISSUE_NUMBER" --jq .)"
+            STATUS="$(jq -r '.status.name // ""' <<<"$ISSUE_JSON")"
+            if [ "$STATUS" != "Todo" ]; then
+              echo "Issue #$ISSUE_NUMBER status is '$STATUS'; skip"
+              continue
+            fi
+            TITLE="$(jq -r '.title' <<<"$ISSUE_JSON")"
+
+            if ! claim_issue "$ISSUE_NUMBER"; then
+              echo "Could not claim #$ISSUE_NUMBER; skip"
+              continue
+            fi
+            if ! set_status "$ISSUE_NUMBER" "In progress"; then
+              release_lock "$ISSUE_NUMBER"
+              exit 1
+            fi
+            scripts/agent/labels.sh apply "$ISSUE_NUMBER" "In progress" || true
+            ISSUE_START=$(date +%s)
+
+            if ! git fetch origin main --depth=1; then
+              fail_issue "$ISSUE_NUMBER" "git fetch failed"
+            fi
+            if ! git checkout -B "$BRANCH" origin/main; then
+              fail_issue "$ISSUE_NUMBER" "branch setup failed"
+            fi
+
+            OPENCODE_CONFIG_CONTENT="$(jq -nc --arg sid "ses_agent_issue_${ISSUE_NUMBER}" --arg model "$MODEL_SELECTOR" '{
+              "$schema": "https://opencode.ai/config.json",
+              "model": $model,
+              "providers": {
+                "opencode-go": {
+                  "headers": {
+                    "x-opencode-session": $sid
+                  }
+                }
+              },
+              "permissions": {
+                "edit": {
+                  ".env*": "deny",
+                  ".github/workflows/*": "deny"
+                },
+                "external_directory": "deny",
+                "webfetch": "deny",
+                "websearch": "deny",
+                "subagent": "deny",
+                "shell": {
+                  "git push": "deny",
+                  "git commit": "deny",
+                  "git merge": "deny",
+                  "git pull": "deny",
+                  "gh": "deny",
+                  "curl": "deny",
+                  "wget": "deny",
+                  "npm": "deny",
+                  "npx": "deny",
+                  "pnpm": "deny",
+                  "yarn": "deny",
+                  "bun": "deny",
+                  "sudo": "deny",
+                  "rm": "deny",
+                  "dd": "deny",
+                  "mkfs": "deny",
+                  "shutdown": "deny",
+                  "reboot": "deny",
+                  "poweroff": "deny",
+                  "halt": "deny",
+                  "> /dev/": "deny"
+                }
+              }
+            }')"
+            export OPENCODE_CONFIG_CONTENT
+
+            # Prompt must live inside workspace (mktemp, unique per issue to avoid symlink clobber).
+            PROMPT_FILE="$(mktemp ./.agent-prompt.XXXXXX)"
+            jq -nr \
+              --arg repo "$GITHUB_REPOSITORY" \
+              --arg number "$ISSUE_NUMBER" \
+              --argjson issue "$ISSUE_JSON" \
+              '"Repo: \($repo) (Rust, Cargo). Issue #\($number): \($issue.title)\n\n\($issue.body // "")\n\nStrict rules:\n- Make only the minimal changes needed to close this issue.\n- Leave changes in the working tree. Do not commit, push, merge, or create a PR.\n- Do not modify .env* or .github/workflows/*.\n- Do not use gh, curl, wget, npm, npx, pnpm, yarn, bun, sudo, rm, dd, mkfs, shutdown, reboot, poweroff, or halt.\n- Do not expose secrets or credentials in the diff.\n- Follow CONTRIBUTING.md and Conventional Commits for any commit message you propose.\n- If the issue is ambiguous, choose the simplest solution and document the assumption in code."' \
+              > "$PROMPT_FILE"
+
+            PROMPT_BYTES=$(wc -c < "$PROMPT_FILE" || echo 0)
+            echo "Todo prompt size for #$ISSUE_NUMBER: ${PROMPT_BYTES} bytes"
+
+            BASE_SHA="$(git rev-parse HEAD)"
+            OPENCODE_RC=0
+            env -u GH_TOKEN opencode --standalone run \
+              --model "$MODEL_SELECTOR" \
+              --auto \
+              --session "ses_agent_issue_${ISSUE_NUMBER}" \
+              --archived \
+              -f "$PROMPT_FILE" \
+              "Resolve issue #$ISSUE_NUMBER following the attached prompt file $PROMPT_FILE." || OPENCODE_RC=$?
+
+            # Helpers run with tokens in env: restore trusted copy from before agent.
+            # Discards prompt-injected edits to helpers while keeping other agent changes.
+            # Tokens stay unset for restore + git ops; export only around gh helpers.
+            GH_TOKEN_SAVED="${GH_TOKEN:-}"; OPENCODE_API_KEY_SAVED="${OPENCODE_API_KEY:-}"
+            unset GH_TOKEN OPENCODE_API_KEY
+            if ! git checkout "$BASE_SHA" -- scripts/agent/ scripts/perf/ scripts/repro/; then
+              echo "::error::could not restore trusted agent helpers"
+              exit 1
+            fi
+            git clean -fdq -- scripts/agent/ scripts/perf/ scripts/repro/
+
+            if [ "$OPENCODE_RC" -ne 0 ]; then
+              export GH_TOKEN="$GH_TOKEN_SAVED" OPENCODE_API_KEY="$OPENCODE_API_KEY_SAVED"
+              fail_issue "$ISSUE_NUMBER" "opencode run failed"
+            fi
+
+            # Cargo gates run PR-controlled code with tokens already unset above.
+            # Full isolation needs a separate job without secrets (or sandbox hiding /proc).
+            FMT_S=0; CLIPPY_S=0; TEST_S=0; BUILD_S=0; VALID_STATUS=0
+            T0=$(date +%s); if ! env -u GH_TOKEN -u OPENCODE_API_KEY cargo fmt --all; then VALID_STATUS=1; fi; FMT_S=$(( $(date +%s) - T0 ))
+            T0=$(date +%s); if ! env -u GH_TOKEN -u OPENCODE_API_KEY cargo fmt --all -- --check; then VALID_STATUS=1; fi; FMT_S=$(( FMT_S + $(date +%s) - T0 ))
+            T0=$(date +%s); if ! env -u GH_TOKEN -u OPENCODE_API_KEY cargo clippy --all-targets -- -D warnings; then VALID_STATUS=1; fi; CLIPPY_S=$(( $(date +%s) - T0 ))
+            T0=$(date +%s); if ! env -u GH_TOKEN -u OPENCODE_API_KEY cargo test; then VALID_STATUS=1; fi; TEST_S=$(( $(date +%s) - T0 ))
+            T0=$(date +%s); if ! env -u GH_TOKEN -u OPENCODE_API_KEY cargo build; then VALID_STATUS=1; fi; BUILD_S=$(( $(date +%s) - T0 ))
+            # Cargo gates execute PR-controlled code; restore helpers again
+            # before any gh/helper call, including the failure paths below.
+            if ! git checkout "$BASE_SHA" -- scripts/agent/ scripts/perf/ scripts/repro/; then
+              echo "::error::could not restore trusted agent helpers"
+              exit 1
+            fi
+            git clean -fdq -- scripts/agent/ scripts/perf/ scripts/repro/
+            DURATION=$(( $(date +%s) - ISSUE_START ))
+            if [ "$VALID_STATUS" -ne 0 ]; then
+              export GH_TOKEN="$GH_TOKEN_SAVED" OPENCODE_API_KEY="$OPENCODE_API_KEY_SAVED"
+              fail_issue "$ISSUE_NUMBER" "validation failed"
+            fi
+
+            # Prompt helper lives in workspace for agent read; never stage it.
+            rm -f "$PROMPT_FILE"
+            git add -A
+            if git diff --cached --name-only | grep -Eq '(^|/)\.env|^\.github/|^scripts/agent/|^scripts/perf/|^scripts/repro/|^AGENTS\.md$|^commitlint\.config\.js$|\.agent-prompt\.'; then
+              export GH_TOKEN="$GH_TOKEN_SAVED" OPENCODE_API_KEY="$OPENCODE_API_KEY_SAVED"
+              fail_issue "$ISSUE_NUMBER" "agent modified protected paths"
+            fi
+            if git diff --cached | grep -Eq 'gh[pousr]_[A-Za-z0-9]{20,}|github_pat_'; then
+              export GH_TOKEN="$GH_TOKEN_SAVED" OPENCODE_API_KEY="$OPENCODE_API_KEY_SAVED"
+              fail_issue "$ISSUE_NUMBER" "agent staged a credential-like string"
+            fi
+            if git diff --cached --quiet; then
+              export GH_TOKEN="$GH_TOKEN_SAVED" OPENCODE_API_KEY="$OPENCODE_API_KEY_SAVED"
+              gh_api "repos/$GITHUB_REPOSITORY/issues/$ISSUE_NUMBER/comments" \
+                -f body="OpenCode Go agent produced no changes. Manual review required. Status returned to Todo." >/dev/null
+              set_status "$ISSUE_NUMBER" "Todo"
+              scripts/agent/labels.sh remove "$ISSUE_NUMBER" || true
+              release_lock "$ISSUE_NUMBER"
+              continue
+            fi
+
+            AREA=$(printf '%s' "$ISSUE_JSON" | jq -r '.body // ""' | awk '/^### Area/{f=1; next} f && NF {print; exit}')
+            COMMIT_TITLE=$(scripts/agent/commit-title.sh --title "$TITLE" --issue "$ISSUE_NUMBER" --area "$AREA")
+            echo "Commit title: $COMMIT_TITLE (area: $AREA)"
+            if ! git commit -m "$COMMIT_TITLE"; then
+              export GH_TOKEN="$GH_TOKEN_SAVED" OPENCODE_API_KEY="$OPENCODE_API_KEY_SAVED"
+              fail_issue "$ISSUE_NUMBER" "git commit failed"
+            fi
+            # Restore for next iteration's gh calls; next issue re-saves + unsets before untrusted ops.
+            export GH_TOKEN="$GH_TOKEN_SAVED" OPENCODE_API_KEY="$OPENCODE_API_KEY_SAVED"
+            jq -nc \
+              --arg number "$ISSUE_NUMBER" \
+              --arg branch "$BRANCH" \
+              --arg title "$COMMIT_TITLE" \
+              --arg duration "$DURATION" \
+              --arg fmt "$FMT_S" \
+              --arg clippy "$CLIPPY_S" \
+              --arg test "$TEST_S" \
+              --arg build "$BUILD_S" \
+              '{number: $number, branch: $branch, title: $title, duration: $duration, fmt: $fmt, clippy: $clippy, test: $test, build: $build}' \
+              >> /tmp/agent-publish/queue.jsonl
+            echo "Queued #$ISSUE_NUMBER on $BRANCH for publish"
+          done < /tmp/todo.tsv
+
+      - name: Publish agent PRs
+        if: always()
+        env:
+          GH_TOKEN: ${{ secrets.AGENT_PAT || secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          FAILED=0
+
+          gh_api() {
+            gh api -H "X-GitHub-Api-Version: 2026-03-10" "$@"
+          }
+
+          set_status() {
+            local issue="$1"
+            local status="$2"
+            gh_api -X PATCH "repos/$GITHUB_REPOSITORY/issues/$issue" \
+              -f status="$status" --jq '.status.name' >/dev/null
+          }
+
+          release_lock() {
+            local issue="$1"
+            gh_api -X DELETE "repos/$GITHUB_REPOSITORY/git/refs/agent-locks/issue-${issue}" >/dev/null || true
+          }
+
+          fail_issue() {
+            local issue="$1"
+            local reason="$2"
+            echo "::error::Issue #$issue: $reason"
+            scripts/agent/labels.sh apply "$issue" failed || true
+            scripts/agent/metrics.sh record --file agent-metrics.json --issue "$issue" --status failed || true
+            release_lock "$issue"
+            gh_api "repos/$GITHUB_REPOSITORY/issues/$issue/comments" \
+              -f body="OpenCode Go agent failed: $reason. Status returned to Todo." >/dev/null
+            set_status "$issue" "Todo"
+            FAILED=1
+          }
+
+          fail_publish() {
+            local issue="$1"
+            local reason="$2"
+            echo "::error::Issue #$issue: $reason"
+            scripts/agent/labels.sh apply "$issue" failed || true
+            scripts/agent/metrics.sh record --file agent-metrics.json --issue "$issue" --status failed || true
+            release_lock "$issue"
+            gh_api "repos/$GITHUB_REPOSITORY/issues/$issue/comments" \
+              -f body="OpenCode Go agent failed to publish: $reason. Status kept In progress for manual review." >/dev/null
+            FAILED=1
+          }
+
+          if [ ! -s /tmp/agent-publish/queue.jsonl ]; then
+            echo "No agent branches to publish"
+            exit 0
+          fi
+
+          gh auth setup-git
+          if ! git checkout origin/main -- scripts/agent/ scripts/perf/ scripts/repro/; then
+            echo "::error::could not restore trusted agent helpers"
+            exit 1
+          fi
+          git clean -fdq -- scripts/agent/ scripts/perf/ scripts/repro/
+
+          while IFS=$'\t' read -r ISSUE_NUMBER BRANCH PR_TITLE DURATION FMT_S CLIPPY_S TEST_S BUILD_S; do
+            echo "=== Publishing #$ISSUE_NUMBER from $BRANCH ==="
+
+            EXISTING_PR="$(gh pr list --head "$BRANCH" --state open --json number --jq '.[0].number // empty')"
+            if [ -n "$EXISTING_PR" ]; then
+              echo "Open PR #$EXISTING_PR already exists for $BRANCH; skip push"
+              set_status "$ISSUE_NUMBER" "In review"
+              scripts/agent/labels.sh apply "$ISSUE_NUMBER" "In review" || true
+              scripts/agent/labels.sh apply "$EXISTING_PR" "In review" || true
+              scripts/agent/metrics.sh record --file agent-metrics.json --issue "$ISSUE_NUMBER" --status success --duration "${DURATION:-0}" --fmt "${FMT_S:-0}" --clippy "${CLIPPY_S:-0}" --test "${TEST_S:-0}" --build "${BUILD_S:-0}" || true
+              release_lock "$ISSUE_NUMBER"
+              continue
+            fi
+
+            if ! git push -u origin "$BRANCH"; then
+              fail_issue "$ISSUE_NUMBER" "git push failed"
+              continue
+            fi
+
+            jq -nr \
+              --arg number "$ISSUE_NUMBER" \
+              --arg branch "$BRANCH" \
+              --arg model "$MODEL_SELECTOR" \
+              '"## Summary\nResolves #\($number) via OpenCode Go (`\($model)`). No LiteLLM gateway involved.\n\n## Evidence\n- Before: issue status Todo\n- After: patch pushed to `\($branch)`\n- Verification:\n  - `cargo fmt --all`\n  - `cargo fmt --all -- --check`\n  - `cargo clippy --all-targets -- -D warnings`\n  - `cargo test`\n  - `cargo build`\n\nFixes #\($number)\n\n## Merge Danger\nDoor: two-way. Revert branch `\($branch)`.\nBlast radius: isolated to issue #\($number).\n\n## Developer Checklist\n- [x] `cargo fmt --all` applied\n- [x] `cargo fmt --all -- --check` passes\n- [x] `cargo clippy --all-targets -- -D warnings` passes\n- [x] `cargo test` passes\n- [x] `cargo build` passes\n- [x] Commit follows Conventional Commits\n- [ ] Docs/README updated if behavior changed\n- [x] No secrets or credentials in diff"' \
+              > /tmp/pr-body.md
+
+            if ! gh pr create \
+              --title "$PR_TITLE" \
+              --body-file /tmp/pr-body.md \
+              --base main \
+              --head "$BRANCH"; then
+              fail_publish "$ISSUE_NUMBER" "gh pr create failed"
+              continue
+            fi
+
+            PR_NUMBER="$(gh pr list --head "$BRANCH" --state open --json number --jq '.[0].number // empty' || true)"
+            scripts/agent/metrics.sh record --file agent-metrics.json --issue "$ISSUE_NUMBER" --status success --duration "${DURATION:-0}" --fmt "${FMT_S:-0}" --clippy "${CLIPPY_S:-0}" --test "${TEST_S:-0}" --build "${BUILD_S:-0}" || true
+
+            set_status "$ISSUE_NUMBER" "In review"
+            scripts/agent/labels.sh apply "$ISSUE_NUMBER" "In review" || true
+            if [ -n "${PR_NUMBER:-}" ]; then
+              scripts/agent/labels.sh apply "$PR_NUMBER" "In review" || true
+            fi
+            release_lock "$ISSUE_NUMBER"
+            gh_api "repos/$GITHUB_REPOSITORY/issues/$ISSUE_NUMBER/comments" \
+              -f body="Opened PR from \`$BRANCH\` with OpenCode Go. Status In review. Human review required; no auto-merge." >/dev/null
+            echo "=== Completed #$ISSUE_NUMBER ==="
+          done < <(jq -r '[.number, .branch, .title, .duration, .fmt, .clippy, .test, .build] | @tsv' /tmp/agent-publish/queue.jsonl)
+
+          exit "$FAILED"
+
+      - name: Agent metrics summary
+        if: always()
+        run: |
+          echo "### Agent metrics" >> "$GITHUB_STEP_SUMMARY"
+          scripts/agent/metrics.sh summary --file agent-metrics.json >> "$GITHUB_STEP_SUMMARY" || true
+
+      - name: Upload agent metrics
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: agent-metrics
+          path: agent-metrics.json
+          if-no-files-found: ignore

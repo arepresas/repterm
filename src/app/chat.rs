@@ -1,0 +1,1067 @@
+use super::exec_run::{ExecRun, PendingExec};
+use super::tools_turn::{
+    apply_permission, audit_file_call, call_command, clear_tool_turn, is_exec_call, new_tool_turn,
+    next_tool_action_with_policy, push_tool_results, settle_tool_turn, Grant, PendingFs,
+    PendingFsRequest, PermissionDecision, ToolAction, ToolTurn,
+};
+use super::App;
+use crate::exec::{self, ExecDecision, ExecPolicy};
+use crate::llm::{build_messages_with_exec, ChatMessage, LlmClient, Role, StreamUpdate};
+use crate::shell::history_entry_text;
+use crate::tools::{
+    exec_tool_definition, tool_definitions, ToolCall, ToolOutcome, ToolReply, ToolWorker,
+};
+use egui_term::BackendCommand;
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::Receiver;
+use std::sync::Arc;
+
+pub struct ChatState {
+    pub messages: Vec<ChatMessage>,
+    pub input: String,
+    pub partial: String,
+    pub error: Option<String>,
+    pub cancelled: bool,
+    pub cancel: Arc<AtomicBool>,
+    pub rx: Option<Receiver<StreamUpdate>>,
+    pub turn: Option<ToolTurn>,
+    pub pending_fs: Option<PendingFs>,
+    pub fs_worker: ToolWorker,
+    pub running_exec: Option<ExecRun>,
+    pub pending_exec: Option<PendingExec>,
+    pub pending_advance: bool,
+    pub pending_advance_since: Option<std::time::Instant>,
+    /// Set while the assistant is filling workflow parameters from repo state.
+    pub pending_workflow: Option<crate::workflows::Workflow>,
+}
+
+impl ChatState {
+    pub(super) fn new() -> Self {
+        Self {
+            messages: Vec::new(),
+            input: String::new(),
+            partial: String::new(),
+            error: None,
+            cancelled: false,
+            cancel: Arc::new(AtomicBool::new(false)),
+            rx: None,
+            turn: None,
+            pending_fs: None,
+            fs_worker: ToolWorker::new(),
+            running_exec: None,
+            pending_exec: None,
+            pending_advance: false,
+            pending_advance_since: None,
+            pending_workflow: None,
+        }
+    }
+}
+
+/// True when the stored tab/directory boundary no longer matches the active
+/// one, meaning every non-exec session grant must be dropped.
+fn grants_expired(
+    stored_raw: Option<&Path>,
+    stored_tab: Option<u64>,
+    raw: Option<&Path>,
+    tab: Option<u64>,
+) -> bool {
+    stored_raw != raw || stored_tab != tab
+}
+
+/// True when an approval card was opened for a different tab or directory than
+/// the one that is active now, so it must be treated as a denial.
+fn permission_is_stale(
+    turn_tab: Option<u64>,
+    turn_cwd: Option<&Path>,
+    active_tab: Option<u64>,
+    active_cwd: Option<&Path>,
+) -> bool {
+    match (turn_tab, turn_cwd) {
+        (Some(tab), Some(cwd)) => active_tab != Some(tab) || active_cwd != Some(cwd),
+        _ => true,
+    }
+}
+
+/// A background preview or execution result may only be applied to the same
+/// turn and active tab/directory that requested it.
+fn pending_context_is_stale(
+    pending_tab: u64,
+    pending_cwd: &Path,
+    turn_tab: Option<u64>,
+    turn_cwd: Option<&Path>,
+    active_tab: Option<u64>,
+    active_cwd: Option<&Path>,
+) -> bool {
+    turn_tab != Some(pending_tab)
+        || turn_cwd != Some(pending_cwd)
+        || permission_is_stale(Some(pending_tab), Some(pending_cwd), active_tab, active_cwd)
+}
+
+impl App {
+    /// Session grants are scoped to the tab and directory that produced them.
+    /// A `cd` or tab switch clears path grants so a grant cannot follow the
+    /// user into a different trust boundary. Exec command grants stay for the
+    /// rest of the process session, as documented.
+    pub(super) fn expire_tool_grants(&mut self) {
+        let raw = self.active_cwd().map(std::path::PathBuf::from);
+        let tab = self.tabs.active();
+        if !grants_expired(
+            self.allowed_tools_raw.as_deref(),
+            self.allowed_tools_tab,
+            raw.as_deref(),
+            tab,
+        ) {
+            return;
+        }
+        self.allowed_tools_raw = raw;
+        self.allowed_tools_tab = tab;
+        self.allowed_tools
+            .retain(|key| key.tool == crate::tools::ToolName::Exec);
+    }
+
+    pub(super) fn open_chat(&mut self, ctx: &egui::Context) {
+        self.tabs.set_chat_open(true);
+        self.chat_focus = true;
+        self.inline_agent_open = false;
+        self.picker = None;
+        self.history.palette.open = false;
+        ctx.request_repaint();
+    }
+
+    pub(super) fn close_chat(&mut self, ctx: &egui::Context) {
+        if self.chat.turn.is_some()
+            || self.chat.rx.is_some()
+            || self.chat.running_exec.is_some()
+            || self.chat.pending_exec.is_some()
+        {
+            self.cancel_chat(ctx);
+        }
+        self.tabs.set_chat_open(false);
+        self.chat_focus = false;
+        ctx.memory_mut(|m| m.surrender_focus(chat_composer_id()));
+        ctx.request_repaint();
+    }
+
+    pub(super) fn toggle_chat(&mut self, ctx: &egui::Context) {
+        if self.tabs.chat_open() {
+            self.close_chat(ctx);
+        } else {
+            self.open_chat(ctx);
+        }
+    }
+
+    pub(super) fn send_chat(&mut self, ctx: &egui::Context, focus_composer: bool) {
+        if self.chat.input.trim().is_empty()
+            || self.chat.rx.is_some()
+            || self.chat.running_exec.is_some()
+            || self.chat.pending_exec.is_some()
+        {
+            return;
+        }
+        self.expire_tool_grants();
+        // A permission dialog can leave a turn pending with no receiver. Settle
+        // it before starting another question so no tool call is left unanswered.
+        self.audit_pending_approval();
+        settle_tool_turn(
+            &mut self.chat,
+            "The user started another question, so it was not run.",
+        );
+        if self.settings.base_url.trim().is_empty() {
+            self.chat.error = Some("Configure the base URL in Settings".to_owned());
+            return;
+        }
+        if self.settings.model.trim().is_empty() {
+            self.chat.error = Some("Configure a model in Settings".to_owned());
+            return;
+        }
+        let turn = match new_tool_turn(
+            self.tabs.active(),
+            self.tabs.active_pane_id(),
+            self.active_cwd().as_deref(),
+        ) {
+            Ok(turn) => turn,
+            Err(err) => {
+                self.chat.error = Some(err);
+                return;
+            }
+        };
+        let input = std::mem::take(&mut self.chat.input);
+        self.chat.messages.push(ChatMessage::user(input.trim()));
+        self.chat.partial.clear();
+        self.chat.error = None;
+        self.chat.cancelled = false;
+        self.chat.pending_advance = false;
+        self.chat.pending_advance_since = None;
+        self.chat.turn = Some(turn);
+        self.spawn_chat_request(ctx);
+        if focus_composer {
+            self.chat_focus = true;
+        }
+        ctx.request_repaint();
+    }
+
+    pub(super) fn spawn_chat_request(&mut self, ctx: &egui::Context) {
+        let context = self.chat_context();
+        let agent_exec = self.settings.agent_exec;
+        let messages = build_messages_with_exec(&context, &self.chat.messages, agent_exec);
+        let mut client = LlmClient {
+            base_url: self.settings.base_url.clone(),
+            api_key: self.settings.api_key.clone(),
+            session_id: self
+                .settings
+                .send_session_id
+                .then(|| self.session_id.clone()),
+            cancel: Arc::new(AtomicBool::new(false)),
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.chat.rx = Some(rx);
+        let model = self.settings.model.clone();
+        let mut tools = tool_definitions();
+        if agent_exec {
+            tools.push(exec_tool_definition());
+        }
+        let repaint_ctx = ctx.clone();
+        let error_tx = tx.clone();
+        let submit = self.jobs.submit(move |cancel| {
+            client.cancel = cancel.clone();
+            // Repaint once per received batch instead of polling the channel
+            // every frame while the model is thinking or idle between tokens.
+            let result = client.stream_with_progress(&model, &messages, &tx, &tools, || {
+                repaint_ctx.request_repaint()
+            });
+            if cancel.load(Ordering::Relaxed) {
+                return;
+            }
+            if let Err(err) = result {
+                let _ = tx.send(StreamUpdate::Error(err));
+                repaint_ctx.request_repaint();
+            }
+        });
+        match submit {
+            Ok(handle) => self.chat.cancel = handle.flag(),
+            Err(err) => {
+                log::warn!("chat request not queued: {err}");
+                self.chat.cancel = Arc::new(AtomicBool::new(false));
+                let _ = error_tx.send(StreamUpdate::Error(format!(
+                    "Could not start chat request: {err}"
+                )));
+                ctx.request_repaint();
+            }
+        }
+        ctx.request_repaint();
+    }
+
+    pub(super) fn poll_chat(&mut self, ctx: &egui::Context) {
+        self.poll_fs_tools(ctx);
+        let Some(rx) = self.chat.rx.take() else {
+            return;
+        };
+        let mut finished = false;
+        let mut disconnected = false;
+        let mut tool_calls: Option<Vec<ToolCall>> = None;
+        loop {
+            match rx.try_recv() {
+                Ok(StreamUpdate::Delta(delta)) => self.chat.partial.push_str(&delta),
+                Ok(StreamUpdate::ToolCalls(calls)) => tool_calls = Some(calls),
+                Ok(StreamUpdate::Done) => {
+                    finished = true;
+                    break;
+                }
+                Ok(StreamUpdate::Error(err)) => {
+                    self.chat.error = Some(err);
+                    finished = true;
+                    break;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    disconnected = true;
+                    break;
+                }
+            }
+        }
+        if let Some(calls) = tool_calls {
+            if let Some(turn) = self.chat.turn.as_mut() {
+                turn.calls = calls;
+            }
+        }
+        if finished || disconnected {
+            let has_calls = self
+                .chat
+                .turn
+                .as_ref()
+                .is_some_and(|turn| !turn.calls.is_empty());
+            if finished && has_calls {
+                let calls = self
+                    .chat
+                    .turn
+                    .as_ref()
+                    .map(|turn| turn.calls.clone())
+                    .unwrap_or_default();
+                self.chat
+                    .messages
+                    .push(ChatMessage::assistant_tool_calls(calls));
+                self.chat.partial.clear();
+                if disconnected && self.chat.error.is_none() {
+                    self.chat.error = Some("The connection ended unexpectedly".to_owned());
+                }
+                if disconnected {
+                    settle_tool_turn(&mut self.chat, "The connection ended before this tool ran.");
+                    self.chat.cancelled = false;
+                    return;
+                }
+                self.advance_tools(ctx);
+                return;
+            }
+            if !self.chat.partial.is_empty() {
+                let partial = std::mem::take(&mut self.chat.partial);
+                self.chat.messages.push(ChatMessage::assistant(partial));
+            }
+            if disconnected && self.chat.error.is_none() {
+                self.chat.error = Some("The connection ended unexpectedly".to_owned());
+            }
+            self.chat.cancelled = false;
+            clear_tool_turn(&mut self.chat);
+        } else {
+            self.chat.rx = Some(rx);
+        }
+        if finished {
+            self.finish_workflow_fill(ctx);
+        } else if disconnected {
+            self.chat.pending_workflow = None;
+        }
+    }
+
+    pub(super) fn poll_fs_tools(&mut self, ctx: &egui::Context) {
+        let Some(pending) = self.chat.pending_fs.as_ref() else {
+            return;
+        };
+        let received = match pending.rx.try_recv() {
+            Ok(reply) => Some(reply),
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                ctx.request_repaint_after(std::time::Duration::from_millis(10));
+                return;
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => None,
+        };
+        let pending = self.chat.pending_fs.take().expect("pending fs checked");
+        match pending.request {
+            PendingFsRequest::Execute { call } => {
+                let result = match received {
+                    Some(ToolReply::Executed(result)) => result,
+                    Some(_) => Err("Filesystem worker returned an unexpected reply".to_owned()),
+                    None => Err("Filesystem worker is unavailable".to_owned()),
+                };
+                let outcome = result.unwrap_or_else(|err| ToolOutcome {
+                    call_id: call.id.clone(),
+                    content: format!("Error: {err}"),
+                    changed_path: None,
+                });
+                let active_tab = self.tabs.active();
+                let active_cwd = self
+                    .active_cwd()
+                    .and_then(|cwd| std::fs::canonicalize(cwd).ok());
+                let stale = pending_context_is_stale(
+                    pending.tab_id,
+                    &pending.cwd,
+                    self.chat.turn.as_ref().map(|turn| turn.tab_id),
+                    self.chat.turn.as_ref().map(|turn| turn.cwd.as_path()),
+                    active_tab,
+                    active_cwd.as_deref(),
+                );
+                if stale {
+                    if let Some(turn) = self.chat.turn.as_mut() {
+                        turn.stopped = true;
+                    }
+                    self.advance_tools(ctx);
+                    return;
+                }
+                if let Some(turn) = self.chat.turn.as_mut() {
+                    turn.outcomes.push(outcome);
+                    turn.next += 1;
+                }
+                self.advance_tools(ctx);
+            }
+            PendingFsRequest::Preview { mut request } => {
+                let result = match received {
+                    Some(ToolReply::Previewed(result)) => result,
+                    Some(_) => Err("Filesystem worker returned an unexpected reply".to_owned()),
+                    None => Err("Filesystem worker is unavailable".to_owned()),
+                };
+                let active_tab = self.tabs.active();
+                let active_cwd = self
+                    .active_cwd()
+                    .and_then(|cwd| std::fs::canonicalize(cwd).ok());
+                let stale = pending_context_is_stale(
+                    pending.tab_id,
+                    &pending.cwd,
+                    self.chat.turn.as_ref().map(|turn| turn.tab_id),
+                    self.chat.turn.as_ref().map(|turn| turn.cwd.as_path()),
+                    active_tab,
+                    active_cwd.as_deref(),
+                );
+                if stale {
+                    if let Some(turn) = self.chat.turn.as_mut() {
+                        audit_file_call(
+                            &request.call,
+                            &turn.cwd,
+                            ExecDecision::Deny,
+                            Some(&request.key.path),
+                        );
+                        turn.stopped = true;
+                    }
+                    self.advance_tools(ctx);
+                    return;
+                }
+                request.preview = Some(result);
+                let Some(turn) = self.chat.turn.as_mut() else {
+                    return;
+                };
+                turn.permission = Some(request);
+                ctx.request_repaint();
+            }
+        }
+    }
+
+    pub(super) fn advance_tools(&mut self, ctx: &egui::Context) {
+        if self.chat.running_exec.is_some() || self.chat.pending_fs.is_some() {
+            return;
+        }
+        let Some(mut turn) = self.chat.turn.take() else {
+            return;
+        };
+        let policy = ExecPolicy::from_config(&self.settings.exec_allowlist);
+        loop {
+            if turn.next >= turn.calls.len() {
+                break;
+            }
+            match next_tool_action_with_policy(&turn, &self.allowed_tools, &policy) {
+                ToolAction::Execute {
+                    call,
+                    grant,
+                    approved_path,
+                } => {
+                    turn.consume_once(&call, approved_path.as_deref());
+                    if is_exec_call(&call) {
+                        if !self.settings.agent_exec {
+                            turn.outcomes.push(ToolOutcome {
+                                call_id: call.id.clone(),
+                                content: "Agent execute mode is disabled; command not run."
+                                    .to_owned(),
+                                changed_path: None,
+                            });
+                            turn.next += 1;
+                            continue;
+                        }
+                        let Some(command) = call_command(&call) else {
+                            turn.outcomes.push(ToolOutcome {
+                                call_id: call.id.clone(),
+                                content: "Error: missing exec command".to_owned(),
+                                changed_path: None,
+                            });
+                            turn.next += 1;
+                            continue;
+                        };
+                        // Auto-approved commands run with the `command`
+                        // prefix so shell aliases or functions cannot shadow
+                        // the allowlisted name. Approved commands run exactly
+                        // as shown on the card.
+                        let decision_now = policy.evaluate(&command);
+                        let exec_text = if decision_now == ExecDecision::Allow {
+                            format!("command {command}")
+                        } else {
+                            command.clone()
+                        };
+                        match self.start_exec(&call, &exec_text, turn.pane_id, &turn.cwd) {
+                            Ok(mut run) => {
+                                let decision = if decision_now == ExecDecision::Allow {
+                                    ExecDecision::Allow
+                                } else if grant == Grant::Session {
+                                    ExecDecision::SessionAllow
+                                } else {
+                                    ExecDecision::Approve
+                                };
+                                exec::audit(&command, &run.cwd, decision, policy.risk(&command));
+                                run.original_command = Some(command);
+                                self.chat.running_exec = Some(run);
+                                turn.next += 1;
+                                self.chat.turn = Some(turn);
+                                ctx.request_repaint();
+                                return;
+                            }
+                            Err(err) => {
+                                turn.outcomes.push(ToolOutcome {
+                                    call_id: call.id.clone(),
+                                    content: format!("Error: {err}"),
+                                    changed_path: None,
+                                });
+                                turn.next += 1;
+                            }
+                        }
+                    } else {
+                        let decision = match grant {
+                            Grant::None => ExecDecision::Allow,
+                            Grant::Once => ExecDecision::Approve,
+                            Grant::Session => ExecDecision::SessionAllow,
+                        };
+                        audit_file_call(&call, &turn.cwd, decision, approved_path.as_deref());
+                        let (rx, cancel) = self.chat.fs_worker.execute_approved(
+                            call.clone(),
+                            turn.cwd.clone(),
+                            std::env::var("HOME").ok(),
+                            approved_path.clone(),
+                        );
+                        self.chat.pending_fs = Some(PendingFs {
+                            request: PendingFsRequest::Execute { call },
+                            rx,
+                            cancel,
+                            tab_id: turn.tab_id,
+                            cwd: turn.cwd.clone(),
+                        });
+                        self.chat.turn = Some(turn);
+                        ctx.request_repaint();
+                        return;
+                    }
+                }
+                ToolAction::Deny { call, reason } => {
+                    if is_exec_call(&call) {
+                        if let Some(command) = call_command(&call) {
+                            exec::audit(
+                                &command,
+                                &turn.cwd,
+                                ExecDecision::Deny,
+                                policy.risk(&command),
+                            );
+                        }
+                    } else {
+                        audit_file_call(&call, &turn.cwd, ExecDecision::Deny, None);
+                    }
+                    turn.outcomes.push(ToolOutcome {
+                        call_id: call.id.clone(),
+                        content: format!("Denied: {reason}"),
+                        changed_path: None,
+                    });
+                    turn.next += 1;
+                }
+                ToolAction::Ask(request) => {
+                    if !is_exec_call(&request.call) {
+                        audit_file_call(
+                            &request.call,
+                            &turn.cwd,
+                            ExecDecision::Prompt,
+                            Some(&request.key.path),
+                        );
+                    }
+                    if request.key.tool.is_write() {
+                        let (rx, cancel) = self.chat.fs_worker.preview_approved(
+                            request.call.clone(),
+                            turn.cwd.clone(),
+                            std::env::var("HOME").ok(),
+                            Some(request.key.path.clone()),
+                        );
+                        self.chat.pending_fs = Some(PendingFs {
+                            request: PendingFsRequest::Preview { request },
+                            rx,
+                            cancel,
+                            tab_id: turn.tab_id,
+                            cwd: turn.cwd.clone(),
+                        });
+                        self.chat.turn = Some(turn);
+                        ctx.request_repaint();
+                        return;
+                    }
+                    turn.permission = Some(request);
+                    self.chat.turn = Some(turn);
+                    ctx.request_repaint();
+                    return;
+                }
+                ToolAction::Finish => break,
+            }
+        }
+        push_tool_results(
+            &mut self.chat,
+            &turn,
+            "The user denied this operation; the rest of the round was not run.",
+        );
+        if turn.round >= self.settings.max_tool_rounds() {
+            self.chat.messages.push(ChatMessage::assistant(format!(
+                "Reached the limit of {} tool rounds.",
+                self.settings.max_tool_rounds()
+            )));
+            return;
+        }
+        turn.round += 1;
+        turn.calls.clear();
+        turn.outcomes.clear();
+        turn.next = 0;
+        turn.permission = None;
+        turn.once_allowed.clear();
+        turn.stopped = false;
+        self.chat.turn = Some(turn);
+        self.spawn_chat_request(ctx);
+    }
+
+    pub(super) fn resolve_permission(&mut self, decision: PermissionDecision, ctx: &egui::Context) {
+        // A card can stay open after a tab or directory change. The grant it
+        // would create belongs to the old trust boundary, so treat the stale
+        // approval as a denial instead of inserting it after the clear.
+        let active_tab = self.tabs.active();
+        let active_cwd = self
+            .active_cwd()
+            .and_then(|cwd| std::fs::canonicalize(cwd).ok());
+        let stale = self.chat.turn.as_ref().is_none_or(|turn| {
+            permission_is_stale(
+                Some(turn.tab_id),
+                Some(turn.cwd.as_path()),
+                active_tab,
+                active_cwd.as_deref(),
+            )
+        });
+        let decision = if stale {
+            PermissionDecision::Deny
+        } else {
+            decision
+        };
+        {
+            let Some(turn) = self.chat.turn.as_mut() else {
+                return;
+            };
+            if decision == PermissionDecision::Deny {
+                if let Some(request) = turn.permission.as_ref() {
+                    if is_exec_call(&request.call) {
+                        if let Some(command) = call_command(&request.call) {
+                            let policy = ExecPolicy::from_config(&self.settings.exec_allowlist);
+                            exec::audit(
+                                &command,
+                                &turn.cwd,
+                                ExecDecision::Deny,
+                                policy.risk(&command),
+                            );
+                        }
+                    } else {
+                        audit_file_call(
+                            &request.call,
+                            &turn.cwd,
+                            ExecDecision::Deny,
+                            Some(&request.key.path),
+                        );
+                    }
+                }
+            }
+            apply_permission(turn, &mut self.allowed_tools, decision);
+        }
+        self.advance_tools(ctx);
+    }
+
+    /// A pending approval card dropped without a decision (chat closed,
+    /// new question, disconnect) is an implicit Deny and must be audited.
+    fn audit_pending_approval(&mut self) {
+        if let Some(turn) = self.chat.turn.as_ref() {
+            if let Some(request) = turn.permission.as_ref() {
+                if is_exec_call(&request.call) {
+                    if let Some(command) = call_command(&request.call) {
+                        let policy = ExecPolicy::from_config(&self.settings.exec_allowlist);
+                        exec::audit(
+                            &command,
+                            &turn.cwd,
+                            ExecDecision::Deny,
+                            policy.risk(&command),
+                        );
+                    }
+                } else {
+                    audit_file_call(
+                        &request.call,
+                        &turn.cwd,
+                        ExecDecision::Deny,
+                        Some(&request.key.path),
+                    );
+                }
+            }
+            if let Some(PendingFsRequest::Preview { request }) = self
+                .chat
+                .pending_fs
+                .as_ref()
+                .map(|pending| &pending.request)
+            {
+                audit_file_call(
+                    &request.call,
+                    &turn.cwd,
+                    ExecDecision::Deny,
+                    Some(&request.key.path),
+                );
+            }
+        }
+    }
+
+    pub(super) fn cancel_chat(&mut self, ctx: &egui::Context) {
+        self.chat.pending_advance = false;
+        self.chat.pending_advance_since = None;
+        self.chat.pending_workflow = None;
+        self.audit_pending_approval();
+        if let Some(pending) = self.chat.pending_fs.take() {
+            pending.cancel();
+        }
+        if let Some(pending) = self.chat.pending_exec.take() {
+            let policy = ExecPolicy::from_config(&self.settings.exec_allowlist);
+            exec::audit(
+                &pending.command,
+                &pending.cwd,
+                ExecDecision::Deny,
+                policy.risk(&pending.command),
+            );
+        }
+        if let Some(run) = self.chat.running_exec.take() {
+            if let Some(pane) = self.tabs.pane_mut(run.pane_id) {
+                // Ctrl+C interrupts the foreground PTY child so cancelling the
+                // turn cannot leave the approved command running in the tab.
+                pane.backend.process_command(BackendCommand::Write(vec![3]));
+            }
+            let command = run.original_command.as_deref().unwrap_or(&run.command);
+            exec::audit(
+                command,
+                &run.cwd,
+                ExecDecision::Cancel,
+                ExecPolicy::from_config(&self.settings.exec_allowlist).risk(command),
+            );
+            if run.from_tool_call {
+                if let Some(turn) = self.chat.turn.as_mut() {
+                    turn.outcomes.push(ToolOutcome {
+                        call_id: run.call_id,
+                        content: "Cancelled by the user; the command was interrupted.".to_owned(),
+                        changed_path: None,
+                    });
+                }
+            }
+        }
+        settle_tool_turn(
+            &mut self.chat,
+            "The user cancelled this tool, so it was not run.",
+        );
+        let Some(rx) = self.chat.rx.take() else {
+            self.chat.cancelled = true;
+            ctx.request_repaint();
+            return;
+        };
+        self.chat.cancel.store(true, Ordering::Relaxed);
+        while let Ok(update) = rx.try_recv() {
+            if let StreamUpdate::Delta(delta) = update {
+                self.chat.partial.push_str(&delta);
+            }
+        }
+        if !self.chat.partial.is_empty() {
+            let partial = std::mem::take(&mut self.chat.partial);
+            self.chat.messages.push(ChatMessage::assistant(partial));
+        }
+        self.chat.cancelled = true;
+        ctx.request_repaint();
+    }
+
+    pub(super) fn retry_chat(&mut self, ctx: &egui::Context) {
+        self.chat.error = None;
+        self.chat.cancelled = false;
+        let Some(index) = self
+            .chat
+            .messages
+            .iter()
+            .rposition(|message| matches!(message.role, Role::User))
+        else {
+            return;
+        };
+        let content = self.chat.messages[index].content.clone();
+        self.chat.messages.truncate(index);
+        self.chat.input = content;
+        self.send_chat(ctx, true);
+    }
+
+    pub(super) fn submit_inline_question(&mut self, typed: &str, ctx: &egui::Context) {
+        let question = typed
+            .trim()
+            .strip_prefix('!')
+            .unwrap_or(typed.trim())
+            .trim();
+        if question.is_empty() {
+            return;
+        }
+        if let Some(name) = question.strip_prefix("workflow ").map(str::trim) {
+            if self.chat.rx.is_some()
+                || self.chat.running_exec.is_some()
+                || self.chat.pending_exec.is_some()
+            {
+                self.chat.error = Some("An agent response is already in progress".to_owned());
+                return;
+            }
+            self.inline_agent_open = true;
+            self.agent_pane = self.tabs.active_pane_id();
+            self.agent_output_committed = false;
+            self.agent_typed = typed.trim().to_owned();
+            let entry = history_entry_text(typed.trim());
+            if self.agent_history.last() != Some(&entry) {
+                self.agent_history.push(entry);
+            }
+            self.start_workflow_fill(name, ctx);
+            return;
+        }
+        self.chat.pending_workflow = None;
+        if self.chat.rx.is_some()
+            || self.chat.running_exec.is_some()
+            || self.chat.pending_exec.is_some()
+        {
+            self.chat.error = Some("An agent response is already in progress".to_owned());
+            return;
+        }
+        self.inline_agent_open = true;
+        self.agent_pane = self.tabs.active_pane_id();
+        self.agent_output_committed = false;
+        self.agent_typed = typed.trim().to_owned();
+        self.chat.input = question.to_owned();
+        let entry = history_entry_text(typed.trim());
+        if self.agent_history.last() != Some(&entry) {
+            self.agent_history.push(entry);
+        }
+        self.send_chat(ctx, false);
+    }
+
+    pub(super) fn commit_agent_output(&mut self) {
+        if !should_commit_agent_output(
+            self.agent_output_committed,
+            self.chat.rx.is_some(),
+            self.agent_typed.is_empty(),
+            self.chat.turn.is_some(),
+        ) {
+            return;
+        }
+        let answer = if let Some(error) = &self.chat.error {
+            error.clone()
+        } else if !self.chat.partial.is_empty() {
+            self.chat.partial.clone()
+        } else {
+            self.chat
+                .messages
+                .iter()
+                .rev()
+                .find(|message| message.role == Role::Assistant)
+                .map(|message| message.content.clone())
+                .unwrap_or_default()
+        };
+        let mut output = String::new();
+        output.push_str(&self.agent_typed);
+        output.push_str("\r\n");
+        for line in answer.lines() {
+            output.push_str(&visible_terminal_line(line));
+            output.push_str("\r\n");
+        }
+        if let Some(pane) = self.agent_pane.and_then(|id| self.tabs.pane_mut(id)) {
+            pane.backend
+                .inject_output_preserving_prompt(output.as_bytes());
+        }
+        self.agent_output_committed = true;
+        self.inline_agent_open = false;
+        self.agent_conversation = true;
+    }
+
+    pub(super) fn submit_chat(&mut self, ctx: &egui::Context) {
+        let text = self.chat.input.trim().to_owned();
+        if text.is_empty() {
+            return;
+        }
+        if is_bare_bang(&text) {
+            self.chat.input.clear();
+            self.close_chat(ctx);
+            return;
+        }
+        if let Some(name) = text.strip_prefix("!workflow ").map(str::trim) {
+            self.start_workflow_fill(name, ctx);
+            return;
+        }
+        self.chat.pending_workflow = None;
+        if text.starts_with('!') {
+            if text.contains(['\n', '\r']) {
+                self.chat.error = Some("! commands must fit on one line".to_owned());
+                return;
+            }
+            if let Some(command) = bang_command(&text) {
+                self.run_bang(command, ctx);
+                return;
+            }
+        }
+        self.send_chat(ctx, true);
+    }
+
+    /// Runs an assistant code block through the command policy. This keeps the
+    /// code-block Execute button from bypassing the denylist or approval card.
+    pub(super) fn run_after_policy(&mut self, command: &str, ctx: &egui::Context) {
+        if self.chat.running_exec.is_some()
+            || self.chat.pending_exec.is_some()
+            || self.chat.rx.is_some()
+            || self.chat.turn.is_some()
+        {
+            self.chat.error = Some("Wait for the current chat turn to finish".to_owned());
+            ctx.request_repaint();
+            return;
+        }
+        if let Some(reason) = exec::command_error(command) {
+            self.chat.error = Some(format!("Commands must be a single line: {reason}"));
+            ctx.request_repaint();
+            return;
+        }
+        let Some(pane_id) = self.tabs.active_pane_id() else {
+            self.chat.error = Some("No active pane to run the command".to_owned());
+            ctx.request_repaint();
+            return;
+        };
+        let policy = ExecPolicy::from_config(&self.settings.exec_allowlist);
+        let cwd = self
+            .active_cwd()
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
+        let cwd = std::fs::canonicalize(&cwd).unwrap_or(cwd);
+        match policy.evaluate(command) {
+            ExecDecision::Allow => {
+                let pending = PendingExec {
+                    command: command.to_owned(),
+                    cwd,
+                    pane_id,
+                };
+                if let Err(err) = self.start_code_block_exec(pending, ExecDecision::Allow, ctx) {
+                    self.chat.error = Some(err);
+                    ctx.request_repaint();
+                }
+            }
+            ExecDecision::Prompt => {
+                self.chat.pending_exec = Some(PendingExec {
+                    command: command.to_owned(),
+                    cwd,
+                    pane_id,
+                });
+                ctx.request_repaint();
+            }
+            ExecDecision::Deny => {
+                exec::audit(command, &cwd, ExecDecision::Deny, policy.risk(command));
+                self.chat.error = Some(format!(
+                    "Command blocked: {}",
+                    exec::deny_reason(command).unwrap_or("denied by policy")
+                ));
+                ctx.request_repaint();
+            }
+            ExecDecision::Cancel | ExecDecision::Approve | ExecDecision::SessionAllow => {}
+        }
+    }
+
+    pub(super) fn deny_pending_exec(&mut self, ctx: &egui::Context) {
+        if let Some(pending) = self.chat.pending_exec.take() {
+            let policy = ExecPolicy::from_config(&self.settings.exec_allowlist);
+            exec::audit(
+                &pending.command,
+                &pending.cwd,
+                ExecDecision::Deny,
+                policy.risk(&pending.command),
+            );
+            self.chat.error = Some("Command denied".to_owned());
+            ctx.request_repaint();
+        }
+    }
+
+    pub(super) fn run_bang(&mut self, command: &str, ctx: &egui::Context) {
+        // Manual `!command` is independent of an in-flight model reply.
+        // Only a running or pending agent exec must block it.
+        if self.chat.running_exec.is_some() || self.chat.pending_exec.is_some() {
+            self.chat.error = Some("Wait for the current chat turn to finish".to_owned());
+            ctx.request_repaint();
+            return;
+        }
+        let Ok(id) = command_target(self.tabs.active()) else {
+            self.chat.error = Some("No active tab to run the command".to_owned());
+            return;
+        };
+        let Some(tab) = self.tabs.tab_mut(id) else {
+            self.chat.error = Some("No active tab to run the command".to_owned());
+            return;
+        };
+        tab.backend_mut()
+            .process_command(BackendCommand::Write(format!("{command}\n").into_bytes()));
+        self.tabs.start_chat_task(id, command.to_owned());
+        self.chat.input.clear();
+        self.chat
+            .messages
+            .push(ChatMessage::user(format!("!{command}")));
+        self.chat.error = None;
+        self.close_chat(ctx);
+        ctx.request_repaint();
+    }
+
+    pub(super) fn insert_command(&mut self, text: &str, ctx: &egui::Context) {
+        if self.chat.running_exec.is_some() || self.chat.pending_exec.is_some() {
+            self.chat.error = Some("An agent command is still running".to_owned());
+            ctx.request_repaint();
+            return;
+        }
+        let Ok(id) = command_target(self.tabs.active()) else {
+            self.chat.error = Some("No active tab to insert the command".to_owned());
+            return;
+        };
+        if let Some(tab) = self.tabs.tab_mut(id) {
+            tab.backend_mut()
+                .process_command(BackendCommand::Write(text.as_bytes().to_vec()));
+        }
+        self.close_chat(ctx);
+        ctx.request_repaint();
+    }
+    pub(super) fn inline_agent_lines(&self) -> Vec<String> {
+        if !self.inline_agent_open {
+            return Vec::new();
+        }
+        if self.chat.rx.is_some() && self.chat.partial.is_empty() {
+            return vec!["…".to_owned()];
+        }
+        if !self.chat.partial.is_empty() {
+            return self.chat.partial.lines().map(str::to_owned).collect();
+        }
+        if let Some(error) = &self.chat.error {
+            return vec![error.clone()];
+        }
+        self.chat
+            .messages
+            .iter()
+            .rev()
+            .find(|message| message.role == Role::Assistant)
+            .map(|message| message.content.lines().map(str::to_owned).collect())
+            .unwrap_or_default()
+    }
+}
+
+pub(super) fn chat_composer_id() -> egui::Id {
+    egui::Id::unique("chat_composer_input")
+}
+pub fn bang_command(input: &str) -> Option<&str> {
+    let command = input.strip_prefix('!')?.trim();
+    if command.is_empty() || command.contains(['\n', '\r']) {
+        None
+    } else {
+        Some(command)
+    }
+}
+
+fn visible_terminal_line(line: &str) -> String {
+    line.chars()
+        .filter(|ch| *ch == '\t' || !ch.is_control())
+        .collect()
+}
+
+fn is_bare_bang(input: &str) -> bool {
+    input.trim() == "!"
+}
+
+fn command_target(active: Option<u64>) -> Result<u64, ()> {
+    active.ok_or(())
+}
+fn should_commit_agent_output(
+    committed: bool,
+    streaming: bool,
+    typed_empty: bool,
+    turn_pending: bool,
+) -> bool {
+    !committed && !streaming && !typed_empty && !turn_pending
+}
+
+#[cfg(test)]
+mod tests;

@@ -1,0 +1,24 @@
+# typos configuration for repterm.
+#
+# Run locally with `typos` (cargo install typos-cli --locked). The CI `typos`
+# job is maintainer-owned because agents cannot edit `.github/workflows/*`.
+
+[files]
+extend-exclude = [
+  "Cargo.lock",
+  "target",
+  "vendor",
+  "assets",
+]
+
+[default]
+locale = "en"
+
+[default.extend-words]
+nto = "nto"  # target_os = "nto" (QNX) in cfg gates
+# Test fixture in src/history.rs suggest() ("echo caf"): a truncated word
+# used to exercise prefix suggestions, not prose.
+caf = "caf"
+# PDF specification names used by the `read_pdf` stream scanner.
+Flate = "Flate"
+Parms = "Parms"

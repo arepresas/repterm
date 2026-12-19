@@ -1,0 +1,441 @@
+name: agent-fix-review
+
+on:
+  workflow_run: # zizmor: ignore[dangerous-triggers] -- job if requires success conclusion and head_repository == this repo
+    workflows:
+      - agent-review
+    types:
+      - completed
+  issue_comment: # zizmor: ignore[dangerous-triggers] -- job if requires MEMBER/OWNER/COLLABORATOR author_association and exact /fix-review body
+    types:
+      - created
+  workflow_dispatch:
+    inputs:
+      pr_number:
+        description: PR number to auto-fix
+        required: true
+        type: string
+      max_attempts:
+        description: Max fix iterations (1-5)
+        required: false
+        default: "5"
+        type: string
+
+permissions: {}
+
+jobs:
+  resolve:
+    # Members/owners/collaborators only for /fix-review. workflow_run only on success from this repo.
+    if: >
+      github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'issue_comment' &&
+        github.event.issue.pull_request != null &&
+        github.event.comment.body == '/fix-review' &&
+        contains(fromJSON('["MEMBER","OWNER","COLLABORATOR"]'), github.event.comment.author_association)) ||
+      (github.event_name == 'workflow_run' &&
+        github.event.workflow_run.conclusion == 'success' &&
+        github.event.workflow_run.head_repository.full_name == github.repository)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      actions: read
+      contents: read
+      pull-requests: read
+    defaults:
+      run:
+        shell: bash
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      GH_REPO: ${{ github.repository }}
+      DISPATCH_PR: ${{ inputs.pr_number }}
+    outputs:
+      pr_number: ${{ steps.resolve.outputs.pr_number }}
+      reviewed_sha: ${{ steps.resolve.outputs.reviewed_sha }}
+    steps:
+      - name: Resolve PR and reviewed commit
+        id: resolve
+        run: |
+          set -euo pipefail
+
+          gh_api() {
+            gh api -H "X-GitHub-Api-Version: 2026-03-10" "$@"
+          }
+
+          PR_NUMBER=""
+          REVIEWED_SHA=""
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            PR_NUMBER="${DISPATCH_PR:-}"
+          elif [ "${{ github.event_name }}" = "issue_comment" ]; then
+            PR_NUMBER="${{ github.event.issue.number }}"
+          elif [ "${{ github.event_name }}" = "workflow_run" ]; then
+            # A workflow_run chained after agent-review has no pull_requests
+            # association and its head_sha is the default-branch tip. Require
+            # the trusted agent-review result artifact; only use payload data
+            # for a direct pull_request-triggered review run.
+            RUN_ID="$(jq -r '.workflow_run.id // empty' "$GITHUB_EVENT_PATH")"
+            if [ -n "$RUN_ID" ]; then
+              TARGET_DIR="$(mktemp -d /tmp/review-target.XXXXXX)"
+              if gh run download "$RUN_ID" --repo "$GITHUB_REPOSITORY" --name agent-review-result --dir "$TARGET_DIR" >/dev/null 2>&1; then
+                if [ -s "$TARGET_DIR/pr_number" ]; then
+                  PR_NUMBER="$(tr -dc '0-9' < "$TARGET_DIR/pr_number" | head -c 20)"
+                fi
+                if [ -s "$TARGET_DIR/reviewed_sha" ]; then
+                  REVIEWED_SHA="$(tr -d '[:space:]' < "$TARGET_DIR/reviewed_sha")"
+                fi
+              fi
+            fi
+            if ! [[ "$PR_NUMBER" =~ ^[0-9]+$ ]]; then
+              PAYLOAD_PR="$(jq -r '.workflow_run.pull_requests[0].number // empty' "$GITHUB_EVENT_PATH")"
+              if [[ "$PAYLOAD_PR" =~ ^[0-9]+$ ]]; then
+                PR_NUMBER="$PAYLOAD_PR"
+              fi
+            fi
+            if [ -z "$REVIEWED_SHA" ] && [[ "$PR_NUMBER" =~ ^[0-9]+$ ]]; then
+              REVIEWED_SHA="$(jq -r '.workflow_run.head_sha // empty' "$GITHUB_EVENT_PATH")"
+            fi
+            if ! [[ "$PR_NUMBER" =~ ^[0-9]+$ ]] && [ -n "$REVIEWED_SHA" ]; then
+              # commits/{sha}/pulls also returns merged/closed PRs: keep only an
+              # open PR whose head is the exact commit that was reviewed.
+              PR_NUMBER="$(gh_api "repos/$GITHUB_REPOSITORY/commits/$REVIEWED_SHA/pulls" \
+                | jq -r --arg sha "$REVIEWED_SHA" \
+                    '[.[] | select(.state == "open" and .head.sha == $sha)][0].number // empty' \
+                || true)"
+            fi
+          fi
+
+          if ! [[ "$PR_NUMBER" =~ ^[0-9]+$ ]]; then
+            echo "No numeric PR number resolved"
+            exit 0
+          fi
+          echo "pr_number=$PR_NUMBER" >> "$GITHUB_OUTPUT"
+          echo "reviewed_sha=$REVIEWED_SHA" >> "$GITHUB_OUTPUT"
+
+  fix:
+    needs: resolve
+    if: needs.resolve.outputs.pr_number != ''
+    concurrency:
+      group: agent-fix-review-${{ needs.resolve.outputs.pr_number }}
+      cancel-in-progress: false
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: write
+      pull-requests: write
+      issues: write
+      actions: read
+      checks: read
+    defaults:
+      run:
+        shell: bash
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      AGENT_PAT_CONFIGURED: ${{ secrets.AGENT_PAT != '' }}
+      OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
+      MODEL_SELECTOR: ${{ vars.OPENCODE_MODEL_SELECTOR }}
+      HOME: /tmp
+      XDG_CONFIG_HOME: /tmp/opencode-config
+      OPENCODE_DISABLE_PROJECT_CONFIG: "1"
+      OPENCODE_DISABLE_EXTERNAL_SKILLS: "1"
+      OPENCODE_DISABLE_CLAUDE_CODE_SKILLS: "1"
+      PR_NUMBER: ${{ needs.resolve.outputs.pr_number }}
+      REVIEWED_SHA: ${{ needs.resolve.outputs.reviewed_sha }}
+      DISPATCH_MAX: ${{ inputs.max_attempts }}
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Warn when AGENT_PAT is missing
+        if: env.AGENT_PAT_CONFIGURED == 'false'
+        run: echo "::warning::AGENT_PAT is unset; falling back to GITHUB_TOKEN. Pushes will not trigger downstream workflows."
+
+      - name: Setup OpenCode CLI
+        run: |
+          set -euo pipefail
+          npm install --global @opencode/cli@2.4.2
+          opencode --version
+          if [ -z "${MODEL_SELECTOR:-}" ]; then
+            echo "::error::OPENCODE_MODEL_SELECTOR repository variable is unset"
+            exit 1
+          fi
+          opencode --standalone models | grep -Fq "$MODEL_SELECTOR"
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: 1.99.1
+          components: rustfmt, clippy
+
+      - name: Fix review findings
+        run: |
+          set -euo pipefail
+
+          gh_api() {
+            gh api -H "X-GitHub-Api-Version: 2026-03-10" "$@"
+          }
+
+          fetch_review() {
+            # 1. Last automated review from github-actions[bot].
+            gh_api "repos/$GITHUB_REPOSITORY/issues/$PR_NUMBER/comments" --paginate --slurp \
+              | jq -r '(add // []) | map(select(
+                  .user.login == "github-actions[bot]" and
+                  (.body | startswith("## Automated Code Review"))
+                )) | last | .body // ""' > /tmp/review-auto.md || true
+            # 2. Human submitted PR reviews (REQUEST_CHANGES / COMMENTED, collaborators only).
+            # Outside collaborators and forks are ignored by author_association filter.
+            gh_api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER/reviews" --paginate --slurp \
+              | jq -r '(add // [])
+                | map(select(
+                  (.author_association as $a | ["MEMBER","OWNER","COLLABORATOR"] | index($a)) and
+                  (.state == "CHANGES_REQUESTED" or .state == "COMMENTED") and
+                  ((.body // "") | length > 0) and
+                  .user.login != "github-actions[bot]"
+                ))
+                | sort_by(.submitted_at) | .[-10:]
+                | map("- @\(.user.login) [\(.state) \(.submitted_at) commit=\(.commit_id)]:\n\(.body)")
+                | join("\n\n")' > /tmp/review-human.md || true
+            # 3. Inline review comments (collaborators only, ignore outsiders).
+            gh_api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER/comments" --paginate --slurp \
+              | jq -r '(add // [])
+                | map(select(
+                  (.author_association as $a | ["MEMBER","OWNER","COLLABORATOR"] | index($a)) and
+                  ((.body // "") | length > 0) and
+                  .user.login != "github-actions[bot]"
+                ))
+                | sort_by(.created_at) | .[-20:]
+                | map("- `\(.path):\(.line // .original_line)` @\(.user.login) [\(.created_at)]:\n\(.body)")
+                | join("\n\n")' > /tmp/review-inline.md || true
+            {
+              echo "# Automated review"
+              cat /tmp/review-auto.md 2>/dev/null || true
+              echo ""
+              echo "# Human PR reviews (CHANGES_REQUESTED/COMMENTED, collaborators only)"
+              cat /tmp/review-human.md 2>/dev/null || true
+              echo ""
+              echo "# Inline review comments (collaborators only)"
+              cat /tmp/review-inline.md 2>/dev/null || true
+            } > /tmp/review.md
+            if [ ! -s /tmp/review.md ] || ! grep -q '[^[:space:]]' /tmp/review.md; then
+              echo "No automated or human review body. Use diff and failing checks." > /tmp/review.md
+            fi
+          }
+
+          echo "Fixing PR #$PR_NUMBER"
+          echo "Reviewed commit: ${REVIEWED_SHA:-unknown}"
+
+          MAX_ATTEMPTS="${DISPATCH_MAX:-5}"
+          case "$MAX_ATTEMPTS" in
+            1|2|3|4|5) ;;
+            *) MAX_ATTEMPTS=5 ;;
+          esac
+
+          PR_JSON="$(gh_api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER" --jq .)"
+          HEAD_REPO="$(jq -r '.head.repo.full_name' <<<"$PR_JSON")"
+          HEAD_REF="$(jq -r '.head.ref' <<<"$PR_JSON")"
+          PR_STATE="$(jq -r '.state' <<<"$PR_JSON")"
+          PR_SHA="$(jq -r '.head.sha' <<<"$PR_JSON")"
+          echo "Head: $HEAD_REPO $HEAD_REF ($PR_STATE, $PR_SHA)"
+
+          if [ "$PR_STATE" != "open" ]; then
+            echo "PR #$PR_NUMBER is $PR_STATE: auto-fix skipped"
+            exit 0
+          fi
+
+          # Never fix a PR whose head moved past the reviewed commit.
+          if [ -n "$REVIEWED_SHA" ] && [ "$PR_SHA" != "$REVIEWED_SHA" ]; then
+            echo "Reviewed commit $REVIEWED_SHA is not the head of PR #$PR_NUMBER ($PR_SHA): exit"
+            exit 0
+          fi
+
+
+          # Exclude forks before any checkout or agent run.
+          if [ "$HEAD_REPO" != "$GITHUB_REPOSITORY" ]; then
+            echo "Fork PR: auto-fix is same-repo only; exit"
+            exit 0
+          fi
+
+          # Global cap across workflow runs. One push per run.
+          FIX_COMMITS="$(gh pr view "$PR_NUMBER" --json commits \
+            --jq '.commits[].messageHeadline' \
+            | grep -cF "fix(ci): code-review pr-${PR_NUMBER} attempt-" || true)"
+          if [ "$FIX_COMMITS" -ge "$MAX_ATTEMPTS" ]; then
+            echo "Global auto-fix cap reached ($FIX_COMMITS/$MAX_ATTEMPTS)"
+            exit 0
+          fi
+          NEXT_ATTEMPT=$((FIX_COMMITS + 1))
+          echo "Next attempt $NEXT_ATTEMPT/$MAX_ATTEMPTS"
+
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git fetch origin "$HEAD_REF" --depth=1
+          git checkout -B "$HEAD_REF" "origin/$HEAD_REF"
+
+          fetch_review
+
+          # Skip only when automated review approves AND no human findings exist.
+          # Templates emit "## Verdict\n\nApprove"; legacy marker "VERDICT: APPROVE" kept for compat.
+          if [ "${{ github.event_name }}" = "workflow_run" ] && \
+            grep -Eq '^VERDICT: APPROVE$|^Approve$' /tmp/review-auto.md 2>/dev/null && \
+            [ -z "$(tr -d '[:space:]' < /tmp/review-human.md 2>/dev/null)" ] && \
+            [ -z "$(tr -d '[:space:]' < /tmp/review-inline.md 2>/dev/null)" ]; then
+            echo "Review approves, checking CI status"
+            if [ -z "$(gh pr view "$PR_NUMBER" --json statusCheckRollup --jq '.statusCheckRollup[] | select(.conclusion != "SUCCESS" and .conclusion != "SKIPPED" and .conclusion != "NEUTRAL") | .name')" ]; then
+              echo "Checks pass, nothing to fix"
+              exit 0
+            fi
+          fi
+
+          OPENCODE_CONFIG_CONTENT="$(jq -nc --arg sid "ses_agent_fix_${PR_NUMBER}_${NEXT_ATTEMPT}" --arg model "$MODEL_SELECTOR" '{
+            "$schema": "https://opencode.ai/config.json",
+            "model": $model,
+            "providers": {
+              "opencode-go": {
+                "headers": {
+                  "x-opencode-session": $sid
+                }
+              }
+            },
+            "permissions": {
+              "edit": {
+                ".env*": "deny",
+                ".github/workflows/*": "deny"
+              },
+              "external_directory": "deny",
+              "webfetch": "deny",
+              "websearch": "deny",
+              "subagent": "deny",
+              "shell": {
+                "git push": "deny",
+                "git commit": "deny",
+                "git merge": "deny",
+                "git pull": "deny",
+                "gh": "deny",
+                "curl": "deny",
+                "wget": "deny",
+                "npm": "deny",
+                "npx": "deny",
+                "pnpm": "deny",
+                "yarn": "deny",
+                "bun": "deny",
+                "sudo": "deny",
+                "rm": "deny",
+                "dd": "deny",
+                "mkfs": "deny",
+                "shutdown": "deny",
+                "reboot": "deny",
+                "poweroff": "deny",
+                "halt": "deny",
+                "> /dev/": "deny"
+              }
+            }
+          }')"
+          export OPENCODE_CONFIG_CONTENT
+
+          : > /tmp/validate.log
+          PUSHED="false"
+
+          echo "=== Attempt $NEXT_ATTEMPT/$MAX_ATTEMPTS ==="
+          gh pr diff "$PR_NUMBER" > /tmp/diff.txt || true
+          head -4000 /tmp/diff.txt > /tmp/diff-cut.txt
+          # statusCheckRollup works on all gh versions; pr checks --json does not.
+          gh pr view "$PR_NUMBER" --json statusCheckRollup --jq '.statusCheckRollup | map({name: .name, state: (.conclusion // .status), link: .detailsUrl})' > /tmp/checks.json || true
+          [ -s /tmp/checks.json ] || echo "[]" > /tmp/checks.json
+
+          # Prompt must live inside workspace (mktemp, unique per attempt to avoid symlink clobber).
+          PROMPT_FILE="$(mktemp ./.agent-prompt.XXXXXX)"
+          jq -nr \
+            --arg repo "$GITHUB_REPOSITORY" \
+            --arg number "$PR_NUMBER" \
+            --arg attempt "$NEXT_ATTEMPT" \
+            --arg max "$MAX_ATTEMPTS" \
+            --rawfile review /tmp/review.md \
+            --rawfile diff /tmp/diff-cut.txt \
+            --rawfile checks /tmp/checks.json \
+            --rawfile prevlog /tmp/validate.log \
+            '"Repo: \($repo) (Rust, Cargo). Fix PR #\($number), attempt \($attempt)/\($max).\n\nLatest review (automated + human collaborator reviews + inline comments):\n\($review)\n\nFailing checks:\n\($checks)\n\nPrevious validation log:\n\($prevlog)\n\nStrict rules:\n- Fix only important errors from any source: automated VERDICT REQUEST_CHANGES / Request changes, human CHANGES_REQUESTED / COMMENTED, inline comments, high/major severity findings, failing cargo fmt/clippy/test/build, secrets leak, wrong Conventional Commits scope.\n- Ignore minor style suggestions and INFO nits unless trivial.\n- Make minimal diff, no unrelated changes.\n- Leave changes in working tree. Do not commit, push, merge, or create PR.\n- Do not modify .env* or .github/workflows/*.\n- Do not use gh, curl, wget, npm, npx, pnpm, yarn, bun, sudo, rm.\n- English only.\n- Follow CONTRIBUTING.md gates: cargo fmt --check, clippy -D warnings, test, build." + "\n\nDIFF:\n" + $diff' \
+            > "$PROMPT_FILE"
+
+          PROMPT_BYTES=$(wc -c < "$PROMPT_FILE" || echo 0)
+          echo "Fix prompt size: ${PROMPT_BYTES} bytes"
+
+          if ! env -u GH_TOKEN opencode --standalone run \
+            --model "$MODEL_SELECTOR" \
+            --auto \
+            --session "ses_agent_fix_${PR_NUMBER}_${NEXT_ATTEMPT}" \
+            --archived \
+            -f "$PROMPT_FILE" \
+            "Fix PR #$PR_NUMBER attempt $NEXT_ATTEMPT following the attached prompt file $PROMPT_FILE."; then
+            echo "::warning::opencode run failed on attempt $NEXT_ATTEMPT"
+            echo "opencode run failed on attempt $NEXT_ATTEMPT" > /tmp/validate.log
+          else
+            # Prompt helper lives in workspace for agent read; never stage it.
+            rm -f -- "$PROMPT_FILE"
+            # Check protected paths and credentials before any cargo execution.
+            git add -A
+            if git diff --cached --name-only | grep -Eq '(^|/)\.env|^\.github/|^AGENTS\.md$|^commitlint\.config\.js$|\.agent-prompt'; then
+              echo "::error::agent modified protected paths"
+              git reset --hard
+              git clean -fdq
+              echo "protected paths touched on attempt $NEXT_ATTEMPT" > /tmp/validate.log
+            elif git diff --cached | grep -Eq 'gh[pousr]_[A-Za-z0-9]{20,}|github_pat_'; then
+              echo "::error::agent staged credential-like string"
+              git reset --hard
+              git clean -fdq
+              echo "credential-like string on attempt $NEXT_ATTEMPT" > /tmp/validate.log
+            elif git diff --cached --quiet; then
+              echo "No changes on attempt $NEXT_ATTEMPT"
+              echo "no changes on attempt $NEXT_ATTEMPT" > /tmp/validate.log
+            else
+              # Scrub secrets before PR-controlled cargo test/build.
+              set +e
+              env -u GH_TOKEN -u OPENCODE_API_KEY bash -c '
+                echo "--- cargo fmt --check ---"
+                cargo fmt --all -- --check
+                echo "--- clippy ---"
+                cargo clippy --all-targets -- -D warnings
+                echo "--- test ---"
+                cargo test
+                echo "--- build ---"
+                cargo build
+              ' > /tmp/validate.log 2>&1
+              VALID_STATUS=$?
+              set -e
+              cat /tmp/validate.log
+
+              if [ "$VALID_STATUS" -ne 0 ]; then
+                echo "Validation failed on attempt $NEXT_ATTEMPT, discard changes"
+                git reset --hard
+                git clean -fdq
+              else
+                COMMIT_TITLE="fix(ci): code-review pr-${PR_NUMBER} attempt-${NEXT_ATTEMPT}"
+                git commit -m "$COMMIT_TITLE"
+                export GH_TOKEN="${{ secrets.AGENT_PAT || secrets.GITHUB_TOKEN }}"
+                gh auth setup-git
+                git push origin "HEAD:$HEAD_REF"
+                unset GH_TOKEN || true
+                export GH_TOKEN="${{ secrets.GITHUB_TOKEN }}"
+                PUSHED="true"
+                # Next workflow_run owns the next attempt. Do not loop here.
+              fi
+            fi
+          fi
+
+          if [ "$PUSHED" = "true" ]; then
+            jq -nr \
+              --arg number "$PR_NUMBER" \
+              --arg attempt "$NEXT_ATTEMPT" \
+              --arg max "$MAX_ATTEMPTS" \
+              '"Auto-fix applied: `fix(ci): code-review pr-\($number) attempt-\($attempt)`. Attempt \($attempt)/\($max). Next review owns the next attempt if checks still fail. Human review required, no auto-merge."' \
+              > /tmp/comment.md
+            gh pr comment "$PR_NUMBER" --body-file /tmp/comment.md
+          else
+            jq -nr \
+              --arg attempt "$NEXT_ATTEMPT" \
+              --arg max "$MAX_ATTEMPTS" \
+              --rawfile log /tmp/validate.log \
+              '"Auto-fix attempt \($attempt)/\($max) produced no push. Last validation log:\n\n```\n\($log)\n```\n\nManual fix required if important errors remain. Human review required, no auto-merge."' \
+              > /tmp/comment.md
+            gh pr comment "$PR_NUMBER" --body-file /tmp/comment.md
+            exit 1
+          fi
