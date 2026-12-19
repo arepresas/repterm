@@ -199,7 +199,7 @@ impl TerminalBackend {
         let term = Arc::new(FairMutex::new(term));
         let images = Arc::new(Mutex::new(ImageStore::new()));
         let images_enabled = Arc::new(AtomicBool::new(settings.images_enabled));
-        let cell_metrics = Arc::new(AtomicU64::new((1u64 << 32) | 1));
+        let cell_metrics = Arc::new(AtomicU64::new(0));
         let notifier = pty_loop::spawn(
             format!("pty_event_loop_{id}"),
             term.clone(),

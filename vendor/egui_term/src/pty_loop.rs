@@ -394,11 +394,18 @@ fn pty_read<U: EventListener + Clone + Send + 'static>(
                 ),
                 ImageSegment::Kitty(payload) => {
                     // Alternate-screen programs do not own the main screen's
-                    // image store; ignoring their graphics avoids leaving
-                    // images behind after they exit full screen.
+                    // image store. Reject their graphics so the main screen
+                    // keeps its images and clients get an explicit error.
                     if term_ref.mode().contains(
                         alacritty_terminal::term::TermMode::ALT_SCREEN,
                     ) {
+                        let mut replies = Vec::new();
+                        protocol.reject_alt_screen(payload, |reply| {
+                            replies.push(reply.to_vec());
+                        });
+                        for reply in replies {
+                            notifier.notify(reply);
+                        }
                         return;
                     }
                     let mut store = match images.lock() {
@@ -430,24 +437,11 @@ fn pty_read<U: EventListener + Clone + Send + 'static>(
                         notifier.notify(reply);
                     }
                     if let Some(advance) = protocol.take_cursor_advance() {
-                        if advance.cursor_control != Some(1) {
-                            let packed = cell_metrics.load(Ordering::Relaxed);
-                            let cell_width = ((packed >> 32) as u32).max(1);
-                            let cell_height = (packed as u32).max(1);
-                            let (columns, rows) = crate::image::display_cells(
-                                advance.image_width,
-                                advance.image_height,
-                                advance.columns,
-                                advance.rows,
-                                cell_width,
-                                cell_height,
-                            );
-                            advance_cursor(
-                                term_ref,
-                                columns as usize,
-                                rows as usize,
-                            );
-                        }
+                        apply_cursor_advance(
+                            term_ref,
+                            advance,
+                            cell_metrics.load(Ordering::Relaxed),
+                        );
                     }
                     image_changed |= changed;
                 },
@@ -548,6 +542,30 @@ pub(crate) fn advance_text<U: EventListener>(
         parser.advance(term, &bytes[start..]);
     }
     observe_images(images, images_enabled, term);
+}
+
+/// Applies a Kitty cursor movement once real cell metrics are known. Before
+/// the first resize the packed metrics are zero, so the cursor is left alone
+/// instead of assuming a 1x1 cell size.
+pub(crate) fn apply_cursor_advance<U: EventListener>(
+    term: &mut Term<U>,
+    advance: crate::image::CursorAdvance,
+    packed_cell_metrics: u64,
+) {
+    if advance.cursor_control == Some(1) || packed_cell_metrics == 0 {
+        return;
+    }
+    let cell_width = ((packed_cell_metrics >> 32) as u32).max(1);
+    let cell_height = (packed_cell_metrics as u32).max(1);
+    let (columns, rows) = crate::image::display_cells(
+        advance.image_width,
+        advance.image_height,
+        advance.columns,
+        advance.rows,
+        cell_width,
+        cell_height,
+    );
+    advance_cursor(term, columns as usize, rows as usize);
 }
 
 pub(crate) fn advance_cursor<U: EventListener>(

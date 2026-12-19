@@ -68,6 +68,7 @@ pub struct ImageAnchor {
 struct StoredImage {
     data: Arc<DecodedImage>,
     generation: u64,
+    last_used: u64,
 }
 
 struct Placement {
@@ -78,6 +79,7 @@ struct Placement {
     offset_x: i32,
     offset_y: i32,
     z_index: i32,
+    order: u64,
 }
 
 #[derive(Default)]
@@ -94,6 +96,7 @@ pub struct ImageStore {
     total_bytes: usize,
     next_id: u32,
     generation: u64,
+    next_order: u64,
     scroll: ScrollTracker,
 }
 
@@ -151,29 +154,34 @@ impl ImageStore {
         if bytes > MAX_IMAGE_PIXEL_BYTES {
             return Err("image exceeds byte limit");
         }
-        let old = self
-            .images
-            .get(&image_id)
-            .map(|entry| entry.data.pixels.len());
-        if old.is_none() && self.images.len() >= MAX_IMAGES {
-            return Err("too many stored images");
+        if self.images.contains_key(&image_id) {
+            self.delete_image(image_id);
         }
-        let new_total = self
-            .total_bytes
-            .saturating_sub(old.unwrap_or(0))
-            .saturating_add(bytes);
-        if new_total > MAX_STORE_BYTES {
-            return Err("image memory limit reached");
+        // Capacity limits evict the least recently used entries instead of
+        // rejecting new images forever, matching how long-lived terminals
+        // recover after an application stops deleting its graphics.
+        while self.images.len() >= MAX_IMAGES
+            || self.total_bytes.saturating_add(bytes) > MAX_STORE_BYTES
+        {
+            let oldest_id = self
+                .images
+                .iter()
+                .min_by_key(|(_, entry)| entry.last_used)
+                .map(|(stored_id, _)| *stored_id);
+            let Some(oldest_id) = oldest_id else {
+                break;
+            };
+            self.delete_image(oldest_id);
         }
         self.generation = self.generation.wrapping_add(1).max(1);
-        self.total_bytes = new_total;
-        self.placements
-            .retain(|(stored_id, _), _| *stored_id != image_id);
+        self.next_order = self.next_order.wrapping_add(1).max(1);
+        self.total_bytes = self.total_bytes.saturating_add(bytes);
         self.images.insert(
             image_id,
             StoredImage {
                 data: Arc::new(data),
                 generation: self.generation,
+                last_used: self.next_order,
             },
         );
         Ok(image_id)
@@ -206,7 +214,19 @@ impl ImageStore {
         if !self.placements.contains_key(&key)
             && self.placements.len() >= MAX_PLACEMENTS
         {
-            return Err("too many image placements");
+            let oldest_key = self
+                .placements
+                .iter()
+                .min_by_key(|(_, placement)| placement.order)
+                .map(|(stored_key, _)| *stored_key);
+            if let Some(oldest_key) = oldest_key {
+                self.placements.remove(&oldest_key);
+            }
+        }
+        self.next_order = self.next_order.wrapping_add(1).max(1);
+        let order = self.next_order;
+        if let Some(stored) = self.images.get_mut(&image_id) {
+            stored.last_used = order;
         }
         let placement = Placement {
             anchor_line: anchor.line,
@@ -216,6 +236,7 @@ impl ImageStore {
             offset_x: control.offset_x,
             offset_y: control.offset_y,
             z_index: control.z_index,
+            order,
         };
         self.placements.insert(key, placement);
         Ok(())
@@ -410,9 +431,9 @@ fn scroll_delta(
     rows: &[u64],
 ) -> i64 {
     if history > prev_history {
-        let by_history = (history - prev_history) as i64;
-        let by_screen = screen_scroll_delta(prev_rows, rows) as i64;
-        return by_history.max(by_screen);
+        // Before the scrollback cap the history growth is exact; a screen
+        // match can over-count when redrawn rows happen to align.
+        return (history - prev_history) as i64;
     }
     if history < prev_history {
         return history as i64 - prev_history as i64;
@@ -640,6 +661,7 @@ struct PendingTransmission {
     data: Vec<u8>,
 }
 
+#[derive(Clone, Copy)]
 pub(crate) struct CursorAdvance {
     pub(crate) columns: Option<u32>,
     pub(crate) rows: Option<u32>,
@@ -672,6 +694,28 @@ impl ImageProtocol {
     pub fn reset_pending(&mut self) {
         self.pending = None;
         self.cursor_advance = None;
+    }
+
+    /// Rejects a Kitty command while the alternate screen is active. The
+    /// alternate screen does not own the main image store, so clients get an
+    /// explicit error reply (unless quieted) instead of waiting forever.
+    pub(crate) fn reject_alt_screen(
+        &mut self,
+        payload: &[u8],
+        mut reply: impl FnMut(&[u8]),
+    ) {
+        let control_bytes = match payload.iter().position(|byte| *byte == b';')
+        {
+            Some(index) => &payload[..index],
+            None => payload,
+        };
+        self.rejected = self.rejected.saturating_add(1);
+        self.send_error(
+            &mut reply,
+            control_id(control_bytes),
+            control_quiet(control_bytes),
+            "graphics not supported on alternate screen",
+        );
     }
 
     pub(crate) fn take_cursor_advance(&mut self) -> Option<CursorAdvance> {
@@ -1275,6 +1319,9 @@ fn decode_png(payload: &[u8]) -> Result<DecodedImage, &'static str> {
     let mut reader = decoder.read_info().map_err(|_| "malformed PNG image")?;
     let (width, height) = {
         let info = reader.info();
+        if info.animation_control.is_some() || info.frame_control.is_some() {
+            return Err("animated PNG is not supported");
+        }
         (info.width, info.height)
     };
     check_dimensions(width, height)?;
@@ -1925,6 +1972,124 @@ mod tests {
         });
         assert_eq!(images, count);
         assert_eq!(text, 0);
+    }
+
+    #[test]
+    fn rejects_animated_png() {
+        let mut bytes = Vec::new();
+        {
+            let mut encoder = png::Encoder::new(&mut bytes, 1, 1);
+            encoder.set_color(png::ColorType::Rgba);
+            encoder.set_depth(png::BitDepth::Eight);
+            encoder.set_animated(2, 0).unwrap();
+            let mut writer = encoder.write_header().unwrap();
+            writer.write_image_data(&[255, 0, 0, 255]).unwrap();
+            writer.write_image_data(&[0, 255, 0, 255]).unwrap();
+            writer.finish().unwrap();
+        }
+        let command =
+            format!("\x1b_Ga=T,f=100,t=d,i=9;{}\x1b\\", encode_base64(&bytes));
+        let mut store = ImageStore::new();
+        let (replies, changed) = run(command.as_bytes(), &mut store);
+        assert!(!changed);
+        assert!(
+            replies.iter().any(|reply| reply.contains("animated PNG")),
+            "{replies:?}"
+        );
+        assert_eq!(store.image_count(), 0);
+    }
+
+    #[test]
+    fn alternate_screen_rejection_replies_unless_quiet() {
+        let mut protocol = ImageProtocol::new();
+        let mut replies = Vec::new();
+        protocol.reject_alt_screen(b"a=T,f=32,t=d,i=7;AAAA", |reply| {
+            replies.push(String::from_utf8_lossy(reply).into_owned())
+        });
+        assert_eq!(
+            replies,
+            vec![concat!(
+                "\x1b_Gi=7;EINVAL:graphics not supported on ",
+                "alternate screen\x1b\\"
+            )
+            .to_owned()]
+        );
+        assert_eq!(protocol.rejected_count(), 1);
+
+        let mut quiet = Vec::new();
+        protocol.reject_alt_screen(b"a=T,i=7,q=2;AAAA", |reply| {
+            quiet.push(reply.to_vec())
+        });
+        assert!(quiet.is_empty());
+    }
+
+    #[test]
+    fn cursor_advance_waits_for_cell_metrics() {
+        use alacritty_terminal::event::VoidListener;
+        use alacritty_terminal::term::{test::TermSize, Config, Term};
+        use alacritty_terminal::vte::ansi::{Processor, StdSyncHandler};
+
+        let mut term =
+            Term::new(Config::default(), &TermSize::new(20, 10), VoidListener);
+        let mut parser = Processor::<StdSyncHandler>::new();
+        parser.advance(&mut term, b"\x1b[1;1H");
+        let advance = CursorAdvance {
+            columns: None,
+            rows: None,
+            image_width: 30,
+            image_height: 40,
+            cursor_control: Some(0),
+        };
+        crate::pty_loop::apply_cursor_advance(&mut term, advance, 0);
+        assert_eq!(term.grid().cursor.point.column.0, 0);
+        assert_eq!(term.grid().cursor.point.line.0, 0);
+
+        crate::pty_loop::apply_cursor_advance(
+            &mut term,
+            advance,
+            (10u64 << 32) | 20,
+        );
+        assert_eq!(term.grid().cursor.point.column.0, 3);
+        assert_eq!(term.grid().cursor.point.line.0, 2);
+    }
+
+    #[test]
+    fn history_growth_is_not_overcounted_by_screen_match() {
+        let prev = vec![1u64, 2, 3, 4];
+        let current = vec![3u64, 4, 3, 4];
+        assert_eq!(screen_scroll_delta(&prev, &current), 2);
+        assert_eq!(scroll_delta(0, &prev, 1, &current), 1);
+    }
+
+    #[test]
+    fn capacity_limits_evict_oldest_images_and_placements() {
+        let mut store = ImageStore::new();
+        let pixels = encode_base64(&[255, 0, 0, 255, 0, 255, 0, 255]);
+        for id in 1..=(MAX_IMAGES as u32 + 1) {
+            let command =
+                format!("\x1b_Ga=T,f=32,t=d,i={id},s=2,v=1;{pixels}\x1b\\");
+            let (_, changed) = run(command.as_bytes(), &mut store);
+            assert!(changed);
+        }
+        assert_eq!(store.image_count(), MAX_IMAGES);
+        assert_eq!(store.placement_count(), MAX_IMAGES);
+        assert!(!store.images.contains_key(&1));
+        assert!(store.images.contains_key(&(MAX_IMAGES as u32 + 1)));
+
+        let mut store = ImageStore::new();
+        let transmit = format!("\x1b_Ga=t,f=32,t=d,i=9,s=2,v=1;{pixels}\x1b\\");
+        let (_, changed) = run(transmit.as_bytes(), &mut store);
+        assert!(changed);
+        for placement_id in 1..=(MAX_PLACEMENTS as u32 + 1) {
+            let command = format!("\x1b_Ga=p,i=9,p={placement_id}\x1b\\");
+            let (_, changed) = run(command.as_bytes(), &mut store);
+            assert!(changed);
+        }
+        assert_eq!(store.placement_count(), MAX_PLACEMENTS);
+        assert!(!store.placements.contains_key(&(9, 1)));
+        assert!(store
+            .placements
+            .contains_key(&(9, MAX_PLACEMENTS as u32 + 1)));
     }
 
     fn base64_decode_for_test(input: &str) -> Vec<u8> {
