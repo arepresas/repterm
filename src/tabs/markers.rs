@@ -54,15 +54,26 @@ pub(super) struct SpawnSetup {
     pub hooks_at_spawn: bool,
 }
 
-fn initial_zdotdir(backend_env: &HashMap<String, String>) -> (PathBuf, bool) {
-    if let Some(value) = backend_env.get("ZDOTDIR").filter(|value| !value.is_empty()) {
+pub(super) fn initial_zdotdir(
+    backend_env: &HashMap<String, String>,
+    home_unset: bool,
+) -> (PathBuf, bool) {
+    if let Some(value) = backend_env.get("ZDOTDIR") {
+        if !value.is_empty() {
+            return (PathBuf::from(value), true);
+        }
+        // An explicit empty project ZDOTDIR must not fall through to the
+        // parent process ZDOTDIR.
+    } else if let Some(value) = std::env::var_os("ZDOTDIR").filter(|value| !value.is_empty()) {
         return (PathBuf::from(value), true);
     }
-    if let Some(value) = std::env::var_os("ZDOTDIR").filter(|value| !value.is_empty()) {
-        return (PathBuf::from(value), true);
-    }
-    if let Some(value) = std::env::var_os("HOME").filter(|value| !value.is_empty()) {
-        return (PathBuf::from(value), false);
+    if !home_unset {
+        if let Some(value) = backend_env.get("HOME").filter(|value| !value.is_empty()) {
+            return (PathBuf::from(value), false);
+        }
+        if let Some(value) = std::env::var_os("HOME").filter(|value| !value.is_empty()) {
+            return (PathBuf::from(value), false);
+        }
     }
     (PathBuf::new(), false)
 }
@@ -100,6 +111,7 @@ pub(super) fn prepare_spawn_setup(
     event_path: Option<&Path>,
     backend_env: &HashMap<String, String>,
     zdotdir_unset: bool,
+    home_unset: bool,
 ) -> SpawnSetup {
     let mut setup = SpawnSetup::default();
     match shell_name(shell) {
@@ -137,7 +149,7 @@ pub(super) fn prepare_spawn_setup(
             let Some(dir) = path.parent() else {
                 return setup;
             };
-            let (initial, was_set) = initial_zdotdir(backend_env);
+            let (initial, was_set) = initial_zdotdir(backend_env, home_unset);
             let written = zsh_wrapper_files(dir, &initial, was_set, &hooks)
                 .iter()
                 .all(|(name, contents)| std::fs::write(dir.join(name), contents).is_ok());

@@ -253,8 +253,14 @@ impl Tabs {
         };
         let zdotdir_unset =
             environment.is_some_and(|env| env.unset.iter().any(|key| key == "ZDOTDIR"));
-        let spawn_setup =
-            prepare_spawn_setup(&shell, event_path.as_deref(), &backend_env, zdotdir_unset);
+        let home_unset = environment.is_some_and(|env| env.unset.iter().any(|key| key == "HOME"));
+        let spawn_setup = prepare_spawn_setup(
+            &shell,
+            event_path.as_deref(),
+            &backend_env,
+            zdotdir_unset,
+            home_unset,
+        );
         backend_env.extend(spawn_setup.env.clone());
         launch_args.extend(spawn_setup.args.iter().cloned());
         let backend = TerminalBackend::new(

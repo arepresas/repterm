@@ -650,7 +650,7 @@ fn removing_event_file_cleans_wrapper_files_and_directory() {
 
 #[test]
 fn spawn_setup_tracks_private_bash_wrapper_dir_for_cleanup() {
-    let setup = prepare_spawn_setup("/bin/bash", None, &HashMap::new(), false);
+    let setup = prepare_spawn_setup("/bin/bash", None, &HashMap::new(), false, false);
     assert!(setup.setup_at_spawn);
     assert!(!setup.hooks_at_spawn);
     assert_eq!(setup.args.first().map(String::as_str), Some("--rcfile"));
@@ -663,12 +663,39 @@ fn spawn_setup_tracks_private_bash_wrapper_dir_for_cleanup() {
 #[test]
 fn zsh_wrapper_is_skipped_when_project_env_unsets_zdotdir() {
     let path = temp_event_path("zdotdir-unset");
-    let setup = prepare_spawn_setup("/bin/zsh", Some(&path), &HashMap::new(), true);
+    let setup = prepare_spawn_setup("/bin/zsh", Some(&path), &HashMap::new(), true, false);
     assert!(!setup.setup_at_spawn);
     assert!(!setup.hooks_at_spawn);
     assert!(!setup.env.contains_key("ZDOTDIR"));
     assert!(!path.parent().unwrap().join(".zshenv").exists());
     std::fs::remove_dir_all(path.parent().unwrap()).ok();
+}
+
+#[test]
+fn zsh_wrapper_uses_project_home() {
+    let path = temp_event_path("project-home");
+    let env = HashMap::from([("HOME".to_owned(), "/project/home".to_owned())]);
+    let setup = prepare_spawn_setup("/bin/zsh", Some(&path), &env, false, false);
+    assert!(setup.setup_at_spawn);
+    let zshenv = std::fs::read_to_string(path.parent().unwrap().join(".zshenv")).unwrap();
+    assert!(zshenv.contains("__repterm_initial_zdotdir='/project/home'"));
+    assert!(zshenv.contains("__repterm_zdotdir_was_set=0"));
+    std::fs::remove_dir_all(path.parent().unwrap()).ok();
+}
+
+#[test]
+fn zsh_wrapper_ignores_parent_zdotdir_when_project_sets_empty_value() {
+    let env = HashMap::from([
+        ("ZDOTDIR".to_owned(), String::new()),
+        ("HOME".to_owned(), "/project/home".to_owned()),
+    ]);
+    let (initial, was_set) = initial_zdotdir(&env, false);
+    assert_eq!(initial, PathBuf::from("/project/home"));
+    assert!(!was_set);
+
+    let (initial, was_set) = initial_zdotdir(&env, true);
+    assert_eq!(initial, PathBuf::new());
+    assert!(!was_set);
 }
 
 /// Builds renderable content by feeding text to a headless alacritty grid,
