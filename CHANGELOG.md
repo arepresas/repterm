@@ -2,6 +2,43 @@
 
 All notable changes to this project are documented here.
 
+## [0.9.0](https://github.com/arepresas/repterm/compare/v0.8.0...v0.9.0) (2026-12-18)
+
+
+### Features
+
+* **app:** add container and kubernetes workflow panel ([#168](https://github.com/arepresas/repterm/issues/168)) ([#194](https://github.com/arepresas/repterm/issues/194)) ([4bcf83f](https://github.com/arepresas/repterm/commit/4bcf83f009f59025552b37c53d17a33f9f4f3159))
+* **app:** high add linux process and service management panel ([#166](https://github.com/arepresas/repterm/issues/166)) ([#181](https://github.com/arepresas/repterm/issues/181)) ([26541e0](https://github.com/arepresas/repterm/commit/26541e0dba27d99ceb835e856cef175cbc5fa6be))
+* **app:** high continue splitting the app monolith into focused modules ([#149](https://github.com/arepresas/repterm/issues/149)) ([#189](https://github.com/arepresas/repterm/issues/189)) ([75fa94b](https://github.com/arepresas/repterm/commit/75fa94bdf4d41d7f089a4de8a45cb24b08b02e10))
+* **app:** high translate agent tool diagnostics to english ([#148](https://github.com/arepresas/repterm/issues/148)) ([#190](https://github.com/arepresas/repterm/issues/190)) ([a0223b8](https://github.com/arepresas/repterm/commit/a0223b88779abf426659845f4b3165e69ed96676))
+* **app:** medium add listening ports inspection panel ([#172](https://github.com/arepresas/repterm/issues/172)) ([#193](https://github.com/arepresas/repterm/issues/193)) ([96d3c87](https://github.com/arepresas/repterm/commit/96d3c87261c6a3c201278557d4eac2b13d00a20a))
+* **app:** medium bound and manage background worker threads ([#153](https://github.com/arepresas/repterm/issues/153)) ([#207](https://github.com/arepresas/repterm/issues/207)) ([a54b4e8](https://github.com/arepresas/repterm/commit/a54b4e847da8c524e81e55e43fbf813051a3acb3))
+* **app:** medium harden and evaluate the workflow yaml parser ([#158](https://github.com/arepresas/repterm/issues/158)) ([#205](https://github.com/arepresas/repterm/issues/205)) ([ccf9e0d](https://github.com/arepresas/repterm/commit/ccf9e0de09fd2c1277176b62b2f695e730f140ea))
+* **app:** medium reduce idle repaint and cpu usage ([#155](https://github.com/arepresas/repterm/issues/155)) ([#198](https://github.com/arepresas/repterm/issues/198)) ([7b53144](https://github.com/arepresas/repterm/commit/7b5314458cb20fafeebf1daceba7d141a8d9b76b))
+* **ci:** low consolidate command line argument parsing ([#160](https://github.com/arepresas/repterm/issues/160)) ([#196](https://github.com/arepresas/repterm/issues/196)) ([0c7d664](https://github.com/arepresas/repterm/commit/0c7d664fddc3e1fa9bc4a4d9951f950e95b9a964))
+* **ci:** medium add property based tests for parsers and command policy ([#157](https://github.com/arepresas/repterm/issues/157)) ([#206](https://github.com/arepresas/repterm/issues/206)) ([f05a67a](https://github.com/arepresas/repterm/commit/f05a67ad469cac364bec2a2f8340c5eee2f4c0d5))
+* **ci:** medium evaluate a gui independent repterm core crate ([#159](https://github.com/arepresas/repterm/issues/159)) ([#204](https://github.com/arepresas/repterm/issues/204)) ([18cfdcf](https://github.com/arepresas/repterm/commit/18cfdcff8454e4cf1c785bf5f06a5903514842aa))
+* **ci:** medium expand coverage gate to critical domain modules ([#156](https://github.com/arepresas/repterm/issues/156)) ([#197](https://github.com/arepresas/repterm/issues/197)) ([3420209](https://github.com/arepresas/repterm/commit/342020960fdb6777bb60aaf201801cff0378bea9))
+* **llm:** high add opt in kernel sandbox for agent commands ([#167](https://github.com/arepresas/repterm/issues/167)) ([#180](https://github.com/arepresas/repterm/issues/180)) ([f14402d](https://github.com/arepresas/repterm/commit/f14402d9454d3029b10ff02a08d255afa615aedf))
+* **llm:** high close the filesystem approval toctou gap ([#152](https://github.com/arepresas/repterm/issues/152)) ([#186](https://github.com/arepresas/repterm/issues/186)) ([650dded](https://github.com/arepresas/repterm/commit/650dded65ef07ebcce230c8058c525d3a44e7792))
+* **llm:** high make agent filesystem writes atomic ([#151](https://github.com/arepresas/repterm/issues/151)) ([#187](https://github.com/arepresas/repterm/issues/187)) ([260ecdb](https://github.com/arepresas/repterm/commit/260ecdb1fc1ae074ded43c629006b70710f8acae))
+* **llm:** high move filesystem tools off the ui thread and bound reads ([#150](https://github.com/arepresas/repterm/issues/150)) ([#188](https://github.com/arepresas/repterm/issues/188)) ([53429b6](https://github.com/arepresas/repterm/commit/53429b61c56a11ba14b60a845a4a661992805963))
+* **llm:** medium add pdf reading tool for the ai agent ([#179](https://github.com/arepresas/repterm/issues/179)) ([#192](https://github.com/arepresas/repterm/issues/192)) ([6640cf7](https://github.com/arepresas/repterm/commit/6640cf76044b071cf46dfa948fca156fe235227d))
+* **llm:** medium reuse the llm http client and add model discovery timeout ([#154](https://github.com/arepresas/repterm/issues/154)) ([#199](https://github.com/arepresas/repterm/issues/199)) ([f4337d1](https://github.com/arepresas/repterm/commit/f4337d1dc384df32287f47f1874c708d65676baf))
+* **shell:** detect and explicitly load project environments ([#169](https://github.com/arepresas/repterm/issues/169)) ([#203](https://github.com/arepresas/repterm/issues/203)) ([dd0cd0d](https://github.com/arepresas/repterm/commit/dd0cd0d9c535c614d121c858565738e0ff5c2f2f))
+* **shell:** low add safe previews for risky shell commands ([#176](https://github.com/arepresas/repterm/issues/176)) ([#210](https://github.com/arepresas/repterm/issues/210)) ([d09d934](https://github.com/arepresas/repterm/commit/d09d934a2119f28fb0c9ab6b5d168290e1fc4ec4))
+* **tabs:** add first class ssh connection workflows ([#165](https://github.com/arepresas/repterm/issues/165)) ([#183](https://github.com/arepresas/repterm/issues/183)) ([562941e](https://github.com/arepresas/repterm/commit/562941e8cadaf6e4ab55a68560bc215e5e8fb35b))
+* **tabs:** high add structured compiler and test diagnostics ([#164](https://github.com/arepresas/repterm/issues/164)) ([#182](https://github.com/arepresas/repterm/issues/182)) ([5ecf18c](https://github.com/arepresas/repterm/commit/5ecf18c24dd087b95e25acb577412a5804375f9a))
+* **tabs:** low support resizable mixed split pane trees ([#162](https://github.com/arepresas/repterm/issues/162)) ([#195](https://github.com/arepresas/repterm/issues/195)) ([7b2fb7f](https://github.com/arepresas/repterm/commit/7b2fb7fe1159a7e7b98f392c9240c81352ee3fd0))
+* **tabs:** medium add log follow filters and bookmarks ([#171](https://github.com/arepresas/repterm/issues/171)) ([#201](https://github.com/arepresas/repterm/issues/201)) ([7b49aa1](https://github.com/arepresas/repterm/commit/7b49aa16ae0be571e621c587b795061742fb6e43))
+* **tabs:** medium add structured test results and targeted reruns ([#170](https://github.com/arepresas/repterm/issues/170)) ([#202](https://github.com/arepresas/repterm/issues/202)) ([31a8df4](https://github.com/arepresas/repterm/commit/31a8df4fda0e583a8eeb9aafa838b20f27dc222c))
+
+
+### Bug Fixes
+
+* **app:** rustsec 2026 0441 pin utils is unmaintained ([#191](https://github.com/arepresas/repterm/issues/191)) ([#200](https://github.com/arepresas/repterm/issues/200)) ([2a7886c](https://github.com/arepresas/repterm/commit/2a7886c5e6e8b01fb4a8e0ba7937841a261b4bf9))
+* park agent issues in Backlog and keep settings footer visible ([#208](https://github.com/arepresas/repterm/issues/208)) ([1bdb8d6](https://github.com/arepresas/repterm/commit/1bdb8d626e936777d11fe3d19ee7c29fecfde468))
+
 ## [0.8.0](https://github.com/arepresas/repterm/compare/v0.7.0...v0.8.0) (2026-12-14)
 
 
