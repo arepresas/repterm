@@ -237,30 +237,19 @@ dry-run gate, and the no-close/no-Todo invariant.
 
 ## Todo retry policy
 
-The `agent-todo` resolve job counts prior failure comments before posting a
-new one. A failure comment whose body starts with `OpenCode Go agent failed:`
-counts toward the budget; when two or more already exist, `fail_issue` parks
-the issue in the built-in `Backlog` status instead of returning it to `Todo`,
-so the 15-minute poll stops retrying it. Below that threshold the failure
-comment records `Status returned to Todo` and the issue stays eligible for the
-next poll. If the count cannot be read or parsed, the job falls back to
-`Todo`. The publish job's `fail_issue` still returns the issue to `Todo`
-unconditionally, and the job's `fail_publish` path keeps the issue
-`In progress` for manual review. The resolve job's no-changes branch also
-posts `OpenCode Go agent produced no changes. Manual review required.` and
-returns the issue to `Todo` without consuming the failure count.
+The current `agent-todo` workflow still uses an inline failure counter whose
+`gh api --paginate --slurp --jq` invocation is rejected because `--slurp`
+cannot be combined with `--jq`. The discarded error falls back to `Todo`, so
+failures still return the issue to `Todo`. The counter also matches the
+`OpenCode Go agent failed:` prefix without checking the comment author, and the
+resolve job's no-changes branch and the publish job's `fail_issue` still return
+the issue to `Todo` without consuming any failure budget. A maintainer must
+replace all three failure paths with the shared helper below before relying on
+the retry cap to stop a loop.
 
-> **Known retry-policy gaps:** the resolve no-changes branch and the publish
-> job's `fail_issue` bypass the inline failure count and `Backlog` cap, so an
-> issue that repeatedly produces no changes or repeatedly fails to push still
-> retries every 15 minutes forever. Fix or route both branches through
-> `scripts/agent/todo-retry.sh` with `|| true` (and keep `FAILED=1` in publish)
-> before relying on the cap to stop every retry loop.
-
-`scripts/agent/todo-retry.sh` remains available as a marker-based helper for a
-future maintainer wiring of the workflow. It counts comments by configured
-marker authors (`github-actions[bot]` by default, override with
-`TODO_MARKER_AUTHOR`) carrying the exact marker
+`scripts/agent/todo-retry.sh` implements the trusted marker/author policy. It
+counts comments by configured marker authors (`github-actions[bot]` by default,
+override with `TODO_MARKER_AUTHOR`) carrying the exact marker
 `<!-- agent-todo-failed -->` on its own line, caps attempts with
 `MAX_TODO_ATTEMPTS` (default 3), parks at the cap with `agent:stuck` and status
 `stuck`, and dispatches an immediate retry below the cap:
@@ -270,9 +259,38 @@ scripts/agent/todo-retry.sh count --issue 65
 scripts/agent/todo-retry.sh fail --issue 65 --reason "validation failed"
 ```
 
-It is not called by the current `agent-todo.yml`, which uses the inline
-comment count and `Backlog` park described above. Before wiring it, apply these
-operational prerequisites:
+Wire the resolve job's `fail_issue`, no-changes branch, and the publish job's
+`fail_issue` through the helper from the protected workflow YAML:
+
+```yaml
+fail_issue() {
+  local issue="$1"
+  local reason="$2"
+  echo "::error::Issue #$issue: $reason"
+  scripts/agent/todo-retry.sh fail --issue "$issue" --reason "$reason" || true
+  exit 1
+}
+```
+
+Route the resolve no-changes branch directly through the helper with `|| true`
+so one issue does not abort the queue, and keep `FAILED=1` in the publish
+job's `fail_issue`:
+
+```yaml
+scripts/agent/todo-retry.sh fail --issue "$ISSUE_NUMBER" --reason "produced no changes" || true
+```
+
+```yaml
+fail_issue() {
+  local issue="$1"
+  local reason="$2"
+  echo "::error::Issue #$issue: $reason"
+  scripts/agent/todo-retry.sh fail --issue "$issue" --reason "publish failed: $reason" || true
+  FAILED=1
+}
+```
+
+Before wiring it, apply these operational prerequisites:
 
 - `TODO_MARKER_AUTHOR` accepts a comma-separated list; include every identity
   that posts the marker (for example
@@ -1474,13 +1492,16 @@ output format.
   part of `cargo test`.
 - `agent-todo`: use **Actions → agent-todo → Run workflow**
   (`workflow_dispatch`). It also runs every 15 minutes, fires on newly opened
-  or reopened issues, and polls `Todo` status each run. Failed runs count prior
-  `OpenCode Go agent failed:` comments and park the issue in `Backlog` on the
-  third failure. To retry one issue manually after it is parked, set its status
-  back to `Todo`, remove any stale lock with the janitor, clear `agent:failed`,
-  re-add `agent:repro-confirmed` for `bug` issues if it is missing, and delete
-  the prior `OpenCode Go agent failed:` comments so the next failure starts
-  below the cap.
+  or reopened issues, and polls `Todo` status each run. Until a maintainer wires
+  `scripts/agent/todo-retry.sh`, the workflow's inline failure count is
+  nonfunctional and failed runs still return the issue to `Todo`. Once wired,
+  failures are attempted automatically up to `MAX_TODO_ATTEMPTS` (default 3);
+  at the cap the issue is marked `agent:stuck` with a needs-human comment. To
+  retry one issue manually after that, set its status back to `Todo`, remove
+  any stale lock with the janitor, clear `agent:failed`/`agent:stuck`, re-add
+  `agent:repro-confirmed` for `bug` issues if it is missing, and delete the
+  `<!-- agent-todo-failed -->` comments (or raise `MAX_TODO_ATTEMPTS` above
+  the recorded count + 1) so the next attempt is below the cap.
 - `agent-todo` schedule reliability: GitHub starts `schedule` runs
   best-effort and has been observed to drop most 15-minute slots (issue
   #103), so the cron is a backstop, not a guarantee. For a strict cadence,
