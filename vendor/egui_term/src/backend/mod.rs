@@ -33,6 +33,7 @@ const SEARCH_CHUNK_LINES: i32 = 512;
 pub type TerminalMode = TermMode;
 pub type PtyEvent = Event;
 pub type SelectionType = AlacrittySelectionType;
+pub type OutputSink = Arc<dyn Fn(&[u8]) + Send + Sync>;
 
 #[derive(Debug, Clone)]
 pub enum BackendCommand {
@@ -231,7 +232,7 @@ impl TerminalBackend {
     /// the PTY reader thread, so it should hand data off without blocking.
     pub fn set_output_sink(
         &self,
-        sink: Option<Arc<dyn Fn(&[u8]) + Send + Sync>>,
+        sink: Option<OutputSink>,
     ) {
         self.output_tap.set_sink(sink);
     }
@@ -906,7 +907,7 @@ struct OutputTap {
 }
 
 struct OutputTapInner {
-    sink: Mutex<Option<Arc<dyn Fn(&[u8]) + Send + Sync>>>,
+    sink: Mutex<Option<OutputSink>>,
     active: AtomicBool,
 }
 
@@ -920,7 +921,7 @@ impl Default for OutputTapInner {
 }
 
 impl OutputTap {
-    fn set_sink(&self, sink: Option<Arc<dyn Fn(&[u8]) + Send + Sync>>) {
+    fn set_sink(&self, sink: Option<OutputSink>) {
         let active = sink.is_some();
         if let Ok(mut guard) = self.inner.sink.lock() {
             *guard = sink;

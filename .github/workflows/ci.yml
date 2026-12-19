@@ -40,6 +40,7 @@ jobs:
         with:
           components: clippy
       - run: cargo clippy --all-targets -- -D warnings
+      - run: cargo clippy --manifest-path vendor/egui_term/Cargo.toml --all-targets -- -D warnings
 
   test:
     name: test
@@ -67,6 +68,10 @@ jobs:
           rc=${PIPESTATUS[0]}
           set -e
           exit "$rc"
+      - name: Run vendored egui_term tests
+        run: |
+          set -euo pipefail
+          cargo test --manifest-path vendor/egui_term/Cargo.toml 2>&1 | tee -a test.log
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         if: always()
         with:

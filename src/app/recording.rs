@@ -444,10 +444,20 @@ fn parse_destination(raw: &str) -> Result<PathBuf, &'static str> {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_destination;
+    use super::{parse_destination, OutputBudget};
 
     #[test]
     fn empty_save_path_is_rejected() {
         assert!(parse_destination("   ").is_err());
+    }
+
+    #[test]
+    fn output_budget_reserves_before_queueing_and_truncates_on_exhaustion() {
+        let budget = OutputBudget::new(4);
+        assert_eq!(budget.reserve(3), 3);
+        assert!(!budget.is_truncated());
+        assert_eq!(budget.reserve(3), 1);
+        assert!(budget.is_truncated());
+        assert_eq!(budget.reserve(1), 0);
     }
 }

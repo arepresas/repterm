@@ -950,6 +950,21 @@ mod tests {
     }
 
     #[test]
+    fn mark_truncated_drops_later_output_for_rejected_queue_chunks() {
+        let mut recorder = AsciicastRecorder::new(80, 24, None);
+        recorder.record_output(ms(1), b"kept");
+        recorder.mark_truncated();
+        recorder.record_output(ms(2), b"dropped");
+        let recording = recorder.finish();
+        assert!(recording.is_truncated());
+        assert_eq!(recording.captured_bytes(), 4);
+        let cast = recording.to_asciicast(&RedactionOptions::default());
+        let lines = parse_lines(&cast);
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[1][2], "kept");
+    }
+
+    #[test]
     fn invalid_or_empty_dimensions_fall_back_to_defaults() {
         let recorder = AsciicastRecorder::new(0, 0, None);
         let recording = recorder.finish();
