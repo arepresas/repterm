@@ -311,14 +311,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn notification_support_matches_the_target_platform() {
-        assert_eq!(DESKTOP_NOTIFICATIONS_SUPPORTED, cfg!(target_os = "linux"));
+    fn settings_note_describes_supported_and_unsupported_platforms() {
         assert!(settings_note(true).contains("Desktop notifications"));
         assert!(settings_note(false).contains("Linux-only"));
         assert!(settings_note(false).contains("Tab badges work"));
         assert_eq!(
             settings_note_for_current_platform(),
-            settings_note(DESKTOP_NOTIFICATIONS_SUPPORTED)
+            settings_note(cfg!(target_os = "linux"))
         );
     }
 

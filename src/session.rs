@@ -104,7 +104,7 @@ fn ram_label(bytes: Option<u64>, supported: bool) -> String {
 }
 
 fn clock_label(supported: bool) -> String {
-    if supported {
+    if supported && CLOCK_SUPPORTED {
         local_clock()
     } else {
         CLOCK_UNSUPPORTED_LABEL.to_owned()
