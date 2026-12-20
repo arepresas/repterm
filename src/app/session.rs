@@ -72,7 +72,11 @@ impl App {
         if !self.settings.remember_session {
             return false;
         }
-        match persistence::lock_workspace(&self.workspace) {
+        self.acquire_instance_lock_for(&self.workspace.clone())
+    }
+
+    fn acquire_instance_lock_for(&mut self, workspace: &str) -> bool {
+        match persistence::lock_workspace(workspace) {
             Ok(Some(lock)) => {
                 self.instance_lock = Some(lock);
                 self.lock_notice = None;
@@ -80,10 +84,9 @@ impl App {
             }
             Ok(None) => {
                 log::warn!(
-                    "workspace {} is open in another repterm instance; session autosave is paused",
-                    self.workspace
+                    "workspace {workspace} is open in another repterm instance; session autosave is paused"
                 );
-                self.lock_notice = Some(self.workspace.clone());
+                self.lock_notice = Some(workspace.to_owned());
                 false
             }
             Err(err) => {
@@ -149,6 +152,15 @@ impl App {
             .get(name)
             .cloned()
             .unwrap_or_default();
+        let owned = self.instance_lock.is_some();
+        // Never adopt another instance's live sessions, and close detached
+        // ones before restore drops their metadata when the feature is off.
+        if owned && !self.settings.live_sessions {
+            crate::tabs::kill_live_sessions_in_workspace(&target);
+        }
+        self.tabs.set_live_sessions(
+            self.settings.live_sessions && self.settings.remember_session && owned,
+        );
         let prompt_hooks = self.prompt_hooks_enabled();
         if let Err(err) = self.tabs.restore(ctx, &target, prompt_hooks) {
             log::error!("failed to restore workspace {name}: {err}");
@@ -181,7 +193,7 @@ impl App {
         true
     }
 
-    fn append_live_session_notices(&mut self) {
+    pub(super) fn append_live_session_notices(&mut self) {
         let notices = self.tabs.take_live_session_notices();
         if notices.is_empty() {
             return;
@@ -201,16 +213,17 @@ impl App {
         if name.is_empty() || name == self.workspace || self.crash_snapshot.is_some() {
             return true;
         }
-        // Persist the workspace being left as a clean snapshot before moving
-        // the lock to the target workspace file.
+        // Persist the workspace being left as a clean snapshot, then move the
+        // lock to the target before restoring its live sessions.
         self.write_session(true);
         self.instance_lock = None;
+        self.acquire_instance_lock_for(name);
         if !self.restore_workspace(ctx, name) {
             log::error!("failed to switch to workspace {name}");
+            self.instance_lock = None;
             self.acquire_instance_lock();
             return false;
         }
-        self.acquire_instance_lock();
         true
     }
 

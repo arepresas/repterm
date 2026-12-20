@@ -50,8 +50,6 @@ impl App {
 
         let mut tabs = Tabs::new();
         tabs.set_terminal_images(settings.terminal_images);
-        let live_sessions = settings.live_sessions && settings.remember_session;
-        tabs.set_live_sessions(live_sessions);
         // Hold a lock for the whole process so a second instance can tell a
         // live workspace from a crashed one and so two `--workspace` instances
         // never mark each other's autosaves as crashes. A busy lock suppresses
@@ -71,6 +69,12 @@ impl App {
         } else {
             None
         };
+        // Only the workspace owner may attach or create live sessions; a
+        // second instance must stay layout-only instead of adopting and later
+        // closing another instance's tmux sessions.
+        let live_sessions =
+            settings.live_sessions && settings.remember_session && instance_lock.is_some();
+        tabs.set_live_sessions(live_sessions);
         let mut crash_snapshot = loaded
             .as_ref()
             .filter(|state| !another_instance && persistence::needs_recovery(state, &workspace))
@@ -78,6 +82,11 @@ impl App {
         let mut restore_failed = false;
         if crash_snapshot.is_none() {
             if let Some(snapshot) = session.workspaces.get(&workspace).cloned() {
+                // Disabled live sessions: we own this workspace, so close the
+                // detached tmux sessions before restore drops their metadata.
+                if !live_sessions && instance_lock.is_some() {
+                    crate::tabs::kill_live_sessions_in_workspace(&snapshot);
+                }
                 if let Err(err) = tabs.restore(&cc.egui_ctx, &snapshot, prompt_hooks) {
                     log::error!("failed to restore session: {err}");
                     restore_failed = true;

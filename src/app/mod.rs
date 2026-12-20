@@ -174,6 +174,7 @@ impl App {
             Ok(id) => self.chats.ensure(id),
             Err(err) => log::error!("failed to add tab: {err}"),
         }
+        self.append_live_session_notices();
     }
     fn cwd_for_tab(&self, id: u64) -> Option<String> {
         // A remote path must never reach a local file, git or link operation.
@@ -298,7 +299,10 @@ impl eframe::App for App {
                 // Only sweep workspaces this instance owns; another live
                 // repterm instance may still be attached to the rest.
                 for (name, workspace) in &self.session.workspaces {
-                    if name == &self.workspace || crate::persistence::workspace_is_unlocked(name) {
+                    if name == &self.workspace
+                        || (self.instance_lock.is_none()
+                            && crate::persistence::workspace_is_unlocked(name))
+                    {
                         crate::tabs::kill_live_sessions_in_workspace(workspace);
                     }
                 }
