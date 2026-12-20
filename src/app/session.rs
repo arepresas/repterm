@@ -39,6 +39,7 @@ impl App {
                     cwd,
                     title: safe_title(&pane.title),
                     remote: pane.remote.clone(),
+                    live_session: pane.live_session.clone(),
                     bookmarks: pane.blocks.bookmarks().cloned().collect(),
                 });
             }
@@ -154,6 +155,7 @@ impl App {
             ctx.request_repaint();
             return false;
         }
+        self.append_live_session_notices();
         self.workspace = name.to_owned();
         self.session.active_workspace = name.to_owned();
         if self.settings.remember_session {
@@ -177,6 +179,21 @@ impl App {
         self.last_autosave = None;
         ctx.request_repaint();
         true
+    }
+
+    fn append_live_session_notices(&mut self) {
+        let notices = self.tabs.take_live_session_notices();
+        if notices.is_empty() {
+            return;
+        }
+        let warning = notices.join("\n");
+        match &mut self.session_warning {
+            Some(existing) => {
+                existing.push('\n');
+                existing.push_str(&warning);
+            }
+            None => self.session_warning = Some(warning),
+        }
     }
 
     pub(super) fn switch_workspace(&mut self, ctx: &egui::Context, name: &str) -> bool {

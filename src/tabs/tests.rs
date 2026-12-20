@@ -245,6 +245,37 @@ fn restore_plan_repairs_invalid_tree_with_balanced_fallback() {
 }
 
 #[test]
+fn restore_plan_keeps_live_session_for_local_panes_only() {
+    let live = crate::live_session::LiveSession::new("repterm-1000-0000000000000001");
+    let workspace = Workspace {
+        tabs: vec![crate::persistence::TabSnapshot {
+            panes: vec![
+                crate::persistence::PaneSnapshot {
+                    live_session: Some(live.clone()),
+                    ..crate::persistence::PaneSnapshot::default()
+                },
+                crate::persistence::PaneSnapshot {
+                    remote: Some(RemoteSession {
+                        alias: "prod".to_owned(),
+                        host_name: "prod.example.com".to_owned(),
+                        ..RemoteSession::default()
+                    }),
+                    live_session: Some(live.clone()),
+                    ..crate::persistence::PaneSnapshot::default()
+                },
+            ],
+            layout: PaneTree::even_split(SplitAxis::Vertical, 2),
+            active_pane: 0,
+            ..crate::persistence::TabSnapshot::default()
+        }],
+        active_tab: 0,
+    };
+    let plan = restore_plan(&workspace);
+    assert_eq!(plan[0].panes[0].live_session, Some(live));
+    assert_eq!(plan[0].panes[1].live_session, None);
+}
+
+#[test]
 fn restore_plan_keeps_mixed_tree_and_caps_panes() {
     let mut tree = PaneTree::pane(0);
     assert!(tree.split_pane(0, 1, SplitAxis::Vertical));
@@ -333,7 +364,7 @@ fn failed_restore_keeps_the_existing_tabs() {
         }],
         active_tab: 0,
     };
-    let result = restore_transactional(&mut tabs, &workspace, false, |_, _, _, _| {
+    let result = restore_transactional(&mut tabs, &workspace, false, |_, _, _, _, _| {
         Err("spawn failed".into())
     });
 

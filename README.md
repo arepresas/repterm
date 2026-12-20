@@ -204,6 +204,12 @@ repterm autosaves the open tabs, pane split tree (mixed orientations and divider
 
 Named workspaces keep separate tab sets. Press `Ctrl+Shift+P` to open the palette, type a name to create it or select an existing one, or start directly with `repterm --workspace backend`. If repterm exits unexpectedly, the next launch shows a **Previous session crashed** banner with **Restore** and **Discard** buttons. Enable persistence with **Settings → Session → Remember session**, and delete the saved workspaces immediately with **Clear session** (which also disables **Remember session**).
 
+### Live sessions (opt-in)
+
+**Settings → Session → Live tmux sessions** (`live_sessions`, off by default) runs supported local panes in a private tmux server so long-lived processes survive a repterm restart and reattach to the restored tab. It is Unix-only and requires `tmux` on `PATH`; SSH panes and platforms without tmux stay layout-only. The saved workspace still stores only the layout plus an optional repterm-owned `live_session` name, so turning the option off or restoring an older Version 2 workspace always restores a fresh shell. Closing a pane or tab explicitly ends its live session; normal app exit and workspace switches leave sessions running for reattach.
+
+Reattachment is explicit and scoped to the current user. Repterm uses its own socket in an owner-only `0700` runtime directory (`$XDG_RUNTIME_DIR/repterm-live-<uid>` or the temporary directory), validates socket ownership and permissions before talking to it, clears any inherited `TMUX` variables, and only accepts generated `repterm-<uid>-<hex>` session names. A detached session is attached, a missing/dead session starts a fresh one with a notice, and a session that already has an attached client is treated as a conflict: the layout restores with a local shell and a warning instead of sharing or stealing the session. Invalid/foreign names, unsafe permissions, or missing tmux also fall back to layout-only restore with a warning. A reattached shell keeps the prompt-hook environment it started with, so command-block markers may not update in that pane until a new live session is created.
+
 Click the branch chip to switch branches (writes `git checkout <branch>` into the active terminal), or the changes chip to open the diff panel. In the branch picker, type to filter, use `↑`/`↓` to navigate, `Enter` to select and `Esc` to cancel.
 
 ## Scrollback search
@@ -516,6 +522,7 @@ table, the sample, and the `Settings` struct stay in sync.
 | `ssh_marker_channel` | `false` | Opt-in remote command markers for SSH tabs over the encrypted SSH PTY |
 | `history_suggestions` | `true` | Local ghost suggestions and the `Ctrl+R` history palette |
 | `terminal_images` | `false` | Opt-in Kitty graphics protocol image rendering |
+| `live_sessions` | `false` | Opt-in tmux-backed live local sessions that survive restart and reattach when detached |
 | `command_preview` | `false` | Opt-in confirmation previews before risky shell commands are submitted |
 | `palette_history` | `[]` | Recent command-palette picks, newest first |
 | `agent_exec` | `false` | Enable the opt-in agent execute mode |

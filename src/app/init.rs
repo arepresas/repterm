@@ -27,7 +27,7 @@ impl App {
         } else {
             persistence::SessionLoadReport::default()
         };
-        let session_warning = (!load_report.warnings.is_empty()).then(|| {
+        let mut session_warning = (!load_report.warnings.is_empty()).then(|| {
             load_report
                 .warnings
                 .iter()
@@ -50,6 +50,7 @@ impl App {
 
         let mut tabs = Tabs::new();
         tabs.set_terminal_images(settings.terminal_images);
+        tabs.set_live_sessions(settings.live_sessions);
         // Hold a lock for the whole process so a second instance can tell a
         // live workspace from a crashed one and so two `--workspace` instances
         // never mark each other's autosaves as crashes. A busy lock suppresses
@@ -90,6 +91,17 @@ impl App {
         }
         if tabs.is_empty() {
             tabs.add(&cc.egui_ctx, prompt_hooks)?;
+        }
+        let live_notices = tabs.take_live_session_notices();
+        if !live_notices.is_empty() {
+            let warning = live_notices.join("\n");
+            match &mut session_warning {
+                Some(existing) => {
+                    existing.push('\n');
+                    existing.push_str(&warning);
+                }
+                None => session_warning = Some(warning),
+            }
         }
         let (probe_tx, probe_rx) = std::sync::mpsc::channel();
         let (branch_tx, branch_rx) = std::sync::mpsc::channel();

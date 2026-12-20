@@ -26,6 +26,7 @@ pub(super) struct SettingsForm {
     pub ssh_marker_channel: bool,
     pub history_suggestions: bool,
     pub terminal_images: bool,
+    pub live_sessions: bool,
     pub command_preview: bool,
     pub palette_history: Vec<String>,
     pub include_terminal_context: bool,
@@ -64,6 +65,7 @@ impl SettingsForm {
             ssh_marker_channel: settings.ssh_marker_channel,
             history_suggestions: settings.history_suggestions,
             terminal_images: settings.terminal_images,
+            live_sessions: settings.live_sessions,
             command_preview: settings.command_preview,
             palette_history: settings.palette_history.clone(),
             include_terminal_context: settings.include_terminal_context,
@@ -120,6 +122,7 @@ impl SettingsForm {
             ssh_marker_channel: self.ssh_marker_channel,
             history_suggestions: self.history_suggestions,
             terminal_images: self.terminal_images,
+            live_sessions: self.live_sessions,
             command_preview: self.command_preview,
             palette_history: self.palette_history.clone(),
             agent_exec: self.agent_exec,
@@ -523,6 +526,13 @@ impl App {
                     .on_hover_text(
                         "Autosaves tabs, panes and directories every 10 seconds and on exit. Command history is never saved.",
                     );
+                ui.checkbox(&mut form.live_sessions, "Live tmux sessions")
+                    .on_hover_text(
+                        "Runs local panes in a private tmux server so running processes survive restart and reattach when detached.",
+                    );
+                ui.weak(
+                    "Off by default. Uses a per-user socket and repterm-owned session names; attached, dead or conflicting sessions fall back explicitly.",
+                );
                 if ui
                     .button("Clear session")
                     .on_hover_text("Deletes all saved workspaces.")
@@ -724,6 +734,7 @@ impl App {
 
         self.settings = self.settings_form.to_settings();
         self.history.set_enabled(self.settings.history_suggestions);
+        self.tabs.set_live_sessions(self.settings.live_sessions);
 
         match action {
             SettingsAction::Refresh => self.load_models(ctx),
@@ -787,6 +798,7 @@ mod tests {
             ssh_marker_channel: true,
             history_suggestions: false,
             terminal_images: true,
+            live_sessions: true,
             command_preview: true,
             palette_history: vec!["command.new-tab".into()],
             include_terminal_context: false,
@@ -816,6 +828,7 @@ mod tests {
         assert_eq!(settings.agent_max_rounds, 16);
         assert!(!settings.history_suggestions);
         assert!(settings.terminal_images);
+        assert!(settings.live_sessions);
         assert!(settings.command_preview);
         assert_eq!(settings.palette_history, vec!["command.new-tab".to_owned()]);
         assert!(!settings.include_terminal_context);

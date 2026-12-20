@@ -278,6 +278,7 @@ impl eframe::App for App {
         let ctx = &ctx;
         self.apply_appearance(ctx);
         self.tabs.set_terminal_images(self.settings.terminal_images);
+        self.tabs.set_live_sessions(self.settings.live_sessions);
         if ctx.input(|i| i.viewport().close_requested()) {
             if !self.exit_saved {
                 if self.crash_snapshot.is_none() {

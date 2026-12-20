@@ -1,0 +1,238 @@
+//! Headless integration tests for opt-in tmux-backed live sessions.
+//!
+//! Real tmux tests use an isolated per-test runtime directory and are skipped
+//! when tmux is not installed so `cargo test` stays portable.
+
+use repterm::live_session::{
+    find_tmux_in, new_session_name, LiveSession, LiveSessionHost, LiveSessionState, RestoreDecision,
+};
+use repterm::persistence::{PaneSnapshot, TabSnapshot, Workspace};
+use repterm::tabs::{PaneTree, Tabs};
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+fn unique_seed() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_nanos() as u64)
+        .unwrap_or(0)
+        ^ ((std::process::id() as u64) << 32)
+}
+
+struct TestHost {
+    host: LiveSessionHost,
+    base: PathBuf,
+}
+
+impl TestHost {
+    fn new() -> Option<Self> {
+        let detected = LiveSessionHost::detect().ok()?;
+        let base = std::env::temp_dir().join(format!(
+            "repterm-live-integration-{}-{:016x}",
+            std::process::id(),
+            unique_seed()
+        ));
+        std::fs::create_dir_all(&base).ok()?;
+        let host = LiveSessionHost::with_runtime_base(
+            detected.tmux_binary().to_path_buf(),
+            base.clone(),
+            detected.uid(),
+        );
+        Some(Self { host, base })
+    }
+}
+
+impl Drop for TestHost {
+    fn drop(&mut self) {
+        // Kill any leftover test server, then remove the isolated runtime.
+        let _ = std::process::Command::new(self.host.tmux_binary())
+            .args(["-L", self.host.socket_name(), "kill-server"])
+            .env("TMUX_TMPDIR", self.host.runtime_dir())
+            .env_remove("TMUX")
+            .env_remove("TMUX_PANE")
+            .output();
+        let _ = std::fs::remove_dir_all(&self.base);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn live_session_lifecycle_attaches_detached_and_recovers_missing() {
+    if find_tmux_in(std::env::var_os("PATH").as_deref()).is_none() {
+        return;
+    }
+    let Some(test) = TestHost::new() else {
+        return;
+    };
+    let uid = test.host.uid();
+    let session = LiveSession::new(new_session_name(uid, unique_seed()));
+    let args = vec!["-c".to_owned(), "exec sleep 30".to_owned()];
+    test.host
+        .create_session(
+            &session,
+            Some(&test.base),
+            "/bin/sh",
+            &args,
+            &HashMap::new(),
+            &[],
+        )
+        .unwrap();
+
+    assert_eq!(
+        test.host.inspect(&session).unwrap(),
+        LiveSessionState::Detached
+    );
+
+    let attach = test.host.attach_command(&session).unwrap();
+    assert_eq!(attach.program, test.host.tmux_binary());
+    assert_eq!(
+        attach.args,
+        vec![
+            "-L".to_owned(),
+            test.host.socket_name().to_owned(),
+            "attach-session".to_owned(),
+            "-t".to_owned(),
+            session.name.clone()
+        ]
+    );
+    assert_eq!(
+        attach.env,
+        vec![(
+            "TMUX_TMPDIR".to_owned(),
+            test.host.runtime_dir().to_string_lossy().into_owned()
+        )]
+    );
+
+    // The dedicated runtime directory and socket are private to this user.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let runtime = std::fs::metadata(test.host.runtime_dir()).unwrap();
+        assert_eq!(runtime.permissions().mode() & 0o777, 0o700);
+        let socket = std::fs::metadata(test.host.socket_path()).unwrap();
+        assert_eq!(socket.permissions().mode() & 0o077, 0);
+    }
+
+    test.host.kill_session(&session).unwrap();
+    assert_eq!(
+        test.host.inspect(&session).unwrap(),
+        LiveSessionState::Missing
+    );
+    // Killing a dead session is idempotent.
+    test.host.kill_session(&session).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn restore_reattaches_a_detached_live_session_to_its_tab() {
+    let Some(default_host) = LiveSessionHost::detect().ok() else {
+        return;
+    };
+    let cwd = std::env::temp_dir();
+    let session = LiveSession::new(new_session_name(default_host.uid(), unique_seed()));
+    let args = vec!["-c".to_owned(), "exec sleep 30".to_owned()];
+    if default_host
+        .create_session(&session, Some(&cwd), "/bin/sh", &args, &HashMap::new(), &[])
+        .is_err()
+    {
+        return;
+    }
+    let workspace = Workspace {
+        tabs: vec![TabSnapshot {
+            cwd: Some(cwd.to_string_lossy().into_owned()),
+            title: Some("live".to_owned()),
+            panes: vec![PaneSnapshot {
+                cwd: Some(cwd.to_string_lossy().into_owned()),
+                title: Some("live".to_owned()),
+                live_session: Some(session.clone()),
+                ..PaneSnapshot::default()
+            }],
+            layout: PaneTree::pane(0),
+            active_pane: 0,
+        }],
+        active_tab: 0,
+    };
+    let ctx = egui::Context::default();
+    let mut tabs = Tabs::new();
+    tabs.set_live_sessions(true);
+    tabs.restore(&ctx, &workspace, false)
+        .expect("restore should attach to the detached session");
+    let ids = tabs.ids();
+    assert_eq!(ids.len(), 1);
+    let pane_id = tabs.active_pane_id().unwrap();
+    assert_eq!(tabs.pane_live_session(pane_id), Some(&session));
+    // Dropping the attach client detaches without terminating the session.
+    tabs.clear();
+    assert_eq!(
+        default_host.inspect(&session).unwrap(),
+        LiveSessionState::Detached
+    );
+    default_host.kill_session(&session).unwrap();
+    let _ = default_host.inspect(&session);
+}
+
+#[cfg(unix)]
+#[test]
+fn layout_only_restore_never_attaches_when_opt_in_is_off() {
+    let Some(default_host) = LiveSessionHost::detect().ok() else {
+        return;
+    };
+    let cwd = std::env::temp_dir();
+    let session = LiveSession::new(new_session_name(default_host.uid(), unique_seed()));
+    let args = vec!["-c".to_owned(), "exec sleep 30".to_owned()];
+    if default_host
+        .create_session(&session, Some(&cwd), "/bin/sh", &args, &HashMap::new(), &[])
+        .is_err()
+    {
+        return;
+    }
+    let workspace = Workspace {
+        tabs: vec![TabSnapshot {
+            cwd: Some(cwd.to_string_lossy().into_owned()),
+            panes: vec![PaneSnapshot {
+                cwd: Some(cwd.to_string_lossy().into_owned()),
+                live_session: Some(session.clone()),
+                ..PaneSnapshot::default()
+            }],
+            layout: PaneTree::pane(0),
+            active_pane: 0,
+            ..TabSnapshot::default()
+        }],
+        active_tab: 0,
+    };
+    let ctx = egui::Context::default();
+    let mut tabs = Tabs::new();
+    // Live sessions are opt-in; default restore remains layout-only.
+    tabs.restore(&ctx, &workspace, false).unwrap();
+    let pane_id = tabs.active_pane_id().unwrap();
+    assert_eq!(tabs.pane_live_session(pane_id), None);
+    // The untouched saved session still exists and is detached.
+    assert_eq!(
+        default_host.inspect(&session).unwrap(),
+        LiveSessionState::Detached
+    );
+    tabs.clear();
+    default_host.kill_session(&session).unwrap();
+}
+
+#[test]
+fn restore_decision_is_explicit_for_foreign_attached_and_dead_sessions() {
+    let saved = LiveSession::new(new_session_name(1000, 9));
+    assert_eq!(
+        repterm::live_session::restore_decision(
+            Some(&saved),
+            1000,
+            Some(&LiveSessionState::Attached { clients: 1 })
+        ),
+        RestoreDecision::Conflict { clients: 1 }
+    );
+    assert_eq!(
+        repterm::live_session::restore_decision(
+            Some(&saved),
+            1001,
+            Some(&LiveSessionState::Detached)
+        ),
+        RestoreDecision::LayoutOnly
+    );
+}
