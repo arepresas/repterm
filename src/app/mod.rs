@@ -303,8 +303,12 @@ impl eframe::App for App {
                     }
                 }
                 if let Some(snapshot) = self.crash_snapshot.as_ref() {
-                    for workspace in snapshot.workspaces.values() {
-                        crate::tabs::kill_live_sessions_in_workspace(workspace);
+                    for (name, workspace) in &snapshot.workspaces {
+                        if name == &self.workspace
+                            || crate::persistence::workspace_is_unlocked(name)
+                        {
+                            crate::tabs::kill_live_sessions_in_workspace(workspace);
+                        }
                     }
                 }
             } else if self.instance_lock.is_none() || self.crash_snapshot.is_some() {
