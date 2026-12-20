@@ -320,9 +320,10 @@ fail_issue() {
 
 Leave the publish job's `fail_publish` unchanged: it keeps the issue
 `In progress` for manual review instead of returning it to `Todo`. If the
-publish job uses `AGENT_PAT`, include that account in the comma-separated
-`TODO_MARKER_AUTHOR` list (for example `github-actions[bot],my-agent-bot`) so
-the shared budget counts both comment identities. Ensure that PAT has Actions
+publish job uses `AGENT_PAT`, set the repository variable
+`TODO_MARKER_AUTHOR` to include that account in the comma-separated list (for
+example `github-actions[bot],my-agent-bot`) so the shared budget counts both
+comment identities. Ensure that PAT has Actions
 write; the job's `actions: write` permission only covers `GITHUB_TOKEN`, so
 `gh workflow run` from the publish helper still needs the PAT scope (or that
 call must dispatch with `GITHUB_TOKEN`).
@@ -1541,11 +1542,11 @@ output format.
   part of `cargo test`.
 - `agent-todo`: use **Actions → agent-todo → Run workflow**
   (`workflow_dispatch`). It also runs every 15 minutes, fires on newly opened
-  or reopened issues, and polls `Todo` status each run. Once the maintainer
-  wiring above is applied, failures are attempted automatically up to
-  `MAX_TODO_ATTEMPTS` (default 3) through `scripts/agent/todo-retry.sh`; at the
-  cap the issue is marked `agent:stuck` with a needs-human comment. To retry one
-  issue manually after that, set its status back to `Todo`, remove any stale
+  or reopened issues, and polls `Todo` status each run. Failures are attempted
+  automatically up to `MAX_TODO_ATTEMPTS` (default 3) through
+  `scripts/agent/todo-retry.sh`; at the cap the issue is marked `agent:stuck`
+  with a needs-human comment. To retry one issue manually after that, set its
+  status back to `Todo`, remove any stale
   lock with the janitor, clear `agent:failed`/`agent:stuck`, re-add
   `agent:repro-confirmed` for `bug` issues if it is missing, and delete the
   `<!-- agent-todo-failed -->` comments (or raise `MAX_TODO_ATTEMPTS` above

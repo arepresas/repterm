@@ -30,6 +30,7 @@ jobs:
     env:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       AGENT_PAT_CONFIGURED: ${{ secrets.AGENT_PAT != '' }}
+      TODO_MARKER_AUTHOR: ${{ vars.TODO_MARKER_AUTHOR || 'github-actions[bot]' }}
       OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
       MODEL_SELECTOR: ${{ vars.OPENCODE_MODEL_SELECTOR }}
       HOME: /tmp
@@ -272,8 +273,10 @@ jobs:
 
             if [ "$OPENCODE_RC" -ne 0 ]; then
               export GH_TOKEN="$GH_TOKEN_SAVED" OPENCODE_API_KEY="$OPENCODE_API_KEY_SAVED"
-              if [ "$OPENCODE_RC" -eq 124 ] || [ "$OPENCODE_RC" -eq 137 ]; then
+              if [ "$OPENCODE_RC" -eq 124 ]; then
                 fail_issue "$ISSUE_NUMBER" "opencode timed out after 45m"
+              elif [ "$OPENCODE_RC" -eq 137 ]; then
+                fail_issue "$ISSUE_NUMBER" "opencode timed out or was killed (exit 137)"
               else
                 fail_issue "$ISSUE_NUMBER" "opencode run failed"
               fi
