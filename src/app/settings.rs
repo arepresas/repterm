@@ -713,17 +713,13 @@ impl App {
                     // Only sweep workspaces this instance can lock; another
                     // live repterm instance may still be attached to the rest.
                     for (name, workspace) in &self.session.workspaces {
-                        if name == &self.workspace
-                            || crate::persistence::workspace_is_unlocked(name)
-                        {
+                        if crate::persistence::workspace_is_unlocked(name) {
                             crate::tabs::kill_live_sessions_in_workspace(workspace);
                         }
                     }
                     if let Some(snapshot) = self.crash_snapshot.as_ref() {
                         for (name, workspace) in &snapshot.workspaces {
-                            if name == &self.workspace
-                                || crate::persistence::workspace_is_unlocked(name)
-                            {
+                            if crate::persistence::workspace_is_unlocked(name) {
                                 crate::tabs::kill_live_sessions_in_workspace(workspace);
                             }
                         }
@@ -756,8 +752,12 @@ impl App {
 
         self.settings = self.settings_form.to_settings();
         self.history.set_enabled(self.settings.history_suggestions);
-        self.tabs
-            .set_live_sessions(self.settings.live_sessions && self.settings.remember_session);
+        self.tabs.set_live_sessions(
+            self.settings.live_sessions
+                && self.settings.remember_session
+                && self.instance_lock.is_some()
+                && self.crash_snapshot.is_none(),
+        );
 
         match action {
             SettingsAction::Refresh => self.load_models(ctx),
