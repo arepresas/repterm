@@ -1,4 +1,3 @@
-use super::keymap::close_tab;
 use super::titles::clip_title;
 use super::App;
 use crate::notifications::TaskBadge;
@@ -8,19 +7,18 @@ const TAB_TITLE_CHARS: usize = 32;
 
 impl App {
     pub(super) fn show_tab_bar(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        let progress = self
-            .chat
-            .agent_progress(std::time::Instant::now(), self.settings.max_tool_rounds());
-        let busy_tab = self.agent_busy_tab();
-        let busy_spinner = progress
-            .as_ref()
-            .map(|progress| super::chat::spinner_frame(progress.elapsed));
+        let now = std::time::Instant::now();
+        let max_rounds = self.settings.max_tool_rounds();
         egui::Panel::top("tabs").show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
                 for id in self.tabs.ids() {
                     let title = clip_title(self.tabs.title(id).unwrap_or("shell"), TAB_TITLE_CHARS);
-                    let agent_busy = (busy_tab == Some(id)).then_some(busy_spinner).flatten();
+                    let agent_busy = self
+                        .chats
+                        .get(id)
+                        .and_then(|chat| chat.agent_progress(now, max_rounds))
+                        .map(|progress| super::chat::spinner_frame(progress.elapsed));
                     let tab = ui.selectable_label(
                         self.tabs.active() == Some(id),
                         tab_row(
@@ -36,11 +34,11 @@ impl App {
                         self.tabs.set_active(id);
                     }
                     if tab.middle_clicked() {
-                        close_tab(ctx, &mut self.tabs, id);
+                        self.close_tab_and_chat(ctx, id);
                     }
                     tab.surrender_focus();
                     if ui.small_button("×").clicked() {
-                        close_tab(ctx, &mut self.tabs, id);
+                        self.close_tab_and_chat(ctx, id);
                     }
                 }
                 if ui.button("[+]").clicked() {

@@ -275,16 +275,22 @@ fn exec_capture_result(run: &ExecRun) -> Option<(String, i32)> {
 impl App {
     pub(super) fn start_exec(
         &mut self,
+        tab_id: u64,
         call: &ToolCall,
         command: &str,
         pane_id: u64,
         cwd: &std::path::Path,
     ) -> Result<ExecRun, String> {
         let shell = validate_exec_target(&mut self.tabs, pane_id)?;
-        if self.tabs.tab_for_pane(pane_id) != self.tabs.active() {
+        if self.tabs.tab_for_pane(pane_id) != Some(tab_id) {
             return Err("The active tab changed; request the command again".to_owned());
         }
-        if self.tabs.active_pane_id() != Some(pane_id) {
+        let tab_active_pane = self
+            .tabs
+            .tab(tab_id)
+            .and_then(|tab| tab.panes.get(tab.active_pane))
+            .map(|pane| pane.backend.id);
+        if tab_active_pane != Some(pane_id) {
             return Err("The active pane changed; request the command again".to_owned());
         }
         // The OSC title is advisory and can lag behind `cd` or be spoofed.
@@ -372,10 +378,13 @@ impl App {
             pending.command.clone()
         };
         let pending = PendingExec { command, ..pending };
+        let Some(tab_id) = self.tabs.active() else {
+            return Err("The active tab changed; request the command again".to_owned());
+        };
         if !self.settings.agent_exec {
             return Err("Agent execute mode is disabled".to_owned());
         }
-        if self.chat.running_exec.is_some() {
+        if self.chat_for_tab(tab_id).running_exec.is_some() {
             return Err("An agent command is already running".to_owned());
         }
         if self.tabs.tab_for_pane(pending.pane_id) != self.tabs.active() {
@@ -393,25 +402,45 @@ impl App {
             })
             .to_string(),
         };
-        let mut run = self.start_exec(&call, &pending.command, pending.pane_id, &pending.cwd)?;
+        let mut run = self.start_exec(
+            tab_id,
+            &call,
+            &pending.command,
+            pending.pane_id,
+            &pending.cwd,
+        )?;
         run.from_tool_call = false;
         run.original_command = Some(original.clone());
         let policy = exec::ExecPolicy::from_config(&self.settings.exec_allowlist);
         exec::audit(&original, &run.cwd, decision, policy.risk(&original));
-        self.chat.running_exec = Some(run);
-        self.chat.note_activity(std::time::Instant::now());
+        {
+            let chat = self.chat_for_tab_mut(tab_id);
+            chat.running_exec = Some(run);
+            chat.note_activity(std::time::Instant::now());
+        }
         ctx.request_repaint();
         Ok(())
     }
 
     pub(super) fn poll_exec(&mut self, ctx: &egui::Context) {
-        let Some(run) = self.chat.running_exec.clone() else {
-            self.poll_pending_advance(ctx);
+        for tab_id in self.tabs.ids() {
+            self.poll_exec_for_tab(tab_id, ctx);
+        }
+    }
+
+    fn poll_exec_for_tab(&mut self, tab_id: u64, ctx: &egui::Context) {
+        let Some(run) = self
+            .chats
+            .get(tab_id)
+            .and_then(|chat| chat.running_exec.clone())
+        else {
+            self.poll_pending_advance_for_tab(tab_id, ctx);
             return;
         };
         let elapsed = run.started.elapsed();
         if let Some((output, code)) = exec_capture_result(&run) {
             self.finish_exec(
+                tab_id,
                 run,
                 format!("<exec-output>\n{output}\n</exec-output>\nexit code: {code}"),
                 ctx,
@@ -420,6 +449,7 @@ impl App {
         }
         if !self.tabs.pane_running(run.pane_id) {
             return self.finish_exec(
+                tab_id,
                 run,
                 "The shell process exited before the command finished.".to_owned(),
                 ctx,
@@ -428,6 +458,7 @@ impl App {
         if elapsed >= EXEC_TIMEOUT {
             self.abort_exec_run(&run);
             self.finish_exec(
+                tab_id,
                 run,
                 "Command timed out and was interrupted.".to_owned(),
                 ctx,
@@ -442,6 +473,7 @@ impl App {
         });
         let Some(lines) = lines else {
             self.finish_exec(
+                tab_id,
                 run,
                 "The terminal pane closed before the command finished.".to_owned(),
                 ctx,
@@ -454,6 +486,7 @@ impl App {
                     .map(|code| code.to_string())
                     .unwrap_or_else(|| "unknown".to_owned());
                 self.finish_exec(
+                    tab_id,
                     run,
                     format!("<exec-output>\n{output}\n</exec-output>\nexit code: {code}"),
                     ctx,
@@ -462,6 +495,7 @@ impl App {
             ExecPoll::Timeout => {
                 self.abort_exec_run(&run);
                 self.finish_exec(
+                    tab_id,
                     run,
                     "Command timed out and was interrupted.".to_owned(),
                     ctx,
@@ -484,17 +518,18 @@ impl App {
         }
     }
 
-    fn finish_exec(&mut self, run: ExecRun, content: String, ctx: &egui::Context) {
-        self.chat.running_exec = None;
+    fn finish_exec(&mut self, tab_id: u64, run: ExecRun, content: String, ctx: &egui::Context) {
+        self.chat_for_tab_mut(tab_id).running_exec = None;
         if let Some(pane) = self.tabs.pane_mut(run.pane_id) {
             if let Some(id) = run.output_subscription {
                 pane.backend.unsubscribe_output_sink(id);
             }
             pane.backend.inject_output(ALT_SCREEN_LEAVE);
         }
-        self.chat.note_activity(std::time::Instant::now());
+        self.chat_for_tab_mut(tab_id)
+            .note_activity(std::time::Instant::now());
         if run.from_tool_call {
-            if let Some(turn) = self.chat.turn.as_mut() {
+            if let Some(turn) = self.chat_for_tab_mut(tab_id).turn.as_mut() {
                 turn.outcomes.push(ToolOutcome {
                     call_id: run.call_id,
                     content,
@@ -510,66 +545,78 @@ impl App {
         // Advancing now would race the shell hooks and drop the next exec with
         // "The shell is busy", so wait until the pane is idle again.
         if self.tabs.has_pane(run.pane_id) && !self.tabs.pane_at_prompt(run.pane_id) {
-            self.chat.pending_advance = true;
-            self.chat.pending_advance_since = Some(std::time::Instant::now());
+            let chat = self.chat_for_tab_mut(tab_id);
+            chat.pending_advance = true;
+            chat.pending_advance_since = Some(std::time::Instant::now());
             ctx.request_repaint_after(Duration::from_millis(100));
             return;
         }
-        self.advance_tools(ctx);
+        self.advance_tools_for_tab(tab_id, ctx);
     }
 
-    fn poll_pending_advance(&mut self, ctx: &egui::Context) {
-        if !self.chat.pending_advance {
+    fn poll_pending_advance_for_tab(&mut self, tab_id: u64, ctx: &egui::Context) {
+        if !self.chat_for_tab(tab_id).pending_advance {
             return;
         }
-        let pane_id = self.chat.turn.as_ref().map(|turn| turn.pane_id);
+        let pane_id = self
+            .chat_for_tab(tab_id)
+            .turn
+            .as_ref()
+            .map(|turn| turn.pane_id);
         let ready = match pane_id {
             Some(pane_id) => !self.tabs.has_pane(pane_id) || self.tabs.pane_at_prompt(pane_id),
             None => true,
         };
         const PENDING_ADVANCE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
         let expired = self
-            .chat
+            .chat_for_tab(tab_id)
             .pending_advance_since
             .is_some_and(|since| since.elapsed() >= PENDING_ADVANCE_TIMEOUT);
         if expired {
-            self.chat.pending_advance = false;
-            self.chat.pending_advance_since = None;
-            if let Some(mut turn) = self.chat.turn.take() {
+            {
+                let chat = self.chat_for_tab_mut(tab_id);
+                chat.pending_advance = false;
+                chat.pending_advance_since = None;
+            }
+            if let Some(mut turn) = self.chat_for_tab_mut(tab_id).turn.take() {
+                let max_rounds = self.settings.max_tool_rounds();
                 // Push first so the assistant tool_calls message never lacks
                 // tool results, then enforce the round cap like advance_tools.
-                super::tools_turn::push_tool_results(
-                    &mut self.chat,
-                    &turn,
-                    "Terminal did not return to a prompt.",
-                );
-                if turn.round >= self.settings.max_tool_rounds() {
-                    self.chat
-                        .messages
-                        .push(crate::llm::ChatMessage::assistant(format!(
-                            "Reached the limit of {} tool rounds.",
-                            self.settings.max_tool_rounds()
-                        )));
-                    return;
+                {
+                    let chat = self.chat_for_tab_mut(tab_id);
+                    super::tools_turn::push_tool_results(
+                        chat,
+                        &turn,
+                        "Terminal did not return to a prompt.",
+                    );
+                    if turn.round >= max_rounds {
+                        chat.messages
+                            .push(crate::llm::ChatMessage::assistant(format!(
+                                "Reached the limit of {max_rounds} tool rounds."
+                            )));
+                        return;
+                    }
+                    turn.round += 1;
+                    turn.calls.clear();
+                    turn.outcomes.clear();
+                    turn.next = 0;
+                    turn.permission = None;
+                    turn.once_allowed.clear();
+                    turn.stopped = false;
+                    chat.turn = Some(turn);
                 }
-                turn.round += 1;
-                turn.calls.clear();
-                turn.outcomes.clear();
-                turn.next = 0;
-                turn.permission = None;
-                turn.once_allowed.clear();
-                turn.stopped = false;
-                self.chat.turn = Some(turn);
-                self.spawn_chat_request(ctx);
+                self.spawn_chat_request_for_tab(tab_id, ctx);
             } else {
-                self.chat.error = Some("Terminal did not return to a prompt.".to_owned());
+                self.chat_for_tab_mut(tab_id).error =
+                    Some("Terminal did not return to a prompt.".to_owned());
             }
             return;
         }
         if ready {
-            self.chat.pending_advance = false;
-            self.chat.pending_advance_since = None;
-            self.advance_tools(ctx);
+            let chat = self.chat_for_tab_mut(tab_id);
+            chat.pending_advance = false;
+            chat.pending_advance_since = None;
+            self.advance_tools_for_tab(tab_id, ctx);
         } else {
             ctx.request_repaint_after(Duration::from_millis(100));
         }

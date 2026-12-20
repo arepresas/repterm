@@ -52,13 +52,13 @@ impl App {
     }
 
     pub(super) fn show_permission(&mut self, ctx: &egui::Context) {
-        let Some(turn) = self.chat.turn.as_ref() else {
+        let Some((request, tab_id, cwd)) = self.chat().turn.as_ref().and_then(|turn| {
+            turn.permission
+                .clone()
+                .map(|request| (request, turn.tab_id, turn.cwd.display().to_string()))
+        }) else {
             return;
         };
-        let Some(request) = turn.permission.clone() else {
-            return;
-        };
-        let cwd = turn.cwd.display().to_string();
         let is_exec = permission_is_exec(&request);
         let policy = ExecPolicy::from_config(&self.settings.exec_allowlist);
         let del = self.theme.del();
@@ -81,13 +81,13 @@ impl App {
             ui.strong(if is_exec {
                 format!(
                     "Approve command (tab {}, {} of {})",
-                    turn.tab_id, request.index, request.total
+                    tab_id, request.index, request.total
                 )
             } else {
                 format!(
                     "Permission requested: {} (tab {}, {} of {})",
                     request.key.tool.as_str(),
-                    turn.tab_id,
+                    tab_id,
                     request.index,
                     request.total
                 )
@@ -157,7 +157,7 @@ impl App {
     /// Approval card for a command started from an assistant code block. Unlike
     /// agent tool calls it has no tool round, so it is confirmed separately.
     pub(super) fn show_pending_exec(&mut self, ctx: &egui::Context) {
-        let Some(pending) = self.chat.pending_exec.clone() else {
+        let Some(pending) = self.chat().pending_exec.clone() else {
             return;
         };
         let policy = ExecPolicy::from_config(&self.settings.exec_allowlist);
@@ -206,15 +206,15 @@ impl App {
             decision = Some(false);
         }
         if let Some(run) = decision {
-            self.chat.pending_exec = None;
+            self.chat_mut().pending_exec = None;
             if run {
                 if let Err(err) = self.start_code_block_exec(pending, ExecDecision::Approve, ctx) {
-                    self.chat.error = Some(err);
+                    self.chat_mut().error = Some(err);
                     ctx.request_repaint();
                 }
             } else {
                 exec::audit(&pending.command, &pending.cwd, ExecDecision::Deny, risk);
-                self.chat.error = Some("Command denied".to_owned());
+                self.chat_mut().error = Some("Command denied".to_owned());
                 ctx.request_repaint();
             }
         }
@@ -224,7 +224,7 @@ impl App {
         let ctx = ui.ctx().clone();
         let ctx = &ctx;
         let progress = self
-            .chat
+            .chat()
             .agent_progress(std::time::Instant::now(), self.settings.max_tool_rounds());
         let busy = progress.is_some();
         let theme = self.theme.clone();
@@ -244,7 +244,7 @@ impl App {
                 ui.horizontal_centered(|ui| {
                     ui.spacing_mut().item_spacing.x = 8.0;
                     ui.strong("AI chat");
-                    let (color, hint): (egui::Color32, String) = if self.chat.error.is_some() {
+                    let (color, hint): (egui::Color32, String) = if self.chat().error.is_some() {
                         (theme.del(), "● error".to_owned())
                     } else if let Some(progress) = &progress {
                         (theme.warn(), progress.compact())
@@ -285,7 +285,7 @@ impl App {
                         .color(theme.warn()),
                 );
             }
-            if let Some(error) = &self.chat.error {
+            if let Some(error) = &self.chat().error {
                 ui.horizontal(|ui| {
                     ui.colored_label(theme.del(), "Error:");
                     ui.label(error);
@@ -295,7 +295,7 @@ impl App {
                 submit = true;
             }
             let composer = ui.add(
-                egui::TextEdit::multiline(&mut self.chat.input)
+                egui::TextEdit::multiline(&mut self.chat_mut().input)
                     .id(composer_id)
                     .font(egui::TextStyle::Monospace)
                     .desired_rows(3)
@@ -307,7 +307,7 @@ impl App {
                 self.chat_focus = false;
             }
             ui.horizontal(|ui| {
-                let can_send = !self.chat.input.trim().is_empty() && !busy;
+                let can_send = !self.chat().input.trim().is_empty() && !busy;
                 if ui
                     .add_enabled(can_send, egui::Button::new("Send"))
                     .clicked()
@@ -318,7 +318,7 @@ impl App {
                     if ui.button("Cancel").clicked() {
                         cancel = true;
                     }
-                } else if self.chat.error.is_some() && ui.button("Retry").clicked() {
+                } else if self.chat().error.is_some() && ui.button("Retry").clicked() {
                     retry = true;
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -336,7 +336,7 @@ impl App {
                 .show(ui, |ui| {
                     ui.add_space(8.0);
                     let max_width = (ui.available_width() * 0.7).max(160.0);
-                    for (index, message) in self.chat.messages.iter().enumerate() {
+                    for (index, message) in self.chat().messages.iter().enumerate() {
                         if message.role == Role::Tool {
                             let id = egui::Id::unique(("tool-result", index));
                             let expanded =
@@ -377,19 +377,19 @@ impl App {
                         }
                         ui.add_space(6.0);
                     }
-                    if !self.chat.partial.is_empty() {
+                    if !self.chat().partial.is_empty() {
                         let cursor = if blink(ui) { "▌" } else { "" };
-                        let text = format!("{}{cursor}", self.chat.partial);
+                        let text = format!("{}{cursor}", self.chat().partial);
                         bubble_text(ui, &text, max_width, &visuals, &theme, &code_font);
                         ui.add_space(6.0);
                     }
-                    if self.chat.cancelled {
+                    if self.chat().cancelled {
                         ui.weak("(cancelled)");
                         ui.add_space(6.0);
                     }
-                    if self.chat.messages.is_empty()
-                        && self.chat.partial.is_empty()
-                        && self.chat.error.is_none()
+                    if self.chat().messages.is_empty()
+                        && self.chat().partial.is_empty()
+                        && self.chat().error.is_none()
                     {
                         ui.add_space(24.0);
                         ui.vertical_centered(|ui| {
@@ -409,7 +409,7 @@ impl App {
                 // The denylist still applies when execute mode is off. Multi-line
                 // snippets stay on the manual path; command_error is only for
                 // the injected wrapper.
-                self.chat.error = Some(format!("Command blocked: {reason}"));
+                self.chat_mut().error = Some(format!("Command blocked: {reason}"));
                 ctx.request_repaint();
             } else {
                 self.run_bang(&block, ctx);

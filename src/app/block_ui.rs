@@ -412,15 +412,15 @@ impl App {
                         .filter(|block| block.failed())
                         .map(explain_prompt)
                 });
-                let busy = self.chat.rx.is_some()
-                    || self.chat.running_exec.is_some()
-                    || self.chat.pending_exec.is_some();
+                let busy = self.chat().rx.is_some()
+                    || self.chat().running_exec.is_some()
+                    || self.chat().pending_exec.is_some();
                 if busy {
                     log::warn!("command block explain skipped while chat is busy");
                     return;
                 }
                 if let Some(prompt) = prompt {
-                    self.chat.input = prompt;
+                    self.chat_mut().input = prompt;
                     self.open_chat(ctx);
                     self.send_chat(ctx, true);
                 }
@@ -483,12 +483,12 @@ impl App {
         if self.settings.agent_exec {
             // Same busy guard as run_after_policy: never start a non-tool
             // exec (or overwrite pending_exec) while a chat turn is active.
-            if self.chat.rx.is_some()
-                || self.chat.turn.is_some()
-                || self.chat.running_exec.is_some()
-                || self.chat.pending_exec.is_some()
+            if self.chat().rx.is_some()
+                || self.chat().turn.is_some()
+                || self.chat().running_exec.is_some()
+                || self.chat().pending_exec.is_some()
             {
-                self.chat.error = Some("Wait for the current chat turn to finish".to_owned());
+                self.chat_mut().error = Some("Wait for the current chat turn to finish".to_owned());
                 ctx.request_repaint();
                 return;
             }
@@ -511,7 +511,7 @@ impl App {
                     }
                 }
                 ExecDecision::Prompt => {
-                    self.chat.pending_exec = Some(PendingExec {
+                    self.chat_mut().pending_exec = Some(PendingExec {
                         command: command.to_owned(),
                         cwd,
                         pane_id,

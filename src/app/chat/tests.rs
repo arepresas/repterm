@@ -264,6 +264,140 @@ fn busy_clock_starts_with_busy_state_and_clears_when_idle() {
 }
 
 #[test]
+fn tab_conversations_keep_independent_transcripts_and_drafts() {
+    use super::ChatStore;
+    use crate::llm::ChatMessage;
+
+    let mut chats = ChatStore::from_ids(&[1, 2]);
+    chats
+        .get_mut(1)
+        .unwrap()
+        .messages
+        .push(ChatMessage::user("tab one question"));
+    chats.get_mut(1).unwrap().input = "tab one draft".to_owned();
+    chats
+        .get_mut(2)
+        .unwrap()
+        .messages
+        .push(ChatMessage::user("tab two question"));
+    chats.get_mut(2).unwrap().input = "tab two draft".to_owned();
+
+    let first = chats.get(1).unwrap();
+    let second = chats.get(2).unwrap();
+    assert_eq!(first.messages.len(), 1);
+    assert_eq!(first.messages[0].content, "tab one question");
+    assert_eq!(first.input, "tab one draft");
+    assert_eq!(second.messages.len(), 1);
+    assert_eq!(second.messages[0].content, "tab two question");
+    assert_eq!(second.input, "tab two draft");
+}
+
+#[test]
+fn background_stream_completion_lands_only_in_owning_tab() {
+    use super::{ChatState, StreamPoll};
+    use crate::llm::StreamUpdate;
+
+    let mut chats = super::ChatStore::from_ids(&[1, 2]);
+    let (tx, rx) = std::sync::mpsc::channel();
+    chats.get_mut(1).unwrap().rx = Some(rx);
+    tx.send(StreamUpdate::Delta("background answer".to_owned()))
+        .unwrap();
+    tx.send(StreamUpdate::Done).unwrap();
+
+    // Tab 1 is not the active conversation; polling its stream must still
+    // finish into tab 1 and leave tab 2 empty.
+    assert!(matches!(
+        chats.get_mut(1).unwrap().poll_stream(),
+        StreamPoll::Finished
+    ));
+    assert_eq!(chats.get(1).unwrap().messages.len(), 1);
+    assert_eq!(
+        chats.get(1).unwrap().messages[0].content,
+        "background answer"
+    );
+    assert!(chats.get(2).unwrap().messages.is_empty());
+    assert!(chats.get(2).unwrap().rx.is_none());
+
+    // A newer tab must start fresh rather than inherit either conversation.
+    let fresh = ChatState::new();
+    assert!(fresh.messages.is_empty());
+    assert!(fresh.input.is_empty());
+}
+
+#[test]
+fn cancelling_one_tab_stream_leaves_other_tab_running() {
+    use super::{ChatState, StreamPoll};
+    use crate::llm::StreamUpdate;
+    use std::sync::atomic::Ordering;
+
+    let mut first = ChatState::new();
+    let mut second = ChatState::new();
+    let (first_tx, first_rx) = std::sync::mpsc::channel();
+    let (second_tx, second_rx) = std::sync::mpsc::channel();
+    first.rx = Some(first_rx);
+    second.rx = Some(second_rx);
+    first_tx
+        .send(StreamUpdate::Delta("partial in first".to_owned()))
+        .unwrap();
+
+    first.cancel_response();
+    assert!(first.cancel.load(Ordering::Relaxed));
+    assert!(first.cancelled);
+    assert!(first.rx.is_none());
+    assert_eq!(first.messages.len(), 1);
+    assert_eq!(first.messages[0].content, "partial in first");
+
+    assert!(!second.cancel.load(Ordering::Relaxed));
+    assert!(!second.cancelled);
+    assert!(second.rx.is_some());
+    assert!(second.messages.is_empty());
+    assert!(matches!(first.poll_stream(), StreamPoll::Idle));
+
+    second_tx
+        .send(StreamUpdate::Delta("still running".to_owned()))
+        .unwrap();
+    second_tx.send(StreamUpdate::Done).unwrap();
+    assert!(matches!(second.poll_stream(), StreamPoll::Finished));
+    assert_eq!(second.messages.len(), 1);
+    assert_eq!(second.messages[0].content, "still running");
+}
+
+#[test]
+fn closing_a_tab_discards_only_its_conversation() {
+    use super::ChatStore;
+    use crate::llm::ChatMessage;
+
+    let mut chats = ChatStore::from_ids(&[1, 2]);
+    chats
+        .get_mut(1)
+        .unwrap()
+        .messages
+        .push(ChatMessage::user("closed tab"));
+    chats.get_mut(1).unwrap().input = "unsent draft".to_owned();
+    chats
+        .get_mut(2)
+        .unwrap()
+        .messages
+        .push(ChatMessage::user("kept tab"));
+    chats.get_mut(2).unwrap().input = "kept draft".to_owned();
+
+    let live = [2, 3];
+    let stale = chats.stale_ids(&live);
+    assert_eq!(stale, vec![1]);
+    for id in stale {
+        chats.remove(id);
+    }
+    chats.ensure_tabs(&live);
+
+    assert!(chats.get(1).is_none());
+    assert_eq!(chats.get(2).unwrap().messages[0].content, "kept tab");
+    assert_eq!(chats.get(2).unwrap().input, "kept draft");
+    let fresh = chats.get(3).unwrap();
+    assert!(fresh.messages.is_empty());
+    assert!(fresh.input.is_empty());
+}
+
+#[test]
 fn spinner_frames_advance_only_while_animating() {
     use super::{format_progress_duration, spinner_frame};
     use std::time::Duration;

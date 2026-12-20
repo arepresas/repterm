@@ -12,6 +12,7 @@ use crate::tools::{
     exec_tool_definition, tool_definitions, ToolCall, ToolOutcome, ToolReply, ToolWorker,
 };
 use egui_term::BackendCommand;
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Receiver;
@@ -97,6 +98,109 @@ impl ChatState {
         self.last_activity = None;
     }
 
+    /// Drain the stream channel without touching any other tab's state.
+    /// Returns the next action the owning tab's UI/exec loop should take.
+    pub(super) fn poll_stream(&mut self) -> StreamPoll {
+        let Some(rx) = self.rx.take() else {
+            return StreamPoll::Idle;
+        };
+        let mut finished = false;
+        let mut disconnected = false;
+        let mut tool_calls: Option<Vec<ToolCall>> = None;
+        loop {
+            match rx.try_recv() {
+                Ok(StreamUpdate::Delta(delta)) => {
+                    self.partial.push_str(&delta);
+                    self.note_activity(Instant::now());
+                }
+                Ok(StreamUpdate::ToolCalls(calls)) => {
+                    tool_calls = Some(calls);
+                    self.note_activity(Instant::now());
+                }
+                Ok(StreamUpdate::Done) => {
+                    self.note_activity(Instant::now());
+                    finished = true;
+                    break;
+                }
+                Ok(StreamUpdate::Error(err)) => {
+                    self.error = Some(err);
+                    self.note_activity(Instant::now());
+                    finished = true;
+                    break;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    disconnected = true;
+                    break;
+                }
+            }
+        }
+        if let Some(calls) = tool_calls {
+            if let Some(turn) = self.turn.as_mut() {
+                turn.calls = calls;
+            }
+        }
+        if finished || disconnected {
+            let has_calls = self
+                .turn
+                .as_ref()
+                .is_some_and(|turn| !turn.calls.is_empty());
+            if finished && has_calls {
+                let calls = self
+                    .turn
+                    .as_ref()
+                    .map(|turn| turn.calls.clone())
+                    .unwrap_or_default();
+                self.messages.push(ChatMessage::assistant_tool_calls(calls));
+                self.partial.clear();
+                if disconnected && self.error.is_none() {
+                    self.error = Some("The connection ended unexpectedly".to_owned());
+                }
+                if disconnected {
+                    settle_tool_turn(self, "The connection ended before this tool ran.");
+                    self.cancelled = false;
+                    return StreamPoll::Disconnected;
+                }
+                return StreamPoll::AdvanceTools;
+            }
+            if !self.partial.is_empty() {
+                let partial = std::mem::take(&mut self.partial);
+                self.messages.push(ChatMessage::assistant(partial));
+            }
+            if disconnected && self.error.is_none() {
+                self.error = Some("The connection ended unexpectedly".to_owned());
+            }
+            self.cancelled = false;
+            clear_tool_turn(self);
+            if finished {
+                return StreamPoll::Finished;
+            }
+            self.pending_workflow = None;
+            return StreamPoll::Disconnected;
+        }
+        self.rx = Some(rx);
+        StreamPoll::Pending
+    }
+
+    /// Stop and settle only this conversation's stream receiver.
+    pub(super) fn cancel_response(&mut self) {
+        let Some(rx) = self.rx.take() else {
+            self.cancelled = true;
+            return;
+        };
+        self.cancel.store(true, Ordering::Relaxed);
+        while let Ok(update) = rx.try_recv() {
+            if let StreamUpdate::Delta(delta) = update {
+                self.partial.push_str(&delta);
+            }
+        }
+        if !self.partial.is_empty() {
+            let partial = std::mem::take(&mut self.partial);
+            self.messages.push(ChatMessage::assistant(partial));
+        }
+        self.cancelled = true;
+    }
+
     /// Human-readable progress for every busy phase, including elapsed and
     /// last-activity time. Returns `None` when idle so callers do not animate
     /// or request repaints outside an active turn.
@@ -162,6 +266,91 @@ impl ChatState {
             elapsed,
             last_activity_ago,
         })
+    }
+}
+
+impl Drop for ChatState {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Relaxed);
+        if let Some(pending) = self.pending_fs.take() {
+            pending.cancel();
+        }
+    }
+}
+
+pub(super) enum StreamPoll {
+    Idle,
+    Pending,
+    AdvanceTools,
+    Finished,
+    Disconnected,
+}
+
+/// Per-tab agent conversations, keyed by the owning tab id so switching tabs
+/// never shares transcripts, drafts, streams, or pending approvals.
+pub(super) struct ChatStore {
+    states: HashMap<u64, ChatState>,
+}
+
+impl ChatStore {
+    pub(super) fn new() -> Self {
+        Self {
+            states: HashMap::new(),
+        }
+    }
+
+    pub(super) fn from_ids(ids: &[u64]) -> Self {
+        let mut store = Self::new();
+        store.ensure_tabs(ids);
+        store
+    }
+
+    pub(super) fn ensure(&mut self, id: u64) {
+        self.states.entry(id).or_insert_with(ChatState::new);
+    }
+
+    pub(super) fn ensure_tabs(&mut self, ids: &[u64]) {
+        for &id in ids {
+            self.ensure(id);
+        }
+    }
+
+    pub(super) fn get(&self, id: u64) -> Option<&ChatState> {
+        self.states.get(&id)
+    }
+
+    pub(super) fn get_mut(&mut self, id: u64) -> Option<&mut ChatState> {
+        self.states.get_mut(&id)
+    }
+
+    pub(super) fn remove(&mut self, id: u64) -> Option<ChatState> {
+        self.states.remove(&id)
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.states.clear();
+    }
+
+    pub(super) fn ids(&self) -> Vec<u64> {
+        self.states.keys().copied().collect()
+    }
+
+    pub(super) fn stale_ids(&self, live: &[u64]) -> Vec<u64> {
+        self.states
+            .keys()
+            .copied()
+            .filter(|id| !live.contains(id))
+            .collect()
+    }
+
+    pub(super) fn sync_busy_clocks(&mut self, now: Instant) {
+        for chat in self.states.values_mut() {
+            chat.sync_busy_clock(now);
+        }
+    }
+
+    pub(super) fn any_busy(&self) -> bool {
+        self.states.values().any(ChatState::is_busy)
     }
 }
 
@@ -255,6 +444,51 @@ fn pending_context_is_stale(
 }
 
 impl App {
+    /// Ensure the per-tab chat map has an entry for every live tab.
+    pub(super) fn ensure_chats(&mut self) {
+        let ids = self.tabs.ids();
+        self.chats.ensure_tabs(&ids);
+    }
+
+    /// Drop conversations for tabs that no longer exist and create fresh empty
+    /// ones for new tabs. Closing a tab never leaks its transcript or draft.
+    pub(super) fn sync_chats(&mut self, ctx: &egui::Context) {
+        let ids = self.tabs.ids();
+        let stale = self.chats.stale_ids(&ids);
+        for id in stale {
+            self.cancel_chat_for_tab(id, ctx);
+            self.chats.remove(id);
+        }
+        self.chats.ensure_tabs(&ids);
+    }
+
+    pub(super) fn chat(&self) -> &ChatState {
+        let id = self.tabs.active().expect("active tab");
+        self.chats.get(id).expect("active tab has chat state")
+    }
+
+    pub(super) fn chat_mut(&mut self) -> &mut ChatState {
+        let id = self.tabs.active().expect("active tab");
+        self.chats.get_mut(id).expect("active tab has chat state")
+    }
+
+    pub(super) fn chat_for_tab(&self, tab_id: u64) -> &ChatState {
+        self.chats.get(tab_id).expect("tab has chat state")
+    }
+
+    pub(super) fn chat_for_tab_mut(&mut self, tab_id: u64) -> &mut ChatState {
+        self.chats.get_mut(tab_id).expect("tab has chat state")
+    }
+
+    pub(super) fn close_tab_and_chat(&mut self, ctx: &egui::Context, id: u64) -> bool {
+        let close_window = super::keymap::close_tab(ctx, &mut self.tabs, id);
+        if self.chats.get(id).is_some() {
+            self.cancel_chat_for_tab(id, ctx);
+            self.chats.remove(id);
+        }
+        close_window
+    }
+
     /// Session grants are scoped to the tab and directory that produced them.
     /// A `cd` or tab switch clears path grants so a grant cannot follow the
     /// user into a different trust boundary. Exec command grants stay for the
@@ -286,10 +520,10 @@ impl App {
     }
 
     pub(super) fn close_chat(&mut self, ctx: &egui::Context) {
-        if self.chat.turn.is_some()
-            || self.chat.rx.is_some()
-            || self.chat.running_exec.is_some()
-            || self.chat.pending_exec.is_some()
+        if self.chat().turn.is_some()
+            || self.chat().rx.is_some()
+            || self.chat().running_exec.is_some()
+            || self.chat().pending_exec.is_some()
         {
             self.cancel_chat(ctx);
         }
@@ -308,61 +542,69 @@ impl App {
     }
 
     pub(super) fn send_chat(&mut self, ctx: &egui::Context, focus_composer: bool) {
-        if self.chat.input.trim().is_empty()
-            || self.chat.rx.is_some()
-            || self.chat.running_exec.is_some()
-            || self.chat.pending_exec.is_some()
+        let Some(tab_id) = self.tabs.active() else {
+            return;
+        };
+        if self.chat_for_tab(tab_id).input.trim().is_empty()
+            || self.chat_for_tab(tab_id).rx.is_some()
+            || self.chat_for_tab(tab_id).running_exec.is_some()
+            || self.chat_for_tab(tab_id).pending_exec.is_some()
         {
             return;
         }
         self.expire_tool_grants();
         // A permission dialog can leave a turn pending with no receiver. Settle
         // it before starting another question so no tool call is left unanswered.
-        self.audit_pending_approval();
+        self.audit_pending_approval_for_tab(tab_id);
         settle_tool_turn(
-            &mut self.chat,
+            self.chat_for_tab_mut(tab_id),
             "The user started another question, so it was not run.",
         );
         if self.settings.base_url.trim().is_empty() {
-            self.chat.error = Some("Configure the base URL in Settings".to_owned());
+            self.chat_for_tab_mut(tab_id).error =
+                Some("Configure the base URL in Settings".to_owned());
             return;
         }
         if self.settings.model.trim().is_empty() {
-            self.chat.error = Some("Configure a model in Settings".to_owned());
+            self.chat_for_tab_mut(tab_id).error = Some("Configure a model in Settings".to_owned());
             return;
         }
         let turn = match new_tool_turn(
-            self.tabs.active(),
+            Some(tab_id),
             self.tabs.active_pane_id(),
             self.active_cwd().as_deref(),
         ) {
             Ok(turn) => turn,
             Err(err) => {
-                self.chat.error = Some(err);
+                self.chat_for_tab_mut(tab_id).error = Some(err);
                 return;
             }
         };
-        let input = std::mem::take(&mut self.chat.input);
-        self.chat.messages.push(ChatMessage::user(input.trim()));
-        self.chat.partial.clear();
-        self.chat.error = None;
-        self.chat.cancelled = false;
-        self.chat.pending_advance = false;
-        self.chat.pending_advance_since = None;
-        self.chat.clear_busy_clock();
-        self.chat.turn = Some(turn);
-        self.chat.note_activity(Instant::now());
-        self.spawn_chat_request(ctx);
+        {
+            let chat = self.chat_for_tab_mut(tab_id);
+            let input = std::mem::take(&mut chat.input);
+            chat.messages.push(ChatMessage::user(input.trim()));
+            chat.partial.clear();
+            chat.error = None;
+            chat.cancelled = false;
+            chat.pending_advance = false;
+            chat.pending_advance_since = None;
+            chat.clear_busy_clock();
+            chat.turn = Some(turn);
+            chat.note_activity(Instant::now());
+        }
+        self.spawn_chat_request_for_tab(tab_id, ctx);
         if focus_composer {
             self.chat_focus = true;
         }
         ctx.request_repaint();
     }
 
-    pub(super) fn spawn_chat_request(&mut self, ctx: &egui::Context) {
-        let context = self.chat_context();
+    pub(super) fn spawn_chat_request_for_tab(&mut self, tab_id: u64, ctx: &egui::Context) {
+        let context = self.chat_context_for_tab(tab_id);
         let agent_exec = self.settings.agent_exec;
-        let messages = build_messages_with_exec(&context, &self.chat.messages, agent_exec);
+        let messages =
+            build_messages_with_exec(&context, &self.chat_for_tab(tab_id).messages, agent_exec);
         let mut client = LlmClient {
             base_url: self.settings.base_url.clone(),
             api_key: self.settings.api_key.clone(),
@@ -373,8 +615,11 @@ impl App {
             cancel: Arc::new(AtomicBool::new(false)),
         };
         let (tx, rx) = std::sync::mpsc::channel();
-        self.chat.rx = Some(rx);
-        self.chat.note_activity(Instant::now());
+        {
+            let chat = self.chat_for_tab_mut(tab_id);
+            chat.rx = Some(rx);
+            chat.note_activity(Instant::now());
+        }
         let model = self.settings.model.clone();
         let mut tools = tool_definitions();
         if agent_exec {
@@ -398,10 +643,10 @@ impl App {
             }
         });
         match submit {
-            Ok(handle) => self.chat.cancel = handle.flag(),
+            Ok(handle) => self.chat_for_tab_mut(tab_id).cancel = handle.flag(),
             Err(err) => {
                 log::warn!("chat request not queued: {err}");
-                self.chat.cancel = Arc::new(AtomicBool::new(false));
+                self.chat_for_tab_mut(tab_id).cancel = Arc::new(AtomicBool::new(false));
                 let _ = error_tx.send(StreamUpdate::Error(format!(
                     "Could not start chat request: {err}"
                 )));
@@ -412,109 +657,61 @@ impl App {
     }
 
     pub(super) fn poll_chat(&mut self, ctx: &egui::Context) {
-        self.poll_fs_tools(ctx);
-        let Some(rx) = self.chat.rx.take() else {
-            return;
-        };
-        let mut finished = false;
-        let mut disconnected = false;
-        let mut tool_calls: Option<Vec<ToolCall>> = None;
-        loop {
-            match rx.try_recv() {
-                Ok(StreamUpdate::Delta(delta)) => {
-                    self.chat.partial.push_str(&delta);
-                    self.chat.note_activity(Instant::now());
-                }
-                Ok(StreamUpdate::ToolCalls(calls)) => {
-                    tool_calls = Some(calls);
-                    self.chat.note_activity(Instant::now());
-                }
-                Ok(StreamUpdate::Done) => {
-                    self.chat.note_activity(Instant::now());
-                    finished = true;
-                    break;
-                }
-                Ok(StreamUpdate::Error(err)) => {
-                    self.chat.error = Some(err);
-                    self.chat.note_activity(Instant::now());
-                    finished = true;
-                    break;
-                }
-                Err(std::sync::mpsc::TryRecvError::Empty) => break,
-                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                    disconnected = true;
-                    break;
-                }
-            }
-        }
-        if let Some(calls) = tool_calls {
-            if let Some(turn) = self.chat.turn.as_mut() {
-                turn.calls = calls;
-            }
-        }
-        if finished || disconnected {
-            let has_calls = self
-                .chat
-                .turn
-                .as_ref()
-                .is_some_and(|turn| !turn.calls.is_empty());
-            if finished && has_calls {
-                let calls = self
-                    .chat
-                    .turn
-                    .as_ref()
-                    .map(|turn| turn.calls.clone())
-                    .unwrap_or_default();
-                self.chat
-                    .messages
-                    .push(ChatMessage::assistant_tool_calls(calls));
-                self.chat.partial.clear();
-                if disconnected && self.chat.error.is_none() {
-                    self.chat.error = Some("The connection ended unexpectedly".to_owned());
-                }
-                if disconnected {
-                    settle_tool_turn(&mut self.chat, "The connection ended before this tool ran.");
-                    self.chat.cancelled = false;
-                    return;
-                }
-                self.advance_tools(ctx);
-                return;
-            }
-            if !self.chat.partial.is_empty() {
-                let partial = std::mem::take(&mut self.chat.partial);
-                self.chat.messages.push(ChatMessage::assistant(partial));
-            }
-            if disconnected && self.chat.error.is_none() {
-                self.chat.error = Some("The connection ended unexpectedly".to_owned());
-            }
-            self.chat.cancelled = false;
-            clear_tool_turn(&mut self.chat);
-        } else {
-            self.chat.rx = Some(rx);
-        }
-        if finished {
-            self.finish_workflow_fill(ctx);
-        } else if disconnected {
-            self.chat.pending_workflow = None;
+        for tab_id in self.tabs.ids() {
+            self.poll_fs_tools_for_tab(tab_id, ctx);
+            self.poll_chat_for_tab(tab_id, ctx);
         }
     }
 
-    pub(super) fn poll_fs_tools(&mut self, ctx: &egui::Context) {
-        let Some(pending) = self.chat.pending_fs.as_ref() else {
-            return;
-        };
-        let received = match pending.rx.try_recv() {
-            Ok(reply) => {
-                self.chat.note_activity(Instant::now());
-                Some(reply)
-            }
-            Err(std::sync::mpsc::TryRecvError::Empty) => {
-                ctx.request_repaint_after(std::time::Duration::from_millis(10));
+    pub(super) fn poll_chat_for_tab(&mut self, tab_id: u64, ctx: &egui::Context) {
+        let action = self.chat_for_tab_mut(tab_id).poll_stream();
+        match action {
+            StreamPoll::AdvanceTools => self.advance_tools_for_tab(tab_id, ctx),
+            StreamPoll::Finished => self.finish_workflow_fill(tab_id, ctx),
+            StreamPoll::Idle | StreamPoll::Pending | StreamPoll::Disconnected => {}
+        }
+    }
+
+    pub(super) fn poll_fs_tools_for_tab(&mut self, tab_id: u64, ctx: &egui::Context) {
+        let received = {
+            let Some(pending) = self.chat_for_tab(tab_id).pending_fs.as_ref() else {
                 return;
+            };
+            match pending.rx.try_recv() {
+                Ok(reply) => Some(reply),
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    ctx.request_repaint_after(std::time::Duration::from_millis(10));
+                    return;
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => None,
             }
-            Err(std::sync::mpsc::TryRecvError::Disconnected) => None,
         };
-        let pending = self.chat.pending_fs.take().expect("pending fs checked");
+        if received.is_some() {
+            self.chat_for_tab_mut(tab_id).note_activity(Instant::now());
+        }
+        let pending = self
+            .chat_for_tab_mut(tab_id)
+            .pending_fs
+            .take()
+            .expect("pending fs checked");
+        let current_cwd = self
+            .cwd_for_tab(tab_id)
+            .and_then(|cwd| std::fs::canonicalize(cwd).ok());
+        let (turn_tab, turn_cwd) = {
+            let turn = self.chat_for_tab(tab_id).turn.as_ref();
+            (
+                turn.map(|turn| turn.tab_id),
+                turn.map(|turn| turn.cwd.clone()),
+            )
+        };
+        let stale = pending_context_is_stale(
+            pending.tab_id,
+            &pending.cwd,
+            turn_tab,
+            turn_cwd.as_deref(),
+            Some(tab_id),
+            current_cwd.as_deref(),
+        );
         match pending.request {
             PendingFsRequest::Execute { call } => {
                 let result = match received {
@@ -527,30 +724,18 @@ impl App {
                     content: format!("Error: {err}"),
                     changed_path: None,
                 });
-                let active_tab = self.tabs.active();
-                let active_cwd = self
-                    .active_cwd()
-                    .and_then(|cwd| std::fs::canonicalize(cwd).ok());
-                let stale = pending_context_is_stale(
-                    pending.tab_id,
-                    &pending.cwd,
-                    self.chat.turn.as_ref().map(|turn| turn.tab_id),
-                    self.chat.turn.as_ref().map(|turn| turn.cwd.as_path()),
-                    active_tab,
-                    active_cwd.as_deref(),
-                );
                 if stale {
-                    if let Some(turn) = self.chat.turn.as_mut() {
+                    if let Some(turn) = self.chat_for_tab_mut(tab_id).turn.as_mut() {
                         turn.stopped = true;
                     }
-                    self.advance_tools(ctx);
+                    self.advance_tools_for_tab(tab_id, ctx);
                     return;
                 }
-                if let Some(turn) = self.chat.turn.as_mut() {
+                if let Some(turn) = self.chat_for_tab_mut(tab_id).turn.as_mut() {
                     turn.outcomes.push(outcome);
                     turn.next += 1;
                 }
-                self.advance_tools(ctx);
+                self.advance_tools_for_tab(tab_id, ctx);
             }
             PendingFsRequest::Preview { mut request } => {
                 let result = match received {
@@ -558,20 +743,8 @@ impl App {
                     Some(_) => Err("Filesystem worker returned an unexpected reply".to_owned()),
                     None => Err("Filesystem worker is unavailable".to_owned()),
                 };
-                let active_tab = self.tabs.active();
-                let active_cwd = self
-                    .active_cwd()
-                    .and_then(|cwd| std::fs::canonicalize(cwd).ok());
-                let stale = pending_context_is_stale(
-                    pending.tab_id,
-                    &pending.cwd,
-                    self.chat.turn.as_ref().map(|turn| turn.tab_id),
-                    self.chat.turn.as_ref().map(|turn| turn.cwd.as_path()),
-                    active_tab,
-                    active_cwd.as_deref(),
-                );
                 if stale {
-                    if let Some(turn) = self.chat.turn.as_mut() {
+                    if let Some(turn) = self.chat_for_tab_mut(tab_id).turn.as_mut() {
                         audit_file_call(
                             &request.call,
                             &turn.cwd,
@@ -580,11 +753,11 @@ impl App {
                         );
                         turn.stopped = true;
                     }
-                    self.advance_tools(ctx);
+                    self.advance_tools_for_tab(tab_id, ctx);
                     return;
                 }
                 request.preview = Some(result);
-                let Some(turn) = self.chat.turn.as_mut() else {
+                let Some(turn) = self.chat_for_tab_mut(tab_id).turn.as_mut() else {
                     return;
                 };
                 turn.permission = Some(request);
@@ -593,14 +766,16 @@ impl App {
         }
     }
 
-    pub(super) fn advance_tools(&mut self, ctx: &egui::Context) {
-        if self.chat.running_exec.is_some() || self.chat.pending_fs.is_some() {
+    pub(super) fn advance_tools_for_tab(&mut self, tab_id: u64, ctx: &egui::Context) {
+        if self.chat_for_tab(tab_id).running_exec.is_some()
+            || self.chat_for_tab(tab_id).pending_fs.is_some()
+        {
             return;
         }
-        let Some(mut turn) = self.chat.turn.take() else {
+        let Some(mut turn) = self.chat_for_tab_mut(tab_id).turn.take() else {
             return;
         };
-        self.chat.note_activity(Instant::now());
+        self.chat_for_tab_mut(tab_id).note_activity(Instant::now());
         let policy = ExecPolicy::from_config(&self.settings.exec_allowlist);
         loop {
             if turn.next >= turn.calls.len() {
@@ -643,7 +818,7 @@ impl App {
                         } else {
                             command.clone()
                         };
-                        match self.start_exec(&call, &exec_text, turn.pane_id, &turn.cwd) {
+                        match self.start_exec(tab_id, &call, &exec_text, turn.pane_id, &turn.cwd) {
                             Ok(mut run) => {
                                 let decision = if decision_now == ExecDecision::Allow {
                                     ExecDecision::Allow
@@ -654,9 +829,10 @@ impl App {
                                 };
                                 exec::audit(&command, &run.cwd, decision, policy.risk(&command));
                                 run.original_command = Some(command);
-                                self.chat.running_exec = Some(run);
                                 turn.next += 1;
-                                self.chat.turn = Some(turn);
+                                let chat = self.chat_for_tab_mut(tab_id);
+                                chat.running_exec = Some(run);
+                                chat.turn = Some(turn);
                                 ctx.request_repaint();
                                 return;
                             }
@@ -676,20 +852,22 @@ impl App {
                             Grant::Session => ExecDecision::SessionAllow,
                         };
                         audit_file_call(&call, &turn.cwd, decision, approved_path.as_deref());
-                        let (rx, cancel) = self.chat.fs_worker.execute_approved(
-                            call.clone(),
-                            turn.cwd.clone(),
-                            std::env::var("HOME").ok(),
-                            approved_path.clone(),
-                        );
-                        self.chat.pending_fs = Some(PendingFs {
+                        let (rx, cancel) =
+                            self.chat_for_tab_mut(tab_id).fs_worker.execute_approved(
+                                call.clone(),
+                                turn.cwd.clone(),
+                                std::env::var("HOME").ok(),
+                                approved_path.clone(),
+                            );
+                        let chat = self.chat_for_tab_mut(tab_id);
+                        chat.pending_fs = Some(PendingFs {
                             request: PendingFsRequest::Execute { call },
                             rx,
                             cancel,
                             tab_id: turn.tab_id,
                             cwd: turn.cwd.clone(),
                         });
-                        self.chat.turn = Some(turn);
+                        chat.turn = Some(turn);
                         ctx.request_repaint();
                         return;
                     }
@@ -724,40 +902,43 @@ impl App {
                         );
                     }
                     if request.key.tool.is_write() {
-                        let (rx, cancel) = self.chat.fs_worker.preview_approved(
-                            request.call.clone(),
-                            turn.cwd.clone(),
-                            std::env::var("HOME").ok(),
-                            Some(request.key.path.clone()),
-                        );
-                        self.chat.pending_fs = Some(PendingFs {
+                        let (rx, cancel) =
+                            self.chat_for_tab_mut(tab_id).fs_worker.preview_approved(
+                                request.call.clone(),
+                                turn.cwd.clone(),
+                                std::env::var("HOME").ok(),
+                                Some(request.key.path.clone()),
+                            );
+                        let chat = self.chat_for_tab_mut(tab_id);
+                        chat.pending_fs = Some(PendingFs {
                             request: PendingFsRequest::Preview { request },
                             rx,
                             cancel,
                             tab_id: turn.tab_id,
                             cwd: turn.cwd.clone(),
                         });
-                        self.chat.turn = Some(turn);
+                        chat.turn = Some(turn);
                         ctx.request_repaint();
                         return;
                     }
                     turn.permission = Some(request);
-                    self.chat.turn = Some(turn);
+                    self.chat_for_tab_mut(tab_id).turn = Some(turn);
                     ctx.request_repaint();
                     return;
                 }
                 ToolAction::Finish => break,
             }
         }
+        let max_rounds = self.settings.max_tool_rounds();
+        let chat = self.chat_for_tab_mut(tab_id);
         push_tool_results(
-            &mut self.chat,
+            chat,
             &turn,
             "The user denied this operation; the rest of the round was not run.",
         );
-        if turn.round >= self.settings.max_tool_rounds() {
-            self.chat.messages.push(ChatMessage::assistant(format!(
-                "Reached the limit of {} tool rounds.",
-                self.settings.max_tool_rounds()
+        if turn.round >= max_rounds {
+            chat.messages.push(ChatMessage::assistant(format!(
+                "Reached the limit of {max_rounds} tool rounds."
             )));
             return;
         }
@@ -768,67 +949,37 @@ impl App {
         turn.permission = None;
         turn.once_allowed.clear();
         turn.stopped = false;
-        self.chat.turn = Some(turn);
-        self.spawn_chat_request(ctx);
+        chat.turn = Some(turn);
+        self.spawn_chat_request_for_tab(tab_id, ctx);
     }
 
     pub(super) fn resolve_permission(&mut self, decision: PermissionDecision, ctx: &egui::Context) {
-        self.chat.note_activity(Instant::now());
-        // A card can stay open after a tab or directory change. The grant it
-        // would create belongs to the old trust boundary, so treat the stale
+        let Some(tab_id) = self.tabs.active() else {
+            return;
+        };
+        self.chat_for_tab_mut(tab_id).note_activity(Instant::now());
+        // A card can stay open after a directory change. The grant it would
+        // create belongs to the old trust boundary, so treat the stale
         // approval as a denial instead of inserting it after the clear.
         let active_tab = self.tabs.active();
         let active_cwd = self
             .active_cwd()
             .and_then(|cwd| std::fs::canonicalize(cwd).ok());
-        let stale = self.chat.turn.as_ref().is_none_or(|turn| {
-            permission_is_stale(
-                Some(turn.tab_id),
-                Some(turn.cwd.as_path()),
-                active_tab,
-                active_cwd.as_deref(),
-            )
-        });
+        let Some(mut turn) = self.chat_for_tab_mut(tab_id).turn.take() else {
+            return;
+        };
+        let stale = permission_is_stale(
+            Some(turn.tab_id),
+            Some(turn.cwd.as_path()),
+            active_tab,
+            active_cwd.as_deref(),
+        );
         let decision = if stale {
             PermissionDecision::Deny
         } else {
             decision
         };
-        {
-            let Some(turn) = self.chat.turn.as_mut() else {
-                return;
-            };
-            if decision == PermissionDecision::Deny {
-                if let Some(request) = turn.permission.as_ref() {
-                    if is_exec_call(&request.call) {
-                        if let Some(command) = call_command(&request.call) {
-                            let policy = ExecPolicy::from_config(&self.settings.exec_allowlist);
-                            exec::audit(
-                                &command,
-                                &turn.cwd,
-                                ExecDecision::Deny,
-                                policy.risk(&command),
-                            );
-                        }
-                    } else {
-                        audit_file_call(
-                            &request.call,
-                            &turn.cwd,
-                            ExecDecision::Deny,
-                            Some(&request.key.path),
-                        );
-                    }
-                }
-            }
-            apply_permission(turn, &mut self.allowed_tools, decision);
-        }
-        self.advance_tools(ctx);
-    }
-
-    /// A pending approval card dropped without a decision (chat closed,
-    /// new question, disconnect) is an implicit Deny and must be audited.
-    fn audit_pending_approval(&mut self) {
-        if let Some(turn) = self.chat.turn.as_ref() {
+        if decision == PermissionDecision::Deny {
             if let Some(request) = turn.permission.as_ref() {
                 if is_exec_call(&request.call) {
                     if let Some(command) = call_command(&request.call) {
@@ -849,11 +1000,41 @@ impl App {
                     );
                 }
             }
-            if let Some(PendingFsRequest::Preview { request }) = self
-                .chat
-                .pending_fs
-                .as_ref()
-                .map(|pending| &pending.request)
+        }
+        apply_permission(&mut turn, &mut self.allowed_tools, decision);
+        self.chat_for_tab_mut(tab_id).turn = Some(turn);
+        self.advance_tools_for_tab(tab_id, ctx);
+    }
+
+    /// A pending approval card dropped without a decision (chat closed,
+    /// new question, disconnect) is an implicit Deny and must be audited.
+    fn audit_pending_approval_for_tab(&self, tab_id: u64) {
+        let Some(chat) = self.chats.get(tab_id) else {
+            return;
+        };
+        if let Some(turn) = chat.turn.as_ref() {
+            if let Some(request) = turn.permission.as_ref() {
+                if is_exec_call(&request.call) {
+                    if let Some(command) = call_command(&request.call) {
+                        let policy = ExecPolicy::from_config(&self.settings.exec_allowlist);
+                        exec::audit(
+                            &command,
+                            &turn.cwd,
+                            ExecDecision::Deny,
+                            policy.risk(&command),
+                        );
+                    }
+                } else {
+                    audit_file_call(
+                        &request.call,
+                        &turn.cwd,
+                        ExecDecision::Deny,
+                        Some(&request.key.path),
+                    );
+                }
+            }
+            if let Some(PendingFsRequest::Preview { request }) =
+                chat.pending_fs.as_ref().map(|pending| &pending.request)
             {
                 audit_file_call(
                     &request.call,
@@ -866,15 +1047,27 @@ impl App {
     }
 
     pub(super) fn cancel_chat(&mut self, ctx: &egui::Context) {
-        self.chat.pending_advance = false;
-        self.chat.pending_advance_since = None;
-        self.chat.pending_workflow = None;
-        self.chat.clear_busy_clock();
-        self.audit_pending_approval();
-        if let Some(pending) = self.chat.pending_fs.take() {
+        if let Some(tab_id) = self.tabs.active() {
+            self.cancel_chat_for_tab(tab_id, ctx);
+        }
+    }
+
+    pub(super) fn cancel_chat_for_tab(&mut self, tab_id: u64, ctx: &egui::Context) {
+        if self.chats.get(tab_id).is_none() {
+            return;
+        }
+        {
+            let chat = self.chat_for_tab_mut(tab_id);
+            chat.pending_advance = false;
+            chat.pending_advance_since = None;
+            chat.pending_workflow = None;
+            chat.clear_busy_clock();
+        }
+        self.audit_pending_approval_for_tab(tab_id);
+        if let Some(pending) = self.chat_for_tab_mut(tab_id).pending_fs.take() {
             pending.cancel();
         }
-        if let Some(pending) = self.chat.pending_exec.take() {
+        if let Some(pending) = self.chat_for_tab_mut(tab_id).pending_exec.take() {
             let policy = ExecPolicy::from_config(&self.settings.exec_allowlist);
             exec::audit(
                 &pending.command,
@@ -883,7 +1076,7 @@ impl App {
                 policy.risk(&pending.command),
             );
         }
-        if let Some(run) = self.chat.running_exec.take() {
+        if let Some(run) = self.chat_for_tab_mut(tab_id).running_exec.take() {
             // Ctrl+C interrupts the foreground PTY child so cancelling the
             // turn cannot leave the approved command running in the tab; this
             // also restores the normal screen and removes exec temp files.
@@ -896,7 +1089,7 @@ impl App {
                 ExecPolicy::from_config(&self.settings.exec_allowlist).risk(command),
             );
             if run.from_tool_call {
-                if let Some(turn) = self.chat.turn.as_mut() {
+                if let Some(turn) = self.chat_for_tab_mut(tab_id).turn.as_mut() {
                     turn.outcomes.push(ToolOutcome {
                         call_id: run.call_id,
                         content: "Cancelled by the user; the command was interrupted.".to_owned(),
@@ -906,46 +1099,43 @@ impl App {
             }
         }
         settle_tool_turn(
-            &mut self.chat,
+            self.chat_for_tab_mut(tab_id),
             "The user cancelled this tool, so it was not run.",
         );
-        let Some(rx) = self.chat.rx.take() else {
-            self.chat.cancelled = true;
-            ctx.request_repaint();
-            return;
-        };
-        self.chat.cancel.store(true, Ordering::Relaxed);
-        while let Ok(update) = rx.try_recv() {
-            if let StreamUpdate::Delta(delta) = update {
-                self.chat.partial.push_str(&delta);
-            }
-        }
-        if !self.chat.partial.is_empty() {
-            let partial = std::mem::take(&mut self.chat.partial);
-            self.chat.messages.push(ChatMessage::assistant(partial));
-        }
-        self.chat.cancelled = true;
+        self.chat_for_tab_mut(tab_id).cancel_response();
         ctx.request_repaint();
     }
 
     pub(super) fn retry_chat(&mut self, ctx: &egui::Context) {
-        self.chat.error = None;
-        self.chat.cancelled = false;
+        let Some(tab_id) = self.tabs.active() else {
+            return;
+        };
+        {
+            let chat = self.chat_for_tab_mut(tab_id);
+            chat.error = None;
+            chat.cancelled = false;
+        }
         let Some(index) = self
-            .chat
+            .chat_for_tab(tab_id)
             .messages
             .iter()
             .rposition(|message| matches!(message.role, Role::User))
         else {
             return;
         };
-        let content = self.chat.messages[index].content.clone();
-        self.chat.messages.truncate(index);
-        self.chat.input = content;
+        let content = self.chat_for_tab(tab_id).messages[index].content.clone();
+        {
+            let chat = self.chat_for_tab_mut(tab_id);
+            chat.messages.truncate(index);
+            chat.input = content;
+        }
         self.send_chat(ctx, true);
     }
 
     pub(super) fn submit_inline_question(&mut self, typed: &str, ctx: &egui::Context) {
+        let Some(tab_id) = self.tabs.active() else {
+            return;
+        };
         let question = typed
             .trim()
             .strip_prefix('!')
@@ -955,11 +1145,12 @@ impl App {
             return;
         }
         if let Some(name) = question.strip_prefix("workflow ").map(str::trim) {
-            if self.chat.rx.is_some()
-                || self.chat.running_exec.is_some()
-                || self.chat.pending_exec.is_some()
+            if self.chat_for_tab(tab_id).rx.is_some()
+                || self.chat_for_tab(tab_id).running_exec.is_some()
+                || self.chat_for_tab(tab_id).pending_exec.is_some()
             {
-                self.chat.error = Some("An agent response is already in progress".to_owned());
+                self.chat_for_tab_mut(tab_id).error =
+                    Some("An agent response is already in progress".to_owned());
                 return;
             }
             self.inline_agent_open = true;
@@ -973,19 +1164,20 @@ impl App {
             self.start_workflow_fill(name, ctx);
             return;
         }
-        self.chat.pending_workflow = None;
-        if self.chat.rx.is_some()
-            || self.chat.running_exec.is_some()
-            || self.chat.pending_exec.is_some()
+        self.chat_for_tab_mut(tab_id).pending_workflow = None;
+        if self.chat_for_tab(tab_id).rx.is_some()
+            || self.chat_for_tab(tab_id).running_exec.is_some()
+            || self.chat_for_tab(tab_id).pending_exec.is_some()
         {
-            self.chat.error = Some("An agent response is already in progress".to_owned());
+            self.chat_for_tab_mut(tab_id).error =
+                Some("An agent response is already in progress".to_owned());
             return;
         }
         self.inline_agent_open = true;
         self.agent_pane = self.tabs.active_pane_id();
         self.agent_output_committed = false;
         self.agent_typed = typed.trim().to_owned();
-        self.chat.input = question.to_owned();
+        self.chat_for_tab_mut(tab_id).input = question.to_owned();
         let entry = history_entry_text(typed.trim());
         if self.agent_history.last() != Some(&entry) {
             self.agent_history.push(entry);
@@ -994,26 +1186,35 @@ impl App {
     }
 
     pub(super) fn commit_agent_output(&mut self) {
+        let Some(tab_id) = self.tabs.active() else {
+            return;
+        };
+        let (streaming, turn_pending) = {
+            let chat = self.chat_for_tab(tab_id);
+            (chat.rx.is_some(), chat.turn.is_some())
+        };
         if !should_commit_agent_output(
             self.agent_output_committed,
-            self.chat.rx.is_some(),
+            streaming,
             self.agent_typed.is_empty(),
-            self.chat.turn.is_some(),
+            turn_pending,
         ) {
             return;
         }
-        let answer = if let Some(error) = &self.chat.error {
-            error.clone()
-        } else if !self.chat.partial.is_empty() {
-            self.chat.partial.clone()
-        } else {
-            self.chat
-                .messages
-                .iter()
-                .rev()
-                .find(|message| message.role == Role::Assistant)
-                .map(|message| message.content.clone())
-                .unwrap_or_default()
+        let answer = {
+            let chat = self.chat_for_tab(tab_id);
+            if let Some(error) = &chat.error {
+                error.clone()
+            } else if !chat.partial.is_empty() {
+                chat.partial.clone()
+            } else {
+                chat.messages
+                    .iter()
+                    .rev()
+                    .find(|message| message.role == Role::Assistant)
+                    .map(|message| message.content.clone())
+                    .unwrap_or_default()
+            }
         };
         let mut output = String::new();
         output.push_str(&self.agent_typed);
@@ -1032,12 +1233,15 @@ impl App {
     }
 
     pub(super) fn submit_chat(&mut self, ctx: &egui::Context) {
-        let text = self.chat.input.trim().to_owned();
+        let Some(tab_id) = self.tabs.active() else {
+            return;
+        };
+        let text = self.chat_for_tab(tab_id).input.trim().to_owned();
         if text.is_empty() {
             return;
         }
         if is_bare_bang(&text) {
-            self.chat.input.clear();
+            self.chat_for_tab_mut(tab_id).input.clear();
             self.close_chat(ctx);
             return;
         }
@@ -1045,10 +1249,11 @@ impl App {
             self.start_workflow_fill(name, ctx);
             return;
         }
-        self.chat.pending_workflow = None;
+        self.chat_for_tab_mut(tab_id).pending_workflow = None;
         if text.starts_with('!') {
             if text.contains(['\n', '\r']) {
-                self.chat.error = Some("! commands must fit on one line".to_owned());
+                self.chat_for_tab_mut(tab_id).error =
+                    Some("! commands must fit on one line".to_owned());
                 return;
             }
             if let Some(command) = bang_command(&text) {
@@ -1062,22 +1267,28 @@ impl App {
     /// Runs an assistant code block through the command policy. This keeps the
     /// code-block Execute button from bypassing the denylist or approval card.
     pub(super) fn run_after_policy(&mut self, command: &str, ctx: &egui::Context) {
-        if self.chat.running_exec.is_some()
-            || self.chat.pending_exec.is_some()
-            || self.chat.rx.is_some()
-            || self.chat.turn.is_some()
+        let Some(tab_id) = self.tabs.active() else {
+            return;
+        };
+        if self.chat_for_tab(tab_id).running_exec.is_some()
+            || self.chat_for_tab(tab_id).pending_exec.is_some()
+            || self.chat_for_tab(tab_id).rx.is_some()
+            || self.chat_for_tab(tab_id).turn.is_some()
         {
-            self.chat.error = Some("Wait for the current chat turn to finish".to_owned());
+            self.chat_for_tab_mut(tab_id).error =
+                Some("Wait for the current chat turn to finish".to_owned());
             ctx.request_repaint();
             return;
         }
         if let Some(reason) = exec::command_error(command) {
-            self.chat.error = Some(format!("Commands must be a single line: {reason}"));
+            self.chat_for_tab_mut(tab_id).error =
+                Some(format!("Commands must be a single line: {reason}"));
             ctx.request_repaint();
             return;
         }
         let Some(pane_id) = self.tabs.active_pane_id() else {
-            self.chat.error = Some("No active pane to run the command".to_owned());
+            self.chat_for_tab_mut(tab_id).error =
+                Some("No active pane to run the command".to_owned());
             ctx.request_repaint();
             return;
         };
@@ -1095,22 +1306,23 @@ impl App {
                     pane_id,
                 };
                 if let Err(err) = self.start_code_block_exec(pending, ExecDecision::Allow, ctx) {
-                    self.chat.error = Some(err);
+                    self.chat_for_tab_mut(tab_id).error = Some(err);
                     ctx.request_repaint();
                 }
             }
             ExecDecision::Prompt => {
-                self.chat.pending_exec = Some(PendingExec {
+                let chat = self.chat_for_tab_mut(tab_id);
+                chat.pending_exec = Some(PendingExec {
                     command: command.to_owned(),
                     cwd,
                     pane_id,
                 });
-                self.chat.note_activity(Instant::now());
+                chat.note_activity(Instant::now());
                 ctx.request_repaint();
             }
             ExecDecision::Deny => {
                 exec::audit(command, &cwd, ExecDecision::Deny, policy.risk(command));
-                self.chat.error = Some(format!(
+                self.chat_for_tab_mut(tab_id).error = Some(format!(
                     "Command blocked: {}",
                     exec::deny_reason(command).unwrap_or("denied by policy")
                 ));
@@ -1121,7 +1333,10 @@ impl App {
     }
 
     pub(super) fn deny_pending_exec(&mut self, ctx: &egui::Context) {
-        if let Some(pending) = self.chat.pending_exec.take() {
+        let Some(tab_id) = self.tabs.active() else {
+            return;
+        };
+        if let Some(pending) = self.chat_for_tab_mut(tab_id).pending_exec.take() {
             let policy = ExecPolicy::from_config(&self.settings.exec_allowlist);
             exec::audit(
                 &pending.command,
@@ -1129,47 +1344,63 @@ impl App {
                 ExecDecision::Deny,
                 policy.risk(&pending.command),
             );
-            self.chat.error = Some("Command denied".to_owned());
+            self.chat_for_tab_mut(tab_id).error = Some("Command denied".to_owned());
             ctx.request_repaint();
         }
     }
 
     pub(super) fn run_bang(&mut self, command: &str, ctx: &egui::Context) {
+        let Some(tab_id) = self.tabs.active() else {
+            return;
+        };
         // Manual `!command` is independent of an in-flight model reply.
         // Only a running or pending agent exec must block it.
-        if self.chat.running_exec.is_some() || self.chat.pending_exec.is_some() {
-            self.chat.error = Some("Wait for the current chat turn to finish".to_owned());
+        if self.chat_for_tab(tab_id).running_exec.is_some()
+            || self.chat_for_tab(tab_id).pending_exec.is_some()
+        {
+            self.chat_for_tab_mut(tab_id).error =
+                Some("Wait for the current chat turn to finish".to_owned());
             ctx.request_repaint();
             return;
         }
         let Ok(id) = command_target(self.tabs.active()) else {
-            self.chat.error = Some("No active tab to run the command".to_owned());
+            self.chat_for_tab_mut(tab_id).error =
+                Some("No active tab to run the command".to_owned());
             return;
         };
         let Some(tab) = self.tabs.tab_mut(id) else {
-            self.chat.error = Some("No active tab to run the command".to_owned());
+            self.chat_for_tab_mut(tab_id).error =
+                Some("No active tab to run the command".to_owned());
             return;
         };
         tab.backend_mut()
             .process_command(BackendCommand::Write(format!("{command}\n").into_bytes()));
         self.tabs.start_chat_task(id, command.to_owned());
-        self.chat.input.clear();
-        self.chat
-            .messages
-            .push(ChatMessage::user(format!("!{command}")));
-        self.chat.error = None;
+        {
+            let chat = self.chat_for_tab_mut(tab_id);
+            chat.input.clear();
+            chat.messages.push(ChatMessage::user(format!("!{command}")));
+            chat.error = None;
+        }
         self.close_chat(ctx);
         ctx.request_repaint();
     }
 
     pub(super) fn insert_command(&mut self, text: &str, ctx: &egui::Context) {
-        if self.chat.running_exec.is_some() || self.chat.pending_exec.is_some() {
-            self.chat.error = Some("An agent command is still running".to_owned());
+        let Some(tab_id) = self.tabs.active() else {
+            return;
+        };
+        if self.chat_for_tab(tab_id).running_exec.is_some()
+            || self.chat_for_tab(tab_id).pending_exec.is_some()
+        {
+            self.chat_for_tab_mut(tab_id).error =
+                Some("An agent command is still running".to_owned());
             ctx.request_repaint();
             return;
         }
         let Ok(id) = command_target(self.tabs.active()) else {
-            self.chat.error = Some("No active tab to insert the command".to_owned());
+            self.chat_for_tab_mut(tab_id).error =
+                Some("No active tab to insert the command".to_owned());
             return;
         };
         if let Some(tab) = self.tabs.tab_mut(id) {
@@ -1179,41 +1410,25 @@ impl App {
         self.close_chat(ctx);
         ctx.request_repaint();
     }
-    /// Tab that owns the current agent turn, if any, for the tab-bar busy
-    /// indicator. Falls back to the pane id for standalone code-block execs.
-    pub(super) fn agent_busy_tab(&self) -> Option<u64> {
-        if let Some(turn) = self.chat.turn.as_ref() {
-            return Some(turn.tab_id);
-        }
-        let pane_id = self
-            .chat
-            .running_exec
-            .as_ref()
-            .map(|run| run.pane_id)
-            .or_else(|| {
-                self.chat
-                    .pending_exec
-                    .as_ref()
-                    .map(|pending| pending.pane_id)
-            })?;
-        self.tabs.tab_for_pane(pane_id)
-    }
 
     pub(super) fn inline_agent_lines(&self) -> Vec<String> {
         if !self.inline_agent_open {
             return Vec::new();
         }
-        if self.chat.rx.is_some() && self.chat.partial.is_empty() {
+        let Some(tab_id) = self.tabs.active() else {
+            return Vec::new();
+        };
+        let chat = self.chat_for_tab(tab_id);
+        if chat.rx.is_some() && chat.partial.is_empty() {
             return vec!["…".to_owned()];
         }
-        if !self.chat.partial.is_empty() {
-            return self.chat.partial.lines().map(str::to_owned).collect();
+        if !chat.partial.is_empty() {
+            return chat.partial.lines().map(str::to_owned).collect();
         }
-        if let Some(error) = &self.chat.error {
+        if let Some(error) = &chat.error {
             return vec![error.clone()];
         }
-        self.chat
-            .messages
+        chat.messages
             .iter()
             .rev()
             .find(|message| message.role == Role::Assistant)

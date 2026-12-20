@@ -260,25 +260,29 @@ impl App {
             .find(|workflow| workflow.name == name)
             .cloned()
         else {
-            self.chat.error = Some(format!("Workflow not found: {name}"));
-            self.chat.input.clear();
+            let chat = self.chat_mut();
+            chat.error = Some(format!("Workflow not found: {name}"));
+            chat.input.clear();
             ctx.request_repaint();
             return;
         };
-        self.chat.input.clear();
+        self.chat_mut().input.clear();
         if workflow.placeholders().is_empty() {
-            self.chat.pending_workflow = None;
+            self.chat_mut().pending_workflow = None;
             self.clear_inline_agent_output();
             self.open_workflow_preview(workflow, None, ctx);
             return;
         }
         let prompt = workflow.fill_prompt();
-        self.chat.pending_workflow = Some(workflow);
-        self.chat.input = prompt;
+        {
+            let chat = self.chat_mut();
+            chat.pending_workflow = Some(workflow);
+            chat.input = prompt;
+        }
         let focus_composer = self.tabs.chat_open();
         self.send_chat(ctx, focus_composer);
-        if self.chat.rx.is_none() {
-            self.chat.pending_workflow = None;
+        if self.chat().rx.is_none() {
+            self.chat_mut().pending_workflow = None;
         }
     }
 
@@ -291,33 +295,35 @@ impl App {
         }
     }
 
-    pub(super) fn finish_workflow_fill(&mut self, ctx: &egui::Context) {
-        let Some(workflow) = self.chat.pending_workflow.take() else {
+    pub(super) fn finish_workflow_fill(&mut self, tab_id: u64, ctx: &egui::Context) {
+        let Some(workflow) = self.chat_for_tab_mut(tab_id).pending_workflow.take() else {
             return;
         };
         // A failed request leaves no new assistant reply, so never fall back to
         // a stale answer from an earlier turn.
-        if self.chat.error.is_some() {
+        if self.chat_for_tab(tab_id).error.is_some() {
             ctx.request_repaint();
             return;
         }
         // The answer must be the assistant reply for this turn. A tool-only or
         // empty turn has no such reply, and an older message would be stale.
         let Some(answer) = self
-            .chat
+            .chat_for_tab(tab_id)
             .messages
             .last()
             .filter(|message| message.role == crate::llm::Role::Assistant)
             .map(|message| message.content.clone())
         else {
-            self.chat.error = Some("The assistant returned no workflow parameters".to_owned());
+            self.chat_for_tab_mut(tab_id).error =
+                Some("The assistant returned no workflow parameters".to_owned());
             ctx.request_repaint();
             return;
         };
         let values = match workflows::parse_param_values(&answer, &workflow) {
             Ok(values) => values,
             Err(err) => {
-                self.chat.error = Some(format!("Could not fill workflow parameters: {err}"));
+                self.chat_for_tab_mut(tab_id).error =
+                    Some(format!("Could not fill workflow parameters: {err}"));
                 ctx.request_repaint();
                 return;
             }
