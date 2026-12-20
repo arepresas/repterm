@@ -133,51 +133,55 @@ fn live_session_environment_is_scoped_per_session() {
         return;
     };
     let uid = test.host.uid();
-    let args = vec!["-c".to_owned(), "exec sleep 30".to_owned()];
+    let first_path = test.base.join("first.env");
+    let second_path = test.base.join("second.env");
+    let capture_env = |path: &std::path::Path| {
+        vec![
+            "-c".to_owned(),
+            "printf '%s' \"${REPTERM_LIVE_TEST_ENV-unset}\" > \"$1\"; exec sleep 30".to_owned(),
+            "sh".to_owned(),
+            path.to_string_lossy().into_owned(),
+        ]
+    };
     let first = LiveSession::new(new_session_name(uid, unique_seed()));
     let second = LiveSession::new(new_session_name(uid, unique_seed()));
     let mut env = HashMap::new();
     env.insert("REPTERM_LIVE_TEST_ENV".to_owned(), "first".to_owned());
     test.host
-        .create_session(&first, Some(&test.base), "/bin/sh", &args, &env, &[])
+        .create_session(
+            &first,
+            Some(&test.base),
+            "/bin/sh",
+            &capture_env(&first_path),
+            &env,
+            &[],
+        )
         .unwrap();
     test.host
         .create_session(
             &second,
             Some(&test.base),
             "/bin/sh",
-            &args,
+            &capture_env(&second_path),
             &HashMap::new(),
             &[],
         )
         .unwrap();
 
-    let show = |session: &LiveSession| {
-        std::process::Command::new(test.host.tmux_binary())
-            .args([
-                "-L",
-                test.host.socket_name(),
-                "show-environment",
-                "-t",
-                &session.name,
-                "REPTERM_LIVE_TEST_ENV",
-            ])
-            .env("TMUX_TMPDIR", test.host.runtime_dir())
-            .env_remove("TMUX")
-            .env_remove("TMUX_PANE")
-            .output()
-            .unwrap()
-    };
-    let first_output = show(&first);
-    assert!(first_output.status.success());
-    assert_eq!(
-        String::from_utf8_lossy(&first_output.stdout).trim(),
-        "REPTERM_LIVE_TEST_ENV=first"
-    );
+    let mut first_value = String::new();
+    let mut second_value = String::new();
+    for _ in 0..100 {
+        first_value = std::fs::read_to_string(&first_path).unwrap_or_default();
+        second_value = std::fs::read_to_string(&second_path).unwrap_or_default();
+        if !first_value.is_empty() && !second_value.is_empty() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert_eq!(first_value, "first");
     // A later session on the already-running server must not inherit the
     // first session's project environment.
-    let second_output = show(&second);
-    assert!(!second_output.status.success());
+    assert_eq!(second_value, "unset");
     test.host.kill_session(&first).unwrap();
     test.host.kill_session(&second).unwrap();
 }

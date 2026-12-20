@@ -1,5 +1,5 @@
 use crate::blocks::{now_millis, BlockStore, CommandBlock};
-use crate::live_session::{self, LaunchCommand, LiveSession, LiveSessionHost, RestoreDecision};
+use crate::live_session::{self, LiveSession, LiveSessionHost, RestoreDecision};
 use crate::notifications::{
     first_error_line, CommandMarker, MarkerBuffer, TaskBadge, TaskFinished,
 };
@@ -178,6 +178,17 @@ struct LiveBackend {
     created: bool,
 }
 
+enum LivePlan {
+    Attach {
+        host: LiveSessionHost,
+        session: LiveSession,
+    },
+    Create {
+        host: LiveSessionHost,
+        session: LiveSession,
+    },
+}
+
 impl Default for Tabs {
     fn default() -> Self {
         Self::new()
@@ -318,49 +329,101 @@ impl Tabs {
                 }
             }
         }
-        let event_path = if prompt_hooks {
-            prepare_event_file(id)
-        } else {
-            None
-        };
-        let zdotdir_unset =
-            environment.is_some_and(|env| env.unset.iter().any(|key| key == "ZDOTDIR"));
-        let home_unset = environment.is_some_and(|env| env.unset.iter().any(|key| key == "HOME"));
-        let spawn_setup = prepare_spawn_setup(
-            &shell,
-            event_path.as_deref(),
-            &backend_env,
-            zdotdir_unset,
-            home_unset,
-        );
-        backend_env.extend(spawn_setup.env.clone());
-        launch_args.extend(spawn_setup.args.iter().cloned());
+        let mut live_plan = live_target.and_then(|target| self.plan_live_target(&target));
         let mut live_session = None;
         let mut live_session_created = false;
+        let mut live_attached = false;
+        let mut pending_live_backend = None;
+        if let Some(LivePlan::Attach { host, session }) = live_plan.take() {
+            match Self::build_live_backend(&host, &session, false) {
+                Ok(live) => {
+                    live_session = Some(session);
+                    live_attached = true;
+                    pending_live_backend = Some(live);
+                }
+                Err(err) => {
+                    self.push_live_notice(format!(
+                        "Could not prepare attach for live session {}; restored the layout without attaching: {err}",
+                        session.name
+                    ));
+                }
+            }
+        }
+        let (event_path, spawn_setup) = if live_attached {
+            // Attached sessions keep their original shell hooks and must not
+            // receive wrapper setup or fallback input through their PTY.
+            (None, SpawnSetup::default())
+        } else {
+            let event_path = if prompt_hooks {
+                prepare_event_file(id)
+            } else {
+                None
+            };
+            let zdotdir_unset =
+                environment.is_some_and(|env| env.unset.iter().any(|key| key == "ZDOTDIR"));
+            let home_unset =
+                environment.is_some_and(|env| env.unset.iter().any(|key| key == "HOME"));
+            let spawn_setup = prepare_spawn_setup(
+                &shell,
+                event_path.as_deref(),
+                &backend_env,
+                zdotdir_unset,
+                home_unset,
+            );
+            (event_path, spawn_setup)
+        };
         let mut backend_shell = launch_shell;
         let mut backend_args = launch_args;
         let mut backend_spawn_env = backend_env;
-        if let Some(target) = live_target {
-            if let Some((session, live)) = self.live_backend_for(
-                &target,
-                cwd.as_deref(),
-                &backend_shell,
-                &backend_args,
-                &backend_spawn_env,
-                &unset_keys,
-            ) {
-                let LiveBackend {
-                    program,
-                    args,
-                    env,
-                    created,
-                } = live;
-                live_session = Some(session);
-                live_session_created = created;
-                backend_shell = program;
-                backend_args = args;
-                backend_spawn_env = env;
+        if !live_attached {
+            backend_spawn_env.extend(spawn_setup.env.clone());
+            backend_args.extend(spawn_setup.args.iter().cloned());
+            if let Some(LivePlan::Create { host, session }) = live_plan.take() {
+                match host.create_session(
+                    &session,
+                    cwd.as_deref(),
+                    &backend_shell,
+                    &backend_args,
+                    &backend_spawn_env,
+                    &unset_keys,
+                ) {
+                    Ok(()) => {
+                        live_session_created = true;
+                        match Self::build_live_backend(&host, &session, true) {
+                            Ok(live) => {
+                                live_session = Some(session);
+                                pending_live_backend = Some(live);
+                            }
+                            Err(err) => {
+                                kill_live_session(&session);
+                                live_session_created = false;
+                                self.push_live_notice(format!(
+                                    "Could not attach live session {}; restored the layout without attaching: {err}",
+                                    session.name
+                                ));
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        self.push_live_notice(format!(
+                            "Could not start live session {}; restored the layout without attaching: {err}",
+                            session.name
+                        ));
+                    }
+                }
             }
+        }
+        if let Some(live) = pending_live_backend {
+            let LiveBackend {
+                program,
+                args,
+                env,
+                created,
+            } = live;
+            live_session_created = created;
+            backend_shell = program;
+            backend_args = args;
+            backend_spawn_env = env;
         }
         let backend = TerminalBackend::new(
             id,
@@ -412,7 +475,11 @@ impl Tabs {
             notification_hooks: false,
             event_path: event_path.clone(),
             setup_dir: spawn_setup.setup_dir.clone(),
-            pending_hooks: spawn_setup.pending_hooks.clone(),
+            pending_hooks: if live_attached {
+                None
+            } else {
+                spawn_setup.pending_hooks.clone()
+            },
             event_offset: 0,
             event_buffer: MarkerBuffer::default(),
             blocks: BlockStore::default(),
@@ -426,7 +493,10 @@ impl Tabs {
             block_jump_end: None,
             block_failures_open: None,
         };
-        if spawn_setup.setup_at_spawn {
+        if live_attached {
+            // Attached sessions keep their original shell hooks; never write
+            // setup commands or fallback input into their PTY.
+        } else if spawn_setup.setup_at_spawn {
             pane.notification_hooks = spawn_setup.hooks_at_spawn;
         } else {
             // Fallback only when spawn-time wrapper creation failed: typing
@@ -446,17 +516,7 @@ impl Tabs {
         Ok(pane)
     }
 
-    #[cfg(unix)]
-    #[allow(clippy::too_many_arguments)]
-    fn live_backend_for(
-        &mut self,
-        target: &LiveTarget,
-        cwd: Option<&Path>,
-        launch_shell: &str,
-        launch_args: &[String],
-        backend_env: &HashMap<String, String>,
-        unset: &[String],
-    ) -> Option<(LiveSession, LiveBackend)> {
+    fn plan_live_target(&mut self, target: &LiveTarget) -> Option<LivePlan> {
         let host = match LiveSessionHost::detect() {
             Ok(host) => host,
             Err(err) => {
@@ -472,14 +532,14 @@ impl Tabs {
             ));
             return None;
         }
-        let (session, decision) = match target {
-            LiveTarget::New => (
-                LiveSession::new(live_session::new_session_name(
+        match target {
+            LiveTarget::New => {
+                let session = LiveSession::new(live_session::new_session_name(
                     host.uid(),
                     markers::event_dir_suffix(),
-                )),
-                RestoreDecision::Restart,
-            ),
+                ));
+                Some(LivePlan::Create { host, session })
+            }
             LiveTarget::Saved(saved) => {
                 if !saved.valid_for_uid(host.uid()) {
                     self.push_live_notice(
@@ -499,67 +559,39 @@ impl Tabs {
                     }
                 };
                 match live_session::restore_decision(Some(saved), host.uid(), Some(&state)) {
-                    RestoreDecision::Attach => (saved.clone(), RestoreDecision::Attach),
+                    RestoreDecision::Attach => Some(LivePlan::Attach {
+                        host,
+                        session: saved.clone(),
+                    }),
                     RestoreDecision::Restart => {
                         self.push_live_notice(format!(
                             "Live session {} was no longer running; started a fresh session for the restored pane.",
                             saved.name
                         ));
-                        (saved.clone(), RestoreDecision::Restart)
+                        Some(LivePlan::Create {
+                            host,
+                            session: saved.clone(),
+                        })
                     }
                     RestoreDecision::Conflict { clients } => {
                         self.push_live_notice(format!(
                             "Live session {} already has {clients} attached client(s); restored the layout without attaching.",
                             saved.name
                         ));
-                        return None;
+                        None
                     }
-                    RestoreDecision::LayoutOnly => return None,
+                    RestoreDecision::LayoutOnly => None,
                 }
             }
-        };
-        let mut created = false;
-        let attach: LaunchCommand = match decision {
-            RestoreDecision::Attach => match host.attach_command(&session) {
-                Ok(command) => command,
-                Err(err) => {
-                    self.push_live_notice(format!(
-                        "Could not prepare attach for live session {}; restored the layout without attaching: {err}",
-                        session.name
-                    ));
-                    return None;
-                }
-            },
-            RestoreDecision::Restart => {
-                if let Err(err) = host.create_session(
-                    &session,
-                    cwd,
-                    launch_shell,
-                    launch_args,
-                    backend_env,
-                    unset,
-                ) {
-                    self.push_live_notice(format!(
-                        "Could not start live session {}; restored the layout without attaching: {err}",
-                        session.name
-                    ));
-                    return None;
-                }
-                created = true;
-                match host.attach_command(&session) {
-                    Ok(command) => command,
-                    Err(err) => {
-                        kill_live_session(&session);
-                        self.push_live_notice(format!(
-                            "Could not attach live session {}; restored the layout without attaching: {err}",
-                            session.name
-                        ));
-                        return None;
-                    }
-                }
-            }
-            RestoreDecision::Conflict { .. } | RestoreDecision::LayoutOnly => return None,
-        };
+        }
+    }
+
+    fn build_live_backend(
+        host: &LiveSessionHost,
+        session: &LiveSession,
+        created: bool,
+    ) -> Result<LiveBackend, crate::live_session::LiveSessionError> {
+        let attach = host.attach_command(session)?;
         // Run tmux through `env -u` so a repterm launched inside the user's
         // normal tmux server still talks only to its dedicated private socket.
         let mut args = vec![
@@ -571,32 +603,16 @@ impl Tabs {
             attach.program.to_string_lossy().into_owned(),
         ];
         args.extend(attach.args);
-        Some((
-            session,
-            LiveBackend {
-                program: Self::resolve_env_binary(),
-                args,
-                env: attach.env.into_iter().collect(),
-                created,
-            },
-        ))
-    }
-
-    #[cfg(not(unix))]
-    fn live_backend_for(
-        &mut self,
-        _target: &LiveTarget,
-        _cwd: Option<&Path>,
-        _launch_shell: &str,
-        _launch_args: &[String],
-        _backend_env: &HashMap<String, String>,
-        _unset: &[String],
-    ) -> Option<(LiveSession, LiveBackend)> {
-        self.push_live_notice(
-            "Live sessions are not supported on this platform; restored the layout only."
-                .to_owned(),
-        );
-        None
+        #[cfg(unix)]
+        let program = Self::resolve_env_binary();
+        #[cfg(not(unix))]
+        let program = "env".to_owned();
+        Ok(LiveBackend {
+            program,
+            args,
+            env: attach.env.into_iter().collect(),
+            created,
+        })
     }
 
     /// Opens a tab backed by the system SSH client. Authentication, host keys

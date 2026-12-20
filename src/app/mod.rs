@@ -291,9 +291,9 @@ impl eframe::App for App {
             // must never keep the process alive on exit.
             self.jobs.shutdown();
             self.git_jobs.shutdown();
-            if !self.settings.remember_session {
-                // No workspace will be saved for reattach, so do not leave
-                // unreachable tmux sessions behind.
+            if !self.settings.remember_session || !self.settings.live_sessions {
+                // No workspace will be saved or reattached with live sessions
+                // enabled, so do not leave unreachable tmux sessions behind.
                 self.tabs.close_all_live_sessions();
                 for workspace in self.session.workspaces.values() {
                     crate::tabs::kill_live_sessions_in_workspace(workspace);
@@ -303,6 +303,9 @@ impl eframe::App for App {
                         crate::tabs::kill_live_sessions_in_workspace(workspace);
                     }
                 }
+            } else if self.instance_lock.is_none() || self.crash_snapshot.is_some() {
+                // No saved layout will reattach the current tabs' sessions.
+                self.tabs.close_all_live_sessions();
             }
             self.tabs.clear();
             self.chats.clear();

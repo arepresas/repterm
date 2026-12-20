@@ -154,13 +154,8 @@ pub fn session_name_valid(uid: u32, name: &str) -> bool {
         return false;
     };
     name.len() <= MAX_SESSION_NAME_LEN
-        && suffix
-            .bytes()
-            .next()
-            .is_some_and(|byte| byte.is_ascii_alphanumeric())
-        && suffix
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
+        && suffix.len() == 16
+        && suffix.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
 /// Directory tmux stores its per-uid socket directory in for this host.
@@ -369,54 +364,148 @@ impl LiveSessionHost {
             return Err(LiveSessionError::InvalidSessionName);
         }
         self.ensure_runtime()?;
-        let mut command = self.base_command()?;
-        // Never seed the tmux server's global environment with one pane's
-        // project variables: a running server ignores client environment
-        // changes, so later sessions would inherit or miss variables.
-        command
-            .env(TMUX_TMPDIR_ENV, self.runtime_dir())
-            .env_remove("TMUX")
-            .env_remove("TMUX_PANE");
-        command
-            .arg("new-session")
-            .arg("-d")
-            .arg("-s")
-            .arg(&session.name);
-        for (key, value) in env {
-            if !is_reserved_env(key) {
-                command.arg("-e").arg(format!("{key}={value}"));
+        let env_script = self.write_env_script(session, env, unset)?;
+        let outcome = (|| -> Result<(), LiveSessionError> {
+            let mut command = self.base_command()?;
+            // Never seed the tmux server's global environment with one pane's
+            // project variables: a running server ignores client environment
+            // changes, so later sessions would inherit or miss variables.
+            command
+                .env(TMUX_TMPDIR_ENV, self.runtime_dir())
+                .env_remove("TMUX")
+                .env_remove("TMUX_PANE");
+            command
+                .arg("new-session")
+                .arg("-d")
+                .arg("-s")
+                .arg(&session.name);
+            if let Some(cwd) = cwd.filter(|path| path.is_dir()) {
+                command.arg("-c").arg(cwd);
             }
-        }
-        if let Some(cwd) = cwd.filter(|path| path.is_dir()) {
-            command.arg("-c").arg(cwd);
-        }
-        command.arg("--");
-        let unset_keys: Vec<&String> = unset.iter().filter(|key| !is_reserved_env(key)).collect();
-        if unset_keys.is_empty() {
+            command.arg("--");
+            if let Some(script) = env_script.as_deref() {
+                // Read project variables from the owner-only file so secrets
+                // never appear in tmux argv or process listings.
+                command.arg(resolve_sh_binary()).arg(script);
+            }
             command.arg(program).args(args);
-        } else {
-            command.arg(resolve_env_binary());
-            for key in unset_keys {
-                command.arg("-u").arg(key);
+            let output = command.output().map_err(|error| {
+                LiveSessionError::CommandFailed(format!("could not run tmux: {error}"))
+            })?;
+            if !output.status.success() {
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                return Err(LiveSessionError::CommandFailed(format!(
+                    "new-session failed: {}",
+                    stderr.trim()
+                )));
             }
-            command.arg("--").arg(program).args(args);
+            if let Err(error) = self.ensure_runtime() {
+                // Do not leave a session behind on a socket that failed validation.
+                let _ = self.kill_session(session);
+                return Err(error);
+            }
+            Ok(())
+        })();
+        if outcome.is_err() {
+            if let Some(script) = env_script.as_ref() {
+                let _ = std::fs::remove_file(script);
+            }
         }
-        let output = command.output().map_err(|error| {
-            LiveSessionError::CommandFailed(format!("could not run tmux: {error}"))
-        })?;
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            return Err(LiveSessionError::CommandFailed(format!(
-                "new-session failed: {}",
-                stderr.trim()
-            )));
+        outcome
+    }
+
+    fn write_env_script(
+        &self,
+        session: &LiveSession,
+        env: &HashMap<String, String>,
+        unset: &[String],
+    ) -> Result<Option<PathBuf>, LiveSessionError> {
+        let mut entries: Vec<(&str, &str)> = env
+            .iter()
+            .filter(|(key, _)| !is_reserved_env(key) && is_shell_env_name(key))
+            .map(|(key, value)| (key.as_str(), value.as_str()))
+            .collect();
+        entries.sort_by(|a, b| a.0.cmp(b.0));
+        let mut unset_keys: Vec<&str> = unset
+            .iter()
+            .map(String::as_str)
+            .filter(|key| !is_reserved_env(key) && is_shell_env_name(key))
+            .collect();
+        unset_keys.sort_unstable();
+        unset_keys.dedup();
+        if entries.is_empty() && unset_keys.is_empty() {
+            return Ok(None);
         }
-        if let Err(error) = self.ensure_runtime() {
-            // Do not leave a session behind on a socket that failed validation.
-            let _ = self.kill_session(session);
-            return Err(error);
+        let mut script = String::from("rm -f -- \"$0\" 2>/dev/null || :\n");
+        if !unset_keys.is_empty() {
+            script.push_str("unset");
+            for key in &unset_keys {
+                script.push(' ');
+                script.push_str(key);
+            }
+            script.push('\n');
         }
-        Ok(())
+        for (key, value) in entries {
+            if value.as_bytes().contains(&0) {
+                return Err(LiveSessionError::CommandFailed(format!(
+                    "environment variable {key} contains a NUL byte"
+                )));
+            }
+            script.push_str("export ");
+            script.push_str(key);
+            script.push('=');
+            script.push_str(&shell_single_quote(value));
+            script.push('\n');
+        }
+        script.push_str("exec \"$@\"\n");
+
+        let runtime_dir = self.runtime_dir();
+        for _ in 0..16 {
+            let id = ENV_SCRIPT_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let path = runtime_dir.join(format!(
+                "env-{}-{}-{id:016x}.sh",
+                session.name,
+                std::process::id()
+            ));
+            let mut options = std::fs::OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o600);
+            }
+            let mut file = match options.open(&path) {
+                Ok(file) => file,
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(error) => {
+                    return Err(LiveSessionError::CommandFailed(format!(
+                        "could not create live session environment file: {error}"
+                    )))
+                }
+            };
+            #[cfg(unix)]
+            {
+                use std::fs::Permissions;
+                use std::os::unix::fs::PermissionsExt;
+                if let Err(error) = file.set_permissions(Permissions::from_mode(0o600)) {
+                    let _ = std::fs::remove_file(&path);
+                    return Err(LiveSessionError::CommandFailed(format!(
+                        "could not restrict live session environment file: {error}"
+                    )));
+                }
+            }
+            use std::io::Write;
+            if let Err(error) = file.write_all(script.as_bytes()) {
+                let _ = std::fs::remove_file(&path);
+                return Err(LiveSessionError::CommandFailed(format!(
+                    "could not write live session environment file: {error}"
+                )));
+            }
+            return Ok(Some(path));
+        }
+        Err(LiveSessionError::CommandFailed(
+            "could not choose a unique live session environment file".to_owned(),
+        ))
     }
 
     /// Builds the attach command for an existing detached session.
@@ -493,27 +582,52 @@ impl LiveSessionHost {
     }
 }
 
+static ENV_SCRIPT_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 fn is_reserved_env(key: &str) -> bool {
     matches!(key, "TMUX" | "TMUX_PANE" | TMUX_TMPDIR_ENV)
 }
 
-fn resolve_env_binary() -> PathBuf {
+fn is_shell_env_name(name: &str) -> bool {
+    let mut bytes = name.bytes();
+    let Some(first) = bytes.next() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == b'_')
+        && bytes.all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+}
+
+fn shell_single_quote(value: &str) -> String {
+    let mut quoted = String::with_capacity(value.len() + 2);
+    quoted.push('\'');
+    for character in value.chars() {
+        if character == '\'' {
+            quoted.push_str("'\\''");
+        } else {
+            quoted.push(character);
+        }
+    }
+    quoted.push('\'');
+    quoted
+}
+
+fn resolve_sh_binary() -> PathBuf {
     #[cfg(unix)]
     {
         if let Some(path) = std::env::var_os("PATH") {
             if let Some(candidate) = std::env::split_paths(&path)
                 .filter(|dir| dir.is_absolute())
-                .map(|dir| dir.join("env"))
+                .map(|dir| dir.join("sh"))
                 .find(|candidate| candidate.is_file())
             {
                 return candidate;
             }
         }
-        PathBuf::from("/usr/bin/env")
+        PathBuf::from("/bin/sh")
     }
     #[cfg(not(unix))]
     {
-        PathBuf::from("env")
+        PathBuf::from("sh")
     }
 }
 
