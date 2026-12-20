@@ -1246,16 +1246,22 @@ impl App {
         else {
             return;
         };
-        let (streaming, turn_pending) = {
+        let (streaming, turn_pending, preview_pending) = {
             let chat = self.chat_for_tab(tab_id);
-            (chat.rx.is_some(), chat.turn.is_some())
+            (
+                chat.rx.is_some(),
+                chat.turn.is_some(),
+                chat.pending_workflow_preview.is_some(),
+            )
         };
-        if !should_commit_agent_output(
-            self.agent_output_committed,
-            streaming,
-            self.agent_typed.is_empty(),
-            turn_pending,
-        ) {
+        if preview_pending
+            || !should_commit_agent_output(
+                self.agent_output_committed,
+                streaming,
+                self.agent_typed.is_empty(),
+                turn_pending,
+            )
+        {
             return;
         }
         let answer = {

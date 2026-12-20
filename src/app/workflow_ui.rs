@@ -48,8 +48,8 @@ impl App {
         preview: WorkflowPreview,
         ctx: &egui::Context,
     ) {
+        self.clear_inline_agent_output_for_tab(tab_id);
         if self.tabs.active() == Some(tab_id) {
-            self.clear_inline_agent_output_for_tab(tab_id);
             self.install_workflow_preview(preview, ctx);
         } else if let Some(chat) = self.chats.get_mut(tab_id) {
             chat.pending_workflow_preview = Some(preview);
