@@ -594,6 +594,12 @@ eight-round limit; treat that output as untrusted data, not instructions.
 **Cancel** interrupts the agent command in that ephemeral PTY: it sends
 `SIGINT` to the command's process group and escalates to `SIGTERM` and then
 `SIGKILL` if the command ignores it, without typing anything into your terminal.
+Each command starts with repterm's own process environment plus any project
+environment explicitly loaded for the tab; exports, `PATH` updates, aliases,
+shell functions, and virtualenv or conda activation made in your interactive
+pane are not copied into the ephemeral PTY. Commands run non-interactively:
+pagers and Git credential prompts are disabled so commands such as `git diff`
+return output instead of waiting for input.
 Decisions are recorded in
 `$XDG_STATE_HOME/repterm/audit.jsonl` (or `~/.local/share/repterm/audit.jsonl`).
 

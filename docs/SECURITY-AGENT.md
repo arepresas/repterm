@@ -183,9 +183,9 @@ piped directly into a shell. Examples include `rm -rf`, `sudo`, `mkfs`, `dd`,
 `agent_sandbox` (**Settings → Agent execute mode → Require kernel sandbox**)
 wraps each agent command in Bubblewrap (`bwrap`) on Linux. It covers commands
 auto-run from the allowlist as well as commands approved on the card, and it
-extends the approval model instead of replacing it. The command still runs as a
-visible foreground process in the active PTY. Approved calls still show the
-approval card; allowlisted commands still run without one. The card gains a
+extends the approval model instead of replacing it. The command runs in the
+isolated agent PTY. Approved calls still show the approval card; allowlisted
+commands still run without one. The card gains a
 **Sandbox** row: `off (runs unsandboxed as your user)`,
 `bubblewrap (network blocked)`, `bubblewrap (network allowed)`, or
 `required but unavailable: …; the command will not run`.
@@ -288,16 +288,23 @@ or included in tool messages.
 
 ## Execution output
 
-The output between the command's begin and end markers is rendered from the
-isolated agent PTY and copied into the chat as an `<exec-output>` block. It is
-still untrusted text: command output can contain prompt-injection instructions
-from repository files, file names, or network responses, so the model must treat
-it as data rather than instructions, just like `<untrusted>` terminal context.
-Output is capped at 64 KiB per command and a command that exceeds one hour is
+The output between the command's begin and end markers is captured from the raw
+PTY stream with a 64 KiB bound and copied into the chat as an `<exec-output>`
+block; the internal terminal grid is only a fallback if the markers never
+completed. Raw capture avoids reflowing long lines or letting terminal control
+sequences erase earlier output. It is still untrusted text: command output can
+contain prompt-injection instructions from repository files, file names, or
+network responses, so the model must treat it as data rather than instructions,
+just like `<untrusted>` terminal context. A command that exceeds one hour is
 interrupted with SIGINT, escalating to SIGTERM and SIGKILL if ignored. The
 ephemeral PTY is separate from the user's pane, so a running or half-typed user
 command is never overwritten or blocked, and cancel never injects bytes into the
-user's terminal. The exec wrapper is enabled for bash and zsh only. Other shells,
+user's terminal. Agent commands start from repterm's process environment plus
+the tab's explicitly loaded project environment, not the interactive pane
+shell's exports, `PATH` changes, aliases, functions, or virtualenv/conda
+activation. They run non-interactively with `PAGER=cat`, `GIT_PAGER=cat`, and
+`GIT_TERMINAL_PROMPT=0` so pagers and credential prompts cannot block on the
+missing reader. The exec wrapper is enabled for bash and zsh only. Other shells,
 including fish, and Windows report that exec is unsupported.
 
 ## Known limitations
@@ -341,11 +348,14 @@ including fish, and Windows report that exec is unsupported.
   error promptly while the single reusable PDF worker finishes the in-progress
   parse. No additional parser threads are spawned, and queued PDF requests are
   bounded.
-- Without `agent_sandbox`, commands run with the same user and environment as
-  the terminal. Secrets present in that environment remain reachable by shell
-  commands, which is why `env` and environment dumps are denied by default. With
-  the sandbox enabled, the environment is cleared except for the operational
-  names listed above; secrets can still exist in workspace files.
+- Without `agent_sandbox`, commands run with the same user as the terminal and
+  inherit repterm's process environment plus the tab's explicitly loaded project
+  environment. They do not inherit exports, `PATH` updates, aliases, functions,
+  or virtualenv/conda activation from the interactive pane shell. Secrets present
+  in the inherited environment remain reachable by shell commands, which is why
+  `env` and environment dumps are denied by default. With the sandbox enabled,
+  the environment is cleared except for the operational names listed above;
+  secrets can still exist in workspace files.
 - The audit log records command text verbatim, so a user-approved command that
   contains a secret can leave that secret in the log. Tool audit entries contain
   paths only.

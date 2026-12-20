@@ -163,8 +163,26 @@ fn cancelling_a_running_exec_clears_state_without_touching_terminal() {
 
 #[test]
 fn cancelling_with_pending_approval_clears_turn_and_exec_card() {
+    struct StateHomeGuard(Option<std::ffi::OsString>);
+    impl StateHomeGuard {
+        fn redirect(root: &Path) -> Self {
+            let previous = std::env::var_os("XDG_STATE_HOME");
+            std::env::set_var("XDG_STATE_HOME", root);
+            Self(previous)
+        }
+    }
+    impl Drop for StateHomeGuard {
+        fn drop(&mut self) {
+            match self.0.take() {
+                Some(value) => std::env::set_var("XDG_STATE_HOME", value),
+                None => std::env::remove_var("XDG_STATE_HOME"),
+            }
+        }
+    }
+
     let root = std::env::temp_dir().join(format!("repterm-cancel-approval-{}", std::process::id()));
     std::fs::create_dir_all(&root).unwrap();
+    let state_home = StateHomeGuard::redirect(&root);
     let cwd = std::fs::canonicalize(&root).unwrap();
     let call = ToolCall {
         id: "exec-1".into(),
@@ -207,6 +225,10 @@ fn cancelling_with_pending_approval_clears_turn_and_exec_card() {
     assert!(chat.turn.is_none());
     assert!(chat.pending_exec.is_none());
     assert!(chat.running_exec.is_none());
+    let audit = std::fs::read_to_string(root.join("repterm/audit.jsonl")).unwrap();
+    assert!(audit.contains("\"command\":\"make test\""), "{audit}");
+    assert!(audit.contains("\"command\":\"ls\""), "{audit}");
+    drop(state_home);
     std::fs::remove_dir_all(&root).ok();
 }
 
@@ -229,6 +251,7 @@ fn exec_output_skips_the_echoed_wrapper_and_returns_the_exit_code() {
     assert!(!output.contains("__REPTERM_EXEC_BEGIN_n__"));
 }
 
+#[cfg(unix)]
 #[test]
 fn agent_progress_covers_busy_phases_with_elapsed_and_activity() {
     use super::ChatState;

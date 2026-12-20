@@ -1,9 +1,10 @@
 //! PTY-backed execution for the opt-in agent execute mode.
 //!
 //! Agent commands run in an ephemeral PTY owned by the chat turn instead of
-//! being typed into the user's terminal pane. The output is rendered into an
-//! internal terminal grid and returned to the model; the user's scrollback,
-//! prompt, blocks, and task state are never touched by an agent command.
+//! being typed into the user's terminal pane. Output is captured from a
+//! bounded raw byte stream (with a terminal-grid fallback) and returned to the
+//! model; the user's scrollback, prompt, blocks, and task state are never
+//! touched by an agent command.
 
 use super::App;
 use crate::exec;
@@ -361,6 +362,10 @@ fn spawn_exec_process(
             launch_args = wrapped;
         }
     }
+    // Agent commands have no interactive reader; never launch blocking pagers.
+    process_env.insert("PAGER".to_owned(), "cat".to_owned());
+    process_env.insert("GIT_PAGER".to_owned(), "cat".to_owned());
+    process_env.insert("GIT_TERMINAL_PROMPT".to_owned(), "0".to_owned());
     let options = tty::Options {
         shell: Some(tty::Shell::new(launch_shell, launch_args)),
         working_directory: Some(cwd.to_path_buf()),
@@ -402,6 +407,189 @@ fn spawn_exec_process(
 }
 
 #[cfg(unix)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RawCapturePhase {
+    WaitingBegin,
+    Capturing,
+    Finished,
+}
+
+#[cfg(unix)]
+struct RawExecCapture {
+    begin_marker: Vec<u8>,
+    end_marker: Vec<u8>,
+    phase: RawCapturePhase,
+    pending: Vec<u8>,
+    output: Vec<u8>,
+    truncated: bool,
+    exit_code: Option<i32>,
+}
+
+#[cfg(unix)]
+impl RawExecCapture {
+    fn new(tag: &str) -> Self {
+        Self {
+            begin_marker: format!("__REPTERM_EXEC_BEGIN_{tag}__").into_bytes(),
+            end_marker: format!("__REPTERM_EXEC_END_{tag}__:").into_bytes(),
+            phase: RawCapturePhase::WaitingBegin,
+            pending: Vec::new(),
+            output: Vec::new(),
+            truncated: false,
+            exit_code: None,
+        }
+    }
+
+    fn feed(&mut self, bytes: &[u8]) {
+        if self.phase == RawCapturePhase::Finished {
+            return;
+        }
+        self.pending.extend_from_slice(bytes);
+        if self.phase == RawCapturePhase::WaitingBegin {
+            if let Some(end) = find_capture_begin(&self.pending, &self.begin_marker) {
+                self.pending.drain(..end);
+                self.phase = RawCapturePhase::Capturing;
+            } else {
+                let keep = self.begin_marker.len() + 4;
+                if self.pending.len() > keep {
+                    let drain = self.pending.len() - keep;
+                    self.pending.drain(..drain);
+                }
+                return;
+            }
+        }
+        self.capture_payload();
+    }
+
+    fn capture_payload(&mut self) {
+        if let Some((payload_end, consume_end, code)) =
+            find_capture_end(&self.pending, &self.end_marker)
+        {
+            let chunk = self.pending[..payload_end].to_vec();
+            self.append_output(&chunk);
+            self.pending.drain(..consume_end);
+            self.phase = RawCapturePhase::Finished;
+            self.exit_code = Some(code);
+            return;
+        }
+        let keep = self.end_marker.len() + 16;
+        if self.pending.len() > keep {
+            let take = self.pending.len() - keep;
+            let chunk: Vec<u8> = self.pending.drain(..take).collect();
+            self.append_output(&chunk);
+        }
+    }
+
+    fn append_output(&mut self, bytes: &[u8]) {
+        let remaining = MAX_EXEC_BYTES.saturating_sub(self.output.len());
+        let take = remaining.min(bytes.len());
+        self.output.extend_from_slice(&bytes[..take]);
+        if take < bytes.len() {
+            self.truncated = true;
+        }
+    }
+
+    fn finished(&self) -> Option<(String, i32)> {
+        let code = self.exit_code?;
+        let raw = String::from_utf8_lossy(&self.output);
+        let sanitized = crate::manpages::sanitize_terminal_text(&raw);
+        let mut output = sanitized
+            .lines()
+            .map(str::trim_end)
+            .collect::<Vec<_>>()
+            .join("\n");
+        output = output.trim_matches('\n').to_owned();
+        let truncated = self.truncated || output.len() > MAX_EXEC_BYTES;
+        if truncated {
+            let mut end = output.len().min(MAX_EXEC_BYTES);
+            while end > 0 && !output.is_char_boundary(end) {
+                end -= 1;
+            }
+            output.truncate(end);
+            output.push_str("\n[output truncated]");
+        }
+        Some((output, code))
+    }
+}
+
+#[cfg(unix)]
+fn find_capture_begin(data: &[u8], marker: &[u8]) -> Option<usize> {
+    let mut offset = 1;
+    while offset + marker.len() <= data.len() {
+        let Some(relative) = data[offset..]
+            .windows(marker.len())
+            .position(|window| window == marker)
+        else {
+            break;
+        };
+        let start = offset + relative;
+        if data[start - 1] != b'\n' {
+            offset = start + 1;
+            continue;
+        }
+        let mut end = start + marker.len();
+        if data.get(end) == Some(&b'\r') {
+            end += 1;
+        }
+        if data.get(end) == Some(&b'\n') {
+            return Some(end + 1);
+        }
+        return None;
+    }
+    None
+}
+
+#[cfg(unix)]
+fn find_capture_end(data: &[u8], marker: &[u8]) -> Option<(usize, usize, i32)> {
+    let mut offset = 1;
+    while offset + marker.len() < data.len() {
+        let Some(relative) = data[offset..]
+            .windows(marker.len())
+            .position(|window| window == marker)
+        else {
+            break;
+        };
+        let start = offset + relative;
+        if data[start - 1] != b'\n' {
+            offset = start + 1;
+            continue;
+        }
+        let digits_start = start + marker.len();
+        let mut cursor = digits_start;
+        while cursor < data.len() && data[cursor].is_ascii_digit() && cursor - digits_start < 12 {
+            cursor += 1;
+        }
+        let digits_end = cursor;
+        if digits_end == digits_start {
+            if digits_end >= data.len() {
+                return None;
+            }
+            offset = start + 1;
+            continue;
+        }
+        if cursor == data.len() {
+            return None;
+        }
+        if data[cursor] == b'\r' {
+            cursor += 1;
+        }
+        if data.get(cursor) != Some(&b'\n') {
+            offset = start + 1;
+            continue;
+        }
+        let code: i32 = std::str::from_utf8(&data[digits_start..digits_end])
+            .ok()?
+            .parse()
+            .ok()?;
+        let mut payload_end = start - 1;
+        if payload_end > 0 && data[payload_end - 1] == b'\r' {
+            payload_end -= 1;
+        }
+        return Some((payload_end, cursor + 1, code));
+    }
+    None
+}
+
+#[cfg(unix)]
 fn run_exec_worker(
     mut pty: Pty,
     tag: &str,
@@ -416,6 +604,7 @@ fn run_exec_worker(
         VoidListener,
     );
     let mut parser = Processor::<StdSyncHandler>::new();
+    let mut capture = RawExecCapture::new(tag);
     let started = Instant::now();
     let mut master_open = true;
     let mut cancel_started: Option<Instant> = None;
@@ -427,12 +616,12 @@ fn run_exec_worker(
 
     loop {
         if master_open {
-            master_open = drain_pty_output(&pty, &mut parser, &mut term, &mut buf);
+            master_open = drain_pty_output(&pty, &mut parser, &mut term, &mut capture, &mut buf);
         }
         if let Some(ChildEvent::Exited(status)) = pty.next_child_event() {
             // The exit notification can race the last bytes in the PTY buffer.
             if master_open {
-                let _ = drain_pty_output(&pty, &mut parser, &mut term, &mut buf);
+                let _ = drain_pty_output(&pty, &mut parser, &mut term, &mut capture, &mut buf);
             }
             child_status = status;
             break;
@@ -484,7 +673,10 @@ fn run_exec_worker(
         signal_process_group(pid, libc::SIGKILL);
     }
     let lines = collect_grid_lines(term.grid());
-    let (output, marker_code) = extract_worker_output(&lines, tag);
+    let (output, marker_code) = match capture.finished() {
+        Some((output, code)) => (output, Some(code)),
+        None => extract_worker_output(&lines, tag),
+    };
     let code = marker_code.or_else(|| child_status.and_then(|status| status.code()));
     ExecOutcome {
         output,
@@ -499,6 +691,7 @@ fn drain_pty_output(
     pty: &Pty,
     parser: &mut Processor<StdSyncHandler>,
     term: &mut Term<VoidListener>,
+    capture: &mut RawExecCapture,
     buf: &mut [u8],
 ) -> bool {
     use std::io::{ErrorKind, Read};
@@ -508,7 +701,11 @@ fn drain_pty_output(
     for _ in 0..16 {
         match file.read(buf) {
             Ok(0) => return false,
-            Ok(count) => parser.advance(term, &buf[..count]),
+            Ok(count) => {
+                let chunk = &buf[..count];
+                parser.advance(term, chunk);
+                capture.feed(chunk);
+            }
             Err(err) if err.kind() == ErrorKind::WouldBlock => return true,
             Err(err) if err.kind() == ErrorKind::Interrupted => continue,
             Err(_) => return false,
@@ -1061,5 +1258,85 @@ mod tests {
         let outcome = wait_for_outcome(handle, Duration::from_secs(5));
         assert!(outcome.timed_out);
         assert!(outcome.escalated);
+    }
+    #[cfg(unix)]
+    #[test]
+    fn agent_commands_disable_pagers_and_terminal_prompts() {
+        let tag = exec::unique_tag();
+        let handle = spawn_exec_process(
+            "/bin/bash",
+            Path::new("/"),
+            "printf 'PAGER=%s|GIT_PAGER=%s|PROMPT=%s' \"$PAGER\" \"$GIT_PAGER\" \"$GIT_TERMINAL_PROMPT\"",
+            &tag,
+            None,
+            Duration::from_secs(5),
+        )
+        .expect("spawn pager test command");
+        let outcome = wait_for_outcome(handle, Duration::from_secs(5));
+        assert_eq!(outcome.code, Some(0));
+        assert_eq!(outcome.output, "PAGER=cat|GIT_PAGER=cat|PROMPT=0");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn raw_capture_handles_long_lines_controls_and_truncation() {
+        let mut capture = RawExecCapture::new("t");
+        capture.feed(b"echoed script\r\n__REPTERM_EXEC_BEGIN_t__\r\n");
+        let long = "x".repeat(300);
+        capture.feed(format!("{long}\r\n\x1b[2J").as_bytes());
+        capture.feed(b"\r\n__REPTERM_EXEC_END_t__:7\r\n");
+        let (output, code) = capture.finished().expect("raw capture should finish");
+        assert_eq!(code, 7);
+        assert!(output.lines().any(|line| line == long));
+        assert!(!output.contains('\u{1b}'));
+
+        let mut huge = RawExecCapture::new("h");
+        huge.feed(b"\r\n__REPTERM_EXEC_BEGIN_h__\r\n");
+        huge.feed(&vec![b'y'; MAX_EXEC_BYTES + 64]);
+        huge.feed(b"\r\n__REPTERM_EXEC_END_h__:0\r\n");
+        let (output, code) = huge.finished().expect("huge capture should finish");
+        assert_eq!(code, 0);
+        assert!(output.ends_with("\n[output truncated]"));
+        assert!(output.len() <= MAX_EXEC_BYTES + "\n[output truncated]".len());
+    }
+    #[cfg(unix)]
+    #[test]
+    fn agent_commands_use_loaded_project_environment_and_unsets() {
+        let cwd = tempfile::tempdir().unwrap();
+        let unset_key = "REPTERM_EXEC_CONTRACT_UNSET";
+        let previous_unset = std::env::var_os(unset_key);
+        std::env::set_var(unset_key, "inherited");
+        let mut vars = BTreeMap::new();
+        vars.insert(
+            "REPTERM_EXEC_CONTRACT_VAR".to_owned(),
+            "from-project".to_owned(),
+        );
+        let mut unset = std::collections::BTreeSet::new();
+        unset.insert(unset_key.to_owned());
+        let environment = crate::project_env::LoadedEnvironment {
+            kind: crate::project_env::ProjectEnvironmentKind::Direnv,
+            source: cwd.path().join(".envrc"),
+            root: cwd.path().to_path_buf(),
+            vars,
+            unset,
+            changes: Vec::new(),
+        };
+        let tag = exec::unique_tag();
+        let handle = spawn_exec_process(
+            "/bin/bash",
+            cwd.path(),
+            "printf 'VAR=%s|UNSET=%s' \"${REPTERM_EXEC_CONTRACT_VAR-unset}\" \"${REPTERM_EXEC_CONTRACT_UNSET-unset}\"",
+            &tag,
+            Some(&environment),
+            Duration::from_secs(5),
+        )
+        .expect("spawn env contract command");
+        match previous_unset {
+            Some(value) => std::env::set_var(unset_key, value),
+            None => std::env::remove_var(unset_key),
+        }
+        let outcome = wait_for_outcome(handle, Duration::from_secs(5));
+        assert_eq!(outcome.code, Some(0));
+        assert_eq!(outcome.output, "VAR=from-project|UNSET=unset");
     }
 }
