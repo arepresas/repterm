@@ -420,8 +420,9 @@ impl LiveSessionHost {
                 )));
             }
             if let Err(error) = self.ensure_runtime() {
-                // Do not leave a session behind on a socket that failed validation.
-                let _ = self.kill_session(session);
+                // Do not leave a session behind on a socket that failed
+                // validation; kill directly because kill_session re-runs it.
+                let _ = self.force_kill_session(session);
                 return Err(error);
             }
             Ok(())
@@ -580,6 +581,26 @@ impl LiveSessionHost {
             || stderr.contains("no server running")
             || stderr.contains("no such file")
         {
+            Ok(())
+        } else {
+            Err(LiveSessionError::CommandFailed(format!(
+                "kill-session failed: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            )))
+        }
+    }
+
+    /// Best-effort kill that skips runtime validation, for cleanup after a
+    /// post-create validation failure.
+    fn force_kill_session(&self, session: &LiveSession) -> Result<(), LiveSessionError> {
+        let output = self
+            .base_command()?
+            .args(["kill-session", "-t", &session.name])
+            .output()
+            .map_err(|error| {
+                LiveSessionError::CommandFailed(format!("could not run tmux: {error}"))
+            })?;
+        if output.status.success() {
             Ok(())
         } else {
             Err(LiveSessionError::CommandFailed(format!(

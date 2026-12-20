@@ -710,12 +710,22 @@ impl App {
             match crate::persistence::clear() {
                 Ok(()) => {
                     self.tabs.close_all_live_sessions();
-                    for workspace in self.session.workspaces.values() {
-                        crate::tabs::kill_live_sessions_in_workspace(workspace);
+                    // Only sweep workspaces this instance can lock; another
+                    // live repterm instance may still be attached to the rest.
+                    for (name, workspace) in &self.session.workspaces {
+                        if name == &self.workspace
+                            || crate::persistence::workspace_is_unlocked(name)
+                        {
+                            crate::tabs::kill_live_sessions_in_workspace(workspace);
+                        }
                     }
                     if let Some(snapshot) = self.crash_snapshot.as_ref() {
-                        for workspace in snapshot.workspaces.values() {
-                            crate::tabs::kill_live_sessions_in_workspace(workspace);
+                        for (name, workspace) in &snapshot.workspaces {
+                            if name == &self.workspace
+                                || crate::persistence::workspace_is_unlocked(name)
+                            {
+                                crate::tabs::kill_live_sessions_in_workspace(workspace);
+                            }
                         }
                     }
                     self.session = crate::persistence::SessionState::default();
