@@ -244,12 +244,12 @@ impl App {
                 ui.horizontal_centered(|ui| {
                     ui.spacing_mut().item_spacing.x = 8.0;
                     ui.strong("AI chat");
-                    let (color, hint): (egui::Color32, String) = if let Some(progress) = &progress {
+                    let (color, hint): (egui::Color32, String) = if self.chat.error.is_some() {
+                        (theme.del(), "● error".to_owned())
+                    } else if let Some(progress) = &progress {
                         (theme.warn(), progress.compact())
-                    } else if self.chat.error.is_some() {
-                        (theme.del(), "error".to_owned())
                     } else if self.settings.api_key.trim().is_empty() {
-                        (theme.warn(), "no API key configured".to_owned())
+                        (theme.warn(), "● no API key configured".to_owned())
                     } else {
                         (theme.add(), "● ready".to_owned())
                     };
