@@ -227,10 +227,7 @@ fn clean_command(command: &str) -> Option<String> {
     if command.chars().next().is_some_and(char::is_whitespace) {
         return None;
     }
-    if crate::tabs::is_exec_wrapper_command(command)
-        || command.contains("REPTERM_EVENTS")
-        || command.contains("__repterm_")
-    {
+    if crate::tabs::is_internal_history_command(command) {
         return None;
     }
     let command = command.trim();
@@ -572,15 +569,41 @@ mod tests {
     fn exec_wrapper_fragments_are_never_recorded() {
         let mut history = History::default();
         for command in [
-            "builtin cd -- '/repo' && git log --oneline",
+            "builtin cd -- '/repo' && eval 'git log --oneline'",
             "__repterm_status=$?",
             "(exit \"$__repterm_status\")",
             "builtin printf '\\n__REPTERM_EXEC_END_1__:%s\\n' \"$__repterm_status\"",
+            "REPTERM_EVENTS=/tmp/events; __repterm_in_command=0",
+            "__repterm_preexec",
         ] {
             history.record(command);
         }
         assert_eq!(history.len(), 0);
         assert!(history.search("", 10).is_empty());
+    }
+
+    #[test]
+    fn legitimate_commands_mentioning_wrapper_names_are_recorded() {
+        let mut history = History::default();
+        for command in [
+            "echo REPTERM_EVENTS",
+            "git commit -m '__repterm_status'",
+            "grep __REPTERM_EXEC_BEGIN_ src/app/exec_run.rs",
+            "builtin cd -- /tmp && git status",
+            "(exit 1)",
+        ] {
+            history.record(command);
+        }
+        assert_eq!(history.len(), 5);
+        for command in [
+            "echo REPTERM_EVENTS",
+            "git commit -m '__repterm_status'",
+            "grep __REPTERM_EXEC_BEGIN_ src/app/exec_run.rs",
+            "builtin cd -- /tmp && git status",
+            "(exit 1)",
+        ] {
+            assert!(history.search(command, 10).contains(&command.to_owned()));
+        }
     }
 
     #[test]

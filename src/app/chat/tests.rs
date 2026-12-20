@@ -2,8 +2,9 @@ use super::{
     bang_command, command_target, grants_expired, is_bare_bang, pending_context_is_stale,
     permission_is_stale, should_commit_agent_output,
 };
-use crate::app::exec_run::extract_exec_output;
+use crate::app::exec_run::{extract_exec_output, ExecCapture};
 use std::path::Path;
+use std::sync::{Arc, Mutex};
 #[test]
 fn pending_tool_turn_blocks_inline_commit() {
     assert!(should_commit_agent_output(false, false, false, false));
@@ -135,4 +136,148 @@ fn exec_output_skips_the_echoed_wrapper_and_returns_the_exit_code() {
     assert_eq!(code, Some(0));
     assert!(output.contains("running 1 test"));
     assert!(!output.contains("__REPTERM_EXEC_BEGIN_n__"));
+}
+
+#[test]
+fn agent_progress_covers_busy_phases_with_elapsed_and_activity() {
+    use super::ChatState;
+    use crate::app::exec_run::{ExecRun, PendingExec};
+    use crate::app::tools_turn::{new_tool_turn, PermissionRequest};
+    use crate::tools::{PermissionKey, ToolCall, ToolName};
+    use std::path::PathBuf;
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    let now = Instant::now();
+    let mut chat = ChatState::new();
+    assert!(chat.agent_progress(now, 4).is_none());
+
+    chat.busy_started = Some(now - Duration::from_secs(12));
+    chat.last_activity = Some(now - Duration::from_secs(3));
+    let (_tx, rx) = mpsc::channel();
+    chat.rx = Some(rx);
+    let progress = chat.agent_progress(now, 4).unwrap();
+    assert_eq!(progress.label, "thinking");
+    assert_eq!(progress.elapsed, Duration::from_secs(12));
+    assert_eq!(progress.last_activity_ago, Duration::from_secs(3));
+    let line = progress.line();
+    assert!(line.contains("thinking"));
+    assert!(line.contains("12s elapsed"));
+    assert!(line.contains("last activity 3s ago"));
+    assert!(progress.compact().contains("12s"));
+
+    chat.partial.push_str("partial");
+    assert_eq!(chat.agent_progress(now, 4).unwrap().label, "streaming");
+
+    let mut turn = new_tool_turn(Some(7), Some(70), Some("/")).unwrap();
+    turn.round = 2;
+    chat.turn = Some(turn);
+    assert_eq!(
+        chat.agent_progress(now, 4).unwrap().label,
+        "streaming (round 2/4)"
+    );
+    chat.partial.clear();
+    assert_eq!(
+        chat.agent_progress(now, 4).unwrap().label,
+        "thinking (round 2/4)"
+    );
+    chat.rx = None;
+    assert_eq!(chat.agent_progress(now, 4).unwrap().label, "tool round 2/4");
+
+    chat.turn.as_mut().unwrap().permission = Some(PermissionRequest {
+        call: ToolCall {
+            id: "call-1".to_owned(),
+            name: "exec".to_owned(),
+            arguments: r#"{"cmd":"ls"}"#.to_owned(),
+        },
+        key: PermissionKey {
+            tool: ToolName::Exec,
+            path: PathBuf::from("/"),
+        },
+        reason: String::new(),
+        index: 1,
+        total: 1,
+        preview: None,
+    });
+    assert_eq!(
+        chat.agent_progress(now, 4).unwrap().label,
+        "tool round 2/4: awaiting exec approval"
+    );
+
+    chat.turn.as_mut().unwrap().permission = None;
+    chat.running_exec = Some(ExecRun {
+        call_id: "call-1".to_owned(),
+        pane_id: 70,
+        command: "ls".to_owned(),
+        echo_command: "ls".to_owned(),
+        original_command: None,
+        cwd: PathBuf::from("/"),
+        tag: "tag".to_owned(),
+        prompt: "$ ".to_owned(),
+        started: now,
+        from_tool_call: true,
+        capture: Arc::new(Mutex::new(ExecCapture::new("tag"))),
+        output_subscription: None,
+    });
+    assert_eq!(
+        chat.agent_progress(now, 4).unwrap().label,
+        "tool round 2/4: running exec"
+    );
+
+    chat.running_exec = None;
+    chat.turn = None;
+    chat.pending_exec = Some(PendingExec {
+        command: "ls".to_owned(),
+        cwd: PathBuf::from("/"),
+        pane_id: 70,
+    });
+    assert_eq!(
+        chat.agent_progress(now, 4).unwrap().label,
+        "awaiting exec approval"
+    );
+}
+
+#[test]
+fn busy_clock_starts_with_busy_state_and_clears_when_idle() {
+    use super::ChatState;
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    let now = Instant::now();
+    let mut chat = ChatState::new();
+    let (_tx, rx) = mpsc::channel();
+    chat.rx = Some(rx);
+    chat.sync_busy_clock(now);
+    assert_eq!(chat.busy_started, Some(now));
+    assert_eq!(chat.last_activity, Some(now));
+
+    let later = now + Duration::from_secs(5);
+    chat.note_activity(later);
+    assert_eq!(chat.busy_started, Some(now));
+    assert_eq!(chat.last_activity, Some(later));
+
+    chat.rx = None;
+    chat.sync_busy_clock(later);
+    assert_eq!(chat.busy_started, None);
+    assert_eq!(chat.last_activity, None);
+    assert!(chat.agent_progress(later, 4).is_none());
+}
+
+#[test]
+fn spinner_frames_advance_only_while_animating() {
+    use super::{format_progress_duration, spinner_frame};
+    use std::time::Duration;
+
+    assert_eq!(spinner_frame(Duration::ZERO), "⠋");
+    assert_eq!(spinner_frame(Duration::from_millis(100)), "⠙");
+    assert_ne!(
+        spinner_frame(Duration::from_millis(100)),
+        spinner_frame(Duration::from_millis(200))
+    );
+    assert_eq!(format_progress_duration(Duration::from_secs(59)), "59s");
+    assert_eq!(format_progress_duration(Duration::from_secs(65)), "1m 05s");
+    assert_eq!(
+        format_progress_duration(Duration::from_secs(3660)),
+        "1h 01m"
+    );
 }

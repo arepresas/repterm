@@ -412,6 +412,13 @@ impl eframe::App for App {
         self.poll_repo(ctx);
         self.poll_notifications(ctx);
         self.poll_exec(ctx);
+        let now = std::time::Instant::now();
+        self.chat.sync_busy_clock(now);
+        if self.chat.is_busy() && window_active(ctx) {
+            // Animate the busy indicator only while a turn is active; idle
+            // frames stay event-driven.
+            ctx.request_repaint_after(std::time::Duration::from_millis(100));
+        }
         self.poll_system(ctx);
         self.poll_ports(ctx);
         self.poll_containers(ctx);

@@ -1241,7 +1241,7 @@ impl Tabs {
                     }
                     // Prompt-hook setup lines are shell input too; keep them
                     // out of suggestions.
-                    if name.contains("REPTERM_EVENTS") || name.contains("__repterm_") {
+                    if is_prompt_hook_setup_line(&name) {
                         continue;
                     }
                     if let Some(raw) = command.as_deref().filter(|raw| is_history_command(raw)) {
@@ -1954,16 +1954,13 @@ fn history_input_allowed(in_task: bool, terminal_mode: alacritty_terminal::term:
 /// the prompt hooks' own setup lines are skipped, and a leading space is kept
 /// so the caller can honour `HIST_IGNORE_SPACE`.
 fn is_history_command(command: &str) -> bool {
-    !command.trim().is_empty()
-        && !is_exec_wrapper_line(command)
-        && !command.contains("REPTERM_EVENTS")
-        && !command.contains("__repterm_")
+    !command.trim().is_empty() && !is_internal_history_command(command)
 }
 
-/// Returns whether a command is one of the internal lines injected by the
-/// approved-exec wrapper (`builtin cd ...`, markers, status capture, exit).
-pub fn is_exec_wrapper_command(command: &str) -> bool {
-    is_exec_wrapper_line(command)
+/// Returns whether a command is internal shell scaffolding that must stay out
+/// of history and suggestions: the approved-exec wrapper or prompt-hook setup.
+pub(crate) fn is_internal_history_command(command: &str) -> bool {
+    is_exec_wrapper_line(command) || is_prompt_hook_setup_line(command)
 }
 
 /// Extracts the text before the cursor from terminal cells. Wide characters

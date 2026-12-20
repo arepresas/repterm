@@ -363,11 +363,26 @@ pub(super) fn truncate_event_file(
 /// not open duplicate command blocks.
 pub(super) fn is_exec_wrapper_line(command: &str) -> bool {
     let command = command.trim();
-    command.contains("__REPTERM_EXEC_BEGIN_")
-        || command.contains("__REPTERM_EXEC_END_")
+    command.starts_with("__REPTERM_EXEC_BEGIN_")
+        || command.starts_with("__REPTERM_EXEC_END_")
+        || command.starts_with("builtin printf '\\n__REPTERM_EXEC_BEGIN_")
+        || command.starts_with("builtin printf '\\n__REPTERM_EXEC_END_")
         || command.starts_with("__repterm_status=$?")
-        || command.starts_with("builtin cd -- ")
-        || command.starts_with("(exit ")
+        || command.starts_with("(exit \"$__repterm_status\")")
+        || (command.starts_with("builtin cd -- ") && command.contains(" && eval "))
+}
+
+/// Prompt-hook setup commands are shell input rather than user history. Match
+/// only the generated setup forms so user commands that merely mention the
+/// hook names or `REPTERM_EVENTS` stay searchable.
+pub(super) fn is_prompt_hook_setup_line(command: &str) -> bool {
+    let command = command.trim_start();
+    command.starts_with("REPTERM_EVENTS=")
+        || command.starts_with("set -g REPTERM_EVENTS ")
+        || matches!(
+            command.trim_end(),
+            "__repterm_preexec" | "__repterm_precmd" | "__repterm_prompt_done"
+        )
 }
 
 pub(super) fn input_after_marker(
