@@ -2,8 +2,9 @@ use super::{
     bang_command, command_target, grants_expired, is_bare_bang, pending_context_is_stale,
     permission_is_stale, should_commit_agent_output,
 };
-use crate::app::exec_run::extract_exec_output;
+use crate::app::exec_run::{extract_exec_output, ExecCapture};
 use std::path::Path;
+use std::sync::{Arc, Mutex};
 #[test]
 fn pending_tool_turn_blocks_inline_commit() {
     assert!(should_commit_agent_output(false, false, false, false));
@@ -215,6 +216,8 @@ fn agent_progress_covers_busy_phases_with_elapsed_and_activity() {
         prompt: "$ ".to_owned(),
         started: now,
         from_tool_call: true,
+        capture: Arc::new(Mutex::new(ExecCapture::new("tag"))),
+        output_subscription: None,
     });
     assert_eq!(
         chat.agent_progress(now, 4).unwrap().label,

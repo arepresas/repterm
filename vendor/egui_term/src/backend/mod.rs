@@ -21,6 +21,7 @@ use egui::Modifiers;
 use settings::BackendSettings;
 use std::borrow::Cow;
 use std::cmp::min;
+use std::collections::BTreeMap;
 use std::io::{Read, Result, Write};
 use std::ops::{Index, RangeInclusive};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -248,6 +249,16 @@ impl TerminalBackend {
     /// the PTY reader thread, so it should hand data off without blocking.
     pub fn set_output_sink(&self, sink: Option<OutputSink>) {
         self.output_tap.set_sink(sink);
+    }
+
+    /// Adds a raw-PTY-output listener that coexists with recording.
+    pub fn subscribe_output_sink(&self, sink: OutputSink) -> u64 {
+        self.output_tap.subscribe_sink(sink)
+    }
+
+    /// Removes a listener returned by [`Self::subscribe_output_sink`].
+    pub fn unsubscribe_output_sink(&self, id: u64) {
+        self.output_tap.unsubscribe_sink(id);
     }
 
     /// Current terminal grid size as `(columns, rows)`.
@@ -958,22 +969,25 @@ impl Drop for TerminalBackend {
     }
 }
 
-/// Optional copy of raw PTY output for repterm's asciicast recorder. The tap
-/// is idle (one atomic load per read) unless a recording is active.
+/// Optional copies of raw PTY output for repterm's asciicast recorder and
+/// agent exec capture. The tap is idle (one atomic load per read) unless at
+/// least one listener is active.
 #[derive(Clone, Default)]
 struct OutputTap {
     inner: Arc<OutputTapInner>,
 }
 
 struct OutputTapInner {
-    sink: Mutex<Option<OutputSink>>,
+    sinks: Mutex<BTreeMap<u64, OutputSink>>,
+    next_id: AtomicU64,
     active: AtomicBool,
 }
 
 impl Default for OutputTapInner {
     fn default() -> Self {
         Self {
-            sink: Mutex::new(None),
+            sinks: Mutex::new(BTreeMap::new()),
+            next_id: AtomicU64::new(1),
             active: AtomicBool::new(false),
         }
     }
@@ -981,21 +995,101 @@ impl Default for OutputTapInner {
 
 impl OutputTap {
     fn set_sink(&self, sink: Option<OutputSink>) {
-        let active = sink.is_some();
-        if let Ok(mut guard) = self.inner.sink.lock() {
-            *guard = sink;
+        let mut guard = self
+            .inner
+            .sinks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        match sink {
+            Some(sink) => {
+                guard.insert(0, sink);
+            }
+            None => {
+                guard.remove(&0);
+            }
         }
-        self.inner.active.store(active, Ordering::Release);
+        self.inner
+            .active
+            .store(!guard.is_empty(), Ordering::Release);
+    }
+
+    fn subscribe_sink(&self, sink: OutputSink) -> u64 {
+        let id = self.inner.next_id.fetch_add(1, Ordering::Relaxed);
+        let mut guard = self
+            .inner
+            .sinks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.insert(id, sink);
+        self.inner.active.store(true, Ordering::Release);
+        id
+    }
+
+    fn unsubscribe_sink(&self, id: u64) {
+        if id == 0 {
+            return;
+        }
+        let mut guard = self
+            .inner
+            .sinks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.remove(&id);
+        self.inner
+            .active
+            .store(!guard.is_empty(), Ordering::Release);
     }
 
     fn push(&self, bytes: &[u8]) {
         if !self.inner.active.load(Ordering::Acquire) {
             return;
         }
-        let sink = self.inner.sink.lock().ok().and_then(|guard| guard.clone());
-        if let Some(sink) = sink {
+        let sinks = {
+            let guard = self
+                .inner
+                .sinks
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.values().cloned().collect::<Vec<_>>()
+        };
+        for sink in sinks {
             sink(bytes);
         }
+    }
+}
+
+#[cfg(test)]
+mod output_tap_tests {
+    use super::OutputTap;
+    use std::sync::{Arc, Mutex};
+
+    #[test]
+    fn subscription_coexists_with_recording_sink_and_unsubscribes() {
+        let tap = OutputTap::default();
+        let primary = Arc::new(Mutex::new(Vec::new()));
+        let primary_bytes = Arc::clone(&primary);
+        tap.set_sink(Some(Arc::new(move |bytes: &[u8]| {
+            primary_bytes.lock().unwrap().extend_from_slice(bytes);
+        })));
+
+        let subscription = Arc::new(Mutex::new(Vec::new()));
+        let subscription_bytes = Arc::clone(&subscription);
+        let id = tap.subscribe_sink(Arc::new(move |bytes: &[u8]| {
+            subscription_bytes.lock().unwrap().extend_from_slice(bytes);
+        }));
+        assert_ne!(id, 0);
+        tap.push(b"one");
+        assert_eq!(&*primary.lock().unwrap(), b"one");
+        assert_eq!(&*subscription.lock().unwrap(), b"one");
+
+        tap.unsubscribe_sink(id);
+        tap.push(b"two");
+        assert_eq!(&*primary.lock().unwrap(), b"onetwo");
+        assert_eq!(&*subscription.lock().unwrap(), b"one");
+
+        tap.set_sink(None);
+        tap.push(b"three");
+        assert_eq!(&*primary.lock().unwrap(), b"onetwo");
     }
 }
 

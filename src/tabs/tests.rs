@@ -50,7 +50,19 @@ fn history_command_filter_skips_setup_and_empty_markers() {
     assert!(!is_history_command("   "));
     assert!(!is_history_command("REPTERM_EVENTS=/tmp/events"));
     assert!(!is_history_command("__repterm_preexec"));
-    assert!(!is_history_command("printf __REPTERM_EXEC_BEGIN_"));
+    assert!(is_history_command("printf __REPTERM_EXEC_BEGIN_"));
+    assert!(!is_history_command(
+        " builtin printf '\\n__REPTERM_EXEC_END_1__:%s\\n' \"$__repterm_status\""
+    ));
+    assert!(!is_history_command(
+        " builtin cd -- '/tmp/repo' && eval 'git log'"
+    ));
+    assert!(!is_history_command(" __repterm_status=$?"));
+    assert!(!is_history_command(" (exit \"$__repterm_status\")"));
+    assert!(is_history_command("echo REPTERM_EVENTS"));
+    assert!(is_history_command("echo __repterm_status=$?"));
+    assert!(is_history_command("builtin cd -- /tmp && ls"));
+    assert!(is_history_command("(exit 1)"));
 }
 
 #[test]
@@ -1012,10 +1024,13 @@ fn exec_wrapper_lines_do_not_create_command_blocks() {
     ));
     assert!(is_exec_wrapper_line(" (exit \"$__repterm_status\")"));
     assert!(is_exec_wrapper_line(
-        " builtin cd -- '/tmp/repo' && cargo test"
+        " builtin cd -- '/tmp/repo' && eval 'cargo test'"
     ));
     assert!(!is_exec_wrapper_line("cargo test"));
     assert!(!is_exec_wrapper_line("echo done"));
+    assert!(!is_exec_wrapper_line("builtin cd -- /tmp && cargo test"));
+    assert!(!is_exec_wrapper_line("(exit 1)"));
+    assert!(!is_exec_wrapper_line("echo __REPTERM_EXEC_BEGIN_"));
 }
 
 #[test]
