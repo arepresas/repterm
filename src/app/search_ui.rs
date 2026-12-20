@@ -207,10 +207,13 @@ impl App {
         let mut refocus = false;
         let area =
             egui::Area::new(egui::Id::unique("repterm-search")).order(egui::Order::Foreground);
+        let max_width = self
+            .search_anchor
+            .map(|rect| (rect.width() - 16.0).clamp(120.0, 430.0))
+            .unwrap_or_else(|| (ctx.content_rect().width() - 28.0).clamp(120.0, 430.0));
         let area = if let Some(rect) = self.search_anchor {
-            let width = (rect.width() - 16.0).clamp(120.0, 430.0);
             let pos = egui::Pos2::new(
-                (rect.right() - width - 8.0).max(rect.left() + 8.0),
+                (rect.right() - max_width - 8.0).max(rect.left() + 8.0),
                 rect.top() + 8.0,
             );
             area.fixed_pos(pos).constrain_to(rect)
@@ -219,10 +222,12 @@ impl App {
         };
         area.show(ctx, |ui| {
             egui::Frame::popup(ui.style()).show(ui, |ui| {
-                ui.horizontal(|ui| {
+                ui.set_max_width((max_width - 8.0).max(1.0));
+                ui.horizontal_wrapped(|ui| {
+                    let input_width = (ui.available_width() - 130.0).clamp(96.0, 220.0);
                     let response = ui.add(
                         egui::TextEdit::singleline(&mut self.search.query)
-                            .desired_width(220.0)
+                            .desired_width(input_width)
                             .hint_text("Find in scrollback"),
                     );
                     if self.search.focus_requested {

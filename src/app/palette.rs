@@ -579,53 +579,66 @@ impl App {
         let mut clicked = None;
         let mut query_changed = false;
 
-        egui::Window::new("Command palette")
-            .title_bar(false)
-            .collapsible(false)
-            .resizable(false)
-            .anchor(egui::Align2::CENTER_TOP, [0.0, 56.0])
-            .fixed_size([620.0, 420.0])
-            .show(ctx, |ui| {
-                let edit = ui.add(
-                    egui::TextEdit::singleline(&mut self.palette.query)
-                        .hint_text("Search commands, tabs, branches and AI actions…")
-                        .desired_width(f32::INFINITY),
-                );
-                if self.palette.focus {
-                    edit.request_focus();
-                    self.palette.focus = false;
-                }
-                query_changed = edit.changed();
-                if query_changed {
-                    selected = 0;
-                }
-                ui.separator();
-                if visible.is_empty() {
-                    ui.weak("No matching action");
-                }
-                egui::ScrollArea::vertical()
-                    .max_height(340.0)
-                    .show(ui, |ui| {
-                        for (index, entry) in visible.iter().enumerate() {
-                            if index == 0 || visible[index - 1].section != entry.section {
-                                ui.add_space(4.0);
-                                ui.label(
-                                    egui::RichText::new(entry.section.label()).strong().small(),
-                                );
+        super::viewport::fit_fixed_window(
+            egui::Window::new("Command palette")
+                .title_bar(false)
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_TOP, [0.0, 56.0]),
+            ctx,
+            [620.0, 420.0],
+        )
+        .show(ctx, |ui| {
+            egui::Panel::bottom("palette-footer")
+                .frame(egui::Frame::NONE)
+                .show_separator_line(false)
+                .show(ui, |ui| {
+                    ui.weak("Enter runs · ↑/↓ selects · Esc closes");
+                });
+            egui::CentralPanel::default()
+                .frame(egui::Frame::NONE)
+                .show(ui, |ui| {
+                    let edit = ui.add(
+                        egui::TextEdit::singleline(&mut self.palette.query)
+                            .hint_text("Search commands, tabs, branches and AI actions…")
+                            .desired_width(f32::INFINITY),
+                    );
+                    if self.palette.focus {
+                        edit.request_focus();
+                        self.palette.focus = false;
+                    }
+                    query_changed = edit.changed();
+                    if query_changed {
+                        selected = 0;
+                    }
+                    ui.separator();
+                    if visible.is_empty() {
+                        ui.weak("No matching action");
+                    }
+                    egui::ScrollArea::both()
+                        .id_salt("palette-list")
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            for (index, entry) in visible.iter().enumerate() {
+                                if index == 0 || visible[index - 1].section != entry.section {
+                                    ui.add_space(4.0);
+                                    ui.label(
+                                        egui::RichText::new(entry.section.label()).strong().small(),
+                                    );
+                                }
+                                let response =
+                                    ui.selectable_label(index == selected, palette_row(ui, entry));
+                                if (up || down || query_changed) && index == selected {
+                                    response.scroll_to_me(Some(egui::Align::Center));
+                                }
+                                if response.clicked() {
+                                    selected = index;
+                                    clicked = Some(entry.clone());
+                                }
                             }
-                            let response =
-                                ui.selectable_label(index == selected, palette_row(ui, entry));
-                            if (up || down || query_changed) && index == selected {
-                                response.scroll_to_me(Some(egui::Align::Center));
-                            }
-                            if response.clicked() {
-                                selected = index;
-                                clicked = Some(entry.clone());
-                            }
-                        }
-                    });
-                ui.weak("Enter runs · ↑/↓ selects · Esc closes");
-            });
+                        });
+                });
+        });
 
         let chosen = clicked.or_else(|| {
             (!query_changed && enter)

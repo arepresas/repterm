@@ -127,94 +127,96 @@ impl App {
 
         let mut connect = false;
         let mut clicked = None;
+        let layout = super::viewport::ModalLayout::new(ctx, 560.0);
         let modal = egui::Modal::new(egui::Id::unique("repterm-ssh-picker")).show(ctx, |ui| {
-            ui.set_width(560.0);
-            ui.heading("Connect to SSH host");
-            ui.weak(format!(
-                "Concrete Host blocks from {}. Include and Host * defaults stay with OpenSSH; authentication stays in OpenSSH.",
-                ssh::config_path().display()
-            ));
-            ui.separator();
+            layout.begin(ui);
+            layout.body(ui, "ssh-picker-body", |ui| {
+                ui.heading("Connect to SSH host");
+                ui.weak(format!(
+                    "Concrete Host blocks from {}. Include and Host * defaults stay with OpenSSH; authentication stays in OpenSSH.",
+                    ssh::config_path().display()
+                ));
+                ui.separator();
 
-            let response = ui.add(
-                egui::TextEdit::singleline(&mut state.query)
-                    .hint_text("Filter hosts")
-                    .desired_width(f32::INFINITY),
-            );
-            if response.changed() {
-                state.refresh_visible();
-            }
+                let response = ui.add(
+                    egui::TextEdit::singleline(&mut state.query)
+                        .hint_text("Filter hosts")
+                        .desired_width(f32::INFINITY),
+                );
+                if response.changed() {
+                    state.refresh_visible();
+                }
 
-            if let Some(error) = &state.error {
-                ui.colored_label(ui.visuals().error_fg_color, error);
-            }
-            if state.hosts.is_empty() && state.error.is_none() {
-                ui.label("No concrete Host entries were found in your SSH config.");
-                ui.weak("Add a block such as `Host prod` with `HostName`, `User` and `Port`.");
-            }
+                if let Some(error) = &state.error {
+                    ui.colored_label(ui.visuals().error_fg_color, error);
+                }
+                if state.hosts.is_empty() && state.error.is_none() {
+                    ui.label("No concrete Host entries were found in your SSH config.");
+                    ui.weak("Add a block such as `Host prod` with `HostName`, `User` and `Port`.");
+                }
 
-            if !state.visible.is_empty() {
-                ui.add_space(4.0);
-                egui::ScrollArea::vertical()
-                    .max_height(230.0)
-                    .show(ui, |ui| {
-                        for (row, index) in state.visible.iter().enumerate() {
-                            let host = &state.hosts[*index];
-                            let selected = row == state.selected;
-                            let label = format!("{}  {}", host.alias, host.label());
-                            let response = ui.selectable_label(selected, label);
-                            if response.clicked() {
-                                clicked = Some(row);
+                if !state.visible.is_empty() {
+                    ui.add_space(4.0);
+                    egui::ScrollArea::vertical()
+                        .id_salt("ssh-picker-hosts")
+                        .max_height(230.0)
+                        .show(ui, |ui| {
+                            for (row, index) in state.visible.iter().enumerate() {
+                                let host = &state.hosts[*index];
+                                let selected = row == state.selected;
+                                let label = format!("{}  {}", host.alias, host.label());
+                                let response = ui.selectable_label(selected, label);
+                                if response.clicked() {
+                                    clicked = Some(row);
+                                }
+                                if response.double_clicked() {
+                                    connect = true;
+                                }
+                                if let Some(identity) = &host.identity_file {
+                                    ui.weak(format!("  identity: {identity}"));
+                                }
                             }
-                            if response.double_clicked() {
-                                connect = true;
-                            }
-                            if let Some(identity) = &host.identity_file {
-                                ui.weak(format!("  identity: {identity}"));
-                            }
+                        });
+                    if let Some(row) = clicked {
+                        if row != state.selected {
+                            state.selected = row;
+                            state.sync_startup();
                         }
-                    });
-                if let Some(row) = clicked {
-                    if row != state.selected {
-                        state.selected = row;
-                        state.sync_startup();
                     }
                 }
-            }
 
-            ui.separator();
-            ui.label("Optional startup command");
-            ui.add(
-                egui::TextEdit::singleline(&mut state.startup_command)
-                    .id(egui::Id::unique("repterm-ssh-startup"))
-                    .hint_text("Example: tmux attach")
-                    .desired_width(f32::INFINITY),
-            );
-            ui.weak(
-                "Passed to the remote server after login. A startup command disables remote command markers.",
-            );
-
-            let has_startup = !state.startup_command.trim().is_empty();
-            ui.add_enabled_ui(!has_startup, |ui| {
-                ui.checkbox(&mut state.marker_channel, "Remote command markers")
-                    .on_hover_text(
-                        "Command blocks, task state and directory tracking over the SSH PTY for this connection. Requires bash, zsh or fish remotely.",
-                    );
-            });
-            if has_startup {
-                ui.weak("Remote markers are off while a startup command is set.");
-            }
-
-            if let Some(host) = state.current_host() {
                 ui.separator();
-                ui.weak(format!(
-                    "Command: {}",
-                    ssh::command_line(&host.alias, Some(&state.startup_command))
-                ));
-            }
+                ui.label("Optional startup command");
+                ui.add(
+                    egui::TextEdit::singleline(&mut state.startup_command)
+                        .id(egui::Id::unique("repterm-ssh-startup"))
+                        .hint_text("Example: tmux attach")
+                        .desired_width(f32::INFINITY),
+                );
+                ui.weak(
+                    "Passed to the remote server after login. A startup command disables remote command markers.",
+                );
 
-            ui.separator();
-            ui.horizontal(|ui| {
+                let has_startup = !state.startup_command.trim().is_empty();
+                ui.add_enabled_ui(!has_startup, |ui| {
+                    ui.checkbox(&mut state.marker_channel, "Remote command markers")
+                        .on_hover_text(
+                            "Command blocks, task state and directory tracking over the SSH PTY for this connection. Requires bash, zsh or fish remotely.",
+                        );
+                });
+                if has_startup {
+                    ui.weak("Remote markers are off while a startup command is set.");
+                }
+
+                if let Some(host) = state.current_host() {
+                    ui.separator();
+                    ui.weak(format!(
+                        "Command: {}",
+                        ssh::command_line(&host.alias, Some(&state.startup_command))
+                    ));
+                }
+            });
+            super::viewport::ModalLayout::footer(ui, |ui| {
                 if ui.button("Connect").clicked() {
                     connect = true;
                 }

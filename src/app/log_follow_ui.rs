@@ -69,14 +69,17 @@ impl App {
         let mut filter_changed = false;
         let log_follow = &pane.log_follow;
 
-        egui::Window::new("Log follow")
-            .id(egui::Id::unique(("repterm-log-follow", pane_id)))
-            .open(&mut open)
-            .default_size([620.0, 360.0])
-            .min_width(420.0)
-            .resizable(true)
+        super::viewport::fit_window(
+            egui::Window::new("Log follow")
+                .id(egui::Id::unique(("repterm-log-follow", pane_id)))
+                .open(&mut open)
+                .resizable(true),
+            ctx,
+            [620.0, 360.0],
+            [420.0, 180.0],
+        )
             .show(ctx, |ui| {
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     let pause_label = if log_follow.is_paused() {
                         "Resume"
                     } else {

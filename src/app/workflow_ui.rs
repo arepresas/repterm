@@ -96,94 +96,107 @@ impl App {
         {
             insert_all = true;
         }
+        let layout = super::viewport::ModalLayout::new(ctx, 620.0);
         let modal =
             egui::Modal::new(egui::Id::unique("repterm-workflow-preview")).show(ctx, |ui| {
-                ui.set_width(620.0);
-                ui.strong(format!("Workflow: {}", preview.workflow.name));
-                if !preview.workflow.description.is_empty() {
-                    ui.weak(&preview.workflow.description);
-                }
-                if let Some(error) = &preview.error {
-                    ui.colored_label(ui.visuals().error_fg_color, error);
-                }
-
-                if !param_names.is_empty() {
-                    ui.separator();
-                    ui.strong("Parameters");
-                    for name in &param_names {
-                        let description = preview
-                            .workflow
-                            .params
-                            .iter()
-                            .find(|param| &param.name == name)
-                            .map(|param| param.description.as_str())
-                            .unwrap_or("");
-                        ui.horizontal(|ui| {
-                            ui.label(name);
-                            if let Some(value) = preview.values.get_mut(name) {
-                                ui.add(
-                                    egui::TextEdit::singleline(value)
-                                        .hint_text("value")
-                                        .desired_width(360.0),
-                                );
-                            }
-                            if !description.is_empty() {
-                                ui.weak(description);
-                            }
-                        });
+                layout.begin(ui);
+                layout.body(ui, "workflow-preview-body", |ui| {
+                    ui.strong(format!("Workflow: {}", preview.workflow.name));
+                    if !preview.workflow.description.is_empty() {
+                        ui.weak(&preview.workflow.description);
                     }
-                }
+                    if let Some(error) = &preview.error {
+                        ui.colored_label(ui.visuals().error_fg_color, error);
+                    }
 
-                ui.separator();
-                ui.strong("Steps");
-                egui::ScrollArea::vertical()
-                    .max_height(320.0)
-                    .show(ui, |ui| {
-                        for (index, step) in preview.workflow.steps.iter().enumerate() {
-                            ui.group(|ui| {
-                                ui.horizontal(|ui| {
-                                    ui.strong(format!("{}.", index + 1));
-                                    ui.monospace(workflows::render(&step.cmd, &preview.values));
-                                    ui.with_layout(
-                                        egui::Layout::right_to_left(egui::Align::Center),
-                                        |ui| {
-                                            if step.confirm {
-                                                ui.weak("confirm");
-                                            } else {
-                                                ui.weak("no confirm");
-                                            }
-                                        },
+                    if !param_names.is_empty() {
+                        ui.separator();
+                        ui.strong("Parameters");
+                        for name in &param_names {
+                            let description = preview
+                                .workflow
+                                .params
+                                .iter()
+                                .find(|param| &param.name == name)
+                                .map(|param| param.description.as_str())
+                                .unwrap_or("");
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(name);
+                                if let Some(value) = preview.values.get_mut(name) {
+                                    ui.add(
+                                        egui::TextEdit::singleline(value)
+                                            .hint_text("value")
+                                            .desired_width(180.0),
                                     );
-                                });
-                                ui.horizontal(|ui| {
-                                    ui.weak("cwd");
-                                    ui.monospace(workflows::render(&step.cwd, &preview.values));
-                                    ui.with_layout(
-                                        egui::Layout::right_to_left(egui::Align::Center),
-                                        |ui| {
-                                            ui.add_enabled_ui(missing.is_empty(), |ui| {
-                                                if ui.small_button("Run").clicked() {
-                                                    action = Some((index, true));
-                                                }
-                                                if ui.small_button("Insert").clicked() {
-                                                    action = Some((index, false));
-                                                }
-                                            });
-                                        },
-                                    );
-                                });
+                                }
+                                if !description.is_empty() {
+                                    ui.weak(description);
+                                }
                             });
                         }
-                    });
+                    }
 
-                if !missing.is_empty() {
-                    ui.colored_label(
-                        ui.visuals().warn_fg_color,
-                        format!("Fill parameters first: {}", missing.join(", ")),
-                    );
-                }
-                ui.separator();
-                ui.horizontal(|ui| {
+                    ui.separator();
+                    ui.strong("Steps");
+                    egui::ScrollArea::vertical()
+                        .max_height(320.0)
+                        .show(ui, |ui| {
+                            for (index, step) in preview.workflow.steps.iter().enumerate() {
+                                ui.group(|ui| {
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.strong(format!("{}.", index + 1));
+                                        ui.add(
+                                            egui::Label::new(
+                                                egui::RichText::new(workflows::render(
+                                                    &step.cmd,
+                                                    &preview.values,
+                                                ))
+                                                .monospace(),
+                                            )
+                                            .wrap(),
+                                        );
+                                        if step.confirm {
+                                            ui.weak("confirm");
+                                        } else {
+                                            ui.weak("no confirm");
+                                        }
+                                    });
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.weak("cwd");
+                                        ui.add(
+                                            egui::Label::new(
+                                                egui::RichText::new(workflows::render(
+                                                    &step.cwd,
+                                                    &preview.values,
+                                                ))
+                                                .monospace(),
+                                            )
+                                            .wrap(),
+                                        );
+                                    });
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.add_enabled_ui(missing.is_empty(), |ui| {
+                                            if ui.small_button("Run").clicked() {
+                                                action = Some((index, true));
+                                            }
+                                            if ui.small_button("Insert").clicked() {
+                                                action = Some((index, false));
+                                            }
+                                        });
+                                    });
+                                });
+                            }
+                        });
+
+                    if !missing.is_empty() {
+                        ui.colored_label(
+                            ui.visuals().warn_fg_color,
+                            format!("Fill parameters first: {}", missing.join(", ")),
+                        );
+                    }
+                    ui.weak("Enter inserts all steps. Nothing runs until you use Run or Run all.");
+                });
+                super::viewport::ModalLayout::footer(ui, |ui| {
                     let ready = missing.is_empty();
                     let run_all_ready = ready && preview.workflow.all_steps_unconfirmed();
                     if ui
@@ -206,7 +219,6 @@ impl App {
                         close = true;
                     }
                 });
-                ui.weak("Enter inserts all steps. Nothing runs until you use Run or Run all.");
             });
 
         if modal.backdrop_response.clicked()

@@ -221,95 +221,102 @@ impl App {
         let mut cancel = false;
         let warn = self.theme.warn();
         let del = self.theme.del();
+        let layout = super::viewport::ModalLayout::new(ctx, 560.0);
         let modal = egui::Modal::new(egui::Id::unique("repterm-command-preview")).show(ctx, |ui| {
-            ui.set_width(560.0);
-            ui.strong("Review risky shell command");
-            ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                ui.strong("Command");
-                ui.monospace(&pending.command);
-            });
-            ui.horizontal(|ui| {
-                ui.strong("Directory");
-                ui.monospace(match &pending.cwd {
+            layout.begin(ui);
+            layout.body(ui, "command-preview-body", |ui| {
+                ui.strong("Review risky shell command");
+                ui.add_space(6.0);
+                super::viewport::field_row(ui, "Command", &pending.command);
+                let directory = match &pending.cwd {
                     Some(cwd) => command_preview::quote_path(cwd),
                     None => "unknown (shell metadata unavailable)".to_owned(),
-                });
-            });
-            if let Some(notice) = &pending.refresh_notice {
-                ui.add_space(4.0);
-                ui.colored_label(warn, notice);
-            }
-            ui.separator();
-            match &pending.analysis {
-                PreviewAnalysis::Ready(preview) => {
-                    ui.strong(&preview.summary);
-                    if !preview.targets.is_empty() {
-                        ui.add_space(4.0);
-                        ui.strong(format!(
-                            "Exact targets ({}{})",
-                            preview.targets.len(),
-                            if preview.target_count > preview.targets.len() {
-                                format!(" of {}", preview.target_count)
-                            } else {
-                                String::new()
+                };
+                super::viewport::field_row(ui, "Directory", &directory);
+                if let Some(notice) = &pending.refresh_notice {
+                    ui.add_space(4.0);
+                    ui.colored_label(warn, notice);
+                }
+                ui.separator();
+                match &pending.analysis {
+                    PreviewAnalysis::Ready(preview) => {
+                        ui.strong(&preview.summary);
+                        if !preview.targets.is_empty() {
+                            ui.add_space(4.0);
+                            ui.strong(format!(
+                                "Exact targets ({}{})",
+                                preview.targets.len(),
+                                if preview.target_count > preview.targets.len() {
+                                    format!(" of {}", preview.target_count)
+                                } else {
+                                    String::new()
+                                }
+                            ));
+                            egui::ScrollArea::vertical()
+                                .id_salt("repterm-preview-targets")
+                                .max_height(150.0)
+                                .show(ui, |ui| {
+                                    for target in &preview.targets {
+                                        let mut line = format!(
+                                            "{} [{}]",
+                                            target.quoted(),
+                                            target.kind.label()
+                                        );
+                                        if let Some(scope) = target.scope {
+                                            line.push_str(&format!(": {}", scope.label()));
+                                        }
+                                        if let Some(note) = &target.note {
+                                            line.push_str(&format!(" — {note}"));
+                                        }
+                                        ui.add(
+                                            egui::Label::new(
+                                                egui::RichText::new(line).monospace(),
+                                            )
+                                            .wrap(),
+                                        );
+                                    }
+                                });
+                        }
+                        if !preview.details.is_empty() {
+                            ui.add_space(4.0);
+                            ui.strong("Relevant changes");
+                            egui::ScrollArea::vertical()
+                                .id_salt("repterm-preview-details")
+                                .max_height(180.0)
+                                .show(ui, |ui| {
+                                    for line in &preview.details {
+                                        ui.add(
+                                            egui::Label::new(
+                                                egui::RichText::new(line).monospace(),
+                                            )
+                                            .wrap(),
+                                        );
+                                    }
+                                });
+                        }
+                        if !preview.warnings.is_empty() {
+                            ui.add_space(4.0);
+                            for warning in &preview.warnings {
+                                ui.colored_label(warn, format!("Warning: {warning}"));
                             }
-                        ));
-                        egui::ScrollArea::vertical()
-                            .id_salt("repterm-preview-targets")
-                            .max_height(150.0)
-                            .show(ui, |ui| {
-                                for target in &preview.targets {
-                                    let mut line = format!(
-                                        "{} [{}]",
-                                        target.quoted(),
-                                        target.kind.label()
-                                    );
-                                    if let Some(scope) = target.scope {
-                                        line.push_str(&format!(": {}", scope.label()));
-                                    }
-                                    if let Some(note) = &target.note {
-                                        line.push_str(&format!(" — {note}"));
-                                    }
-                                    ui.monospace(line);
-                                }
-                            });
-                    }
-                    if !preview.details.is_empty() {
-                        ui.add_space(4.0);
-                        ui.strong("Relevant changes");
-                        egui::ScrollArea::vertical()
-                            .id_salt("repterm-preview-details")
-                            .max_height(180.0)
-                            .show(ui, |ui| {
-                                for line in &preview.details {
-                                    ui.monospace(line);
-                                }
-                            });
-                    }
-                    if !preview.warnings.is_empty() {
-                        ui.add_space(4.0);
-                        for warning in &preview.warnings {
-                            ui.colored_label(warn, format!("Warning: {warning}"));
                         }
                     }
+                    PreviewAnalysis::Unsupported {
+                        command: _,
+                        cwd: _,
+                        reason,
+                    } => {
+                        ui.colored_label(del, format!("Preview refused: {reason}"));
+                        ui.label(
+                            "This command uses syntax the preview will not guess about. Confirming still runs the exact command shown above.",
+                        );
+                    }
+                    PreviewAnalysis::NotApplicable => {}
                 }
-                PreviewAnalysis::Unsupported {
-                    command: _,
-                    cwd: _,
-                    reason,
-                } => {
-                    ui.colored_label(del, format!("Preview refused: {reason}"));
-                    ui.label(
-                        "This command uses syntax the preview will not guess about. Confirming still runs the exact command shown above.",
-                    );
-                }
-                PreviewAnalysis::NotApplicable => {}
-            }
-            ui.add_space(6.0);
-            ui.weak(command_preview::ADVISORY);
-            ui.separator();
-            ui.horizontal(|ui| {
+                ui.add_space(6.0);
+                ui.weak(command_preview::ADVISORY);
+            });
+            super::viewport::ModalLayout::footer(ui, |ui| {
                 let run_label = if matches!(pending.analysis, PreviewAnalysis::Unsupported { .. }) {
                     "Run anyway"
                 } else {

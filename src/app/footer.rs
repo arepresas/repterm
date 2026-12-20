@@ -68,9 +68,9 @@ impl App {
         let cwd = clip_title(&cwd, 28);
 
         egui::Panel::bottom("session_footer")
-            .exact_size(FOOTER_HEIGHT)
+            .min_size(FOOTER_HEIGHT)
             .show(ui, |ui| {
-                ui.horizontal_centered(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing.x = 8.0;
                     footer_text(ui, &cwd);
                     footer_text(ui, &shell);
@@ -80,27 +80,25 @@ impl App {
                     footer_text(ui, &tab);
                     footer_text(ui, &cpu);
                     footer_text(ui, &ram);
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        footer_text(ui, "Ctrl+T new  Ctrl+W close  Ctrl+D pane");
-                        footer_text(ui, &clock);
-                        if let Some(model) = &model {
-                            footer_text(ui, model);
-                        }
-                        if let Some(agent) = &agent {
-                            ui.add(
-                                egui::Label::new(
-                                    egui::RichText::new(agent).small().color(self.theme.warn()),
-                                )
-                                .wrap_mode(egui::TextWrapMode::Truncate),
-                            );
-                        }
-                        if let Some(broadcast) = broadcast {
-                            footer_text(ui, broadcast);
-                        }
-                        if let Some(recording) = &recording {
-                            footer_text(ui, recording);
-                        }
-                    });
+                    if let Some(recording) = &recording {
+                        footer_text(ui, recording);
+                    }
+                    if let Some(broadcast) = broadcast {
+                        footer_text(ui, broadcast);
+                    }
+                    if let Some(agent) = &agent {
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(agent).small().color(self.theme.warn()),
+                            )
+                            .wrap(),
+                        );
+                    }
+                    if let Some(model) = &model {
+                        footer_text(ui, model);
+                    }
+                    footer_text(ui, &clock);
+                    footer_text(ui, "Ctrl+T new  Ctrl+W close  Ctrl+D pane");
                 });
             });
         if super::window_active(ui.ctx()) {
@@ -111,8 +109,5 @@ impl App {
 }
 
 fn footer_text(ui: &mut egui::Ui, text: &str) {
-    ui.add(
-        egui::Label::new(egui::RichText::new(text).small().weak())
-            .wrap_mode(egui::TextWrapMode::Truncate),
-    );
+    ui.add(egui::Label::new(egui::RichText::new(text).small().weak()).wrap());
 }
