@@ -223,12 +223,10 @@ impl App {
     pub(super) fn show_chat(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
         let ctx = &ctx;
-        let streaming = self.chat.rx.is_some();
-        let turn_round = self.chat.turn.as_ref().map(|turn| turn.round);
-        let busy = streaming
-            || turn_round.is_some()
-            || self.chat.running_exec.is_some()
-            || self.chat.pending_exec.is_some();
+        let progress = self
+            .chat
+            .agent_progress(std::time::Instant::now(), self.settings.max_tool_rounds());
+        let busy = progress.is_some();
         let theme = self.theme.clone();
         let code_font = egui::FontId::monospace(self.settings.font_size);
         let mut close = false;
@@ -247,20 +245,15 @@ impl App {
                     ui.spacing_mut().item_spacing.x = 8.0;
                     ui.strong("AI chat");
                     let (color, hint): (egui::Color32, String) = if self.chat.error.is_some() {
-                        (theme.del(), "error".to_owned())
-                    } else if let Some(round) = turn_round {
-                        (
-                            theme.warn(),
-                            format!("round {round}/{}", self.settings.max_tool_rounds()),
-                        )
-                    } else if streaming {
-                        (theme.warn(), "streaming".to_owned())
+                        (theme.del(), "● error".to_owned())
+                    } else if let Some(progress) = &progress {
+                        (theme.warn(), progress.compact())
                     } else if self.settings.api_key.trim().is_empty() {
-                        (theme.warn(), "no API key configured".to_owned())
+                        (theme.warn(), "● no API key configured".to_owned())
                     } else {
-                        (theme.add(), "ready".to_owned())
+                        (theme.add(), "● ready".to_owned())
                     };
-                    ui.colored_label(color, format!("● {hint}"));
+                    ui.colored_label(color, hint);
                     let model = if self.settings.model.trim().is_empty() {
                         "no model configured"
                     } else {
@@ -285,8 +278,12 @@ impl App {
 
         egui::Panel::bottom("chat_composer").show(ui, |ui| {
             ui.add_space(4.0);
-            if streaming {
-                ui.weak("Generating…");
+            if let Some(progress) = &progress {
+                ui.label(
+                    egui::RichText::new(progress.line())
+                        .small()
+                        .color(theme.warn()),
+                );
             }
             if let Some(error) = &self.chat.error {
                 ui.horizontal(|ui| {

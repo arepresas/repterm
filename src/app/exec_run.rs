@@ -7,6 +7,7 @@
 
 use super::App;
 use crate::exec;
+use crate::project_env::LoadedEnvironment;
 use crate::tabs::Tabs;
 use crate::tools::{ToolCall, ToolOutcome};
 #[cfg(any(unix, test))]
@@ -85,6 +86,8 @@ pub struct ExecRun {
     pub original_command: Option<String>,
     pub cwd: std::path::PathBuf,
     pub from_tool_call: bool,
+    /// Tab that owned the pane when the command started, for busy UI.
+    pub tab_id: Option<u64>,
     handle: ExecHandle,
 }
 
@@ -157,14 +160,23 @@ impl App {
             .sandbox_config()
             .wrap(command, cwd, &shell)
             .map_err(|err| format!("Sandbox error: {err}"))?;
+        let exec_environment = self.tabs.pane_exec_environment(pane_id).cloned();
         let tag = exec::unique_tag();
-        let handle = spawn_exec_process(&shell, cwd, &wrapped, &tag, EXEC_TIMEOUT)?;
+        let handle = spawn_exec_process(
+            &shell,
+            cwd,
+            &wrapped,
+            &tag,
+            exec_environment.as_ref(),
+            EXEC_TIMEOUT,
+        )?;
         Ok(ExecRun {
             call_id: call.id.clone(),
             command: command.to_owned(),
             original_command: None,
             cwd: cwd.to_path_buf(),
             from_tool_call: true,
+            tab_id: self.tabs.tab_for_pane(pane_id),
             handle,
         })
     }
@@ -212,6 +224,7 @@ impl App {
         let policy = exec::ExecPolicy::from_config(&self.settings.exec_allowlist);
         exec::audit(&original, &run.cwd, decision, policy.risk(&original));
         self.chat.running_exec = Some(run);
+        self.chat.note_activity(std::time::Instant::now());
         ctx.request_repaint();
         Ok(())
     }
@@ -259,6 +272,7 @@ impl App {
 
     fn finish_exec(&mut self, run: ExecRun, content: String, ctx: &egui::Context) {
         self.chat.running_exec = None;
+        self.chat.note_activity(std::time::Instant::now());
         if run.from_tool_call {
             if let Some(turn) = self.chat.turn.as_mut() {
                 turn.outcomes.push(ToolOutcome {
@@ -281,14 +295,22 @@ impl App {
 #[cfg(all(test, unix))]
 pub(super) fn test_running_exec(command: &str, cwd: &Path, from_tool_call: bool) -> ExecRun {
     let tag = exec::unique_tag();
-    let handle = spawn_exec_process("/bin/bash", cwd, command, &tag, Duration::from_secs(5))
-        .expect("spawn test agent command");
+    let handle = spawn_exec_process(
+        "/bin/bash",
+        cwd,
+        command,
+        &tag,
+        None,
+        Duration::from_secs(5),
+    )
+    .expect("spawn test agent command");
     ExecRun {
         call_id: "test-call".to_owned(),
         command: command.to_owned(),
         original_command: None,
         cwd: cwd.to_path_buf(),
         from_tool_call,
+        tab_id: None,
         handle,
     }
 }
@@ -299,6 +321,7 @@ fn spawn_exec_process(
     cwd: &Path,
     wrapped: &str,
     tag: &str,
+    environment: Option<&LoadedEnvironment>,
     timeout: Duration,
 ) -> Result<ExecHandle, String> {
     let begin = format!("__REPTERM_EXEC_BEGIN_{tag}__");
@@ -309,14 +332,33 @@ fn spawn_exec_process(
     let script = format!(
         "builtin printf '\\n{begin}\\n'\n{cd_prefix}{wrapped}\n__repterm_status=$?\nbuiltin printf '\\n{end}:%s\\n' \"$__repterm_status\"\n(exit \"$__repterm_status\")\n"
     );
+    let mut launch_shell = shell.to_owned();
+    let mut launch_args = vec!["-c".to_owned(), script];
+    let mut process_env = std::collections::HashMap::new();
+    if let Some(environment) = environment {
+        process_env.extend(
+            environment
+                .vars
+                .iter()
+                .map(|(key, value)| (key.clone(), value.clone())),
+        );
+        if !environment.unset.is_empty() {
+            let mut wrapped = Vec::new();
+            for key in &environment.unset {
+                wrapped.push("-u".to_owned());
+                wrapped.push(key.clone());
+            }
+            wrapped.push(shell.to_owned());
+            wrapped.extend(launch_args);
+            launch_shell = Tabs::resolve_env_binary();
+            launch_args = wrapped;
+        }
+    }
     let options = tty::Options {
-        shell: Some(tty::Shell::new(
-            shell.to_owned(),
-            vec!["-c".to_owned(), script],
-        )),
+        shell: Some(tty::Shell::new(launch_shell, launch_args)),
         working_directory: Some(cwd.to_path_buf()),
         drain_on_exit: true,
-        env: std::collections::HashMap::new(),
+        env: process_env,
     };
     let size = WindowSize {
         num_lines: EXEC_LINES as u16,
@@ -346,6 +388,7 @@ fn spawn_exec_process(
     _cwd: &Path,
     _wrapped: &str,
     _tag: &str,
+    _environment: Option<&LoadedEnvironment>,
     _timeout: Duration,
 ) -> Result<ExecHandle, String> {
     Err("Agent execute mode is not supported on this platform".to_owned())
@@ -823,11 +866,11 @@ mod tests {
 
     #[test]
     fn extraction_removes_a_wrapped_echo_that_differs_from_the_user_command() {
-        let echo = "builtin cd -- '/repo' && '/usr/bin/bwrap' '--new-session' 'cargo test'";
+        let echo = "builtin cd -- '/repo' && '/usr/bin/bwrap' '--die-with-parent' 'cargo test'";
         let lines = vec![
             "__REPTERM_EXEC_BEGIN_n__".to_owned(),
             "$  builtin cd -- '/repo' && '/usr/bin/bwrap'".to_owned(),
-            " '--new-session' 'cargo test'".to_owned(),
+            " '--die-with-parent' 'cargo test'".to_owned(),
             "running 1 test".to_owned(),
             "__REPTERM_EXEC_END_n__:0".to_owned(),
         ];
@@ -838,11 +881,11 @@ mod tests {
 
     #[test]
     fn extraction_removes_wrapped_echo_when_a_trailing_space_was_trimmed() {
-        let echo = "builtin cd -- '/repo' && '/usr/bin/bwrap' '--new-session' 'cargo test'";
+        let echo = "builtin cd -- '/repo' && '/usr/bin/bwrap' '--die-with-parent' 'cargo test'";
         let lines = vec![
             "__REPTERM_EXEC_BEGIN_n__".to_owned(),
             "$  builtin cd -- '/repo' && '/usr/bin/bwrap'".to_owned(),
-            "'--new-session' 'cargo test'".to_owned(),
+            "'--die-with-parent' 'cargo test'".to_owned(),
             "running 1 test".to_owned(),
             "__REPTERM_EXEC_END_n__:0".to_owned(),
         ];
@@ -917,6 +960,7 @@ mod tests {
             cwd.path(),
             "printf 'agent-output\\n'",
             "normal",
+            None,
             Duration::from_secs(5),
         )
         .unwrap();
@@ -954,6 +998,7 @@ mod tests {
             cwd.path(),
             &command,
             "cancel",
+            None,
             Duration::from_secs(30),
         )
         .unwrap();
@@ -985,6 +1030,7 @@ mod tests {
             cwd.path(),
             "trap '' INT TERM; while :; do sleep 1; done",
             "timeout",
+            None,
             Duration::from_millis(150),
         )
         .unwrap();

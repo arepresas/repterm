@@ -211,13 +211,14 @@ approval card; allowlisted commands still run without one. The card gains a
 | Network | `--unshare-all` creates a new network namespace. `agent_sandbox_network = true` adds `--share-net` and shares the host network. |
 | Home directory | The account home from passwd and `$HOME` are each replaced by an empty tmpfs when they resolve; if neither can be determined the command fails closed. A workspace inside home is re-created and bind-mounted, so only that subtree is visible. If the workspace is an ancestor of a home, the home tmpfs is mounted again after the workspace bind so the host home stays hidden. If the workspace is exactly home, that directory is the approved writable workspace. |
 | Environment | `--clearenv` starts empty. `PATH`, `HOME`, `TMPDIR`, `TERM`, `SHELL`, and `PWD` are set explicitly; `USER`, `LOGNAME`, `LANG`, and `LC_ALL` are copied only when present and non-empty. `agent_sandbox_env` can add names, but secret-looking names (markers such as `SECRET`, `TOKEN`, `PASSWORD`, `PASS`, `CREDS`, `API_KEY`, and `ACCESS_KEY`, plus exact `KEY` and `*_KEY`/`*_PAT` names) and shell/loader hooks (`LD_PRELOAD`, `BASH_ENV`, and similar) are ignored. |
-| Terminal injection | `--new-session` detaches the sandbox from the controlling terminal, so a command cannot use `TIOCSTI` to inject keystrokes into the parent shell. |
+| Terminal injection | Agent commands run in a separate ephemeral PTY and `--die-with-parent` ties bwrap to repterm, so a command cannot inject keystrokes into the user's shell and cannot outlive the agent process. |
 | Process visibility | `--unshare-all` includes a PID namespace and `--proc /proc`, so the command cannot see host processes. Host tools can still see the sandboxed process. `--die-with-parent` ties it to repterm. |
 | Privileges | `--cap-drop ALL` removes capabilities from the sandboxed process. `--unshare-user` and `--disable-userns` prevent it from creating a nested user namespace and remounting tmpfs or overlays inside the sandbox. |
 
-The wrapper uses the pane's bash/zsh executable with `-c` inside the sandbox.
-Markers and cancellation still work because the foreground `bwrap` process
-receives SIGINT and `--die-with-parent` tears down the sandbox.
+The wrapper runs the pane's bash/zsh executable with `-c` inside the sandbox.
+Markers and cancellation still work because the command runs in its own process
+group: SIGINT, SIGTERM and SIGKILL reach the sandboxed command, and
+`--die-with-parent` tears down the sandbox.
 
 Landlock was evaluated and is not used in this release. A Landlock ruleset can
 restrict filesystem access for a process, but it cannot hide the home directory,

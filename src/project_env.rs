@@ -6,8 +6,9 @@
 //! and Nix evaluate project-controlled configuration.
 //!
 //! Sensitive values are redacted from summaries, errors and debug output. The
-//! raw values only live in memory long enough to start a new tab; they are
-//! never written to session files, logs or chat context.
+//! raw values are retained only in memory for the lifetime of the pane they
+//! spawned (so agent commands can reuse the same environment) and are never
+//! written to session files, logs or chat context.
 //!
 //! Assumption: per-action loading is the opt-in. There is intentionally no
 //! setting that can auto-load a project environment on tab creation or restore.
@@ -271,7 +272,7 @@ pub struct LoadedEnvironment {
     pub kind: ProjectEnvironmentKind,
     pub source: PathBuf,
     pub root: PathBuf,
-    /// Raw values used only to spawn a new tab. Never persisted or logged.
+    /// Raw values retained in memory for the pane lifetime to spawn agent commands. Never persisted or logged.
     pub vars: BTreeMap<String, String>,
     pub unset: BTreeSet<String>,
     pub changes: Vec<EnvChange>,

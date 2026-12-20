@@ -91,8 +91,13 @@ pub struct Pane {
     /// Set for SSH panes. Their directory is remote text, never a local path.
     pub remote: Option<RemoteSession>,
     /// Public source/state metadata for an explicitly loaded project
-    /// environment. Raw variable values are never stored on the pane.
+    /// environment. Raw variable values are retained only in memory for the
+    /// lifetime of the pane to spawn agent commands and are never persisted or
+    /// logged.
     pub environment: Option<ActiveEnvironment>,
+    /// Loaded project variables retained in memory for this pane's lifetime
+    /// to spawn agent commands. Never persisted or logged.
+    exec_environment: Option<LoadedEnvironment>,
     /// Last directory reported by the remote prompt, kept separate from `cwd`.
     pub remote_cwd: Option<String>,
     /// Pending post-authentication SSH marker probe and its retry state.
@@ -188,7 +193,7 @@ impl Tabs {
     }
 
     #[cfg(unix)]
-    fn resolve_env_binary() -> String {
+    pub(crate) fn resolve_env_binary() -> String {
         Self::resolve_env_binary_in(std::env::var_os("PATH").as_deref())
     }
 
@@ -301,6 +306,7 @@ impl Tabs {
             remote: None,
             remote_cwd: None,
             environment: environment.map(LoadedEnvironment::active_environment),
+            exec_environment: environment.cloned(),
             probe_pending: false,
             probe_attempts: 0,
             probe_due: None,
@@ -396,6 +402,7 @@ impl Tabs {
             remote: Some(host.session(markers)),
             remote_cwd: None,
             environment: None,
+            exec_environment: None,
             probe_pending: markers,
             probe_attempts: 0,
             probe_due: markers.then(|| Instant::now() + REMOTE_PROBE_INITIAL_DELAY),
@@ -1637,6 +1644,12 @@ impl Tabs {
         tab.panes
             .get(tab.active_pane.min(tab.panes.len().saturating_sub(1)))
             .and_then(|pane| pane.environment.as_ref())
+    }
+
+    #[allow(dead_code)] // Used by the binary crate; the library crate compiles tabs without it.
+    pub(crate) fn pane_exec_environment(&self, pane_id: u64) -> Option<&LoadedEnvironment> {
+        self.pane(pane_id)
+            .and_then(|pane| pane.exec_environment.as_ref())
     }
 
     pub fn pane_position(&self) -> Option<(usize, usize)> {
