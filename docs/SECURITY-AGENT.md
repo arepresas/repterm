@@ -332,9 +332,12 @@ enabled, a detached session is attached; a missing/dead session starts a fresh
 session with a notice; an already-attached session is a conflict that restores
 a local shell with a warning instead of sharing or taking over the client;
 invalid/foreign names, unsafe runtime state, missing tmux or unsupported
-platforms also fall back to layout-only restore with a warning. Explicit pane
-or tab close kills the repterm-owned session, while normal app exit and
-workspace switches leave it running for reattach. The tmux server holds the
+platforms also fall back to layout-only restore with a warning. Live sessions
+require Remember session and are not created while persistence is disabled.
+Explicit pane or tab close kills the repterm-owned session, while normal app
+exit and workspace switches with persistence leave it running for reattach;
+exiting without Remember session or clearing/discarding saved workspaces closes
+them so they cannot become unreachable. The tmux server holds the
 shell process environment inside tmux just like the normal shell does; do not
 put credentials in world-readable files or expect the private socket directory
 to protect secrets from the same user's other processes. A reattached shell

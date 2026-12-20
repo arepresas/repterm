@@ -125,6 +125,65 @@ fn live_session_lifecycle_attaches_detached_and_recovers_missing() {
 
 #[cfg(unix)]
 #[test]
+fn live_session_environment_is_scoped_per_session() {
+    if find_tmux_in(std::env::var_os("PATH").as_deref()).is_none() {
+        return;
+    }
+    let Some(test) = TestHost::new() else {
+        return;
+    };
+    let uid = test.host.uid();
+    let args = vec!["-c".to_owned(), "exec sleep 30".to_owned()];
+    let first = LiveSession::new(new_session_name(uid, unique_seed()));
+    let second = LiveSession::new(new_session_name(uid, unique_seed()));
+    let mut env = HashMap::new();
+    env.insert("REPTERM_LIVE_TEST_ENV".to_owned(), "first".to_owned());
+    test.host
+        .create_session(&first, Some(&test.base), "/bin/sh", &args, &env, &[])
+        .unwrap();
+    test.host
+        .create_session(
+            &second,
+            Some(&test.base),
+            "/bin/sh",
+            &args,
+            &HashMap::new(),
+            &[],
+        )
+        .unwrap();
+
+    let show = |session: &LiveSession| {
+        std::process::Command::new(test.host.tmux_binary())
+            .args([
+                "-L",
+                test.host.socket_name(),
+                "show-environment",
+                "-t",
+                &session.name,
+                "REPTERM_LIVE_TEST_ENV",
+            ])
+            .env("TMUX_TMPDIR", test.host.runtime_dir())
+            .env_remove("TMUX")
+            .env_remove("TMUX_PANE")
+            .output()
+            .unwrap()
+    };
+    let first_output = show(&first);
+    assert!(first_output.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&first_output.stdout).trim(),
+        "REPTERM_LIVE_TEST_ENV=first"
+    );
+    // A later session on the already-running server must not inherit the
+    // first session's project environment.
+    let second_output = show(&second);
+    assert!(!second_output.status.success());
+    test.host.kill_session(&first).unwrap();
+    test.host.kill_session(&second).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
 fn restore_reattaches_a_detached_live_session_to_its_tab() {
     let Some(default_host) = LiveSessionHost::detect().ok() else {
         return;

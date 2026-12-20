@@ -278,7 +278,8 @@ impl eframe::App for App {
         let ctx = &ctx;
         self.apply_appearance(ctx);
         self.tabs.set_terminal_images(self.settings.terminal_images);
-        self.tabs.set_live_sessions(self.settings.live_sessions);
+        self.tabs
+            .set_live_sessions(self.settings.live_sessions && self.settings.remember_session);
         if ctx.input(|i| i.viewport().close_requested()) {
             if !self.exit_saved {
                 if self.crash_snapshot.is_none() {
@@ -290,6 +291,19 @@ impl eframe::App for App {
             // must never keep the process alive on exit.
             self.jobs.shutdown();
             self.git_jobs.shutdown();
+            if !self.settings.remember_session {
+                // No workspace will be saved for reattach, so do not leave
+                // unreachable tmux sessions behind.
+                self.tabs.close_all_live_sessions();
+                for workspace in self.session.workspaces.values() {
+                    crate::tabs::kill_live_sessions_in_workspace(workspace);
+                }
+                if let Some(snapshot) = self.crash_snapshot.as_ref() {
+                    for workspace in snapshot.workspaces.values() {
+                        crate::tabs::kill_live_sessions_in_workspace(workspace);
+                    }
+                }
+            }
             self.tabs.clear();
             self.chats.clear();
             return;

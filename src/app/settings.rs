@@ -526,12 +526,15 @@ impl App {
                     .on_hover_text(
                         "Autosaves tabs, panes and directories every 10 seconds and on exit. Command history is never saved.",
                     );
-                ui.checkbox(&mut form.live_sessions, "Live tmux sessions")
+                ui.add_enabled(
+                    form.remember_session,
+                    egui::Checkbox::new(&mut form.live_sessions, "Live tmux sessions"),
+                )
                     .on_hover_text(
-                        "Runs local panes in a private tmux server so running processes survive restart and reattach when detached.",
+                        "Runs local panes in a private tmux server so running processes survive restart and reattach when detached. Requires Remember session.",
                     );
                 ui.weak(
-                    "Off by default. Uses a per-user socket and repterm-owned session names; attached, dead or conflicting sessions fall back explicitly.",
+                    "Off by default. Requires Remember session so persisted layouts can reattach; uses a per-user socket and repterm-owned session names.",
                 );
                 if ui
                     .button("Clear session")
@@ -706,6 +709,15 @@ impl App {
             self.instance_lock = None;
             match crate::persistence::clear() {
                 Ok(()) => {
+                    self.tabs.close_all_live_sessions();
+                    for workspace in self.session.workspaces.values() {
+                        crate::tabs::kill_live_sessions_in_workspace(workspace);
+                    }
+                    if let Some(snapshot) = self.crash_snapshot.as_ref() {
+                        for workspace in snapshot.workspaces.values() {
+                            crate::tabs::kill_live_sessions_in_workspace(workspace);
+                        }
+                    }
                     self.session = crate::persistence::SessionState::default();
                     self.session.active_workspace = self.workspace.clone();
                     self.crash_snapshot = None;
@@ -734,7 +746,8 @@ impl App {
 
         self.settings = self.settings_form.to_settings();
         self.history.set_enabled(self.settings.history_suggestions);
-        self.tabs.set_live_sessions(self.settings.live_sessions);
+        self.tabs
+            .set_live_sessions(self.settings.live_sessions && self.settings.remember_session);
 
         match action {
             SettingsAction::Refresh => self.load_models(ctx),

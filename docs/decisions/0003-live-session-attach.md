@@ -58,10 +58,12 @@ maintain, while tmux already provides the required detach/attach lifecycle.
 
 ### Layout versus process ownership
 
-`Settings.live_sessions` is `false` by default. When enabled, supported local
+`Settings.live_sessions` is `false` by default and requires `remember_session`
+so a persisted layout can reattach. When both are enabled, supported local
 panes (not SSH panes and not unsupported platforms) start a detached tmux
 session whose shell command keeps the normal repterm shell setup, working
-directory and explicit project environment. The pane records its optional
+directory and explicit project environment passed per session (`new-session
+-e`), never through the server-global environment. The pane records its optional
 `live_session` name in `PaneSnapshot`; older session files load with no live
 metadata because the field uses serde defaults and the workspace schema remains
 backward compatible. The layout itself never depends on the process.
@@ -78,9 +80,12 @@ Restore behavior is explicit:
   `live_sessions` is disabled, saved metadata is ignored and restore is always
   layout-only.
 - **Closing a pane/tab explicitly** kills its repterm-owned tmux session.
-  Normal app exit and workspace switches leave sessions running so they can be
-  reattached from the restored layout; dead sessions are then recovered on the
-  next restore with the explicit missing-session behavior above.
+  Normal app exit and workspace switches with persistence enabled leave
+  sessions running so they can be reattached from the restored layout; dead
+  sessions are then recovered on the next restore with the explicit
+  missing-session behavior above. Exiting without persistence or clearing /
+  discarding saved workspaces closes the sessions so they cannot become
+  unreachable.
 
 ## Consequences
 

@@ -370,18 +370,9 @@ impl LiveSessionHost {
         }
         self.ensure_runtime()?;
         let mut command = self.base_command()?;
-        for key in unset {
-            if !is_reserved_env(key) {
-                command.env_remove(key);
-            }
-        }
-        for (key, value) in env {
-            if !is_reserved_env(key) {
-                command.env(key, value);
-            }
-        }
-        // Always restore the private socket location after applying project
-        // environment overrides, and never inherit an outer tmux server.
+        // Never seed the tmux server's global environment with one pane's
+        // project variables: a running server ignores client environment
+        // changes, so later sessions would inherit or miss variables.
         command
             .env(TMUX_TMPDIR_ENV, self.runtime_dir())
             .env_remove("TMUX")
@@ -391,10 +382,25 @@ impl LiveSessionHost {
             .arg("-d")
             .arg("-s")
             .arg(&session.name);
+        for (key, value) in env {
+            if !is_reserved_env(key) {
+                command.arg("-e").arg(format!("{key}={value}"));
+            }
+        }
         if let Some(cwd) = cwd.filter(|path| path.is_dir()) {
             command.arg("-c").arg(cwd);
         }
-        command.arg("--").arg(program).args(args);
+        command.arg("--");
+        let unset_keys: Vec<&String> = unset.iter().filter(|key| !is_reserved_env(key)).collect();
+        if unset_keys.is_empty() {
+            command.arg(program).args(args);
+        } else {
+            command.arg(resolve_env_binary());
+            for key in unset_keys {
+                command.arg("-u").arg(key);
+            }
+            command.arg("--").arg(program).args(args);
+        }
         let output = command.output().map_err(|error| {
             LiveSessionError::CommandFailed(format!("could not run tmux: {error}"))
         })?;
@@ -491,6 +497,26 @@ fn is_reserved_env(key: &str) -> bool {
     matches!(key, "TMUX" | "TMUX_PANE" | TMUX_TMPDIR_ENV)
 }
 
+fn resolve_env_binary() -> PathBuf {
+    #[cfg(unix)]
+    {
+        if let Some(path) = std::env::var_os("PATH") {
+            if let Some(candidate) = std::env::split_paths(&path)
+                .filter(|dir| dir.is_absolute())
+                .map(|dir| dir.join("env"))
+                .find(|candidate| candidate.is_file())
+            {
+                return candidate;
+            }
+        }
+        PathBuf::from("/usr/bin/env")
+    }
+    #[cfg(not(unix))]
+    {
+        PathBuf::from("env")
+    }
+}
+
 /// Parses `list-sessions -F '#{session_name}\t#{session_attached}'` output.
 pub fn parse_session_list(
     output: &str,
@@ -560,7 +586,7 @@ fn current_uid() -> Result<u32, LiveSessionError> {
 
 #[cfg(unix)]
 fn ensure_private_runtime_dir(path: &Path, uid: u32) -> Result<(), LiveSessionError> {
-    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 
     match std::fs::symlink_metadata(path) {
         Ok(_) => validate_private_dir(path, uid),
@@ -568,26 +594,37 @@ fn ensure_private_runtime_dir(path: &Path, uid: u32) -> Result<(), LiveSessionEr
             let mut builder = std::fs::DirBuilder::new();
             builder.mode(0o700);
             match builder.create(path) {
-                Ok(()) => {}
-                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
-                Err(error) => {
-                    return Err(LiveSessionError::UnsafeRuntime(format!(
-                        "cannot create {}: {error}",
-                        path.display()
-                    )))
+                Ok(()) => {
+                    // Restrict only the directory this process just created,
+                    // through a no-follow handle so a raced symlink cannot
+                    // redirect the chmod.
+                    let dir = std::fs::OpenOptions::new()
+                        .read(true)
+                        .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY)
+                        .open(path)
+                        .map_err(|error| {
+                            LiveSessionError::UnsafeRuntime(format!(
+                                "cannot open {}: {error}",
+                                path.display()
+                            ))
+                        })?;
+                    dir.set_permissions(std::fs::Permissions::from_mode(0o700))
+                        .map_err(|error| {
+                            LiveSessionError::UnsafeRuntime(format!(
+                                "cannot restrict {}: {error}",
+                                path.display()
+                            ))
+                        })?;
+                    validate_private_dir(path, uid)
                 }
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                    validate_private_dir(path, uid)
+                }
+                Err(error) => Err(LiveSessionError::UnsafeRuntime(format!(
+                    "cannot create {}: {error}",
+                    path.display()
+                ))),
             }
-            // Repair only the directory we just created, then validate like an
-            // existing directory so races and unexpected umasks still fail.
-            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).map_err(
-                |error| {
-                    LiveSessionError::UnsafeRuntime(format!(
-                        "cannot restrict {}: {error}",
-                        path.display()
-                    ))
-                },
-            )?;
-            validate_private_dir(path, uid)
         }
         Err(error) => Err(LiveSessionError::UnsafeRuntime(format!(
             "cannot inspect {}: {error}",

@@ -50,7 +50,7 @@ impl App {
 
         let mut tabs = Tabs::new();
         tabs.set_terminal_images(settings.terminal_images);
-        tabs.set_live_sessions(settings.live_sessions);
+        tabs.set_live_sessions(settings.live_sessions && settings.remember_session);
         // Hold a lock for the whole process so a second instance can tell a
         // live workspace from a crashed one and so two `--workspace` instances
         // never mark each other's autosaves as crashes. A busy lock suppresses

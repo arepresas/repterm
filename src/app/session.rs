@@ -306,9 +306,11 @@ impl App {
                 self.acquire_instance_lock();
             }
         } else if discard {
+            if let Some(workspace) = self.session.workspaces.remove(&self.workspace) {
+                crate::tabs::kill_live_sessions_in_workspace(&workspace);
+            }
             self.crash_snapshot = None;
             self.restore_failed = false;
-            self.session.workspaces.remove(&self.workspace);
             self.session.clean.remove(&self.workspace);
             self.session.active_workspace = self.workspace.clone();
             self.write_session(false);
