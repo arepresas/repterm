@@ -383,11 +383,14 @@ impl LiveSessionHost {
                 command.arg("-c").arg(cwd);
             }
             command.arg("--");
-            if let Some(script) = env_script.as_deref() {
-                // Read project variables from the owner-only file so secrets
-                // never appear in tmux argv or process listings.
-                command.arg(resolve_sh_binary()).arg(script);
-            }
+            // Read variables from the owner-only file so secrets never appear
+            // in tmux argv or process listings, and start the shell with an
+            // empty environment so stale server-global variables are dropped.
+            command
+                .arg(resolve_env_binary())
+                .arg("-i")
+                .arg(resolve_sh_binary())
+                .arg(&env_script);
             command.arg(program).args(args);
             let output = command.output().map_err(|error| {
                 LiveSessionError::CommandFailed(format!("could not run tmux: {error}"))
@@ -407,9 +410,7 @@ impl LiveSessionHost {
             Ok(())
         })();
         if outcome.is_err() {
-            if let Some(script) = env_script.as_ref() {
-                let _ = std::fs::remove_file(script);
-            }
+            let _ = std::fs::remove_file(&env_script);
         }
         outcome
     }
@@ -419,13 +420,7 @@ impl LiveSessionHost {
         session: &LiveSession,
         env: &HashMap<String, String>,
         unset: &[String],
-    ) -> Result<Option<PathBuf>, LiveSessionError> {
-        let mut entries: Vec<(&str, &str)> = env
-            .iter()
-            .filter(|(key, _)| !is_reserved_env(key) && is_shell_env_name(key))
-            .map(|(key, value)| (key.as_str(), value.as_str()))
-            .collect();
-        entries.sort_by(|a, b| a.0.cmp(b.0));
+    ) -> Result<PathBuf, LiveSessionError> {
         let mut unset_keys: Vec<&str> = unset
             .iter()
             .map(String::as_str)
@@ -433,10 +428,17 @@ impl LiveSessionHost {
             .collect();
         unset_keys.sort_unstable();
         unset_keys.dedup();
-        if entries.is_empty() && unset_keys.is_empty() {
-            return Ok(None);
-        }
-        let mut script = String::from("rm -f -- \"$0\" 2>/dev/null || :\n");
+        let mut entries: Vec<(&str, &str)> = env
+            .iter()
+            .filter(|(key, _)| {
+                !is_reserved_env(key)
+                    && is_shell_env_name(key)
+                    && !unset_keys.contains(&key.as_str())
+            })
+            .map(|(key, value)| (key.as_str(), value.as_str()))
+            .collect();
+        entries.sort_by(|a, b| a.0.cmp(b.0));
+        let mut script = String::from("command -p rm -f -- \"$0\" 2>/dev/null || :\n");
         if !unset_keys.is_empty() {
             script.push_str("unset");
             for key in &unset_keys {
@@ -501,7 +503,7 @@ impl LiveSessionHost {
                     "could not write live session environment file: {error}"
                 )));
             }
-            return Ok(Some(path));
+            return Ok(path);
         }
         Err(LiveSessionError::CommandFailed(
             "could not choose a unique live session environment file".to_owned(),
@@ -612,22 +614,31 @@ fn shell_single_quote(value: &str) -> String {
 }
 
 fn resolve_sh_binary() -> PathBuf {
+    resolve_binary("sh", "/bin/sh")
+}
+
+fn resolve_env_binary() -> PathBuf {
+    resolve_binary("env", "/usr/bin/env")
+}
+
+fn resolve_binary(name: &str, fallback: &str) -> PathBuf {
     #[cfg(unix)]
     {
         if let Some(path) = std::env::var_os("PATH") {
             if let Some(candidate) = std::env::split_paths(&path)
                 .filter(|dir| dir.is_absolute())
-                .map(|dir| dir.join("sh"))
+                .map(|dir| dir.join(name))
                 .find(|candidate| candidate.is_file())
             {
                 return candidate;
             }
         }
-        PathBuf::from("/bin/sh")
+        PathBuf::from(fallback)
     }
     #[cfg(not(unix))]
     {
-        PathBuf::from("sh")
+        let _ = fallback;
+        PathBuf::from(name)
     }
 }
 

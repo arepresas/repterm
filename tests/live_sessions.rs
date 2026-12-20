@@ -188,6 +188,100 @@ fn live_session_environment_is_scoped_per_session() {
 
 #[cfg(unix)]
 #[test]
+fn live_session_restart_refreshes_changed_and_removed_baseline_variables() {
+    if find_tmux_in(std::env::var_os("PATH").as_deref()).is_none() {
+        return;
+    }
+    let Some(test) = TestHost::new() else {
+        return;
+    };
+    let uid = test.host.uid();
+    let first_path = test.base.join("restart-first.env");
+    let second_path = test.base.join("restart-second.env");
+    let capture_env = |path: &std::path::Path| {
+        vec![
+            "-c".to_owned(),
+            "printf '%s|%s' \"${REPTERM_LIVE_BASELINE-unset}\" \"${REPTERM_LIVE_REMOVED-unset}\" > \"$1\"; exec sleep 30"
+                .to_owned(),
+            "sh".to_owned(),
+            path.to_string_lossy().into_owned(),
+        ]
+    };
+    let first = LiveSession::new(new_session_name(uid, unique_seed()));
+    let mut first_env = HashMap::new();
+    first_env.insert("REPTERM_LIVE_BASELINE".to_owned(), "old".to_owned());
+    first_env.insert("REPTERM_LIVE_REMOVED".to_owned(), "stale".to_owned());
+    test.host
+        .create_session(
+            &first,
+            Some(&test.base),
+            "/bin/sh",
+            &capture_env(&first_path),
+            &first_env,
+            &[],
+        )
+        .unwrap();
+    let mut first_value = String::new();
+    for _ in 0..100 {
+        first_value = std::fs::read_to_string(&first_path).unwrap_or_default();
+        if !first_value.is_empty() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert_eq!(first_value, "old|stale");
+
+    // Simulate variables left in the private server's global environment by an
+    // older repterm process.
+    for (key, value) in [
+        ("REPTERM_LIVE_BASELINE", "stale-old"),
+        ("REPTERM_LIVE_REMOVED", "stale"),
+    ] {
+        let output = std::process::Command::new(test.host.tmux_binary())
+            .args([
+                "-L",
+                test.host.socket_name(),
+                "set-environment",
+                "-g",
+                key,
+                value,
+            ])
+            .env("TMUX_TMPDIR", test.host.runtime_dir())
+            .env_remove("TMUX")
+            .env_remove("TMUX_PANE")
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+    }
+
+    let second = LiveSession::new(new_session_name(uid, unique_seed()));
+    let mut second_env = HashMap::new();
+    second_env.insert("REPTERM_LIVE_BASELINE".to_owned(), "new".to_owned());
+    test.host
+        .create_session(
+            &second,
+            Some(&test.base),
+            "/bin/sh",
+            &capture_env(&second_path),
+            &second_env,
+            &[],
+        )
+        .unwrap();
+    let mut second_value = String::new();
+    for _ in 0..100 {
+        second_value = std::fs::read_to_string(&second_path).unwrap_or_default();
+        if !second_value.is_empty() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert_eq!(second_value, "new|unset");
+    test.host.kill_session(&first).unwrap();
+    test.host.kill_session(&second).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
 fn restore_reattaches_a_detached_live_session_to_its_tab() {
     let Some(default_host) = LiveSessionHost::detect().ok() else {
         return;

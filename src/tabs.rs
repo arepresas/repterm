@@ -289,7 +289,16 @@ impl Tabs {
             .clone()
             .filter(|path| path.is_dir())
             .or_else(|| std::env::current_dir().ok());
-        let mut backend_env = HashMap::new();
+        // Start from the current process environment so a long-lived private
+        // tmux server cannot supply stale baseline variables to new panes.
+        let mut backend_env: HashMap<String, String> = std::env::vars_os()
+            .filter_map(|(key, value)| {
+                Some((
+                    key.into_string().ok()?,
+                    value.to_string_lossy().into_owned(),
+                ))
+            })
+            .collect();
         let unset_keys: Vec<String> = environment
             .map(|environment| environment.unset.iter().cloned().collect())
             .unwrap_or_default();
@@ -927,7 +936,9 @@ impl Tabs {
     pub fn clear(&mut self) {
         for tab in self.entries.values() {
             for pane in &tab.panes {
-                cleanup_pane_files(pane.event_path.as_deref(), pane.setup_dir.as_deref());
+                if pane.live_session.is_none() {
+                    cleanup_pane_files(pane.event_path.as_deref(), pane.setup_dir.as_deref());
+                }
             }
         }
         self.entries.clear();
