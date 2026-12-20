@@ -641,7 +641,13 @@ fn event_directories_and_files_are_private() {
 fn removing_event_file_cleans_wrapper_files_and_directory() {
     let path = prepare_event_file(11).unwrap();
     let dir = path.parent().unwrap().to_path_buf();
-    for name in [".zshenv", ".zprofile", ".zshrc", ".repterm-ready"] {
+    for name in [
+        ".zshenv",
+        ".zprofile",
+        ".zshrc",
+        ".repterm-ready",
+        ".repterm-started",
+    ] {
         std::fs::write(dir.join(name), "wrapper").unwrap();
     }
     remove_event_file(&path);
@@ -680,13 +686,19 @@ fn zsh_wrapper_uses_project_home() {
     assert!(setup.setup_at_spawn);
     assert!(!setup.hooks_at_spawn);
     let marker = path.parent().unwrap().join(".repterm-ready");
+    let started = path.parent().unwrap().join(".repterm-started");
     assert_eq!(
         setup.pending_hooks.as_ref().map(|pending| &pending.marker),
         Some(&marker)
     );
+    assert_eq!(
+        setup.pending_hooks.as_ref().map(|pending| &pending.started),
+        Some(&started)
+    );
     let zshenv = std::fs::read_to_string(path.parent().unwrap().join(".zshenv")).unwrap();
     assert!(zshenv.contains("__repterm_initial_zdotdir='/project/home'"));
     assert!(zshenv.contains("__repterm_zdotdir_was_set=0"));
+    assert!(zshenv.contains(".repterm-started"));
     assert!(!zshenv.contains(".repterm-ready"));
     let zshrc = std::fs::read_to_string(path.parent().unwrap().join(".zshrc")).unwrap();
     let hooks_at = zshrc.find("precmd_functions").unwrap();
@@ -716,6 +728,66 @@ fn zsh_wrapper_does_not_fall_back_to_parent_home_when_project_home_is_empty() {
     let (initial, was_set) = initial_zdotdir(&env, false);
     assert_eq!(initial, PathBuf::new());
     assert!(!was_set);
+}
+
+#[test]
+fn pending_hooks_wait_for_deadline_and_choose_retry_or_fallback() {
+    let start = Instant::now();
+    let deadline = start + Duration::from_secs(2);
+
+    // Before the deadline the pane waits for the scheduled check.
+    assert_eq!(
+        pending_hook_step(
+            start + Duration::from_secs(1),
+            deadline,
+            false,
+            false,
+            false,
+            false,
+            0,
+        ),
+        PendingHookStep::Wait(Duration::from_secs(1))
+    );
+
+    // A slow zsh wrapper startup never falls back while its .zshrc runs,
+    // even after many retries, because the wrapper-started marker exists.
+    assert_eq!(
+        pending_hook_step(deadline, deadline, true, false, false, false, u8::MAX,),
+        PendingHookStep::Retry
+    );
+
+    // A bypassed wrapper with a visible bare prompt installs the fallback as
+    // soon as the deadline expires, even if a key press set input_since_finish.
+    assert_eq!(
+        pending_hook_step(deadline, deadline, false, true, true, false, 0),
+        PendingHookStep::Fallback
+    );
+    // A half-typed command or a full-screen app defers to avoid corrupting it.
+    assert_eq!(
+        pending_hook_step(deadline, deadline, false, true, false, false, 0),
+        PendingHookStep::Retry
+    );
+    assert_eq!(
+        pending_hook_step(deadline, deadline, false, true, true, true, 0),
+        PendingHookStep::Retry
+    );
+    // No started marker and no recognized prompt still retries boundedly.
+    assert_eq!(
+        pending_hook_step(deadline, deadline, false, false, false, false, 0),
+        PendingHookStep::Retry
+    );
+    assert_eq!(
+        pending_hook_step(
+            deadline,
+            deadline,
+            false,
+            false,
+            false,
+            false,
+            ZSH_WRAPPER_MAX_STARTUP_RETRIES,
+        ),
+        PendingHookStep::Fallback
+    );
 }
 
 /// Builds renderable content by feeding text to a headless alacritty grid,

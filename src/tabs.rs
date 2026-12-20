@@ -1,4 +1,4 @@
-use crate::blocks::{now_millis, BlockStore};
+use crate::blocks::{now_millis, BlockStore, CommandBlock};
 use crate::notifications::{
     first_error_line, CommandMarker, MarkerBuffer, TaskBadge, TaskFinished,
 };
@@ -29,8 +29,12 @@ const LIVE_TEST_TAIL_LINES: i32 = 400;
 const REMOTE_PROBE_INITIAL_DELAY: Duration = Duration::from_millis(800);
 const REMOTE_PROBE_RETRY_INTERVAL: Duration = Duration::from_millis(750);
 const REMOTE_PROBE_MAX_ATTEMPTS: u8 = 20;
-/// Wait before retrying a zsh hook fallback when the pane is busy.
+/// Wait before retrying a zsh hook fallback when the pane is busy or still
+/// starting before a prompt is visible.
 const ZSH_WRAPPER_RETRY_INTERVAL: Duration = Duration::from_secs(2);
+/// Maximum retries without either the wrapper-started marker or a visible
+/// prompt before installing the fallback hooks anyway.
+const ZSH_WRAPPER_MAX_STARTUP_RETRIES: u8 = 8;
 
 struct RunningTask {
     started: Instant,
@@ -829,9 +833,11 @@ impl Tabs {
     }
 
     /// Verifies zsh panes whose spawn-time `ZDOTDIR` wrapper may have been
-    /// bypassed by `/etc/zshenv`. The ready marker makes hooks active; if it
-    /// never appears before the deadline, the hook setup is written into the
-    /// PTY as a fallback. Returns how long until the next check.
+    /// bypassed by `/etc/zshenv`. The ready marker makes hooks active. The
+    /// earlier started marker distinguishes a slow user `.zshrc` (wait for
+    /// hooks) from a bypassed wrapper, and fallback writes only once the
+    /// shell has reached a visible prompt (or startup retries are exhausted).
+    /// Returns how long until the next check.
     pub fn pump_pending_hooks(&mut self, now: Instant) -> Option<Duration> {
         let mut next: Option<Duration> = None;
         let pane_ids: Vec<u64> = self
@@ -851,37 +857,67 @@ impl Tabs {
                 continue;
             }
             let marker = pending.marker.clone();
+            let started = pending.started.clone();
             let deadline = pending.deadline;
+            let retries = pending.retries;
             if marker.is_file() {
                 pane.notification_hooks = true;
                 pane.pending_hooks = None;
                 continue;
             }
-            if now >= deadline {
-                let Some(pending) = pane.pending_hooks.take() else {
-                    continue;
-                };
-                let alt_screen = pane
-                    .backend
-                    .last_content()
-                    .terminal_mode
-                    .contains(alacritty_terminal::term::TermMode::ALT_SCREEN);
-                if pane.input_since_finish || pane.task.is_some() || alt_screen {
-                    let retry = ZSH_WRAPPER_RETRY_INTERVAL;
-                    pane.pending_hooks = Some(PendingHookCheck {
-                        deadline: now + retry,
-                        ..pending
-                    });
-                    next = Some(next.map_or(retry, |current| current.min(retry)));
-                    continue;
-                }
-                pane.backend
-                    .process_command(BackendCommand::Write(pending.fallback.into_bytes()));
-                pane.notification_hooks = true;
+            if now < deadline {
+                let wait = deadline.saturating_duration_since(now);
+                next = Some(next.map_or(wait, |current| current.min(wait)));
                 continue;
             }
-            let wait = deadline.saturating_duration_since(now);
-            next = Some(next.map_or(wait, |current| current.min(wait)));
+            let (prompt_visible, prompt_empty) = cursor_prompt_state(pane);
+            let alt_screen = pane
+                .backend
+                .last_content()
+                .terminal_mode
+                .contains(alacritty_terminal::term::TermMode::ALT_SCREEN);
+            let busy = pane.task.is_some() || alt_screen;
+            // Without hooks, finish markers never clear this flag. A bare
+            // prompt proves the user is not mid-typing, so a bypassed wrapper
+            // can proceed instead of deferring forever.
+            if prompt_empty && !busy {
+                pane.input_since_finish = false;
+            }
+            match pending_hook_step(
+                now,
+                deadline,
+                started.is_file(),
+                prompt_visible,
+                prompt_empty,
+                busy,
+                retries,
+            ) {
+                PendingHookStep::Wait(wait) => {
+                    next = Some(next.map_or(wait, |current| current.min(wait)));
+                }
+                PendingHookStep::Retry => {
+                    let Some(mut pending) = pane.pending_hooks.take() else {
+                        continue;
+                    };
+                    let retry = ZSH_WRAPPER_RETRY_INTERVAL;
+                    pending.deadline = now + retry;
+                    pending.retries = pending.retries.saturating_add(1);
+                    pane.pending_hooks = Some(pending);
+                    next = Some(next.map_or(retry, |current| current.min(retry)));
+                }
+                PendingHookStep::Fallback => {
+                    let Some(pending) = pane.pending_hooks.take() else {
+                        continue;
+                    };
+                    if pending.marker.is_file() {
+                        pane.notification_hooks = true;
+                        continue;
+                    }
+                    pane.backend
+                        .process_command(BackendCommand::Write(pending.fallback.into_bytes()));
+                    pane.notification_hooks = true;
+                }
+            }
         }
         next
     }
@@ -1675,11 +1711,70 @@ impl Tabs {
 
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PendingHookStep {
+    Wait(Duration),
+    Retry,
+    Fallback,
+}
+
+/// Decides when a pending zsh hook check waits, retries, or types the PTY
+/// fallback. A wrapper that has started is given time for slow user startup
+/// files instead of injecting duplicate hooks; a bypassed wrapper waits for a
+/// visible prompt, with a bounded startup window for unusual prompts.
+fn pending_hook_step(
+    now: Instant,
+    deadline: Instant,
+    wrapper_started: bool,
+    prompt_visible: bool,
+    prompt_empty: bool,
+    busy: bool,
+    retries: u8,
+) -> PendingHookStep {
+    if now < deadline {
+        return PendingHookStep::Wait(deadline.saturating_duration_since(now));
+    }
+    if busy {
+        return PendingHookStep::Retry;
+    }
+    if prompt_visible {
+        return if prompt_empty {
+            PendingHookStep::Fallback
+        } else {
+            PendingHookStep::Retry
+        };
+    }
+    if wrapper_started {
+        // Slow user startup files are still running; hooks will follow.
+        return PendingHookStep::Retry;
+    }
+    if retries < ZSH_WRAPPER_MAX_STARTUP_RETRIES {
+        PendingHookStep::Retry
+    } else {
+        PendingHookStep::Fallback
+    }
+}
+
+/// Returns whether the shell prompt is visible on the cursor row and whether
+/// nothing is typed after it. Reads only cells left of the cursor so a right
+/// prompt does not look like partial input.
+fn cursor_prompt_state(pane: &mut Pane) -> (bool, bool) {
+    let content = pane.backend.sync();
+    let line = prompt_line(content);
+    let prefix = line.prefix.trim_end();
+    let with_space = format!("{prefix} ");
+    let visible = crate::blocks::split_prompt(prefix).is_some()
+        || crate::blocks::split_prompt(&with_space).is_some();
+    let empty = crate::blocks::is_prompt_only_line(prefix);
+    (visible, empty)
+}
+
 #[derive(Debug, PartialEq, Eq)]
 struct RestoredPane {
     cwd: Option<PathBuf>,
     remote: Option<RemoteSession>,
     title: Option<String>,
+    bookmarks: Vec<CommandBlock>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -1707,6 +1802,7 @@ fn restore_plan(workspace: &Workspace) -> Vec<RestoredTab> {
             },
             remote: first.remote.clone(),
             title: first.title.clone().filter(|title| !title.is_empty()),
+            bookmarks: first.bookmarks.clone(),
         }];
         for pane_snapshot in snapshot.panes.iter().skip(1).take(MAX_PANES - 1) {
             panes.push(RestoredPane {
@@ -1720,6 +1816,7 @@ fn restore_plan(workspace: &Workspace) -> Vec<RestoredTab> {
                     .title
                     .clone()
                     .filter(|title| !title.is_empty()),
+                bookmarks: pane_snapshot.bookmarks.clone(),
             });
         }
         let pane_count = panes.len();
@@ -1765,6 +1862,7 @@ fn restore_transactional(
             if let Some(title) = first.title.filter(|_| pane.remote.is_none()) {
                 pane.title = title;
             }
+            pane.blocks.restore_bookmarks(first.bookmarks);
             let mut tab = Tab {
                 panes: vec![pane],
                 layout: restored.layout,
@@ -1778,6 +1876,7 @@ fn restore_transactional(
                 if let Some(title) = restored_pane.title.filter(|_| pane.remote.is_none()) {
                     pane.title = title;
                 }
+                pane.blocks.restore_bookmarks(restored_pane.bookmarks);
                 tab.panes.push(pane);
             }
             tab.active_pane = restored.active_pane;

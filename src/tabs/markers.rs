@@ -2,7 +2,7 @@ use super::Pane;
 use crate::notifications::{CommandMarker, MarkerBuffer};
 use crate::shell::{
     bash_wrapper_rcfile, history_setup_command, notification_setup_command, shell_name,
-    zsh_wrapper_files, ZSH_WRAPPER_READY_FILE,
+    zsh_wrapper_files, ZSH_WRAPPER_READY_FILE, ZSH_WRAPPER_STARTED_FILE,
 };
 use std::collections::HashMap;
 use std::io::{Read, Seek, SeekFrom};
@@ -62,9 +62,15 @@ pub(super) struct SpawnSetup {
 
 #[derive(Clone)]
 pub(super) struct PendingHookCheck {
+    /// Ready marker written after the hook setup has run.
     pub marker: PathBuf,
+    /// Earlier marker proving the wrapper entered shell startup, even while a
+    /// slow user `.zshrc` is still running before the hooks install.
+    pub started: PathBuf,
     pub deadline: Instant,
     pub fallback: String,
+    /// Startup or busy retries already spent waiting before falling back.
+    pub retries: u8,
 }
 
 pub(super) fn initial_zdotdir(
@@ -170,8 +176,10 @@ pub(super) fn prepare_spawn_setup(
                 setup.setup_at_spawn = true;
                 setup.pending_hooks = Some(PendingHookCheck {
                     marker: dir.join(ZSH_WRAPPER_READY_FILE),
+                    started: dir.join(ZSH_WRAPPER_STARTED_FILE),
                     deadline: Instant::now() + ZSH_WRAPPER_VERIFY_TIMEOUT,
                     fallback: hooks,
+                    retries: 0,
                 });
             }
         }
@@ -243,12 +251,13 @@ pub(super) fn create_private_event_file(path: &Path) -> std::io::Result<()> {
     }
 }
 
-const WRAPPER_FILES: [&str; 5] = [
+const WRAPPER_FILES: [&str; 6] = [
     ".zshenv",
     ".zprofile",
     ".zshrc",
     "bashrc.repterm",
     ZSH_WRAPPER_READY_FILE,
+    ZSH_WRAPPER_STARTED_FILE,
 ];
 
 fn remove_wrapper_files(dir: &Path) {

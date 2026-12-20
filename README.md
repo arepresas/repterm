@@ -275,9 +275,10 @@ re-run it, ask the AI to explain the error, bookmark it, or collapse long output
 (more than 200 lines starts collapsed). Click a status dot to jump between the
 start and end of its block.
 
-Blocks and their bookmarks are kept in memory for the active pane (the newest
-200 per pane) and are not persisted across restarts, since restored blocks
-have no terminal coordinates. Prompt hooks are installed for
+Blocks are kept in memory for the active pane (the newest 200 per pane). Only
+bookmarks are written to the workspace file. Captured output is cleared
+before save, so bookmarks restore their command and result metadata without
+copying captured output to disk. Prompt hooks are installed for
 every supported shell (bash, zsh and fish) even when notifications and execute
 mode are off, because command blocks use them too. With Oh My Zsh and the default
 `robbyrussell` theme, the existing prompt hooks provide exact block boundaries;
