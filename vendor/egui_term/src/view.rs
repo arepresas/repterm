@@ -9,7 +9,8 @@ use egui::MouseWheelUnit;
 use egui::Shape;
 use egui::Widget;
 use egui::{Align2, Color32, FontId, Painter, Pos2, Rect, Response, Stroke, Vec2};
-use egui::{Id, PointerButton};
+use egui::{ColorImage, Id, PointerButton, TextureHandle, TextureOptions};
+use std::collections::{HashMap, HashSet};
 
 use crate::backend::BackendCommand;
 use crate::backend::TerminalBackend;
@@ -45,6 +46,7 @@ pub struct TerminalViewState {
     bang_draft: Option<String>,
     bang_cursor: usize,
     bang_committed: Option<String>,
+    image_textures: HashMap<(u32, u64), TextureHandle>,
 }
 
 impl Default for TerminalViewState {
@@ -57,6 +59,7 @@ impl Default for TerminalViewState {
             bang_draft: None,
             bang_cursor: 0,
             bang_committed: None,
+            image_textures: HashMap::new(),
         }
     }
 }
@@ -429,6 +432,7 @@ impl<'a> TerminalView<'a> {
         layout: &Response,
         painter: &Painter,
     ) {
+        let backend_id = self.backend.id;
         let content = self.backend.sync();
         let layout_min = layout.rect.min;
         let layout_max = layout.rect.max;
@@ -482,6 +486,67 @@ impl<'a> TerminalView<'a> {
             CornerRadius::ZERO,
             global_bg,
         ))];
+        // Kitty graphics are painted above the pane background but below cell
+        // backgrounds and text, so images never alter text layout or selection
+        // rendering. Only opt-in decoded images from the backend are present.
+        {
+            let active: HashSet<(u32, u64)> = content
+                .images
+                .iter()
+                .map(|image| (image.image_id, image.generation))
+                .collect();
+            state.image_textures.retain(|key, _| active.contains(key));
+        }
+        if !content.images.is_empty() {
+            let max_side = layout.ctx.input(|input| input.max_texture_side);
+            let tint = Color32::from_white_alpha(
+                (self.opacity.clamp(0.0, 1.0) * 255.0).round() as u8,
+            );
+            for image in &content.images {
+                if image.image.width as usize > max_side
+                    || image.image.height as usize > max_side
+                {
+                    continue;
+                }
+                let key = (image.image_id, image.generation);
+                let texture = state.image_textures.entry(key).or_insert_with(|| {
+                    let pixels = &image.image.pixels;
+                    layout.ctx.load_texture(
+                        format!(
+                            "repterm-terminal-image-{}-{}-{}",
+                            backend_id, image.image_id, image.generation
+                        ),
+                        ColorImage::from_rgba_unmultiplied(
+                            [image.image.width as usize, image.image.height as usize],
+                            pixels,
+                        ),
+                        TextureOptions::LINEAR,
+                    )
+                });
+                let line = image
+                    .line
+                    .saturating_add(content.grid.display_offset() as i32);
+                let x = layout_min.x
+                    + cell_width * image.column as f32
+                    + image.offset_x as f32;
+                let y = layout_min.y
+                    + cell_height * line as f32
+                    + image.offset_y as f32;
+                let size = Vec2::new(
+                    cell_width * image.columns as f32,
+                    cell_height * image.rows as f32,
+                );
+                if size.x <= 0.0 || size.y <= 0.0 {
+                    continue;
+                }
+                shapes.push(Shape::image(
+                    texture.id(),
+                    Rect::from_min_size(Pos2::new(x, y), size),
+                    Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                    tint,
+                ));
+            }
+        }
         let mut text_run: Option<TextRun> = None;
 
         for indexed in content.grid.display_iter() {
@@ -554,7 +619,7 @@ impl<'a> TerminalView<'a> {
                         Pos2::new(x, underline_height),
                         Pos2::new(x + cell_width, underline_height),
                     ],
-                    stroke: Stroke::new(cell_height * 0.15, fg).into(),
+                    stroke: Stroke::new(cell_height * 0.15, fg),
                 });
             }
 

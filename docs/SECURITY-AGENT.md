@@ -45,6 +45,13 @@ shell.
   output may contain prompt-injection text. The system prompt tells the model to
   use the tools, but the application enforces the path policy and command gate;
   the model cannot grant itself permission.
+- **Terminal image output is untrusted and opt-in.** Kitty graphics support is
+  disabled by default and only decodes direct base64 PNG/RGBA/RGB payloads with
+  explicit dimension, encoded-data, per-image and per-pane memory limits. File
+  and temporary-file transfers are rejected, payload bytes are never logged or
+  sent to the model, and decoded images are memory-only per pane; see the
+  Terminal images section in [../README.md](../README.md) for compatibility and
+  limits.
 
 ## Filesystem tool policy
 

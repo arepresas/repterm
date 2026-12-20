@@ -232,6 +232,82 @@ fn tab_pty_round_trips_shell_output() {
 
 #[cfg(unix)]
 #[test]
+fn kitty_image_output_is_opt_in_and_clears_when_disabled() {
+    let ctx = egui::Context::default();
+    let cwd = tempfile::tempdir().unwrap();
+    let mut tabs = Tabs::new();
+    tabs.set_terminal_images(true);
+    let id = tabs
+        .add_at(&ctx, Some(cwd.path().to_path_buf()), false)
+        .expect("spawn a shell-backed tab");
+
+    tabs.tab_mut(id)
+        .unwrap()
+        .backend_mut()
+        .process_command(BackendCommand::Write(
+            b"printf '\\033_Ga=T,f=32,t=d,s=1,v=1;/////w==\\033\\\\'\n".to_vec(),
+        ));
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let content = tabs.tab_mut(id).unwrap().backend_mut().sync();
+        if content.images.len() == 1 && content.images[0].image.width == 1 {
+            break;
+        }
+        if Instant::now() >= deadline {
+            panic!(
+                "PTY never rendered the Kitty image; grid was:\n{}",
+                grid_text(&mut tabs, id)
+            );
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    tabs.set_terminal_images(false);
+    let content = tabs.tab_mut(id).unwrap().backend_mut().sync();
+    assert!(content.images.is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn disabled_kitty_apc_split_across_reads_does_not_leak() {
+    let ctx = egui::Context::default();
+    let cwd = tempfile::tempdir().unwrap();
+    let mut tabs = Tabs::new();
+    tabs.set_terminal_images(false);
+    let id = tabs
+        .add_at(&ctx, Some(cwd.path().to_path_buf()), false)
+        .expect("spawn a shell-backed tab");
+
+    tabs.tab_mut(id)
+        .unwrap()
+        .backend_mut()
+        .process_command(BackendCommand::Write(
+        b"printf '\\033_Ga=T;%s%s' sec ret; sleep 0.1; printf '%s\\033\\\\%s\\n' pay load af ter\n"
+            .to_vec(),
+    ));
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut text = String::new();
+    while Instant::now() < deadline {
+        text = grid_text(&mut tabs, id);
+        if text.contains("after") {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(
+        text.contains("after"),
+        "PTY never rendered the trailing text; grid was:\n{text}"
+    );
+    assert!(
+        !text.contains("secretpayload"),
+        "disabled Kitty payload leaked into the grid:\n{text}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
 fn new_tab_applies_explicitly_loaded_project_environment() {
     use repterm::project_env::{
         EnvChange, EnvironmentState, LoadedEnvironment, ProjectEnvironmentKind,

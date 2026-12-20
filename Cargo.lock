@@ -1311,8 +1311,12 @@ dependencies = [
  "alacritty_terminal",
  "anyhow",
  "egui",
+ "flate2",
+ "log",
  "open",
+ "png",
  "polling",
+ "unicode-width",
 ]
 
 [[package]]
