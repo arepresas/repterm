@@ -14,6 +14,74 @@ fn pending_tool_turn_blocks_inline_commit() {
     assert!(!should_commit_agent_output(false, false, true, false));
 }
 #[test]
+fn composer_history_walks_sent_messages_and_restores_the_draft() {
+    use super::ComposerHistory;
+
+    let sent = vec![
+        "first prompt".to_owned(),
+        "second prompt".to_owned(),
+        "!git status".to_owned(),
+    ];
+    let mut history = ComposerHistory::default();
+    let mut input = "unsent draft".to_owned();
+
+    assert!(history.previous(&mut input, &sent));
+    assert_eq!(input, "!git status");
+    assert!(history.is_navigating());
+    assert!(history.previous(&mut input, &sent));
+    assert_eq!(input, "second prompt");
+    assert!(history.previous(&mut input, &sent));
+    assert_eq!(input, "first prompt");
+    assert!(!history.previous(&mut input, &sent));
+    assert_eq!(input, "first prompt");
+
+    assert!(history.next(&mut input, &sent));
+    assert_eq!(input, "second prompt");
+    assert!(history.next(&mut input, &sent));
+    assert_eq!(input, "!git status");
+    assert!(history.next(&mut input, &sent));
+    assert_eq!(input, "unsent draft");
+    assert!(!history.is_navigating());
+    assert!(!history.next(&mut input, &sent));
+    assert_eq!(input, "unsent draft");
+}
+
+#[test]
+fn composer_history_stashes_an_empty_draft() {
+    use super::ComposerHistory;
+
+    let sent = vec!["first".to_owned(), "second".to_owned()];
+    let mut history = ComposerHistory::default();
+    let mut input = String::new();
+    assert!(history.previous(&mut input, &sent));
+    assert_eq!(input, "second");
+    assert!(history.next(&mut input, &sent));
+    assert_eq!(input, "");
+    assert!(!history.is_navigating());
+}
+
+#[test]
+fn composer_history_edits_are_local_and_reset_ends_navigation() {
+    use super::ComposerHistory;
+
+    let sent = vec!["original".to_owned()];
+    let mut history = ComposerHistory::default();
+    let mut input = "draft".to_owned();
+    assert!(history.previous(&mut input, &sent));
+    input.push_str(" edited");
+    assert_eq!(sent[0], "original");
+    assert_eq!(input, "original edited");
+    history.reset();
+    assert!(!history.is_navigating());
+    assert!(!history.next(&mut input, &sent));
+    assert_eq!(input, "original edited");
+    assert!(history.previous(&mut input, &sent));
+    assert_eq!(input, "original");
+    assert!(history.next(&mut input, &sent));
+    assert_eq!(input, "original edited");
+}
+
+#[test]
 fn bang_command_strips_prefix_and_ignores_bare_bang() {
     assert_eq!(bang_command("!git status"), Some("git status"));
     assert_eq!(bang_command("!"), None);

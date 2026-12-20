@@ -18,9 +18,65 @@ use std::sync::mpsc::Receiver;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+/// Shell-style recall state for the chat composer. `sent` messages stay in
+/// `ChatState::messages`; this only tracks where navigation is and the draft
+/// to restore once Down moves past the newest sent message.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ComposerHistory {
+    stash: Option<String>,
+    index: Option<usize>,
+}
+
+impl ComposerHistory {
+    pub(super) fn reset(&mut self) {
+        self.stash = None;
+        self.index = None;
+    }
+
+    pub(super) fn is_navigating(&self) -> bool {
+        self.index.is_some()
+    }
+
+    /// Walk to an older sent message. The first step stashes the current
+    /// draft, including an empty one. Returns true when the input changed.
+    pub(super) fn previous(&mut self, input: &mut String, sent: &[String]) -> bool {
+        if sent.is_empty() {
+            return false;
+        }
+        let target = match self.index {
+            None => {
+                self.stash = Some(input.clone());
+                sent.len() - 1
+            }
+            Some(0) => return false,
+            Some(index) => index.saturating_sub(1).min(sent.len() - 1),
+        };
+        self.index = Some(target);
+        *input = sent[target].clone();
+        true
+    }
+
+    /// Walk to a newer sent message. Moving past the newest restores the
+    /// stashed draft and leaves navigation. Returns true when the input changed.
+    pub(super) fn next(&mut self, input: &mut String, sent: &[String]) -> bool {
+        let Some(index) = self.index else {
+            return false;
+        };
+        if index + 1 < sent.len() {
+            self.index = Some(index + 1);
+            *input = sent[index + 1].clone();
+        } else {
+            self.index = None;
+            *input = self.stash.take().unwrap_or_default();
+        }
+        true
+    }
+}
+
 pub struct ChatState {
     pub messages: Vec<ChatMessage>,
     pub input: String,
+    pub composer_history: ComposerHistory,
     pub partial: String,
     pub error: Option<String>,
     pub cancelled: bool,
@@ -46,6 +102,7 @@ impl ChatState {
         Self {
             messages: Vec::new(),
             input: String::new(),
+            composer_history: ComposerHistory::default(),
             partial: String::new(),
             error: None,
             cancelled: false,
@@ -344,6 +401,7 @@ impl App {
         };
         let input = std::mem::take(&mut self.chat.input);
         self.chat.messages.push(ChatMessage::user(input.trim()));
+        self.chat.composer_history.reset();
         self.chat.partial.clear();
         self.chat.error = None;
         self.chat.cancelled = false;
@@ -1036,6 +1094,7 @@ impl App {
         if text.is_empty() {
             return;
         }
+        self.chat.composer_history.reset();
         if is_bare_bang(&text) {
             self.chat.input.clear();
             self.close_chat(ctx);
@@ -1157,6 +1216,7 @@ impl App {
         self.chat
             .messages
             .push(ChatMessage::user(format!("!{command}")));
+        self.chat.composer_history.reset();
         self.chat.error = None;
         self.close_chat(ctx);
         ctx.request_repaint();
