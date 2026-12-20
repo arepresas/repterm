@@ -20,9 +20,65 @@ use std::sync::mpsc::Receiver;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+/// Shell-style recall state for the chat composer. `sent` messages stay in
+/// `ChatState::messages`; this only tracks where navigation is and the draft
+/// to restore once Down moves past the newest sent message.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ComposerHistory {
+    stash: Option<String>,
+    index: Option<usize>,
+}
+
+impl ComposerHistory {
+    pub(super) fn reset(&mut self) {
+        self.stash = None;
+        self.index = None;
+    }
+
+    pub(super) fn is_navigating(&self) -> bool {
+        self.index.is_some()
+    }
+
+    /// Walk to an older sent message. The first step stashes the current
+    /// draft, including an empty one. Returns true when the input changed.
+    pub(super) fn previous(&mut self, input: &mut String, sent: &[String]) -> bool {
+        if sent.is_empty() {
+            return false;
+        }
+        let target = match self.index {
+            None => {
+                self.stash = Some(input.clone());
+                sent.len() - 1
+            }
+            Some(0) => return false,
+            Some(index) => index.saturating_sub(1).min(sent.len() - 1),
+        };
+        self.index = Some(target);
+        *input = sent[target].clone();
+        true
+    }
+
+    /// Walk to a newer sent message. Moving past the newest restores the
+    /// stashed draft and leaves navigation. Returns true when the input changed.
+    pub(super) fn next(&mut self, input: &mut String, sent: &[String]) -> bool {
+        let Some(index) = self.index else {
+            return false;
+        };
+        if index + 1 < sent.len() {
+            self.index = Some(index + 1);
+            *input = sent[index + 1].clone();
+        } else {
+            self.index = None;
+            *input = self.stash.take().unwrap_or_default();
+        }
+        true
+    }
+}
+
 pub struct ChatState {
     pub messages: Vec<ChatMessage>,
     pub input: String,
+    pub composer_history: ComposerHistory,
     pub partial: String,
     pub error: Option<String>,
     pub cancelled: bool,
@@ -33,8 +89,6 @@ pub struct ChatState {
     pub fs_worker: ToolWorker,
     pub running_exec: Option<ExecRun>,
     pub pending_exec: Option<PendingExec>,
-    pub pending_advance: bool,
-    pub pending_advance_since: Option<std::time::Instant>,
     /// Set while the assistant is filling workflow parameters from repo state.
     pub pending_workflow: Option<crate::workflows::Workflow>,
     /// Parsed workflow preview produced in the background, shown when its tab
@@ -51,6 +105,7 @@ impl ChatState {
         Self {
             messages: Vec::new(),
             input: String::new(),
+            composer_history: ComposerHistory::default(),
             partial: String::new(),
             error: None,
             cancelled: false,
@@ -61,8 +116,6 @@ impl ChatState {
             fs_worker: ToolWorker::new(),
             running_exec: None,
             pending_exec: None,
-            pending_advance: false,
-            pending_advance_since: None,
             pending_workflow: None,
             pending_workflow_preview: None,
             busy_started: None,
@@ -247,11 +300,6 @@ impl ChatState {
                     "streaming"
                 };
                 format!("{step} (round {}/{})", turn.round, max_rounds)
-            } else if self.pending_advance {
-                format!(
-                    "tool round {}/{}: waiting for shell",
-                    turn.round, max_rounds
-                )
             } else {
                 format!("tool round {}/{}", turn.round, max_rounds)
             }
@@ -649,11 +697,10 @@ impl App {
             let chat = self.chat_for_tab_mut(tab_id);
             let input = std::mem::take(&mut chat.input);
             chat.messages.push(ChatMessage::user(input.trim()));
+            chat.composer_history.reset();
             chat.partial.clear();
             chat.error = None;
             chat.cancelled = false;
-            chat.pending_advance = false;
-            chat.pending_advance_since = None;
             chat.clear_busy_clock();
             chat.turn = Some(turn);
             chat.note_activity(Instant::now());
@@ -1076,41 +1123,7 @@ impl App {
     /// A pending approval card dropped without a decision (chat closed,
     /// new question, disconnect) is an implicit Deny and must be audited.
     fn audit_pending_approval_for_tab(&self, tab_id: u64) {
-        let Some(chat) = self.chats.get(tab_id) else {
-            return;
-        };
-        if let Some(turn) = chat.turn.as_ref() {
-            if let Some(request) = turn.permission.as_ref() {
-                if is_exec_call(&request.call) {
-                    if let Some(command) = call_command(&request.call) {
-                        let policy = ExecPolicy::from_config(&self.settings.exec_allowlist);
-                        exec::audit(
-                            &command,
-                            &turn.cwd,
-                            ExecDecision::Deny,
-                            policy.risk(&command),
-                        );
-                    }
-                } else {
-                    audit_file_call(
-                        &request.call,
-                        &turn.cwd,
-                        ExecDecision::Deny,
-                        Some(&request.key.path),
-                    );
-                }
-            }
-            if let Some(PendingFsRequest::Preview { request }) =
-                chat.pending_fs.as_ref().map(|pending| &pending.request)
-            {
-                audit_file_call(
-                    &request.call,
-                    &turn.cwd,
-                    ExecDecision::Deny,
-                    Some(&request.key.path),
-                );
-            }
-        }
+        audit_pending_approval(self.chat_for_tab(tab_id), &self.settings.exec_allowlist);
     }
 
     pub(super) fn cancel_chat(&mut self, ctx: &egui::Context) {
@@ -1125,8 +1138,6 @@ impl App {
         }
         {
             let chat = self.chat_for_tab_mut(tab_id);
-            chat.pending_advance = false;
-            chat.pending_advance_since = None;
             chat.pending_workflow = None;
             chat.pending_workflow_preview = None;
             chat.clear_busy_clock();
@@ -1135,37 +1146,9 @@ impl App {
         if let Some(pending) = self.chat_for_tab_mut(tab_id).pending_fs.take() {
             pending.cancel();
         }
-        if let Some(pending) = self.chat_for_tab_mut(tab_id).pending_exec.take() {
-            let policy = ExecPolicy::from_config(&self.settings.exec_allowlist);
-            exec::audit(
-                &pending.command,
-                &pending.cwd,
-                ExecDecision::Deny,
-                policy.risk(&pending.command),
-            );
-        }
-        if let Some(run) = self.chat_for_tab_mut(tab_id).running_exec.take() {
-            // Ctrl+C interrupts the foreground PTY child so cancelling the
-            // turn cannot leave the approved command running in the tab; this
-            // also restores the normal screen and removes exec temp files.
-            self.abort_exec_run(&run);
-            let command = run.original_command.as_deref().unwrap_or(&run.command);
-            exec::audit(
-                command,
-                &run.cwd,
-                ExecDecision::Cancel,
-                ExecPolicy::from_config(&self.settings.exec_allowlist).risk(command),
-            );
-            if run.from_tool_call {
-                if let Some(turn) = self.chat_for_tab_mut(tab_id).turn.as_mut() {
-                    turn.outcomes.push(ToolOutcome {
-                        call_id: run.call_id,
-                        content: "Cancelled by the user; the command was interrupted.".to_owned(),
-                        changed_path: None,
-                    });
-                }
-            }
-        }
+        let allowlist = self.settings.exec_allowlist.clone();
+        cancel_pending_exec(self.chat_for_tab_mut(tab_id), &allowlist);
+        cancel_running_exec(self.chat_for_tab_mut(tab_id), &allowlist);
         settle_tool_turn(
             self.chat_for_tab_mut(tab_id),
             "The user cancelled this tool, so it was not run.",
@@ -1331,6 +1314,7 @@ impl App {
         if text.is_empty() {
             return;
         }
+        self.chat_for_tab_mut(tab_id).composer_history.reset();
         if is_bare_bang(&text) {
             self.chat_for_tab_mut(tab_id).input.clear();
             self.close_chat(ctx);
@@ -1471,6 +1455,7 @@ impl App {
             let chat = self.chat_for_tab_mut(tab_id);
             chat.input.clear();
             chat.messages.push(ChatMessage::user(format!("!{command}")));
+            chat.composer_history.reset();
             chat.error = None;
         }
         self.close_chat(ctx);
@@ -1525,6 +1510,81 @@ impl App {
             .find(|message| message.role == Role::Assistant)
             .map(|message| message.content.lines().map(str::to_owned).collect())
             .unwrap_or_default()
+    }
+}
+
+/// A pending approval card dropped without a decision (chat closed, new
+/// question, disconnect, or cancel) is an implicit Deny and must be audited.
+fn audit_pending_approval(chat: &ChatState, allowlist: &[String]) {
+    if let Some(turn) = chat.turn.as_ref() {
+        if let Some(request) = turn.permission.as_ref() {
+            if is_exec_call(&request.call) {
+                if let Some(command) = call_command(&request.call) {
+                    let policy = ExecPolicy::from_config(allowlist);
+                    exec::audit(
+                        &command,
+                        &turn.cwd,
+                        ExecDecision::Deny,
+                        policy.risk(&command),
+                    );
+                }
+            } else {
+                audit_file_call(
+                    &request.call,
+                    &turn.cwd,
+                    ExecDecision::Deny,
+                    Some(&request.key.path),
+                );
+            }
+        }
+        if let Some(PendingFsRequest::Preview { request }) =
+            chat.pending_fs.as_ref().map(|pending| &pending.request)
+        {
+            audit_file_call(
+                &request.call,
+                &turn.cwd,
+                ExecDecision::Deny,
+                Some(&request.key.path),
+            );
+        }
+    }
+}
+
+/// Audits and drops a code-block execution card. No terminal input is sent:
+/// the card does not own any pane state.
+fn cancel_pending_exec(chat: &mut ChatState, allowlist: &[String]) {
+    if let Some(pending) = chat.pending_exec.take() {
+        let policy = ExecPolicy::from_config(allowlist);
+        exec::audit(
+            &pending.command,
+            &pending.cwd,
+            ExecDecision::Deny,
+            policy.risk(&pending.command),
+        );
+    }
+}
+
+/// Cancels the running agent command in its ephemeral PTY. The user's pane is
+/// intentionally untouched so cancel never injects bytes into their shell.
+fn cancel_running_exec(chat: &mut ChatState, allowlist: &[String]) {
+    if let Some(run) = chat.running_exec.take() {
+        run.cancel();
+        let command = run.original_command.as_deref().unwrap_or(&run.command);
+        exec::audit(
+            command,
+            &run.cwd,
+            ExecDecision::Cancel,
+            ExecPolicy::from_config(allowlist).risk(command),
+        );
+        if run.from_tool_call {
+            if let Some(turn) = chat.turn.as_mut() {
+                turn.outcomes.push(ToolOutcome {
+                    call_id: run.call_id,
+                    content: "Cancelled by the user; the command was interrupted.".to_owned(),
+                    changed_path: None,
+                });
+            }
+        }
     }
 }
 

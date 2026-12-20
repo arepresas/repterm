@@ -1,10 +1,11 @@
 //! Opt-in kernel sandbox for agent commands.
 //!
-//! Agent commands still run as a visible foreground process in the active PTY,
-//! but when this sandbox is required they are wrapped in Bubblewrap on Linux.
-//! Bubblewrap uses kernel namespaces and bind mounts, so filesystem writes,
-//! network access, the home directory, the environment, and process visibility
-//! are enforced by the kernel instead of by the string policy.
+//! Agent commands run in an isolated ephemeral PTY owned by the chat turn,
+//! not in the user's terminal pane. When this sandbox is required they are
+//! wrapped in Bubblewrap on Linux. Bubblewrap uses kernel namespaces and bind
+//! mounts, so filesystem writes, network access, the home directory, the
+//! environment, and process visibility are enforced by the kernel instead of
+//! by the string policy.
 //!
 //! The sandbox is deliberately fail-closed: if it is required and Bubblewrap
 //! cannot be found, [`SandboxConfig::wrap`] returns an error and the caller must
@@ -216,11 +217,8 @@ impl SandboxConfig {
 
         let mut args: Vec<String> = vec![
             "--die-with-parent".to_owned(),
-            // Detach the sandbox from the controlling terminal so a sandboxed
-            // command cannot inject keystrokes into the parent shell with
-            // TIOCSTI. `--die-with-parent` keeps Ctrl+C cancellation working
-            // because the foreground `bwrap` process still receives SIGINT.
-            "--new-session".to_owned(),
+            // `--die-with-parent` ties bwrap to repterm so cancellation tears
+            // down the sandbox.
             "--unshare-all".to_owned(),
             // Match the repro baseline: a nested user namespace could remount
             // tmpfs/overlays inside the sandbox, so block it explicitly.
@@ -743,7 +741,7 @@ mod tests {
         assert!(wrapped.contains("'--disable-userns'"), "{wrapped}");
         assert!(!wrapped.contains("'--share-net'"), "{wrapped}");
         assert!(wrapped.contains("'--die-with-parent'"), "{wrapped}");
-        assert!(wrapped.contains("'--new-session'"), "{wrapped}");
+        assert!(!wrapped.contains("'--new-session'"), "{wrapped}");
         assert!(wrapped.contains("'--tmpfs' '/run'"), "{wrapped}");
         assert!(
             wrapped.contains("'--size' '67108864' '--tmpfs' '/dev/shm'"),

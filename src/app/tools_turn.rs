@@ -377,8 +377,6 @@ pub(super) fn clear_tool_turn(chat: &mut ChatState) {
     if let Some(pending) = chat.pending_fs.take() {
         pending.cancel();
     }
-    chat.pending_advance = false;
-    chat.pending_advance_since = None;
 }
 
 /// Answers every tool call already announced to the model, keeping all
