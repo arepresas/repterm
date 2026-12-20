@@ -49,6 +49,10 @@ impl App {
         let environment = self.project_env_footer_label();
         let broadcast = self.tabs.broadcast_active().then_some("BROADCAST");
         let recording = self.recording_indicator();
+        let agent = self
+            .chat
+            .agent_progress(std::time::Instant::now(), self.settings.max_tool_rounds())
+            .map(|progress| format!("AI {}", progress.compact()));
         let model = self.tabs.chat_open().then(|| {
             if self.settings.model.trim().is_empty() {
                 "AI no model".to_owned()
@@ -79,6 +83,14 @@ impl App {
                         footer_text(ui, &clock);
                         if let Some(model) = &model {
                             footer_text(ui, model);
+                        }
+                        if let Some(agent) = &agent {
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(agent).small().color(self.theme.warn()),
+                                )
+                                .wrap_mode(egui::TextWrapMode::Truncate),
+                            );
                         }
                         if let Some(broadcast) = broadcast {
                             footer_text(ui, broadcast);
