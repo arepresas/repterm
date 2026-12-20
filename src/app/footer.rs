@@ -89,7 +89,7 @@ impl App {
                             egui::Label::new(
                                 egui::RichText::new(agent).small().color(self.theme.warn()),
                             )
-                            .truncate(),
+                            .wrap(),
                         );
                     }
                     if let Some(model) = &model {
@@ -107,8 +107,5 @@ impl App {
 }
 
 fn footer_text(ui: &mut egui::Ui, text: &str) {
-    ui.add(
-        egui::Label::new(egui::RichText::new(text).small().weak())
-            .wrap_mode(egui::TextWrapMode::Truncate),
-    );
+    ui.add(egui::Label::new(egui::RichText::new(text).small().weak()).wrap());
 }

@@ -54,7 +54,6 @@ pub(super) fn fit_window<'a>(
         .min_size(min)
         .max_size(max)
         .constrain_to(ctx.content_rect())
-        .scroll([false, true])
 }
 
 /// Constrain a fixed-size anchored window (palette, branch picker) so its
@@ -65,10 +64,7 @@ pub(super) fn fit_fixed_window<'a>(
     designed_size: impl Into<Vec2>,
 ) -> Window<'a> {
     let size = fit_size(ctx, designed_size);
-    window
-        .fixed_size(size)
-        .constrain_to(ctx.content_rect())
-        .scroll([false, true])
+    window.fixed_size(size).constrain_to(ctx.content_rect())
 }
 
 /// Viewport-fitted modal geometry. The body scrolls inside `body_max_height`
@@ -206,9 +202,21 @@ mod tests {
                     [620.0, 420.0],
                 )
                 .show(ctx, |ui| {
-                    for row in 0..20 {
-                        ui.label(format!("Row {row}"));
-                    }
+                    let mut query = String::new();
+                    ui.add(
+                        egui::TextEdit::singleline(&mut query)
+                            .hint_text("Search branches…")
+                            .desired_width(f32::INFINITY),
+                    );
+                    ui.separator();
+                    egui::ScrollArea::both()
+                        .id_salt("viewport-test-branch-list")
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            for row in 0..80 {
+                                ui.label(format!("Branch {row}"));
+                            }
+                        });
                 }) {
                     window_rect = Some(response.response.rect);
                 }
@@ -220,6 +228,121 @@ mod tests {
         assert!(
             viewport.contains_rect(window),
             "window {window:?} must fit inside viewport {viewport:?}"
+        );
+    }
+
+    #[test]
+    fn rendered_resizable_window_with_panels_and_inner_scroll_fits_viewport() {
+        let ctx = Context::default();
+        let viewport = viewport(320.0, 240.0);
+        let mut window_rect = None;
+        let mut footer_rect = None;
+
+        for _ in 0..3 {
+            let input = egui::RawInput {
+                screen_rect: Some(viewport),
+                ..Default::default()
+            };
+            let output = ctx.run_pass(input, |ctx| {
+                if let Some(response) = fit_window(
+                    Window::new("Settings").resizable(true),
+                    ctx,
+                    [560.0, 680.0],
+                    [460.0, 200.0],
+                )
+                .show(ctx, |ui| {
+                    egui::Panel::bottom("viewport-test-resizable-footer")
+                        .frame(egui::Frame::NONE)
+                        .show(ui, |ui| {
+                            footer_rect = Some(ui.button("Close").rect);
+                        });
+                    egui::CentralPanel::default()
+                        .frame(egui::Frame::NONE)
+                        .show(ui, |ui| {
+                            egui::ScrollArea::vertical()
+                                .id_salt("viewport-test-resizable-body")
+                                .auto_shrink([false, false])
+                                .show(ui, |ui| {
+                                    for row in 0..80 {
+                                        ui.label(format!("Field {row}"));
+                                    }
+                                });
+                        });
+                }) {
+                    window_rect = Some(response.response.rect);
+                }
+            });
+            output.drop_without_applying_deltas();
+        }
+
+        let window = window_rect.expect("window rect was recorded");
+        let footer = footer_rect.expect("footer was recorded");
+        assert!(
+            viewport.contains_rect(window),
+            "window {window:?} must fit inside viewport {viewport:?}"
+        );
+        assert!(
+            window.contains_rect(footer),
+            "footer {footer:?} must stay inside window {window:?}"
+        );
+    }
+
+    #[test]
+    fn rendered_fixed_window_with_panels_and_inner_scroll_fits_viewport() {
+        let ctx = Context::default();
+        let viewport = viewport(320.0, 240.0);
+        let mut window_rect = None;
+        let mut footer_rect = None;
+
+        for _ in 0..3 {
+            let input = egui::RawInput {
+                screen_rect: Some(viewport),
+                ..Default::default()
+            };
+            let output = ctx.run_pass(input, |ctx| {
+                if let Some(response) = fit_fixed_window(
+                    Window::new("Palette")
+                        .title_bar(false)
+                        .collapsible(false)
+                        .resizable(false)
+                        .anchor(egui::Align2::CENTER_TOP, [0.0, 56.0]),
+                    ctx,
+                    [620.0, 420.0],
+                )
+                .show(ctx, |ui| {
+                    egui::Panel::bottom("viewport-test-fixed-footer")
+                        .frame(egui::Frame::NONE)
+                        .show(ui, |ui| {
+                            footer_rect = Some(ui.weak("Enter runs · Esc closes").rect);
+                        });
+                    egui::CentralPanel::default()
+                        .frame(egui::Frame::NONE)
+                        .show(ui, |ui| {
+                            egui::ScrollArea::both()
+                                .id_salt("viewport-test-fixed-body")
+                                .auto_shrink([false, false])
+                                .show(ui, |ui| {
+                                    for row in 0..80 {
+                                        ui.label(format!("Row {row}"));
+                                    }
+                                });
+                        });
+                }) {
+                    window_rect = Some(response.response.rect);
+                }
+            });
+            output.drop_without_applying_deltas();
+        }
+
+        let window = window_rect.expect("window rect was recorded");
+        let footer = footer_rect.expect("footer was recorded");
+        assert!(
+            viewport.contains_rect(window),
+            "window {window:?} must fit inside viewport {viewport:?}"
+        );
+        assert!(
+            window.contains_rect(footer),
+            "footer {footer:?} must stay inside window {window:?}"
         );
     }
 

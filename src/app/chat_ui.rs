@@ -137,7 +137,12 @@ impl App {
                     } else {
                         "Always allow this path"
                     };
-                    if ui.button("Always allow").on_hover_text(hover).clicked() {
+                    let label = if is_exec {
+                        "Always allow in this dir"
+                    } else {
+                        "Always allow this path"
+                    };
+                    if ui.button(label).on_hover_text(hover).clicked() {
                         decision = Some(PermissionDecision::AllowAlways);
                     }
                 }
