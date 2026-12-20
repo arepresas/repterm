@@ -29,6 +29,12 @@ const LIVE_TEST_TAIL_LINES: i32 = 400;
 const REMOTE_PROBE_INITIAL_DELAY: Duration = Duration::from_millis(800);
 const REMOTE_PROBE_RETRY_INTERVAL: Duration = Duration::from_millis(750);
 const REMOTE_PROBE_MAX_ATTEMPTS: u8 = 20;
+/// Wait before retrying a zsh hook fallback when the pane is busy or still
+/// starting before a prompt is visible.
+const ZSH_WRAPPER_RETRY_INTERVAL: Duration = Duration::from_secs(2);
+/// Maximum retries without either the wrapper-started marker or a visible
+/// prompt before installing the fallback hooks anyway.
+const ZSH_WRAPPER_MAX_STARTUP_RETRIES: u8 = 8;
 
 struct RunningTask {
     started: Instant,
@@ -101,6 +107,11 @@ pub struct Pane {
     last_input: Option<SystemTime>,
     badge: Option<TaskBadge>,
     event_path: Option<PathBuf>,
+    /// Private wrapper directory created for this pane when no event file
+    /// directory exists (bash with prompt hooks disabled).
+    setup_dir: Option<PathBuf>,
+    /// Pending verification of zsh spawn-time hooks with a PTY fallback.
+    pending_hooks: Option<PendingHookCheck>,
     event_offset: u64,
     event_buffer: MarkerBuffer,
     pub blocks: BlockStore,
@@ -243,6 +254,23 @@ impl Tabs {
                 }
             }
         }
+        let event_path = if prompt_hooks {
+            prepare_event_file(id)
+        } else {
+            None
+        };
+        let zdotdir_unset =
+            environment.is_some_and(|env| env.unset.iter().any(|key| key == "ZDOTDIR"));
+        let home_unset = environment.is_some_and(|env| env.unset.iter().any(|key| key == "HOME"));
+        let spawn_setup = prepare_spawn_setup(
+            &shell,
+            event_path.as_deref(),
+            &backend_env,
+            zdotdir_unset,
+            home_unset,
+        );
+        backend_env.extend(spawn_setup.env.clone());
+        launch_args.extend(spawn_setup.args.iter().cloned());
         let backend = TerminalBackend::new(
             id,
             ctx.clone(),
@@ -256,6 +284,7 @@ impl Tabs {
             },
         )
         .map_err(|err| {
+            cleanup_pane_files(event_path.as_deref(), spawn_setup.setup_dir.as_deref());
             Box::new(std::io::Error::new(
                 err.kind(),
                 format!("failed to spawn terminal backend: {err}"),
@@ -263,11 +292,6 @@ impl Tabs {
         })?;
 
         self.next_id += 1;
-        let event_path = if prompt_hooks {
-            prepare_event_file(id)
-        } else {
-            None
-        };
         let mut pane = Pane {
             backend,
             title: format!("shell {id}"),
@@ -288,6 +312,8 @@ impl Tabs {
             badge: None,
             notification_hooks: false,
             event_path: event_path.clone(),
+            setup_dir: spawn_setup.setup_dir.clone(),
+            pending_hooks: spawn_setup.pending_hooks.clone(),
             event_offset: 0,
             event_buffer: MarkerBuffer::default(),
             blocks: BlockStore::default(),
@@ -301,15 +327,21 @@ impl Tabs {
             block_jump_end: None,
             block_failures_open: None,
         };
-        if let Some(setup) = history_setup_command(&shell) {
-            pane.backend
-                .process_command(BackendCommand::Write(setup.into_bytes()));
-        }
-        if let Some(path) = event_path.as_deref() {
-            if let Some(setup) = notification_setup_command(&shell, path) {
-                pane.notification_hooks = true;
+        if spawn_setup.setup_at_spawn {
+            pane.notification_hooks = spawn_setup.hooks_at_spawn;
+        } else {
+            // Fallback only when spawn-time wrapper creation failed: typing
+            // the setup into the PTY makes the shell echo it above the prompt.
+            if let Some(setup) = history_setup_command(&shell) {
                 pane.backend
                     .process_command(BackendCommand::Write(setup.into_bytes()));
+            }
+            if let Some(path) = event_path.as_deref() {
+                if let Some(setup) = notification_setup_command(&shell, path) {
+                    pane.notification_hooks = true;
+                    pane.backend
+                        .process_command(BackendCommand::Write(setup.into_bytes()));
+                }
             }
         }
         Ok(pane)
@@ -375,6 +407,8 @@ impl Tabs {
             badge: None,
             notification_hooks: false,
             event_path,
+            setup_dir: None,
+            pending_hooks: None,
             event_offset: 0,
             event_buffer: MarkerBuffer::default(),
             blocks: BlockStore::default(),
@@ -547,9 +581,7 @@ impl Tabs {
     pub fn remove(&mut self, id: u64) {
         if let Some(tab) = self.entries.remove(&id) {
             for pane in &tab.panes {
-                if let Some(path) = pane.event_path.as_deref() {
-                    remove_event_file(path);
-                }
+                cleanup_pane_files(pane.event_path.as_deref(), pane.setup_dir.as_deref());
             }
         }
         self.active = select_active_after_removal(&self.ids(), id, self.active);
@@ -574,9 +606,7 @@ impl Tabs {
                 true
             } else {
                 let pane = tab.panes.remove(index);
-                if let Some(path) = pane.event_path.as_deref() {
-                    remove_event_file(path);
-                }
+                cleanup_pane_files(pane.event_path.as_deref(), pane.setup_dir.as_deref());
                 if !tab.layout.remove_pane(index) {
                     tab.layout = PaneTree::even_split(SplitAxis::Vertical, tab.panes.len());
                 }
@@ -589,9 +619,7 @@ impl Tabs {
         if remove_tab {
             if let Some(tab) = self.entries.remove(&tab_id) {
                 for pane in &tab.panes {
-                    if let Some(path) = pane.event_path.as_deref() {
-                        remove_event_file(path);
-                    }
+                    cleanup_pane_files(pane.event_path.as_deref(), pane.setup_dir.as_deref());
                 }
             }
             self.active = select_active_after_removal(&self.ids(), tab_id, self.active);
@@ -604,9 +632,7 @@ impl Tabs {
     pub fn clear(&mut self) {
         for tab in self.entries.values() {
             for pane in &tab.panes {
-                if let Some(path) = pane.event_path.as_deref() {
-                    remove_event_file(path);
-                }
+                cleanup_pane_files(pane.event_path.as_deref(), pane.setup_dir.as_deref());
             }
         }
         self.entries.clear();
@@ -801,6 +827,97 @@ impl Tabs {
             } else {
                 pane.probe_due = Some(now + REMOTE_PROBE_RETRY_INTERVAL);
                 next = Some(REMOTE_PROBE_RETRY_INTERVAL);
+            }
+        }
+        next
+    }
+
+    /// Verifies zsh panes whose spawn-time `ZDOTDIR` wrapper may have been
+    /// bypassed by `/etc/zshenv`. The ready marker makes hooks active. The
+    /// earlier started marker distinguishes a slow user `.zshrc` (wait for
+    /// hooks) from a bypassed wrapper, and fallback writes only once the
+    /// shell has reached a visible prompt (or startup retries are exhausted).
+    /// Returns how long until the next check.
+    pub fn pump_pending_hooks(&mut self, now: Instant) -> Option<Duration> {
+        let mut next: Option<Duration> = None;
+        let pane_ids: Vec<u64> = self
+            .entries
+            .values()
+            .flat_map(|tab| tab.panes.iter().map(|pane| pane.backend.id))
+            .collect();
+        for pane_id in pane_ids {
+            let Some(pane) = self.pane_mut(pane_id) else {
+                continue;
+            };
+            let Some(pending) = pane.pending_hooks.as_ref() else {
+                continue;
+            };
+            if !pane.running {
+                pane.pending_hooks = None;
+                continue;
+            }
+            let marker = pending.marker.clone();
+            let started = pending.started.clone();
+            let rc_started = pending.rc_started.clone();
+            let deadline = pending.deadline;
+            let retries = pending.retries;
+            if marker.is_file() {
+                pane.notification_hooks = true;
+                pane.pending_hooks = None;
+                continue;
+            }
+            if now < deadline {
+                let wait = deadline.saturating_duration_since(now);
+                next = Some(next.map_or(wait, |current| current.min(wait)));
+                continue;
+            }
+            let (prompt_visible, prompt_empty) = cursor_prompt_state(pane);
+            let alt_screen = pane
+                .backend
+                .last_content()
+                .terminal_mode
+                .contains(alacritty_terminal::term::TermMode::ALT_SCREEN);
+            let busy = pane.task.is_some() || alt_screen;
+            // Without hooks, finish markers never clear this flag. A bare
+            // prompt proves the user is not mid-typing, so a bypassed wrapper
+            // can proceed instead of deferring forever.
+            if prompt_empty && !busy {
+                pane.input_since_finish = false;
+            }
+            let state = PendingHookState {
+                wrapper_started: started.is_file(),
+                rc_started: rc_started.is_file(),
+                prompt_visible,
+                prompt_empty,
+                busy,
+                retries,
+            };
+            match pending_hook_step(now, deadline, state) {
+                PendingHookStep::Wait(wait) => {
+                    next = Some(next.map_or(wait, |current| current.min(wait)));
+                }
+                PendingHookStep::Retry => {
+                    let Some(mut pending) = pane.pending_hooks.take() else {
+                        continue;
+                    };
+                    let retry = ZSH_WRAPPER_RETRY_INTERVAL;
+                    pending.deadline = now + retry;
+                    pending.retries = pending.retries.saturating_add(1);
+                    pane.pending_hooks = Some(pending);
+                    next = Some(next.map_or(retry, |current| current.min(retry)));
+                }
+                PendingHookStep::Fallback => {
+                    let Some(pending) = pane.pending_hooks.take() else {
+                        continue;
+                    };
+                    if pending.marker.is_file() {
+                        pane.notification_hooks = true;
+                        continue;
+                    }
+                    pane.backend
+                        .process_command(BackendCommand::Write(pending.fallback.into_bytes()));
+                    pane.notification_hooks = true;
+                }
             }
         }
         next
@@ -1595,6 +1712,78 @@ impl Tabs {
 
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PendingHookStep {
+    Wait(Duration),
+    Retry,
+    Fallback,
+}
+
+/// Startup, prompt, and retry state evaluated by [`pending_hook_step`].
+struct PendingHookState {
+    wrapper_started: bool,
+    rc_started: bool,
+    prompt_visible: bool,
+    prompt_empty: bool,
+    busy: bool,
+    retries: u8,
+}
+
+/// Decides when a pending zsh hook check waits, retries, or types the PTY
+/// fallback. A starting wrapper gets time for slow user startup files; once
+/// `.zshrc` has begun, an early theme prompt still retries until hooks load
+/// or the `.zshrc` finishes. The prompt fallback only runs when `.zshrc` never
+/// began (a bypassed wrapper or a user config that disabled RCS), with a
+/// bounded startup window for unusual prompts.
+fn pending_hook_step(now: Instant, deadline: Instant, state: PendingHookState) -> PendingHookStep {
+    if now < deadline {
+        return PendingHookStep::Wait(deadline.saturating_duration_since(now));
+    }
+    if state.busy {
+        return PendingHookStep::Retry;
+    }
+    if state.rc_started {
+        // `.zshrc` is still running, even if the prompt is already visible
+        // (for example a theme's instant prompt). Wait for startup to finish.
+        return PendingHookStep::Retry;
+    }
+    if state.prompt_visible {
+        return if state.prompt_empty {
+            PendingHookStep::Fallback
+        } else {
+            PendingHookStep::Retry
+        };
+    }
+    if state.wrapper_started {
+        // Slow user startup files are still running; hooks will follow.
+        return PendingHookStep::Retry;
+    }
+    if state.retries < ZSH_WRAPPER_MAX_STARTUP_RETRIES {
+        PendingHookStep::Retry
+    } else {
+        PendingHookStep::Fallback
+    }
+}
+
+/// Returns whether the shell prompt is visible on the cursor row and whether
+/// the row has nothing typed after it. Prompt visibility uses cells before the
+/// cursor, while emptiness checks the full captured row so moving the cursor
+/// back to the prompt cannot hide a half-typed command.
+fn cursor_prompt_state(pane: &mut Pane) -> (bool, bool) {
+    let content = pane.backend.sync();
+    prompt_state(content)
+}
+
+fn prompt_state(content: &RenderableContent) -> (bool, bool) {
+    let line = prompt_line(content);
+    let prefix = line.prefix.trim_end();
+    let with_space = format!("{prefix} ");
+    let visible = crate::blocks::split_prompt(prefix).is_some()
+        || crate::blocks::split_prompt(&with_space).is_some();
+    let empty = crate::blocks::is_prompt_only_line(&line.text);
+    (visible, empty)
+}
+
 #[derive(Debug, PartialEq, Eq)]
 struct RestoredPane {
     cwd: Option<PathBuf>,
@@ -1676,7 +1865,7 @@ fn restore_transactional(
     let mut pending: Vec<(u64, Tab)> = Vec::new();
     // Every pane spawned during staging, including panes of a tab that is
     // still being built when a later spawn fails.
-    let mut staged_events: Vec<PathBuf> = Vec::new();
+    let mut staged_files: Vec<(Option<PathBuf>, Option<PathBuf>)> = Vec::new();
     let mut stage = || -> Result<(), BoxError> {
         for restored in restore_plan(workspace) {
             let mut panes = restored.panes.into_iter();
@@ -1684,9 +1873,7 @@ fn restore_transactional(
                 continue;
             };
             let mut pane = spawn(tabs, first.cwd, first.remote, prompt_hooks)?;
-            if let Some(path) = pane.event_path.clone() {
-                staged_events.push(path);
-            }
+            staged_files.push((pane.event_path.clone(), pane.setup_dir.clone()));
             if let Some(title) = first.title.filter(|_| pane.remote.is_none()) {
                 pane.title = title;
             }
@@ -1700,9 +1887,7 @@ fn restore_transactional(
             };
             for restored_pane in panes {
                 let mut pane = spawn(tabs, restored_pane.cwd, restored_pane.remote, prompt_hooks)?;
-                if let Some(path) = pane.event_path.clone() {
-                    staged_events.push(path);
-                }
+                staged_files.push((pane.event_path.clone(), pane.setup_dir.clone()));
                 if let Some(title) = restored_pane.title.filter(|_| pane.remote.is_none()) {
                     pane.title = title;
                 }
@@ -1715,9 +1900,7 @@ fn restore_transactional(
         }
         if pending.is_empty() {
             let pane = spawn(tabs, None, None, prompt_hooks)?;
-            if let Some(path) = pane.event_path.clone() {
-                staged_events.push(path);
-            }
+            staged_files.push((pane.event_path.clone(), pane.setup_dir.clone()));
             let id = pane.backend.id;
             pending.push((
                 id,
@@ -1733,8 +1916,8 @@ fn restore_transactional(
         Ok(())
     };
     if let Err(err) = stage() {
-        for path in &staged_events {
-            remove_event_file(path);
+        for (event_path, setup_dir) in &staged_files {
+            cleanup_pane_files(event_path.as_deref(), setup_dir.as_deref());
         }
         return Err(err);
     }

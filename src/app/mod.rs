@@ -209,12 +209,14 @@ impl App {
             .notify_threshold_secs
             .map(std::time::Duration::from_secs);
         let now = std::time::Instant::now();
+        let hook_delay = self.tabs.pump_pending_hooks(now);
         for task in self.tabs.poll_tasks(threshold, now) {
             self.notify_task(task);
         }
         // Marker probes wait for OpenSSH to finish any authentication prompt;
         // keep repainting until the next attempt while remote output is quiet.
-        if let Some(delay) = self.tabs.pump_remote_probes(now) {
+        let probe_delay = self.tabs.pump_remote_probes(now);
+        if let Some(delay) = [probe_delay, hook_delay].into_iter().flatten().min() {
             ctx.request_repaint_after(delay);
         }
         for command in self.tabs.take_recent_commands() {

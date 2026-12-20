@@ -1,8 +1,18 @@
 use super::Pane;
 use crate::notifications::{CommandMarker, MarkerBuffer};
+use crate::shell::{
+    bash_wrapper_rcfile, history_setup_command, notification_setup_command, shell_name,
+    zsh_wrapper_files, ZSH_WRAPPER_RC_STARTED_FILE, ZSH_WRAPPER_READY_FILE,
+    ZSH_WRAPPER_STARTED_FILE,
+};
+use std::collections::HashMap;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
+use std::time::{Duration, Instant, SystemTime};
+
+/// How long a zsh pane waits for the spawn-time wrapper to prove it loaded
+/// before typing the hook setup into the PTY as a fallback.
+const ZSH_WRAPPER_VERIFY_TIMEOUT: Duration = Duration::from_secs(2);
 
 pub(super) fn prepare_event_file(id: u64) -> Option<PathBuf> {
     let base = std::env::var_os("XDG_RUNTIME_DIR")
@@ -31,6 +41,164 @@ pub(super) fn prepare_event_file(id: u64) -> Option<PathBuf> {
         return None;
     }
     None
+}
+
+/// Shell startup setup prepared before the PTY process starts, so the hook
+/// commands load at shell startup instead of being typed into the terminal
+/// (where the shell echoes them above the first prompt).
+#[derive(Default)]
+pub(super) struct SpawnSetup {
+    pub args: Vec<String>,
+    pub env: HashMap<String, String>,
+    /// Private wrapper directory owned by the pane when there is no event
+    /// directory to place it in.
+    pub setup_dir: Option<PathBuf>,
+    /// History + hook setup are fully handled at spawn; skip the PTY writes.
+    pub setup_at_spawn: bool,
+    /// The OSC 133 hooks are active as soon as the pane is spawned.
+    pub hooks_at_spawn: bool,
+    /// A zsh wrapper still needs to prove it loaded before hooks are active.
+    pub pending_hooks: Option<PendingHookCheck>,
+}
+
+#[derive(Clone)]
+pub(super) struct PendingHookCheck {
+    /// Ready marker written after the hook setup has run.
+    pub marker: PathBuf,
+    /// Marker proving the wrapper entered shell startup, even while a slow
+    /// user `.zshenv` or `.zprofile` is still running.
+    pub started: PathBuf,
+    /// Marker proving `.zshrc` began running. While it exists without the
+    /// ready marker, an early prompt does not prove startup finished.
+    pub rc_started: PathBuf,
+    pub deadline: Instant,
+    pub fallback: String,
+    /// Startup or busy retries already spent waiting before falling back.
+    pub retries: u8,
+}
+
+pub(super) fn initial_zdotdir(
+    backend_env: &HashMap<String, String>,
+    home_unset: bool,
+) -> (PathBuf, bool) {
+    if let Some(value) = backend_env.get("ZDOTDIR") {
+        return (PathBuf::from(value), true);
+    } else if let Some(value) = std::env::var_os("ZDOTDIR") {
+        return (PathBuf::from(value), true);
+    }
+    if !home_unset {
+        if let Some(value) = backend_env.get("HOME") {
+            if !value.is_empty() {
+                return (PathBuf::from(value), false);
+            }
+        } else if let Some(value) = std::env::var_os("HOME").filter(|value| !value.is_empty()) {
+            return (PathBuf::from(value), false);
+        }
+    }
+    (PathBuf::new(), false)
+}
+
+fn bash_rcfile_dir(event_path: Option<&Path>) -> Option<(PathBuf, bool)> {
+    if let Some(dir) = event_path.and_then(|path| path.parent()) {
+        return Some((dir.to_path_buf(), false));
+    }
+    // No event file (prompt hooks off): the rcfile still needs a private
+    // directory, which the pane owns and removes on close.
+    let base = std::env::var_os("XDG_RUNTIME_DIR")
+        .map(PathBuf::from)
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or_else(std::env::temp_dir);
+    for _ in 0..8 {
+        let dir = base.join(format!(
+            "repterm-{}-{:016x}",
+            std::process::id(),
+            event_dir_suffix()
+        ));
+        match create_private_dir(&dir) {
+            Ok(()) => return Some((dir, true)),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(_) => return None,
+        }
+    }
+    None
+}
+
+/// Prepares spawn-time setup for a pane: zsh gets a wrapper `ZDOTDIR` dir,
+/// bash gets `--rcfile`, fish gets `-C`. On any failure the defaults are
+/// returned and the caller falls back to writing the setup to the PTY.
+pub(super) fn prepare_spawn_setup(
+    shell: &str,
+    event_path: Option<&Path>,
+    backend_env: &HashMap<String, String>,
+    zdotdir_unset: bool,
+    home_unset: bool,
+) -> SpawnSetup {
+    let mut setup = SpawnSetup::default();
+    match shell_name(shell) {
+        "bash" => {
+            let hooks = event_path.and_then(|path| notification_setup_command(shell, path));
+            let history = history_setup_command(shell);
+            let Some((dir, private)) = bash_rcfile_dir(event_path) else {
+                return setup;
+            };
+            let rcfile = dir.join("bashrc.repterm");
+            let contents = bash_wrapper_rcfile(history.as_deref(), hooks.as_deref());
+            if std::fs::write(&rcfile, contents).is_ok() {
+                setup.args = vec!["--rcfile".to_owned(), rcfile.to_string_lossy().into_owned()];
+                setup.setup_at_spawn = true;
+                setup.hooks_at_spawn = hooks.is_some();
+                if private {
+                    setup.setup_dir = Some(dir);
+                }
+            } else if private {
+                remove_setup_dir(&dir);
+            }
+        }
+        "zsh" => {
+            // A project environment may unset ZDOTDIR, which `env -u`
+            // applies after our injected environment. Let the PTY fallback
+            // install the hooks instead of reporting a wrapper that never
+            // loads.
+            if zdotdir_unset {
+                return setup;
+            }
+            let Some(path) = event_path else { return setup };
+            let Some(hooks) = notification_setup_command(shell, path) else {
+                return setup;
+            };
+            let Some(dir) = path.parent() else {
+                return setup;
+            };
+            let (initial, was_set) = initial_zdotdir(backend_env, home_unset);
+            let written = zsh_wrapper_files(dir, &initial, was_set, &hooks)
+                .iter()
+                .all(|(name, contents)| std::fs::write(dir.join(name), contents).is_ok());
+            if written {
+                setup
+                    .env
+                    .insert("ZDOTDIR".to_owned(), dir.to_string_lossy().into_owned());
+                setup.setup_at_spawn = true;
+                setup.pending_hooks = Some(PendingHookCheck {
+                    marker: dir.join(ZSH_WRAPPER_READY_FILE),
+                    started: dir.join(ZSH_WRAPPER_STARTED_FILE),
+                    rc_started: dir.join(ZSH_WRAPPER_RC_STARTED_FILE),
+                    deadline: Instant::now() + ZSH_WRAPPER_VERIFY_TIMEOUT,
+                    fallback: hooks,
+                    retries: 0,
+                });
+            }
+        }
+        "fish" => {
+            if let Some(hooks) = event_path.and_then(|path| notification_setup_command(shell, path))
+            {
+                setup.args = vec!["-C".to_owned(), hooks];
+                setup.setup_at_spawn = true;
+                setup.hooks_at_spawn = true;
+            }
+        }
+        _ => {}
+    }
+    setup
 }
 
 pub(super) fn event_dir_suffix() -> u64 {
@@ -88,10 +256,41 @@ pub(super) fn create_private_event_file(path: &Path) -> std::io::Result<()> {
     }
 }
 
+const WRAPPER_FILES: [&str; 7] = [
+    ".zshenv",
+    ".zprofile",
+    ".zshrc",
+    "bashrc.repterm",
+    ZSH_WRAPPER_READY_FILE,
+    ZSH_WRAPPER_STARTED_FILE,
+    ZSH_WRAPPER_RC_STARTED_FILE,
+];
+
+fn remove_wrapper_files(dir: &Path) {
+    for name in WRAPPER_FILES {
+        let _ = std::fs::remove_file(dir.join(name));
+    }
+}
+
 pub(super) fn remove_event_file(path: &Path) {
     let _ = std::fs::remove_file(path);
     if let Some(dir) = path.parent() {
+        remove_wrapper_files(dir);
         let _ = std::fs::remove_dir(dir);
+    }
+}
+
+pub(super) fn remove_setup_dir(dir: &Path) {
+    remove_wrapper_files(dir);
+    let _ = std::fs::remove_dir(dir);
+}
+
+pub(super) fn cleanup_pane_files(event_path: Option<&Path>, setup_dir: Option<&Path>) {
+    if let Some(path) = event_path {
+        remove_event_file(path);
+    }
+    if let Some(dir) = setup_dir {
+        remove_setup_dir(dir);
     }
 }
 

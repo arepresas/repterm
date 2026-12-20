@@ -60,21 +60,21 @@ pub(super) fn show(
     let bottom_line = top_line + screen_lines - 1;
 
     let mut action = None;
-    // Restored bookmarks have no grid coordinates, so give each one a distinct
-    // synthetic row instead of stacking them all on the first line.
-    let mut restored_slot = 0usize;
+    // Restored bookmarks have no grid coordinates. Pinning them to synthetic
+    // viewport rows left their dots stuck at the top while the terminal
+    // scrolled, so they get no gutter view; they stay in `pane.blocks`
+    // for persistence but anchor to no row.
     let views: Vec<BlockView> = pane
         .blocks
         .iter()
-        .filter_map(|block| {
-            let slot = (block.start_line.is_none() && block.end_line.is_none()).then(|| {
-                let slot = restored_slot;
-                restored_slot += 1;
-                slot
-            });
-            BlockView::new(block, top_line, bottom_line, slot)
-        })
+        .filter_map(|block| BlockView::new(block, top_line, bottom_line))
         .collect();
+    if views.is_empty() {
+        pane.block_hover = None;
+        pane.block_toolbar = None;
+        pane.block_failures_open = None;
+        return None;
+    }
 
     // Keep the toolbar reachable while the pointer is over it, otherwise pick
     // the newest block whose row range contains the pointer.
@@ -129,9 +129,7 @@ pub(super) fn show(
         if response.hovered() {
             pane.block_hover = Some(view.id);
         }
-        // Restored bookmarks have no grid row to scroll to; hovering still
-        // exposes their toolbar actions.
-        if response.clicked() && !view.restored {
+        if response.clicked() {
             return Some(BlockAction::Jump(view.id));
         }
         let color = status_color(view.status, theme);
@@ -156,7 +154,7 @@ pub(super) fn show(
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
         }
 
-        if !view.restored && view.collapsed && view.hidden_lines > 0 {
+        if view.collapsed && view.hidden_lines > 0 {
             let hidden_start = view.start_line + AUTO_COLLAPSE_LINES as i32;
             if hidden_start <= bottom_line {
                 let from = hidden_start.max(top_line);
@@ -568,7 +566,6 @@ struct BlockView {
     start_row: i32,
     end_row: i32,
     dot_row: i32,
-    restored: bool,
     status: BlockStatus,
     bookmarked: bool,
     collapsed: bool,
@@ -582,39 +579,24 @@ struct BlockView {
 }
 
 impl BlockView {
-    fn new(
-        block: &CommandBlock,
-        top_line: i32,
-        bottom_line: i32,
-        restored_slot: Option<usize>,
-    ) -> Option<Self> {
-        let (start, end, start_row, end_row, dot_row, restored) = if let Some(slot) = restored_slot
-        {
-            let row = slot as i32;
-            if row > bottom_line - top_line {
-                return None;
-            }
-            let line = top_line + row;
-            (line, line, row, row, row, true)
-        } else {
-            let start = block.start_line.or(block.end_line)?;
-            let end = block.end_line.unwrap_or(start).max(start);
-            let start_row = start - top_line;
-            let end_row = end - top_line;
-            if end_row < 0 || start_row > bottom_line - top_line {
-                return None;
-            }
-            let dot_line = start.clamp(top_line, bottom_line);
-            (start, end, start_row, end_row, dot_line - top_line, false)
-        };
+    fn new(block: &CommandBlock, top_line: i32, bottom_line: i32) -> Option<Self> {
+        // Restored bookmarks have neither grid line, so there is no row for
+        // a dot to scroll with; they render no gutter view at all.
+        let start = block.start_line.or(block.end_line)?;
+        let end = block.end_line.unwrap_or(start).max(start);
+        let start_row = start - top_line;
+        let end_row = end - top_line;
+        if end_row < 0 || start_row > bottom_line - top_line {
+            return None;
+        }
+        let dot_line = start.clamp(top_line, bottom_line);
         Some(Self {
             id: block.id,
             start_line: start,
             end_line: end,
             start_row,
             end_row,
-            dot_row,
-            restored,
+            dot_row: dot_line - top_line,
             status: block.status(),
             bookmarked: block.bookmarked,
             collapsed: block.collapsed,
@@ -739,7 +721,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn restored_bookmarks_get_distinct_rows() {
+    fn restored_bookmarks_have_no_gutter_view() {
         let block = CommandBlock {
             id: 1,
             command: "cargo test".to_owned(),
@@ -748,14 +730,19 @@ mod tests {
             ended_ms: Some(2),
             ..CommandBlock::default()
         };
-        let first = BlockView::new(&block, 0, 20, Some(0)).expect("bookmark should render");
-        let second = BlockView::new(&CommandBlock { id: 2, ..block }, 0, 20, Some(1))
-            .expect("second bookmark should render");
-        assert!(first.restored);
-        assert_eq!(first.dot_row, 0);
-        assert_eq!(second.dot_row, 1);
-        assert!(first.contains_row(0));
-        assert!(!first.contains_row(1));
-        assert!(second.contains_row(1));
+        // No grid lines: no synthetic row, so no dot stuck at the top.
+        assert!(BlockView::new(&block, 0, 20).is_none());
+
+        let live = CommandBlock {
+            id: 2,
+            start_line: Some(3),
+            end_line: Some(5),
+            ..block
+        };
+        let view = BlockView::new(&live, 0, 20).expect("live block should render");
+        assert_eq!(view.dot_row, 3);
+        assert!(view.contains_row(3));
+        assert!(view.contains_row(5));
+        assert!(!view.contains_row(6));
     }
 }
