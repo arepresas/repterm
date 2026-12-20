@@ -647,6 +647,7 @@ fn removing_event_file_cleans_wrapper_files_and_directory() {
         ".zshrc",
         ".repterm-ready",
         ".repterm-started",
+        ".repterm-rc-started",
     ] {
         std::fs::write(dir.join(name), "wrapper").unwrap();
     }
@@ -687,6 +688,7 @@ fn zsh_wrapper_uses_project_home() {
     assert!(!setup.hooks_at_spawn);
     let marker = path.parent().unwrap().join(".repterm-ready");
     let started = path.parent().unwrap().join(".repterm-started");
+    let rc_started = path.parent().unwrap().join(".repterm-rc-started");
     assert_eq!(
         setup.pending_hooks.as_ref().map(|pending| &pending.marker),
         Some(&marker)
@@ -695,12 +697,23 @@ fn zsh_wrapper_uses_project_home() {
         setup.pending_hooks.as_ref().map(|pending| &pending.started),
         Some(&started)
     );
+    assert_eq!(
+        setup
+            .pending_hooks
+            .as_ref()
+            .map(|pending| &pending.rc_started),
+        Some(&rc_started)
+    );
     let zshenv = std::fs::read_to_string(path.parent().unwrap().join(".zshenv")).unwrap();
     assert!(zshenv.contains("__repterm_initial_zdotdir='/project/home'"));
     assert!(zshenv.contains("__repterm_zdotdir_was_set=0"));
+    assert!(zshenv.contains("if [[ -o rcs ]]; then"));
     assert!(zshenv.contains(".repterm-started"));
     assert!(!zshenv.contains(".repterm-ready"));
     let zshrc = std::fs::read_to_string(path.parent().unwrap().join(".zshrc")).unwrap();
+    let rc_started_at = zshrc.find(".repterm-rc-started").unwrap();
+    let source_at = zshrc.find("source ").unwrap();
+    assert!(rc_started_at < source_at);
     let hooks_at = zshrc.find("precmd_functions").unwrap();
     let ready_at = zshrc.find(".repterm-ready").unwrap();
     assert!(hooks_at < ready_at);
@@ -730,6 +743,24 @@ fn zsh_wrapper_does_not_fall_back_to_parent_home_when_project_home_is_empty() {
     assert!(!was_set);
 }
 
+fn hook_state(
+    wrapper_started: bool,
+    rc_started: bool,
+    prompt_visible: bool,
+    prompt_empty: bool,
+    busy: bool,
+    retries: u8,
+) -> PendingHookState {
+    PendingHookState {
+        wrapper_started,
+        rc_started,
+        prompt_visible,
+        prompt_empty,
+        busy,
+        retries,
+    }
+}
+
 #[test]
 fn pending_hooks_wait_for_deadline_and_choose_retry_or_fallback() {
     let start = Instant::now();
@@ -740,54 +771,111 @@ fn pending_hooks_wait_for_deadline_and_choose_retry_or_fallback() {
         pending_hook_step(
             start + Duration::from_secs(1),
             deadline,
-            false,
-            false,
-            false,
-            false,
-            0,
+            hook_state(false, false, false, false, false, 0)
         ),
         PendingHookStep::Wait(Duration::from_secs(1))
     );
 
-    // A slow zsh wrapper startup never falls back while its .zshrc runs,
-    // even after many retries, because the wrapper-started marker exists.
+    // A slow zsh `.zshenv`/`.zprofile` startup never falls back while its
+    // wrapper-started marker exists and no prompt is visible.
     assert_eq!(
-        pending_hook_step(deadline, deadline, true, false, false, false, u8::MAX,),
+        pending_hook_step(
+            deadline,
+            deadline,
+            hook_state(true, false, false, false, false, u8::MAX)
+        ),
         PendingHookStep::Retry
+    );
+
+    // A slow `.zshrc` that exposes an early prompt (instant prompt) must
+    // still wait for hooks instead of injecting fallback setup mid-startup.
+    assert_eq!(
+        pending_hook_step(
+            deadline,
+            deadline,
+            hook_state(true, true, true, true, false, 0)
+        ),
+        PendingHookStep::Retry
+    );
+
+    // When `.zshrc` never runs (RCS disabled in `.zshenv`/`.zprofile`), a
+    // visible bare prompt installs the fallback after restoring ZDOTDIR.
+    assert_eq!(
+        pending_hook_step(
+            deadline,
+            deadline,
+            hook_state(true, false, true, true, false, 0)
+        ),
+        PendingHookStep::Fallback
     );
 
     // A bypassed wrapper with a visible bare prompt installs the fallback as
     // soon as the deadline expires, even if a key press set input_since_finish.
     assert_eq!(
-        pending_hook_step(deadline, deadline, false, true, true, false, 0),
+        pending_hook_step(
+            deadline,
+            deadline,
+            hook_state(false, false, true, true, false, 0)
+        ),
         PendingHookStep::Fallback
     );
     // A half-typed command or a full-screen app defers to avoid corrupting it.
     assert_eq!(
-        pending_hook_step(deadline, deadline, false, true, false, false, 0),
-        PendingHookStep::Retry
-    );
-    assert_eq!(
-        pending_hook_step(deadline, deadline, false, true, true, true, 0),
-        PendingHookStep::Retry
-    );
-    // No started marker and no recognized prompt still retries boundedly.
-    assert_eq!(
-        pending_hook_step(deadline, deadline, false, false, false, false, 0),
+        pending_hook_step(
+            deadline,
+            deadline,
+            hook_state(false, false, true, false, false, 0)
+        ),
         PendingHookStep::Retry
     );
     assert_eq!(
         pending_hook_step(
             deadline,
             deadline,
-            false,
-            false,
-            false,
-            false,
-            ZSH_WRAPPER_MAX_STARTUP_RETRIES,
+            hook_state(false, false, true, true, true, 0)
+        ),
+        PendingHookStep::Retry
+    );
+    // No started marker and no recognized prompt still retries boundedly.
+    assert_eq!(
+        pending_hook_step(
+            deadline,
+            deadline,
+            hook_state(false, false, false, false, false, 0)
+        ),
+        PendingHookStep::Retry
+    );
+    assert_eq!(
+        pending_hook_step(
+            deadline,
+            deadline,
+            hook_state(
+                false,
+                false,
+                false,
+                false,
+                false,
+                ZSH_WRAPPER_MAX_STARTUP_RETRIES
+            )
         ),
         PendingHookStep::Fallback
     );
+}
+
+#[test]
+fn prompt_state_uses_full_row_to_detect_partial_commands_right_of_cursor() {
+    let bare = grid_content("user@host:~/repo$ ");
+    assert_eq!(prompt_state(&bare), (true, true));
+
+    // Cursor moved back to the prompt position while "git status" remains on
+    // the right; the prefix still looks like a bare prompt, but the row does
+    // not. The fallback must not overwrite the half-typed command.
+    let partial = grid_content("user@host:~/repo$ git status\x1b[10D");
+    assert_eq!(partial.grid.cursor.point.column.0, 18);
+    assert_eq!(prompt_state(&partial), (true, false));
+
+    let plain_partial = grid_content("user@host:~/repo$ git status");
+    assert_eq!(prompt_state(&plain_partial), (true, false));
 }
 
 /// Builds renderable content by feeding text to a headless alacritty grid,

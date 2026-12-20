@@ -858,6 +858,7 @@ impl Tabs {
             }
             let marker = pending.marker.clone();
             let started = pending.started.clone();
+            let rc_started = pending.rc_started.clone();
             let deadline = pending.deadline;
             let retries = pending.retries;
             if marker.is_file() {
@@ -883,15 +884,15 @@ impl Tabs {
             if prompt_empty && !busy {
                 pane.input_since_finish = false;
             }
-            match pending_hook_step(
-                now,
-                deadline,
-                started.is_file(),
+            let state = PendingHookState {
+                wrapper_started: started.is_file(),
+                rc_started: rc_started.is_file(),
                 prompt_visible,
                 prompt_empty,
                 busy,
                 retries,
-            ) {
+            };
+            match pending_hook_step(now, deadline, state) {
                 PendingHookStep::Wait(wait) => {
                     next = Some(next.map_or(wait, |current| current.min(wait)));
                 }
@@ -1718,37 +1719,46 @@ enum PendingHookStep {
     Fallback,
 }
 
-/// Decides when a pending zsh hook check waits, retries, or types the PTY
-/// fallback. A wrapper that has started is given time for slow user startup
-/// files instead of injecting duplicate hooks; a bypassed wrapper waits for a
-/// visible prompt, with a bounded startup window for unusual prompts.
-fn pending_hook_step(
-    now: Instant,
-    deadline: Instant,
+/// Startup, prompt, and retry state evaluated by [`pending_hook_step`].
+struct PendingHookState {
     wrapper_started: bool,
+    rc_started: bool,
     prompt_visible: bool,
     prompt_empty: bool,
     busy: bool,
     retries: u8,
-) -> PendingHookStep {
+}
+
+/// Decides when a pending zsh hook check waits, retries, or types the PTY
+/// fallback. A starting wrapper gets time for slow user startup files; once
+/// `.zshrc` has begun, an early theme prompt still retries until hooks load
+/// or the `.zshrc` finishes. The prompt fallback only runs when `.zshrc` never
+/// began (a bypassed wrapper or a user config that disabled RCS), with a
+/// bounded startup window for unusual prompts.
+fn pending_hook_step(now: Instant, deadline: Instant, state: PendingHookState) -> PendingHookStep {
     if now < deadline {
         return PendingHookStep::Wait(deadline.saturating_duration_since(now));
     }
-    if busy {
+    if state.busy {
         return PendingHookStep::Retry;
     }
-    if prompt_visible {
-        return if prompt_empty {
+    if state.rc_started {
+        // `.zshrc` is still running, even if the prompt is already visible
+        // (for example a theme's instant prompt). Wait for startup to finish.
+        return PendingHookStep::Retry;
+    }
+    if state.prompt_visible {
+        return if state.prompt_empty {
             PendingHookStep::Fallback
         } else {
             PendingHookStep::Retry
         };
     }
-    if wrapper_started {
+    if state.wrapper_started {
         // Slow user startup files are still running; hooks will follow.
         return PendingHookStep::Retry;
     }
-    if retries < ZSH_WRAPPER_MAX_STARTUP_RETRIES {
+    if state.retries < ZSH_WRAPPER_MAX_STARTUP_RETRIES {
         PendingHookStep::Retry
     } else {
         PendingHookStep::Fallback
@@ -1756,16 +1766,21 @@ fn pending_hook_step(
 }
 
 /// Returns whether the shell prompt is visible on the cursor row and whether
-/// nothing is typed after it. Reads only cells left of the cursor so a right
-/// prompt does not look like partial input.
+/// the row has nothing typed after it. Prompt visibility uses cells before the
+/// cursor, while emptiness checks the full captured row so moving the cursor
+/// back to the prompt cannot hide a half-typed command.
 fn cursor_prompt_state(pane: &mut Pane) -> (bool, bool) {
     let content = pane.backend.sync();
+    prompt_state(content)
+}
+
+fn prompt_state(content: &RenderableContent) -> (bool, bool) {
     let line = prompt_line(content);
     let prefix = line.prefix.trim_end();
     let with_space = format!("{prefix} ");
     let visible = crate::blocks::split_prompt(prefix).is_some()
         || crate::blocks::split_prompt(&with_space).is_some();
-    let empty = crate::blocks::is_prompt_only_line(prefix);
+    let empty = crate::blocks::is_prompt_only_line(&line.text);
     (visible, empty)
 }
 
