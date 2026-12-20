@@ -412,15 +412,18 @@ impl App {
                         .filter(|block| block.failed())
                         .map(explain_prompt)
                 });
-                let busy = self.chat().rx.is_some()
-                    || self.chat().running_exec.is_some()
-                    || self.chat().pending_exec.is_some();
+                let Some(tab_id) = self.tabs.active() else {
+                    return;
+                };
+                let busy = self.chat_for_tab(tab_id).rx.is_some()
+                    || self.chat_for_tab(tab_id).running_exec.is_some()
+                    || self.chat_for_tab(tab_id).pending_exec.is_some();
                 if busy {
                     log::warn!("command block explain skipped while chat is busy");
                     return;
                 }
                 if let Some(prompt) = prompt {
-                    self.chat_mut().input = prompt;
+                    self.chat_for_tab_mut(tab_id).input = prompt;
                     self.open_chat(ctx);
                     self.send_chat(ctx, true);
                 }
@@ -481,14 +484,18 @@ impl App {
             return;
         }
         if self.settings.agent_exec {
+            let Some(tab_id) = self.tabs.active() else {
+                return;
+            };
             // Same busy guard as run_after_policy: never start a non-tool
             // exec (or overwrite pending_exec) while a chat turn is active.
-            if self.chat().rx.is_some()
-                || self.chat().turn.is_some()
-                || self.chat().running_exec.is_some()
-                || self.chat().pending_exec.is_some()
+            if self.chat_for_tab(tab_id).rx.is_some()
+                || self.chat_for_tab(tab_id).turn.is_some()
+                || self.chat_for_tab(tab_id).running_exec.is_some()
+                || self.chat_for_tab(tab_id).pending_exec.is_some()
             {
-                self.chat_mut().error = Some("Wait for the current chat turn to finish".to_owned());
+                self.chat_for_tab_mut(tab_id).error =
+                    Some("Wait for the current chat turn to finish".to_owned());
                 ctx.request_repaint();
                 return;
             }
@@ -511,7 +518,7 @@ impl App {
                     }
                 }
                 ExecDecision::Prompt => {
-                    self.chat_mut().pending_exec = Some(PendingExec {
+                    self.chat_for_tab_mut(tab_id).pending_exec = Some(PendingExec {
                         command: command.to_owned(),
                         cwd,
                         pane_id,

@@ -466,7 +466,9 @@ impl App {
         if let Some(id) = block_id {
             self.apply_block_action(pane_id, BlockAction::Explain(id), ctx);
         } else {
-            self.chat_mut().error = Some("No failed command to explain".to_owned());
+            if let Some(chat) = self.chat_mut() {
+                chat.error = Some("No failed command to explain".to_owned());
+            }
             self.open_chat(ctx);
         }
     }
@@ -512,9 +514,11 @@ impl App {
             PaletteAction::ExplainLastError => self.explain_last_error(ctx),
             PaletteAction::GenerateCommitMessage => {
                 self.open_chat(ctx);
-                if self.chat().input.trim().is_empty() {
-                    self.chat_mut().input = COMMIT_MESSAGE_PROMPT.to_owned();
-                    self.send_chat(ctx, true);
+                if let Some(tab_id) = self.tabs.active() {
+                    if self.chat_for_tab(tab_id).input.trim().is_empty() {
+                        self.chat_for_tab_mut(tab_id).input = COMMIT_MESSAGE_PROMPT.to_owned();
+                        self.send_chat(ctx, true);
+                    }
                 }
             }
             PaletteAction::OpenSettings => self.open_settings(ctx),

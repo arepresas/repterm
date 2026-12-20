@@ -290,6 +290,7 @@ impl eframe::App for App {
             self.git_jobs.shutdown();
             self.tabs.clear();
             self.chats.clear();
+            return;
         }
         self.show_crash_banner(ui);
         self.show_session_notice(ui);
@@ -316,17 +317,22 @@ impl eframe::App for App {
         // changes panes while the card is open, deny it instead of running the
         // command in a different directory. Approvals in other tabs stay with
         // those tabs and are never inspected from here.
-        let pending_exec_orphaned = self.chat().pending_exec.as_ref().is_some_and(|pending| {
-            !self.tabs.has_pane(pending.pane_id)
-                || self.tabs.tab_for_pane(pending.pane_id) != self.tabs.active()
-                || self.tabs.active_pane_id() != Some(pending.pane_id)
-        });
+        let pending_exec_orphaned = self
+            .chat()
+            .and_then(|chat| chat.pending_exec.as_ref())
+            .is_some_and(|pending| {
+                !self.tabs.has_pane(pending.pane_id)
+                    || self.tabs.tab_for_pane(pending.pane_id) != self.tabs.active()
+                    || self.tabs.active_pane_id() != Some(pending.pane_id)
+            });
         if pending_exec_orphaned {
             self.deny_pending_exec(ctx);
         }
 
-        let pending_exec = self.chat().pending_exec.is_some();
-        let permission_pending = permission_pending(self.chat().turn.as_ref()) || pending_exec;
+        let pending_exec = self.chat().is_some_and(|chat| chat.pending_exec.is_some());
+        let permission_pending = self.chat().is_some_and(|chat| {
+            permission_pending(chat.turn.as_ref()) || chat.pending_exec.is_some()
+        });
         let command_preview_pending = self.pending_command_preview.is_some();
         let pending_close = self.pending_close_pane.is_some() || self.recording_review.is_some();
         let workflow_preview_open = self.workflow_preview.is_some();

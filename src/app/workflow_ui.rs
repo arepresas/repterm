@@ -13,20 +13,28 @@ pub(super) struct WorkflowPreview {
 }
 
 impl App {
-    pub(super) fn open_workflow_preview(
-        &mut self,
+    fn preview_for_tab(
+        &self,
+        tab_id: u64,
         workflow: Workflow,
-        provided: Option<BTreeMap<String, String>>,
-        ctx: &egui::Context,
-    ) {
-        let values = workflow.initial_values(provided.as_ref());
-        let pane_id = self.tabs.active_pane_id();
-        self.workflow_preview = Some(WorkflowPreview {
+        provided: Option<&BTreeMap<String, String>>,
+    ) -> WorkflowPreview {
+        let values = workflow.initial_values(provided);
+        let pane_id = self
+            .tabs
+            .tab(tab_id)
+            .and_then(|tab| tab.panes.get(tab.active_pane))
+            .map(|pane| pane.backend.id);
+        WorkflowPreview {
             workflow,
             values,
             pane_id,
             error: None,
-        });
+        }
+    }
+
+    fn install_workflow_preview(&mut self, preview: WorkflowPreview, ctx: &egui::Context) {
+        self.workflow_preview = Some(preview);
         self.palette.open = false;
         self.history.palette.open = false;
         self.picker = None;
@@ -34,7 +42,46 @@ impl App {
         ctx.request_repaint();
     }
 
+    fn queue_or_open_workflow_preview(
+        &mut self,
+        tab_id: u64,
+        preview: WorkflowPreview,
+        ctx: &egui::Context,
+    ) {
+        if self.tabs.active() == Some(tab_id) {
+            self.clear_inline_agent_output_for_tab(tab_id);
+            self.install_workflow_preview(preview, ctx);
+        } else if let Some(chat) = self.chats.get_mut(tab_id) {
+            chat.pending_workflow_preview = Some(preview);
+        }
+    }
+
+    pub(super) fn open_workflow_preview(
+        &mut self,
+        workflow: Workflow,
+        provided: Option<BTreeMap<String, String>>,
+        ctx: &egui::Context,
+    ) {
+        let Some(tab_id) = self.tabs.active() else {
+            return;
+        };
+        let preview = self.preview_for_tab(tab_id, workflow, provided.as_ref());
+        self.install_workflow_preview(preview, ctx);
+    }
+
     pub(super) fn show_workflow_preview(&mut self, ctx: &egui::Context) {
+        if self.workflow_preview.is_none() {
+            if let Some(tab_id) = self.tabs.active() {
+                let pending = self
+                    .chats
+                    .get_mut(tab_id)
+                    .and_then(|chat| chat.pending_workflow_preview.take());
+                if let Some(preview) = pending {
+                    self.clear_inline_agent_output_for_tab(tab_id);
+                    self.install_workflow_preview(preview, ctx);
+                }
+            }
+        }
         let Some(mut preview) = self.workflow_preview.take() else {
             return;
         };
@@ -253,6 +300,9 @@ impl App {
     }
 
     pub(super) fn start_workflow_fill(&mut self, name: &str, ctx: &egui::Context) {
+        let Some(tab_id) = self.tabs.active() else {
+            return;
+        };
         self.workflows = workflows::load_all();
         let Some(workflow) = self
             .workflows
@@ -260,34 +310,40 @@ impl App {
             .find(|workflow| workflow.name == name)
             .cloned()
         else {
-            let chat = self.chat_mut();
+            let chat = self.chat_for_tab_mut(tab_id);
             chat.error = Some(format!("Workflow not found: {name}"));
             chat.input.clear();
             ctx.request_repaint();
             return;
         };
-        self.chat_mut().input.clear();
+        self.chat_for_tab_mut(tab_id).input.clear();
         if workflow.placeholders().is_empty() {
-            self.chat_mut().pending_workflow = None;
-            self.clear_inline_agent_output();
-            self.open_workflow_preview(workflow, None, ctx);
+            self.chat_for_tab_mut(tab_id).pending_workflow = None;
+            let preview = self.preview_for_tab(tab_id, workflow, None);
+            self.clear_inline_agent_output_for_tab(tab_id);
+            self.install_workflow_preview(preview, ctx);
             return;
         }
         let prompt = workflow.fill_prompt();
         {
-            let chat = self.chat_mut();
+            let chat = self.chat_for_tab_mut(tab_id);
             chat.pending_workflow = Some(workflow);
             chat.input = prompt;
         }
         let focus_composer = self.tabs.chat_open();
         self.send_chat(ctx, focus_composer);
-        if self.chat().rx.is_none() {
-            self.chat_mut().pending_workflow = None;
+        if self.chat_for_tab(tab_id).rx.is_none() {
+            self.chat_for_tab_mut(tab_id).pending_workflow = None;
         }
     }
 
-    fn clear_inline_agent_output(&mut self) {
-        if self.inline_agent_open {
+    fn clear_inline_agent_output_for_tab(&mut self, tab_id: u64) {
+        if self.inline_agent_open
+            && self
+                .agent_pane
+                .and_then(|pane| self.tabs.tab_for_pane(pane))
+                == Some(tab_id)
+        {
             self.agent_output_committed = true;
             self.inline_agent_open = false;
             self.agent_conversation = false;
@@ -329,9 +385,10 @@ impl App {
             }
         };
         // The assistant response is data for the preview, not something to
-        // replay into the terminal scrollback.
-        self.clear_inline_agent_output();
-        self.open_workflow_preview(workflow, Some(values), ctx);
+        // replay into the terminal scrollback. A background completion queues
+        // its preview for that tab instead of changing the active tab's UI.
+        let preview = self.preview_for_tab(tab_id, workflow, Some(&values));
+        self.queue_or_open_workflow_preview(tab_id, preview, ctx);
     }
 }
 

@@ -51,7 +51,9 @@ impl App {
         let recording = self.recording_indicator();
         let agent = self
             .chat()
-            .agent_progress(std::time::Instant::now(), self.settings.max_tool_rounds())
+            .and_then(|chat| {
+                chat.agent_progress(std::time::Instant::now(), self.settings.max_tool_rounds())
+            })
             .map(|progress| format!("AI {}", progress.compact()));
         let model = self.tabs.chat_open().then(|| {
             if self.settings.model.trim().is_empty() {

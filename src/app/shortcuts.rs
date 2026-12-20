@@ -18,10 +18,13 @@ pub(super) struct TerminalShortcuts {
 
 impl App {
     pub(super) fn palette_available(&self) -> bool {
+        let (reply_pending, turn_pending) = self.chat().map_or((false, false), |chat| {
+            (chat.rx.is_some(), chat.turn.is_some())
+        });
         palette_available(
             self.crash_snapshot.is_some(),
-            self.chat().rx.is_some(),
-            self.chat().turn.is_some(),
+            reply_pending,
+            turn_pending,
             self.inline_agent_open,
             self.agent_conversation,
             self.settings_open,
@@ -225,11 +228,12 @@ impl App {
             && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
         {
             exit_agent = true;
-            if self.chat().rx.is_some()
-                || self.chat().turn.is_some()
-                || self.chat().running_exec.is_some()
-                || self.chat().pending_exec.is_some()
-            {
+            if self.chat().is_some_and(|chat| {
+                chat.rx.is_some()
+                    || chat.turn.is_some()
+                    || chat.running_exec.is_some()
+                    || chat.pending_exec.is_some()
+            }) {
                 self.cancel_chat(ctx);
             }
             self.commit_agent_output();
@@ -263,9 +267,9 @@ impl App {
             && !project_env_open
             && !system_open
             && !pending_close
-            && (self.chat().rx.is_some()
-                || self.chat().turn.is_some()
-                || self.chat().running_exec.is_some())
+            && self.chat().is_some_and(|chat| {
+                chat.rx.is_some() || chat.turn.is_some() || chat.running_exec.is_some()
+            })
             && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
         {
             self.cancel_chat(ctx);

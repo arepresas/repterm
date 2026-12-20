@@ -222,9 +222,12 @@ impl App {
     }
 
     fn ask_about_problem(&mut self, problem: &Problem, ctx: &egui::Context) {
-        if self.chat().rx.is_some()
-            || self.chat().running_exec.is_some()
-            || self.chat().pending_exec.is_some()
+        let Some(tab_id) = self.tabs.active() else {
+            return;
+        };
+        if self.chat_for_tab(tab_id).rx.is_some()
+            || self.chat_for_tab(tab_id).running_exec.is_some()
+            || self.chat_for_tab(tab_id).pending_exec.is_some()
         {
             log::warn!("diagnostic ask skipped while chat is busy");
             return;
@@ -250,7 +253,7 @@ impl App {
             problem.cwd.as_deref(),
             context.as_deref(),
         );
-        self.chat_mut().input = prompt;
+        self.chat_for_tab_mut(tab_id).input = prompt;
         self.open_chat(ctx);
         self.send_chat(ctx, true);
     }

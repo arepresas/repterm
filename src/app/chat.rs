@@ -9,10 +9,11 @@ use crate::exec::{self, ExecDecision, ExecPolicy};
 use crate::llm::{build_messages_with_exec, ChatMessage, LlmClient, Role, StreamUpdate};
 use crate::shell::history_entry_text;
 use crate::tools::{
-    exec_tool_definition, tool_definitions, ToolCall, ToolOutcome, ToolReply, ToolWorker,
+    exec_tool_definition, tool_definitions, PermissionKey, ToolCall, ToolName, ToolOutcome,
+    ToolReply, ToolWorker,
 };
 use egui_term::BackendCommand;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Receiver;
@@ -36,6 +37,9 @@ pub struct ChatState {
     pub pending_advance_since: Option<std::time::Instant>,
     /// Set while the assistant is filling workflow parameters from repo state.
     pub pending_workflow: Option<crate::workflows::Workflow>,
+    /// Parsed workflow preview produced in the background, shown when its tab
+    /// becomes active instead of mutating another tab's UI state.
+    pub(super) pending_workflow_preview: Option<super::workflow_ui::WorkflowPreview>,
     /// Start of the current busy turn and the last observable activity, used
     /// for the live progress indicator and stall detection.
     pub busy_started: Option<Instant>,
@@ -60,6 +64,7 @@ impl ChatState {
             pending_advance: false,
             pending_advance_since: None,
             pending_workflow: None,
+            pending_workflow_preview: None,
             busy_started: None,
             last_activity: None,
         }
@@ -462,14 +467,14 @@ impl App {
         self.chats.ensure_tabs(&ids);
     }
 
-    pub(super) fn chat(&self) -> &ChatState {
-        let id = self.tabs.active().expect("active tab");
-        self.chats.get(id).expect("active tab has chat state")
+    pub(super) fn chat(&self) -> Option<&ChatState> {
+        let id = self.tabs.active()?;
+        self.chats.get(id)
     }
 
-    pub(super) fn chat_mut(&mut self) -> &mut ChatState {
-        let id = self.tabs.active().expect("active tab");
-        self.chats.get_mut(id).expect("active tab has chat state")
+    pub(super) fn chat_mut(&mut self) -> Option<&mut ChatState> {
+        let id = self.tabs.active()?;
+        self.chats.get_mut(id)
     }
 
     pub(super) fn chat_for_tab(&self, tab_id: u64) -> &ChatState {
@@ -506,8 +511,21 @@ impl App {
         }
         self.allowed_tools_raw = raw;
         self.allowed_tools_tab = tab;
+        self.allowed_tools.retain(|key| key.tool == ToolName::Exec);
+    }
+
+    /// Session path grants only apply to the active tab and directory that
+    /// produced them. Exec command grants stay process-wide, and background
+    /// tabs must not borrow path grants approved in another tab.
+    pub(super) fn grants_for_tab(&self, tab_id: u64) -> HashSet<PermissionKey> {
+        let path_grants_apply = self.tabs.active() == Some(tab_id)
+            && self.allowed_tools_tab == Some(tab_id)
+            && self.allowed_tools_raw == self.cwd_for_tab(tab_id).map(std::path::PathBuf::from);
         self.allowed_tools
-            .retain(|key| key.tool == crate::tools::ToolName::Exec);
+            .iter()
+            .filter(|key| key.tool == ToolName::Exec || path_grants_apply)
+            .cloned()
+            .collect()
     }
 
     pub(super) fn open_chat(&mut self, ctx: &egui::Context) {
@@ -520,11 +538,12 @@ impl App {
     }
 
     pub(super) fn close_chat(&mut self, ctx: &egui::Context) {
-        if self.chat().turn.is_some()
-            || self.chat().rx.is_some()
-            || self.chat().running_exec.is_some()
-            || self.chat().pending_exec.is_some()
-        {
+        if self.chat().is_some_and(|chat| {
+            chat.turn.is_some()
+                || chat.rx.is_some()
+                || chat.running_exec.is_some()
+                || chat.pending_exec.is_some()
+        }) {
             self.cancel_chat(ctx);
         }
         self.tabs.set_chat_open(false);
@@ -777,11 +796,12 @@ impl App {
         };
         self.chat_for_tab_mut(tab_id).note_activity(Instant::now());
         let policy = ExecPolicy::from_config(&self.settings.exec_allowlist);
+        let allowed = self.grants_for_tab(tab_id);
         loop {
             if turn.next >= turn.calls.len() {
                 break;
             }
-            match next_tool_action_with_policy(&turn, &self.allowed_tools, &policy) {
+            match next_tool_action_with_policy(&turn, &allowed, &policy) {
                 ToolAction::Execute {
                     call,
                     grant,
@@ -1001,6 +1021,7 @@ impl App {
                 }
             }
         }
+        self.expire_tool_grants();
         apply_permission(&mut turn, &mut self.allowed_tools, decision);
         self.chat_for_tab_mut(tab_id).turn = Some(turn);
         self.advance_tools_for_tab(tab_id, ctx);
@@ -1186,7 +1207,10 @@ impl App {
     }
 
     pub(super) fn commit_agent_output(&mut self) {
-        let Some(tab_id) = self.tabs.active() else {
+        let Some(tab_id) = self
+            .agent_pane
+            .and_then(|pane| self.tabs.tab_for_pane(pane))
+        else {
             return;
         };
         let (streaming, turn_pending) = {
