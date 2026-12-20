@@ -348,16 +348,13 @@ impl LiveSessionHost {
                 LiveSessionError::CommandFailed(format!("could not run tmux: {error}"))
             })?;
         if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr).to_ascii_lowercase();
-            if stderr.contains("no server running")
-                || stderr.contains("no sessions")
-                || stderr.contains("no such file")
-            {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            if list_failure_means_missing(&stderr) {
                 return Ok(LiveSessionState::Missing);
             }
             return Err(LiveSessionError::CommandFailed(format!(
                 "list-sessions failed: {}",
-                String::from_utf8_lossy(&output.stderr).trim()
+                stderr.trim()
             )));
         }
         let stdout = String::from_utf8_lossy(&output.stdout);
@@ -663,6 +660,21 @@ fn resolve_binary(name: &str, fallback: &str) -> PathBuf {
     }
 }
 
+/// tmux reports these when the server or the requested session is gone.
+/// `server exited unexpectedly` is the race after the last session is killed:
+/// the server shuts down while `list-sessions` is still connecting.
+fn list_failure_means_missing(stderr: &str) -> bool {
+    let stderr = stderr.to_ascii_lowercase();
+    [
+        "no server running",
+        "no sessions",
+        "no such file",
+        "server exited unexpectedly",
+    ]
+    .iter()
+    .any(|marker| stderr.contains(marker))
+}
+
 /// Parses `list-sessions -F '#{session_name}\t#{session_attached}'` output.
 pub fn parse_session_list(
     output: &str,
@@ -945,6 +957,17 @@ mod tests {
     }
 
     #[cfg(unix)]
+    #[test]
+    fn list_failures_are_missing_only_for_gone_servers() {
+        assert!(list_failure_means_missing("no server running on /tmp/x"));
+        assert!(list_failure_means_missing(
+            "error connecting to /tmp/x (No such file or directory)"
+        ));
+        assert!(list_failure_means_missing("server exited unexpectedly"));
+        assert!(!list_failure_means_missing("unknown option -- bad"));
+        assert!(!list_failure_means_missing("permission denied"));
+    }
+
     fn temp_base(name: &str) -> PathBuf {
         let path = std::env::temp_dir().join(format!(
             "repterm-live-session-{}-{}",
