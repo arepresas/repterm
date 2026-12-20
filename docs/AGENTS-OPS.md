@@ -274,15 +274,15 @@ filter will never claim it. If the failure comment itself cannot be recorded,
 the helper parks the issue as `agent:stuck`/`stuck` instead: without the
 marker line the attempt consumes no budget, so it must not be retried.
 
-The helper ships in this repository, but it has no effect until a maintainer
-applies the following workflow changes. Until then the resolve job's
-`fail_issue` still returns the issue to `Todo` unconditionally, so keep the PR
-body at `Refs #112` (not `Fixes #112`) and do not close issue #112 on the
-strength of this PR alone. The workflow YAML is maintainer-owned because agents
-cannot edit `.github/workflows/*`. Merge the helper to `main` before wiring it,
-because `agent-todo` restores `scripts/agent/` from the pre-agent base SHA.
+The helper ships in this repository and is wired into `agent-todo`: the
+resolve job's `fail_issue`, its no-changes branch, and the publish step's
+`fail_issue` all call it (below), so the cap applies in the workflow. The
+workflow YAML is maintainer-owned because agents cannot edit
+`.github/workflows/*`. The helper is on `main`, which it must be before the
+wiring takes effect, because `agent-todo` restores `scripts/agent/` from the
+pre-agent base SHA.
 
-Replace the body of the resolve job's `fail_issue`:
+The resolve job's `fail_issue` is:
 
 ```yaml
 fail_issue() {
@@ -294,18 +294,17 @@ fail_issue() {
 }
 ```
 
-Also route the resolve job's no-changes branch (the `git diff --cached --quiet`
-case that currently comments, sets status `Todo`, and removes labels) through
-the helper directly with a reason such as `produced no changes`, then
-`continue` so one no-changes issue does not abort the rest of the resolve
+The resolve job's no-changes branch (the `git diff --cached --quiet` case)
+also routes through the helper directly with the reason `produced no changes`,
+then `continue`s so one no-changes issue does not abort the rest of the resolve
 queue. Append `|| true` to the helper call, like the publish path: `fail`
 exits 1 on the parked, status, and repro-failure paths, and the resolve step
 runs under `set -e`. Do not route it through `fail_issue`: that helper ends
 with `exit 1`, which would abort the queue. Otherwise a non-bug issue that
 repeatedly yields no changes bypasses the counter and requeues forever.
 
-Also route the publish job's `fail_issue`, which returns the issue to `Todo`
-after a push failure, through the same helper. Keep `FAILED=1` so the rest of
+The publish step's `fail_issue`, which returns the issue to `Todo` after a
+push failure, routes through the same helper. It keeps `FAILED=1` so the rest of
 the publish queue still runs. The helper adds the standard marker, so publish
 failures consume the same budget and cannot loop forever:
 
@@ -328,16 +327,16 @@ write; the job's `actions: write` permission only covers `GITHUB_TOKEN`, so
 `gh workflow run` from the publish helper still needs the PAT scope (or that
 call must dispatch with `GITHUB_TOKEN`).
 
-Add `actions: write` to the resolve job permissions (and to the publish job if
-its `fail_issue` is wired) to make the immediate dispatch work. Without it,
+The resolve job carries `actions: write` (the publish step runs in the same
+job) to make the immediate dispatch work. Without it,
 `gh workflow run` returns a permission error; the helper logs a warning and
 leaves the issue in `Todo`, so the existing 15-minute schedule remains the
 fallback (subject to the dropped slots in #103). No new secret is required: the
 dispatch uses the job's existing `GH_TOKEN`.
 
-Give the model run its own 45-minute cap so a hung agent still leaves time for
-this bookkeeping inside the 60-minute job. Wrap the existing `opencode`
-invocation; do not add an early `fail_issue` on the timeout path:
+The model run has its own 45-minute cap so a hung agent still leaves time for
+this bookkeeping inside the 60-minute job. The existing `opencode` invocation
+is wrapped; no early `fail_issue` is added on the timeout path:
 
 ```yaml
 OPENCODE_RC=0
