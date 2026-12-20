@@ -1,8 +1,14 @@
 use super::{
-    bang_command, command_target, grants_expired, is_bare_bang, pending_context_is_stale,
-    permission_is_stale, should_commit_agent_output,
+    audit_pending_approval, bang_command, cancel_pending_exec, cancel_running_exec, command_target,
+    grants_expired, is_bare_bang, pending_context_is_stale, permission_is_stale,
+    should_commit_agent_output, ChatState,
 };
-use crate::app::exec_run::extract_exec_output;
+#[cfg(unix)]
+use crate::app::exec_run::test_running_exec;
+use crate::app::exec_run::{extract_exec_output, PendingExec};
+use crate::app::tools_turn::{settle_tool_turn, PermissionRequest, ToolTurn};
+use crate::tools::{PermissionKey, ToolCall, ToolName};
+use std::collections::HashSet;
 use std::path::Path;
 #[test]
 fn pending_tool_turn_blocks_inline_commit() {
@@ -116,6 +122,92 @@ fn pending_fs_results_are_stale_after_tab_or_directory_changes() {
         Some(1),
         Some(repo)
     ));
+}
+
+#[cfg(unix)]
+#[test]
+fn cancelling_a_running_exec_clears_state_without_touching_terminal() {
+    let root = std::env::temp_dir().join(format!("repterm-cancel-run-{}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    let cwd = std::fs::canonicalize(&root).unwrap();
+    let call = ToolCall {
+        id: "exec-1".into(),
+        name: "exec".into(),
+        arguments: r#"{"cmd":"sleep 30","reason":"test"}"#.into(),
+    };
+    let mut chat = ChatState::new();
+    chat.turn = Some(ToolTurn {
+        tab_id: 1,
+        pane_id: 1,
+        cwd: cwd.clone(),
+        round: 1,
+        calls: vec![call],
+        outcomes: Vec::new(),
+        next: 1,
+        permission: None,
+        once_allowed: HashSet::new(),
+        stopped: false,
+    });
+    chat.running_exec = Some(test_running_exec("sleep 30", &cwd, true));
+    let allowlist = vec!["ls".to_owned()];
+
+    cancel_running_exec(&mut chat, &allowlist);
+    assert!(chat.running_exec.is_none());
+    let turn = chat.turn.as_ref().expect("turn remains until settled");
+    assert_eq!(turn.outcomes.len(), 1);
+    assert!(turn.outcomes[0].content.contains("Cancelled"));
+    settle_tool_turn(&mut chat, "cancelled");
+    assert!(chat.turn.is_none());
+    std::fs::remove_dir_all(&root).ok();
+}
+
+#[test]
+fn cancelling_with_pending_approval_clears_turn_and_exec_card() {
+    let root = std::env::temp_dir().join(format!("repterm-cancel-approval-{}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    let cwd = std::fs::canonicalize(&root).unwrap();
+    let call = ToolCall {
+        id: "exec-1".into(),
+        name: "exec".into(),
+        arguments: r#"{"cmd":"make test","reason":"test"}"#.into(),
+    };
+    let mut chat = ChatState::new();
+    chat.turn = Some(ToolTurn {
+        tab_id: 1,
+        pane_id: 1,
+        cwd: cwd.clone(),
+        round: 1,
+        calls: vec![call.clone()],
+        outcomes: Vec::new(),
+        next: 0,
+        permission: Some(PermissionRequest {
+            call,
+            key: PermissionKey {
+                tool: ToolName::Exec,
+                path: cwd.join(".repterm-exec/key"),
+            },
+            reason: "test".into(),
+            index: 1,
+            total: 1,
+            preview: None,
+        }),
+        once_allowed: HashSet::new(),
+        stopped: false,
+    });
+    chat.pending_exec = Some(PendingExec {
+        command: "ls".into(),
+        cwd: cwd.clone(),
+        pane_id: 1,
+    });
+    let allowlist = vec!["ls".to_owned()];
+
+    audit_pending_approval(&chat, &allowlist);
+    cancel_pending_exec(&mut chat, &allowlist);
+    settle_tool_turn(&mut chat, "cancelled");
+    assert!(chat.turn.is_none());
+    assert!(chat.pending_exec.is_none());
+    assert!(chat.running_exec.is_none());
+    std::fs::remove_dir_all(&root).ok();
 }
 
 #[test]

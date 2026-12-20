@@ -1580,8 +1580,8 @@ impl Tabs {
         std::mem::take(&mut self.recent_commands)
     }
 
-    /// Prompt text recorded at the last idle prompt, used to strip the echo of
-    /// the command and wrapper source from captured output.
+    /// Prompt text recorded at the last idle prompt.
+    #[allow(dead_code)]
     pub fn pane_prompt(&self, pane_id: u64) -> Option<String> {
         self.entries
             .values()
@@ -1590,7 +1590,7 @@ impl Tabs {
             .and_then(|pane| pane.prompt_line.as_ref().map(|line| line.text.clone()))
     }
 
-    /// Left prompt recorded at the last idle prompt. Unlike [`Self::pane_prompt`]
+    /// Left prompt recorded at the last idle prompt. Unlike a full prompt line
     /// this stops at the cursor, so a right prompt is not included and can be
     /// stripped from the typed command before matching history.
     pub fn pane_prompt_prefix(&self, pane_id: u64) -> Option<String> {

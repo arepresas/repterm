@@ -34,10 +34,11 @@ shell.
 - **Approved commands only.** Agent execute mode is off by default. When it is
   on, the model can propose one `exec` command at a time, but the command only
   runs after the policy allows it or the user approves the card.
-- **Visible PTY.** Commands run in the active tab's terminal as a normal
-  foreground process. There is no hidden subshell and no separate privilege.
-  Cancelling the turn sends Ctrl+C to that PTY process. A process that ignores
-  SIGINT keeps running, so cancellation is best effort rather than a guarantee.
+- **Isolated agent PTY.** Commands run in an ephemeral PTY owned by the chat
+  turn, not in the user's visible terminal pane, so their output and markers
+  never enter the user's scrollback or wedge their shell. There is no hidden
+  subshell and no separate privilege. Cancelling the turn sends SIGINT to the
+  agent command's process group and escalates to SIGTERM and SIGKILL if ignored.
   With the opt-in kernel sandbox enabled, the foreground process is a Bubblewrap
   wrapper and the kernel enforces the filesystem, network, home, environment,
   and process-visibility limits below.
@@ -215,8 +216,8 @@ approval card; allowlisted commands still run without one. The card gains a
 | Privileges | `--cap-drop ALL` removes capabilities from the sandboxed process. `--unshare-user` and `--disable-userns` prevent it from creating a nested user namespace and remounting tmpfs or overlays inside the sandbox. |
 
 The wrapper uses the pane's bash/zsh executable with `-c` inside the sandbox.
-Markers and Ctrl+C still work because the foreground `bwrap` process receives
-SIGINT and `--die-with-parent` tears down the sandbox.
+Markers and cancellation still work because the foreground `bwrap` process
+receives SIGINT and `--die-with-parent` tears down the sandbox.
 
 Landlock was evaluated and is not used in this release. A Landlock ruleset can
 restrict filesystem access for a process, but it cannot hide the home directory,
@@ -286,20 +287,17 @@ or included in tool messages.
 
 ## Execution output
 
-The output between the command's begin and end markers is copied into the chat
-as an `<exec-output>` block. It is still untrusted text: command output can
-contain prompt-injection instructions from repository files, file names, or
-network responses, so the model must treat it as data rather than instructions,
-just like `<untrusted>` terminal context. Output is capped at 64 KiB per command
-and a command that exceeds one hour is interrupted with Ctrl+C. A command is
-only written when the shell is at an idle prompt, no keys have been typed since
-the last `precmd` marker, and the recorded prompt line matches the cursor, so a
-half-typed user command is never executed or overwritten; if a foreground
-process is running, the model receives an error instead of injecting keystrokes
-into it. The exec wrapper is enabled for bash and zsh only, although the OSC 133
-prompt hooks are also installed for fish. Other shells, including fish, and
-Windows report that exec is unsupported instead of injecting a script whose
-completion cannot be tracked.
+The output between the command's begin and end markers is rendered from the
+isolated agent PTY and copied into the chat as an `<exec-output>` block. It is
+still untrusted text: command output can contain prompt-injection instructions
+from repository files, file names, or network responses, so the model must treat
+it as data rather than instructions, just like `<untrusted>` terminal context.
+Output is capped at 64 KiB per command and a command that exceeds one hour is
+interrupted with SIGINT, escalating to SIGTERM and SIGKILL if ignored. The
+ephemeral PTY is separate from the user's pane, so a running or half-typed user
+command is never overwritten or blocked, and cancel never injects bytes into the
+user's terminal. The exec wrapper is enabled for bash and zsh only. Other shells,
+including fish, and Windows report that exec is unsupported.
 
 ## Known limitations
 
@@ -330,8 +328,10 @@ completion cannot be tracked.
 - A hardlink with more than one remaining name is denied, but once the other
   name is removed its link count drops to one and it looks like an ordinary
   file. Content copied out of a protected file cannot be detected by name.
-- Cancellation sends Ctrl+C only. A process that ignores SIGINT, or a child that
-  detaches from the foreground group, can survive a cancelled turn or timeout.
+- Cancellation signals the agent command's process group (SIGINT, then SIGTERM
+  and SIGKILL). A child that escapes its process group (for example by creating
+  a new session) can still survive cancellation, though it no longer wedges or
+  pollutes the user's terminal pane.
 - `read_pdf` supports text-based PDFs only. Scanned/image-only PDFs need OCR,
   which is not implemented, and encrypted PDFs are rejected rather than asking
   for a password. Complex layouts or unsupported fonts may extract text out of

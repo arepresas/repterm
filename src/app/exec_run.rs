@@ -1,36 +1,97 @@
 //! PTY-backed execution for the opt-in agent execute mode.
+//!
+//! Agent commands run in an ephemeral PTY owned by the chat turn instead of
+//! being typed into the user's terminal pane. The output is rendered into an
+//! internal terminal grid and returned to the model; the user's scrollback,
+//! prompt, blocks, and task state are never touched by an agent command.
 
 use super::App;
 use crate::exec;
 use crate::tabs::Tabs;
 use crate::tools::{ToolCall, ToolOutcome};
-use alacritty_terminal::grid::Dimensions;
-use alacritty_terminal::index::{Column, Point};
-use egui_term::{BackendCommand, RenderableContent};
+#[cfg(any(unix, test))]
 use std::collections::BTreeMap;
-use std::time::{Duration, Instant};
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::sync::Arc;
+use std::time::Duration;
+#[cfg(unix)]
+use std::time::Instant;
+
+#[cfg(unix)]
+use alacritty_terminal::event::{VoidListener, WindowSize};
+#[cfg(any(unix, test))]
+use alacritty_terminal::grid::{Dimensions, Grid};
+#[cfg(any(unix, test))]
+use alacritty_terminal::index::{Column, Point};
+#[cfg(any(unix, test))]
+use alacritty_terminal::term::cell::Cell;
+#[cfg(unix)]
+use alacritty_terminal::term::test::TermSize;
+#[cfg(unix)]
+use alacritty_terminal::term::{Config, Term};
+#[cfg(unix)]
+use alacritty_terminal::tty::{self, ChildEvent, EventedPty, Pty};
+#[cfg(unix)]
+use alacritty_terminal::vte::ansi::{Processor, StdSyncHandler};
 
 const MAX_EXEC_BYTES: usize = 65_536;
 const EXEC_TIMEOUT: Duration = Duration::from_secs(60 * 60);
+/// Width of the internal render grid for agent command output.
+const EXEC_COLUMNS: usize = 200;
+const EXEC_LINES: usize = 50;
+/// Grace period before Ctrl+C escalation moves from SIGINT to SIGTERM and
+/// then SIGKILL. Short enough that a wedged agent command cannot linger, long
+/// enough for well-behaved commands to clean up after SIGINT.
+const CANCEL_ESCALATION_GRACE: Duration = Duration::from_millis(300);
 /// Markers are matched across wrapped grid rows; a narrow pane can split one
 /// marker over several lines.
 const MARKER_WRAP_LINES: usize = 12;
 
-#[derive(Clone)]
+#[derive(Default)]
+struct ExecControl {
+    cancel: AtomicBool,
+}
+
+impl ExecControl {
+    fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    fn cancel(&self) {
+        self.cancel.store(true, Ordering::Relaxed);
+    }
+}
+
+#[derive(Debug)]
+struct ExecOutcome {
+    output: String,
+    code: Option<i32>,
+    timed_out: bool,
+    /// True once the command ignored SIGINT and had to be escalated.
+    escalated: bool,
+}
+
+struct ExecHandle {
+    control: Arc<ExecControl>,
+    rx: Receiver<ExecOutcome>,
+}
+
 pub struct ExecRun {
     pub call_id: String,
-    pub pane_id: u64,
     /// The user-facing command, without the sandbox wrapper.
     pub command: String,
-    /// The full command line written to the PTY, used to strip the echo from
-    /// the captured output.
-    pub echo_command: String,
     pub original_command: Option<String>,
     pub cwd: std::path::PathBuf,
-    pub tag: String,
-    pub prompt: String,
-    pub started: Instant,
     pub from_tool_call: bool,
+    handle: ExecHandle,
+}
+
+impl ExecRun {
+    pub(super) fn cancel(&self) {
+        self.handle.control.cancel();
+    }
 }
 
 /// Command from an assistant code block waiting for the policy approval card.
@@ -41,7 +102,7 @@ pub struct PendingExec {
     pub pane_id: u64,
 }
 
-fn validate_exec_target(tabs: &mut Tabs, pane_id: u64) -> Result<String, String> {
+fn validate_exec_target(tabs: &Tabs, pane_id: u64) -> Result<String, String> {
     if !tabs.has_pane(pane_id) {
         return Err("No active pane to run the command".to_owned());
     }
@@ -53,13 +114,7 @@ fn validate_exec_target(tabs: &mut Tabs, pane_id: u64) -> Result<String, String>
         .ok_or_else(|| "No active pane to run the command".to_owned())?
         .to_owned();
     if !crate::shell::supports_exec_wrapper(&shell) {
-        return Err("Agent execute mode requires bash or zsh with prompt hooks".to_owned());
-    }
-    if !tabs.pane_at_prompt(pane_id) {
-        return Err(
-            "The shell is busy, has a partly typed command, or was opened before execute mode; open a new tab and wait for an empty prompt"
-                .to_owned(),
-        );
+        return Err("Agent execute mode requires bash or zsh".to_owned());
     }
     Ok(shell)
 }
@@ -72,7 +127,7 @@ impl App {
         pane_id: u64,
         cwd: &std::path::Path,
     ) -> Result<ExecRun, String> {
-        let shell = validate_exec_target(&mut self.tabs, pane_id)?;
+        let shell = validate_exec_target(&self.tabs, pane_id)?;
         if self.tabs.tab_for_pane(pane_id) != self.tabs.active() {
             return Err("The active tab changed; request the command again".to_owned());
         }
@@ -95,49 +150,22 @@ impl App {
             return Err("The shell directory changed; request the command again".to_owned());
         }
         // A required sandbox is applied to the exact command line that will
-        // run, before it is written to the PTY. When Bubblewrap is unavailable
-        // or the workspace cannot be sandboxed, this returns an error, so the
-        // command is never run unsandboxed.
+        // run, before it is written to the ephemeral PTY. When Bubblewrap is
+        // unavailable or the workspace cannot be sandboxed, this returns an
+        // error, so the command is never run unsandboxed.
         let wrapped = self
             .sandbox_config()
             .wrap(command, cwd, &shell)
             .map_err(|err| format!("Sandbox error: {err}"))?;
-        let prompt = self.tabs.pane_prompt(pane_id).unwrap_or_default();
         let tag = exec::unique_tag();
-        let begin = format!("__REPTERM_EXEC_BEGIN_{tag}__");
-        let end = format!("__REPTERM_EXEC_END_{tag}__");
-        // The markers are visible terminal lines so the UI can recover exactly
-        // the output of this command while it remains a real foreground PTY
-        // process, not a hidden subshell. Every injected line starts with a
-        // space so HIST_IGNORE_SPACE keeps it out of the shell history.
-        // Force the approved directory in-band: even a stale or spoofed
-        // title cannot move the command elsewhere.
-        let cd_prefix = format!("builtin cd -- {} && ", super::shell_quote(cwd));
-        let script = format!(
-            " builtin printf '\\n{begin}\\n'\n {cd_prefix}{wrapped}\n __repterm_status=$?\n builtin printf '\\n{end}:%s\\n' \"$__repterm_status\"\n (exit \"$__repterm_status\")\n"
-        );
-        // Clear the readline buffer before writing. The prompt check above
-        // should already have refused a partial line, but this guarantees a
-        // missed check cannot turn the user's pending keystrokes into a command.
-        let script = format!("\u{1}\u{b} {script}");
-        let pane = self
-            .tabs
-            .pane_mut(pane_id)
-            .ok_or_else(|| "No active pane to run the command".to_owned())?;
-        pane.backend
-            .process_command(BackendCommand::Write(script.into_bytes()));
-        self.tabs.start_chat_task(pane_id, command.to_owned());
+        let handle = spawn_exec_process(&shell, cwd, &wrapped, &tag, EXEC_TIMEOUT)?;
         Ok(ExecRun {
             call_id: call.id.clone(),
-            pane_id,
             command: command.to_owned(),
-            echo_command: format!("{cd_prefix}{wrapped}"),
             original_command: None,
             cwd: cwd.to_path_buf(),
-            tag,
-            prompt,
-            started: Instant::now(),
             from_tool_call: true,
+            handle,
         })
     }
 
@@ -189,68 +217,44 @@ impl App {
     }
 
     pub(super) fn poll_exec(&mut self, ctx: &egui::Context) {
-        let Some(run) = self.chat.running_exec.clone() else {
-            self.poll_pending_advance(ctx);
+        let Some(run) = self.chat.running_exec.as_ref() else {
             return;
         };
-        if !self.tabs.pane_running(run.pane_id) {
-            return self.finish_exec(
-                run,
-                "The shell process exited before the command finished.".to_owned(),
-                ctx,
-            );
-        }
-        let lines = self.tabs.pane_mut(run.pane_id).map(|pane| {
-            let content = pane.backend.sync();
-            collect_terminal_lines(content)
-        });
-        let Some(lines) = lines else {
-            self.finish_exec(
-                run,
-                "The terminal pane closed before the command finished.".to_owned(),
-                ctx,
-            );
-            return;
+        let outcome = match run.handle.rx.try_recv() {
+            Ok(outcome) => outcome,
+            Err(TryRecvError::Empty) => {
+                ctx.request_repaint_after(Duration::from_millis(50));
+                return;
+            }
+            Err(TryRecvError::Disconnected) => {
+                let run = self.chat.running_exec.take().expect("running exec checked");
+                self.finish_exec(
+                    run,
+                    "The agent command worker exited unexpectedly.".to_owned(),
+                    ctx,
+                );
+                return;
+            }
         };
-        match poll_state(
-            &lines,
-            &run.tag,
-            &run.prompt,
-            &run.echo_command,
-            run.started.elapsed(),
-        ) {
-            ExecPoll::Finished { output, code } => {
-                let code = code
-                    .map(|code| code.to_string())
-                    .unwrap_or_else(|| "unknown".to_owned());
-                self.finish_exec(
-                    run,
-                    format!("<exec-output>\n{output}\n</exec-output>\nexit code: {code}"),
-                    ctx,
-                );
+        let run = self.chat.running_exec.take().expect("running exec checked");
+        let content = if outcome.timed_out {
+            if outcome.escalated {
+                "Command timed out, ignored Ctrl+C, and was terminated (SIGTERM/SIGKILL)."
+                    .to_owned()
+            } else {
+                "Command timed out and was interrupted.".to_owned()
             }
-            ExecPoll::Timeout => {
-                if let Some(pane) = self.tabs.pane_mut(run.pane_id) {
-                    pane.backend.process_command(BackendCommand::Write(vec![3]));
-                }
-                self.finish_exec(
-                    run,
-                    "Command timed out and was interrupted.".to_owned(),
-                    ctx,
-                );
-            }
-            ExecPoll::Pending => {
-                let elapsed = run.started.elapsed();
-                let wait = if elapsed < Duration::from_secs(2) {
-                    Duration::from_millis(100)
-                } else if elapsed < Duration::from_secs(30) {
-                    Duration::from_millis(250)
-                } else {
-                    Duration::from_secs(1)
-                };
-                ctx.request_repaint_after(wait);
-            }
-        }
+        } else {
+            let code = outcome
+                .code
+                .map(|code| code.to_string())
+                .unwrap_or_else(|| "unknown".to_owned());
+            format!(
+                "<exec-output>\n{}\n</exec-output>\nexit code: {code}",
+                outcome.output
+            )
+        };
+        self.finish_exec(run, content, ctx);
     }
 
     fn finish_exec(&mut self, run: ExecRun, content: String, ctx: &egui::Context) {
@@ -268,82 +272,270 @@ impl App {
             ctx.request_repaint();
             return;
         }
-        // The end marker's own command still has to finish and print a prompt.
-        // Advancing now would race the shell hooks and drop the next exec with
-        // "The shell is busy", so wait until the pane is idle again.
-        if self.tabs.has_pane(run.pane_id) && !self.tabs.pane_at_prompt(run.pane_id) {
-            self.chat.pending_advance = true;
-            self.chat.pending_advance_since = Some(std::time::Instant::now());
-            ctx.request_repaint_after(Duration::from_millis(100));
-            return;
-        }
+        // The command ran in its own ephemeral PTY, so the user's shell is
+        // already independent and the next tool round can advance immediately.
         self.advance_tools(ctx);
-    }
-
-    fn poll_pending_advance(&mut self, ctx: &egui::Context) {
-        if !self.chat.pending_advance {
-            return;
-        }
-        let pane_id = self.chat.turn.as_ref().map(|turn| turn.pane_id);
-        let ready = match pane_id {
-            Some(pane_id) => !self.tabs.has_pane(pane_id) || self.tabs.pane_at_prompt(pane_id),
-            None => true,
-        };
-        const PENDING_ADVANCE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
-        let expired = self
-            .chat
-            .pending_advance_since
-            .is_some_and(|since| since.elapsed() >= PENDING_ADVANCE_TIMEOUT);
-        if expired {
-            self.chat.pending_advance = false;
-            self.chat.pending_advance_since = None;
-            if let Some(mut turn) = self.chat.turn.take() {
-                // Push first so the assistant tool_calls message never lacks
-                // tool results, then enforce the round cap like advance_tools.
-                super::tools_turn::push_tool_results(
-                    &mut self.chat,
-                    &turn,
-                    "Terminal did not return to a prompt.",
-                );
-                if turn.round >= self.settings.max_tool_rounds() {
-                    self.chat
-                        .messages
-                        .push(crate::llm::ChatMessage::assistant(format!(
-                            "Reached the limit of {} tool rounds.",
-                            self.settings.max_tool_rounds()
-                        )));
-                    return;
-                }
-                turn.round += 1;
-                turn.calls.clear();
-                turn.outcomes.clear();
-                turn.next = 0;
-                turn.permission = None;
-                turn.once_allowed.clear();
-                turn.stopped = false;
-                self.chat.turn = Some(turn);
-                self.spawn_chat_request(ctx);
-            } else {
-                self.chat.error = Some("Terminal did not return to a prompt.".to_owned());
-            }
-            return;
-        }
-        if ready {
-            self.chat.pending_advance = false;
-            self.chat.pending_advance_since = None;
-            self.advance_tools(ctx);
-        } else {
-            ctx.request_repaint_after(Duration::from_millis(100));
-        }
     }
 }
 
+#[cfg(all(test, unix))]
+pub(super) fn test_running_exec(command: &str, cwd: &Path, from_tool_call: bool) -> ExecRun {
+    let tag = exec::unique_tag();
+    let handle = spawn_exec_process("/bin/bash", cwd, command, &tag, Duration::from_secs(5))
+        .expect("spawn test agent command");
+    ExecRun {
+        call_id: "test-call".to_owned(),
+        command: command.to_owned(),
+        original_command: None,
+        cwd: cwd.to_path_buf(),
+        from_tool_call,
+        handle,
+    }
+}
+
+#[cfg(unix)]
+fn spawn_exec_process(
+    shell: &str,
+    cwd: &Path,
+    wrapped: &str,
+    tag: &str,
+    timeout: Duration,
+) -> Result<ExecHandle, String> {
+    let begin = format!("__REPTERM_EXEC_BEGIN_{tag}__");
+    let end = format!("__REPTERM_EXEC_END_{tag}__");
+    // The ephemeral shell is non-interactive, so the wrapper is never echoed
+    // into the output. The markers still delimit the command output exactly.
+    let cd_prefix = format!("builtin cd -- {} && ", super::shell_quote(cwd));
+    let script = format!(
+        "builtin printf '\\n{begin}\\n'\n{cd_prefix}{wrapped}\n__repterm_status=$?\nbuiltin printf '\\n{end}:%s\\n' \"$__repterm_status\"\n(exit \"$__repterm_status\")\n"
+    );
+    let options = tty::Options {
+        shell: Some(tty::Shell::new(
+            shell.to_owned(),
+            vec!["-c".to_owned(), script],
+        )),
+        working_directory: Some(cwd.to_path_buf()),
+        drain_on_exit: true,
+        env: std::collections::HashMap::new(),
+    };
+    let size = WindowSize {
+        num_lines: EXEC_LINES as u16,
+        num_cols: EXEC_COLUMNS as u16,
+        cell_width: 1,
+        cell_height: 1,
+    };
+    let pty = tty::new(&options, size, 0)
+        .map_err(|err| format!("Could not start the agent command: {err}"))?;
+    let control = ExecControl::new();
+    let worker_control = control.clone();
+    let (tx, rx) = mpsc::channel();
+    let worker_tag = tag.to_owned();
+    std::thread::Builder::new()
+        .name(format!("agent-exec-{tag}"))
+        .spawn(move || {
+            let outcome = run_exec_worker(pty, &worker_tag, worker_control, timeout);
+            let _ = tx.send(outcome);
+        })
+        .map_err(|err| format!("Could not start the agent command worker: {err}"))?;
+    Ok(ExecHandle { control, rx })
+}
+
+#[cfg(not(unix))]
+fn spawn_exec_process(
+    _shell: &str,
+    _cwd: &Path,
+    _wrapped: &str,
+    _tag: &str,
+    _timeout: Duration,
+) -> Result<ExecHandle, String> {
+    Err("Agent execute mode is not supported on this platform".to_owned())
+}
+
+#[cfg(unix)]
+fn run_exec_worker(
+    mut pty: Pty,
+    tag: &str,
+    control: Arc<ExecControl>,
+    timeout: Duration,
+) -> ExecOutcome {
+    use std::os::fd::AsRawFd;
+    let pid = pty.child().id();
+    let mut term = Term::new(
+        Config::default(),
+        &TermSize::new(EXEC_COLUMNS, EXEC_LINES),
+        VoidListener,
+    );
+    let mut parser = Processor::<StdSyncHandler>::new();
+    let started = Instant::now();
+    let mut master_open = true;
+    let mut cancel_started: Option<Instant> = None;
+    let mut signal_stage: u8 = 0;
+    let mut escalated = false;
+    let mut timed_out = false;
+    let mut buf = [0u8; 8192];
+    let child_status;
+
+    loop {
+        if master_open {
+            master_open = drain_pty_output(&pty, &mut parser, &mut term, &mut buf);
+        }
+        if let Some(ChildEvent::Exited(status)) = pty.next_child_event() {
+            // The exit notification can race the last bytes in the PTY buffer.
+            if master_open {
+                let _ = drain_pty_output(&pty, &mut parser, &mut term, &mut buf);
+            }
+            child_status = status;
+            break;
+        }
+        let cancel_requested = control.cancel.load(Ordering::Relaxed);
+        let timeout_reached = started.elapsed() >= timeout;
+        if timeout_reached {
+            timed_out = true;
+        }
+        if cancel_requested || timeout_reached {
+            match cancel_started {
+                None => {
+                    cancel_started = Some(Instant::now());
+                    signal_stage = 1;
+                    signal_process_group(pid, libc::SIGINT);
+                }
+                Some(at) if signal_stage == 1 && at.elapsed() >= CANCEL_ESCALATION_GRACE => {
+                    signal_stage = 2;
+                    escalated = true;
+                    signal_process_group(pid, libc::SIGTERM);
+                }
+                Some(at)
+                    if signal_stage == 2
+                        && at.elapsed() >= CANCEL_ESCALATION_GRACE + CANCEL_ESCALATION_GRACE =>
+                {
+                    signal_stage = 3;
+                    escalated = true;
+                    signal_process_group(pid, libc::SIGKILL);
+                }
+                _ => {}
+            }
+        }
+        if master_open {
+            let mut pollfd = libc::pollfd {
+                fd: pty.file().as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            unsafe {
+                libc::poll(&mut pollfd, 1, 20);
+            }
+        } else {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+    if cancel_started.is_some() {
+        // Make sure background descendants in the agent process group do not
+        // outlive a cancelled or timed-out command.
+        signal_process_group(pid, libc::SIGKILL);
+    }
+    let lines = collect_grid_lines(term.grid());
+    let (output, marker_code) = extract_worker_output(&lines, tag);
+    let code = marker_code.or_else(|| child_status.and_then(|status| status.code()));
+    ExecOutcome {
+        output,
+        code,
+        timed_out,
+        escalated,
+    }
+}
+
+#[cfg(unix)]
+fn drain_pty_output(
+    pty: &Pty,
+    parser: &mut Processor<StdSyncHandler>,
+    term: &mut Term<VoidListener>,
+    buf: &mut [u8],
+) -> bool {
+    use std::io::{ErrorKind, Read};
+    let mut file = pty.file();
+    // Bound each drain so a noisy command cannot starve cancellation and
+    // timeout checks in the worker loop.
+    for _ in 0..16 {
+        match file.read(buf) {
+            Ok(0) => return false,
+            Ok(count) => parser.advance(term, &buf[..count]),
+            Err(err) if err.kind() == ErrorKind::WouldBlock => return true,
+            Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+            Err(_) => return false,
+        }
+    }
+    true
+}
+
+#[cfg(unix)]
+fn signal_process_group(pid: u32, signal: libc::c_int) {
+    let Ok(pid) = libc::pid_t::try_from(pid) else {
+        return;
+    };
+    if pid <= 0 {
+        return;
+    }
+    // The PTY child is a session and process-group leader (tty::new uses
+    // setsid), so a negative pid reaches the command and its descendants.
+    unsafe {
+        libc::kill(-pid, signal);
+    }
+}
+
+#[cfg(unix)]
+fn extract_worker_output(lines: &[String], tag: &str) -> (String, Option<i32>) {
+    if let Some(result) = extract_exec_output(lines, tag, "", "") {
+        return result;
+    }
+    let begin = format!("__REPTERM_EXEC_BEGIN_{tag}__");
+    let slice = match lines
+        .iter()
+        .rposition(|line| line.trim_start().starts_with(&begin))
+    {
+        Some(index) => &lines[index + 1..],
+        None => &lines[lines.len().saturating_sub(20)..],
+    };
+    let output = slice
+        .iter()
+        .filter(|line| !line.contains("__REPTERM_EXEC_END_"))
+        .cloned()
+        .collect::<Vec<_>>()
+        .join("\n");
+    (
+        truncate_exec_output(output.trim_matches('\n').to_owned()),
+        None,
+    )
+}
+
+#[cfg(any(unix, test))]
+fn collect_grid_lines(grid: &Grid<Cell>) -> Vec<String> {
+    let mut lines: BTreeMap<i32, Vec<char>> = BTreeMap::new();
+    let start = Point::new(grid.topmost_line(), Column(0));
+    for indexed in grid.iter_from(start) {
+        lines
+            .entry(indexed.point.line.0)
+            .or_default()
+            .push(indexed.c);
+    }
+    lines
+        .into_values()
+        .map(|chars| chars.into_iter().collect::<String>().trim_end().to_owned())
+        .collect()
+}
+
+#[cfg(test)]
+fn collect_terminal_lines(content: &egui_term::RenderableContent) -> Vec<String> {
+    collect_grid_lines(&content.grid)
+}
+
+#[cfg(test)]
 enum ExecPoll {
     Finished { output: String, code: Option<i32> },
     Timeout,
     Pending,
 }
 
+#[cfg(test)]
 fn poll_state(
     lines: &[String],
     tag: &str,
@@ -358,21 +550,6 @@ fn poll_state(
     } else {
         ExecPoll::Pending
     }
-}
-
-fn collect_terminal_lines(content: &RenderableContent) -> Vec<String> {
-    let mut lines: BTreeMap<i32, Vec<char>> = BTreeMap::new();
-    let start = Point::new(content.grid.topmost_line(), Column(0));
-    for indexed in content.grid.iter_from(start) {
-        lines
-            .entry(indexed.point.line.0)
-            .or_default()
-            .push(indexed.c);
-    }
-    lines
-        .into_values()
-        .map(|chars| chars.into_iter().collect::<String>().trim_end().to_owned())
-        .collect()
 }
 
 /// Finds the output between this execution's begin and end markers. If the
@@ -562,19 +739,22 @@ mod tests {
 
     #[test]
     fn start_fails_without_a_live_pane() {
-        let mut tabs = Tabs::new();
+        let tabs = Tabs::new();
         assert_eq!(
-            validate_exec_target(&mut tabs, 42),
+            validate_exec_target(&tabs, 42),
             Err("No active pane to run the command".to_owned())
         );
     }
 
     #[test]
     fn poll_reports_completion_pending_and_timeout() {
-        assert!(matches!(
-            poll_state(&finished_lines(), "n", "$ ", "cargo test", Duration::ZERO),
-            ExecPoll::Finished { code: Some(0), .. }
-        ));
+        match poll_state(&finished_lines(), "n", "$ ", "cargo test", Duration::ZERO) {
+            ExecPoll::Finished { output, code } => {
+                assert_eq!(code, Some(0));
+                assert_eq!(output, "running 1 test");
+            }
+            _ => panic!("expected completion"),
+        }
         assert!(matches!(
             poll_state(
                 &[],
@@ -712,5 +892,104 @@ mod tests {
         let (output, code) = extract_exec_output(&lines, "n", "$ ", "ls").unwrap();
         assert_eq!(code, Some(0));
         assert_eq!(output, "out");
+    }
+
+    #[cfg(unix)]
+    fn wait_for_outcome(handle: ExecHandle, timeout: Duration) -> ExecOutcome {
+        handle
+            .rx
+            .recv_timeout(timeout)
+            .expect("agent command should finish before the test deadline")
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn normal_finish_returns_clean_output_without_touching_user_terminal() {
+        let ctx = egui::Context::default();
+        let cwd = tempfile::tempdir().unwrap();
+        let mut tabs = Tabs::new();
+        let pane_id = tabs
+            .add_at(&ctx, Some(cwd.path().to_path_buf()), false)
+            .expect("spawn a user shell pane");
+
+        let handle = spawn_exec_process(
+            "/bin/bash",
+            cwd.path(),
+            "printf 'agent-output\\n'",
+            "normal",
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        let outcome = wait_for_outcome(handle, Duration::from_secs(5));
+        assert_eq!(outcome.output.trim(), "agent-output");
+        assert_eq!(outcome.code, Some(0));
+        assert!(!outcome.timed_out);
+
+        // The agent command never wrote into the user's pane.
+        let lines = tabs
+            .pane_mut(pane_id)
+            .map(|pane| collect_terminal_lines(pane.backend.sync()))
+            .unwrap();
+        assert!(
+            !lines.iter().any(|line| line.contains("agent-output")),
+            "agent output leaked into the user's terminal: {lines:?}"
+        );
+        assert!(
+            !lines.iter().any(|line| line.contains("__REPTERM_EXEC")),
+            "agent markers leaked into the user's terminal: {lines:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cancelling_a_running_exec_escalates_when_ctrl_c_is_ignored() {
+        let cwd = tempfile::tempdir().unwrap();
+        let ready = cwd.path().join("ready");
+        let command = format!(
+            "trap '' INT TERM; : > {}; while :; do sleep 1; done",
+            super::super::shell_quote(&ready)
+        );
+        let handle = spawn_exec_process(
+            "/bin/bash",
+            cwd.path(),
+            &command,
+            "cancel",
+            Duration::from_secs(30),
+        )
+        .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !ready.exists() {
+            assert!(Instant::now() < deadline, "command never started");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let started = Instant::now();
+        handle.control.cancel();
+        let outcome = wait_for_outcome(handle, Duration::from_secs(5));
+        assert!(!outcome.timed_out);
+        assert!(
+            outcome.escalated,
+            "a command ignoring SIGINT must be escalated, got {outcome:?}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(4),
+            "escalation took too long"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn timeout_escalates_and_reports_a_command_ignoring_ctrl_c() {
+        let cwd = tempfile::tempdir().unwrap();
+        let handle = spawn_exec_process(
+            "/bin/bash",
+            cwd.path(),
+            "trap '' INT TERM; while :; do sleep 1; done",
+            "timeout",
+            Duration::from_millis(150),
+        )
+        .unwrap();
+        let outcome = wait_for_outcome(handle, Duration::from_secs(5));
+        assert!(outcome.timed_out);
+        assert!(outcome.escalated);
     }
 }
