@@ -8,6 +8,7 @@ use crate::tabs::Pane;
 use crate::test_results::RerunTarget;
 use crate::theme::Theme;
 use alacritty_terminal::grid::Dimensions;
+use alacritty_terminal::term::TermMode;
 use egui_term::BackendCommand;
 use std::time::Instant;
 
@@ -26,15 +27,31 @@ pub(super) enum BlockAction {
     },
 }
 
-/// Draws the gutter dots and a toolbar for the hovered block. The terminal
-/// grid stays the source of truth for scrollback; collapse only hides the
-/// captured tail in the block overlay so selection and search still work.
+/// The block overlay is a shell-prompt affordance, never something that
+/// should paint over a full-screen application (nano, vim, less, ...). The
+/// dot/gutter markers are also suppressed there because they would float over
+/// unrelated editor rows.
+pub(super) fn overlay_allowed(terminal_mode: TermMode) -> bool {
+    !terminal_mode.contains(TermMode::ALT_SCREEN)
+}
+
+/// Draws the hover toolbar and collapsed-block overlay for the hovered block.
+/// The terminal grid stays the source of truth for scrollback; collapse only
+/// hides the captured tail in the block overlay so selection and search still
+/// work. No persistent gutter line or colored dots are painted: the hover
+/// toolbar and invisible jump targets remain available without leaving marks
+/// in the terminal.
 pub(super) fn show(
     ui: &mut egui::Ui,
     pane: &mut Pane,
     rect: egui::Rect,
     theme: &Theme,
 ) -> Option<BlockAction> {
+    if !overlay_allowed(pane.backend.last_content().terminal_mode) {
+        pane.block_hover = None;
+        pane.block_toolbar = None;
+        return None;
+    }
     if pane.blocks.is_empty() {
         pane.block_hover = None;
         pane.block_toolbar = None;
@@ -106,16 +123,10 @@ pub(super) fn show(
         pane.block_hover = None;
     }
 
-    let gutter_color = ui.visuals().widgets.noninteractive.bg_stroke.color;
-    ui.painter().line_segment(
-        [
-            egui::pos2(rect.left() + 6.0, rect.top()),
-            egui::pos2(rect.left() + 6.0, rect.bottom()),
-        ],
-        egui::Stroke::new(1.0, gutter_color.gamma_multiply(0.35)),
-    );
-
     for view in &views {
+        // Invisible click/hover target where the gutter dot used to be: jump
+        // and hover help stay reachable without painting colored circles into
+        // the terminal text.
         let center = egui::pos2(
             rect.left() + 6.0,
             rect.top() + (view.dot_row as f32 + 0.5) * cell_height,
@@ -131,23 +142,6 @@ pub(super) fn show(
         }
         if response.clicked() {
             return Some(BlockAction::Jump(view.id));
-        }
-        let color = status_color(view.status, theme);
-        let radius = if view.status.is_running() {
-            let pulse = (ui.input(|input| input.time) * 4.0).sin() * 0.8;
-            3.4 + pulse as f32
-        } else {
-            3.0
-        };
-        ui.painter().circle_filled(center, radius, color);
-        if view.bookmarked {
-            ui.painter().text(
-                egui::pos2(center.x + 5.0, center.y - 5.0),
-                egui::Align2::CENTER_CENTER,
-                "★",
-                egui::FontId::proportional(8.0),
-                theme.accent(),
-            );
         }
         response.on_hover_text(view.tooltip());
         if view.status.is_running() {
@@ -567,7 +561,6 @@ struct BlockView {
     end_row: i32,
     dot_row: i32,
     status: BlockStatus,
-    bookmarked: bool,
     collapsed: bool,
     hidden_lines: usize,
     command: String,
@@ -598,7 +591,6 @@ impl BlockView {
             end_row,
             dot_row: dot_line - top_line,
             status: block.status(),
-            bookmarked: block.bookmarked,
             collapsed: block.collapsed,
             hidden_lines: block.hidden_lines(),
             command: block.command.clone(),
@@ -646,14 +638,6 @@ impl BlockView {
 
     fn contains_row(&self, row: i32) -> bool {
         (self.start_row..=self.end_row).contains(&row)
-    }
-}
-
-fn status_color(status: BlockStatus, theme: &Theme) -> egui::Color32 {
-    match status {
-        BlockStatus::Success => theme.add(),
-        BlockStatus::Failure => theme.del(),
-        BlockStatus::Running => theme.warn(),
     }
 }
 
@@ -719,6 +703,15 @@ fn clip(text: &str, max_chars: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn block_overlay_is_suppressed_on_the_alternate_screen() {
+        assert!(overlay_allowed(TermMode::empty()));
+        assert!(!overlay_allowed(TermMode::ALT_SCREEN));
+        assert!(!overlay_allowed(
+            TermMode::ALT_SCREEN | TermMode::MOUSE_MODE
+        ));
+    }
 
     #[test]
     fn restored_bookmarks_have_no_gutter_view() {
