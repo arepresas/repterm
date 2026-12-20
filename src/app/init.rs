@@ -105,7 +105,7 @@ impl App {
             // create an untracked live session.
             tabs.set_live_sessions(live_sessions && crash_snapshot.is_none());
             tabs.add(&cc.egui_ctx, prompt_hooks)?;
-            tabs.set_live_sessions(live_sessions);
+            tabs.set_live_sessions(live_sessions && crash_snapshot.is_none());
         }
         let live_notices = tabs.take_live_session_notices();
         if !live_notices.is_empty() {

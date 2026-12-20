@@ -308,6 +308,7 @@ impl App {
                     state.active_workspace.clone()
                 };
                 self.instance_lock = None;
+                self.acquire_instance_lock_for(&name);
                 let previous = std::mem::replace(&mut self.session, state);
                 if self.restore_workspace(ui.ctx(), &name) {
                     self.crash_snapshot = None;
@@ -315,8 +316,9 @@ impl App {
                 } else {
                     // Leave the crash snapshot in place so the user can retry.
                     self.session = previous;
+                    self.instance_lock = None;
+                    self.acquire_instance_lock();
                 }
-                self.acquire_instance_lock();
             }
         } else if discard {
             if let Some(workspace) = self.session.workspaces.remove(&self.workspace) {

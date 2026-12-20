@@ -279,8 +279,12 @@ impl eframe::App for App {
         let ctx = &ctx;
         self.apply_appearance(ctx);
         self.tabs.set_terminal_images(self.settings.terminal_images);
-        self.tabs
-            .set_live_sessions(self.settings.live_sessions && self.settings.remember_session);
+        self.tabs.set_live_sessions(
+            self.settings.live_sessions
+                && self.settings.remember_session
+                && self.instance_lock.is_some()
+                && self.crash_snapshot.is_none(),
+        );
         if ctx.input(|i| i.viewport().close_requested()) {
             if !self.exit_saved {
                 if self.crash_snapshot.is_none() {
@@ -299,7 +303,7 @@ impl eframe::App for App {
                 // Only sweep workspaces this instance owns; another live
                 // repterm instance may still be attached to the rest.
                 for (name, workspace) in &self.session.workspaces {
-                    if name == &self.workspace
+                    if (self.instance_lock.is_some() && name == &self.workspace)
                         || (self.instance_lock.is_none()
                             && crate::persistence::workspace_is_unlocked(name))
                     {
@@ -308,8 +312,9 @@ impl eframe::App for App {
                 }
                 if let Some(snapshot) = self.crash_snapshot.as_ref() {
                     for (name, workspace) in &snapshot.workspaces {
-                        if name == &self.workspace
-                            || crate::persistence::workspace_is_unlocked(name)
+                        if (self.instance_lock.is_some() && name == &self.workspace)
+                            || (self.instance_lock.is_none()
+                                && crate::persistence::workspace_is_unlocked(name))
                         {
                             crate::tabs::kill_live_sessions_in_workspace(workspace);
                         }
