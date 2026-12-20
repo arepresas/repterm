@@ -351,10 +351,12 @@ impl App {
         let mut cancel = false;
         let mut open_tab = false;
 
+        let layout = super::viewport::ModalLayout::new(ctx, 640.0);
         let modal = egui::Modal::new(egui::Id::unique("repterm-project-environment")).show(
             ctx,
             |ui| {
-                ui.set_width(640.0);
+                layout.begin(ui);
+                layout.body(ui, "project-env-body", |ui| {
                 ui.heading("Project environment");
                 ui.weak(format!(
                     "Detected in {}. Detection only checks files; repterm never sources project files automatically.",
@@ -410,14 +412,12 @@ impl App {
                     ui.separator();
                     ui.strong(source.label());
                     ui.label(&source.explanation);
-                    ui.horizontal(|ui| {
-                        ui.strong("Command");
-                        ui.monospace(source.command_line());
-                    });
-                    ui.horizontal(|ui| {
-                        ui.strong("Directory");
-                        ui.monospace(source.root.display().to_string());
-                    });
+                    super::viewport::field_row(ui, "Command", &source.command_line());
+                    super::viewport::field_row(
+                        ui,
+                        "Directory",
+                        &source.root.display().to_string(),
+                    );
                     ui.weak(
                         "This can execute project-controlled configuration (for example .envrc or flake.nix). Only load repositories you trust.",
                     );
@@ -425,7 +425,7 @@ impl App {
                         .as_ref()
                         .is_some_and(|(file, _)| *file == source.file);
                     if let Some((_, label)) = loading.as_ref().filter(|_| loading_this) {
-                        ui.horizontal(|ui| {
+                        ui.horizontal_wrapped(|ui| {
                             ui.spinner();
                             ui.label(if cancelling {
                                 format!("Cancelling {label}…")
@@ -494,11 +494,16 @@ impl App {
                                         Some(value) => format!("+ {}={value}", change.name),
                                         None => format!("- {}", change.name),
                                     };
-                                    ui.monospace(line);
+                                    ui.add(
+                                        egui::Label::new(
+                                            egui::RichText::new(line).monospace(),
+                                        )
+                                        .wrap(),
+                                    );
                                 }
                             });
                     }
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         if ui
                             .button("Open new tab in this environment")
                             .on_hover_text("Starts a fresh shell with these variables; existing tabs are unchanged")
@@ -512,8 +517,8 @@ impl App {
                     );
                 }
 
-                ui.separator();
-                ui.horizontal(|ui| {
+                });
+                super::viewport::ModalLayout::footer(ui, |ui| {
                     if ui.button("Close").clicked() {
                         close = true;
                     }

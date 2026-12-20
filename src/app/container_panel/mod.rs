@@ -143,68 +143,69 @@ impl App {
 
         {
             let state = &mut self.containers;
-            egui::Window::new("Containers and Kubernetes")
-                .id(egui::Id::unique("repterm-container-panel"))
-                .open(&mut open)
-                .default_size([820.0, 580.0])
-                .min_width(600.0)
-                .resizable(true)
-                .show(ctx, |ui| {
-                    if let Some(message) = &state.unavailable {
-                        ui.colored_label(theme.warn(), message);
-                        return;
-                    }
-                    ui.horizontal(|ui| {
-                        for tab in ContainerTab::ALL {
-                            if ui.selectable_label(state.tab == tab, tab.label()).clicked() {
-                                state.tab = tab;
-                                if tab == ContainerTab::Kubernetes
-                                    && !state.kube_checked
-                                    && !state.kube_loading
-                                {
-                                    events.refresh_kube = true;
-                                }
+            super::viewport::fit_window(
+                egui::Window::new("Containers and Kubernetes")
+                    .id(egui::Id::unique("repterm-container-panel"))
+                    .open(&mut open)
+                    .resizable(true),
+                ctx,
+                [820.0, 580.0],
+                [600.0, 220.0],
+            )
+            .show(ctx, |ui| {
+                if let Some(message) = &state.unavailable {
+                    ui.colored_label(theme.warn(), message);
+                    return;
+                }
+                ui.horizontal_wrapped(|ui| {
+                    for tab in ContainerTab::ALL {
+                        if ui.selectable_label(state.tab == tab, tab.label()).clicked() {
+                            state.tab = tab;
+                            if tab == ContainerTab::Kubernetes
+                                && !state.kube_checked
+                                && !state.kube_loading
+                            {
+                                events.refresh_kube = true;
                             }
-                        }
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.button("Refresh").clicked() {
-                                match state.tab {
-                                    ContainerTab::Containers => {
-                                        events.detect_tooling = true;
-                                        events.refresh_containers = true;
-                                    }
-                                    ContainerTab::Kubernetes => events.refresh_kube = true,
-                                }
-                            }
-                        });
-                    });
-                    ui.separator();
-
-                    match state.tab {
-                        ContainerTab::Containers => {
-                            containers_tab::show(ui, state, &theme, &mut events);
-                        }
-                        ContainerTab::Kubernetes => {
-                            kube_tab::show(ui, state, &theme, &mut events);
                         }
                     }
-
-                    if let Some(message) = &state.message {
-                        ui.separator();
-                        ui.horizontal(|ui| {
-                            ui.strong("Last action");
-                            if ui.small_button("Dismiss").clicked() {
-                                events.clear_message = true;
+                    if ui.button("Refresh").clicked() {
+                        match state.tab {
+                            ContainerTab::Containers => {
+                                events.detect_tooling = true;
+                                events.refresh_containers = true;
                             }
-                        });
-                        egui::ScrollArea::vertical()
-                            .id_salt("container-message")
-                            .max_height(80.0)
-                            .show(ui, |ui| {
-                                ui.monospace(message);
-                            });
+                            ContainerTab::Kubernetes => events.refresh_kube = true,
+                        }
                     }
                 });
+                ui.separator();
+
+                match state.tab {
+                    ContainerTab::Containers => {
+                        containers_tab::show(ui, state, &theme, &mut events);
+                    }
+                    ContainerTab::Kubernetes => {
+                        kube_tab::show(ui, state, &theme, &mut events);
+                    }
+                }
+
+                if let Some(message) = &state.message {
+                    ui.separator();
+                    ui.horizontal(|ui| {
+                        ui.strong("Last action");
+                        if ui.small_button("Dismiss").clicked() {
+                            events.clear_message = true;
+                        }
+                    });
+                    egui::ScrollArea::vertical()
+                        .id_salt("container-message")
+                        .max_height(80.0)
+                        .show(ui, |ui| {
+                            ui.monospace(message);
+                        });
+                }
+            });
         }
 
         self.containers.open = open;
@@ -251,24 +252,23 @@ impl App {
                 PendingRun::MutateContainer => "Run",
                 PendingRun::OpenTab { .. } => "Open tab",
             };
+            let layout = super::viewport::ModalLayout::new(ctx, 520.0);
             let modal =
                 egui::Modal::new(egui::Id::unique("repterm-container-action")).show(ctx, |ui| {
-                    ui.set_width(520.0);
-                    ui.strong("Confirm container action");
-                    ui.add_space(6.0);
-                    for (label, value) in [
-                        ("Action", pending.label.clone()),
-                        ("Target", pending.target.clone()),
-                        ("Command", pending.spec.display()),
-                        ("Effect", pending.effect.clone()),
-                    ] {
-                        ui.horizontal(|ui| {
-                            ui.strong(label);
-                            ui.monospace(value);
-                        });
-                    }
-                    ui.separator();
-                    ui.horizontal(|ui| {
+                    layout.begin(ui);
+                    layout.body(ui, "container-action-body", |ui| {
+                        ui.strong("Confirm container action");
+                        ui.add_space(6.0);
+                        for (label, value) in [
+                            ("Action", pending.label.clone()),
+                            ("Target", pending.target.clone()),
+                            ("Command", pending.spec.display()),
+                            ("Effect", pending.effect.clone()),
+                        ] {
+                            super::viewport::field_row(ui, label, &value);
+                        }
+                    });
+                    super::viewport::ModalLayout::footer(ui, |ui| {
                         if ui.button(confirm_label).clicked() {
                             confirm = true;
                         }

@@ -158,40 +158,36 @@ fn settings_window<R, F>(
     add_body: impl FnOnce(&mut egui::Ui) -> R,
     add_footer: impl FnOnce(&mut egui::Ui) -> F,
 ) -> Option<egui::InnerResponse<Option<(R, F)>>> {
-    let viewport = ctx.content_rect();
-    let max_size = egui::vec2(
-        (viewport.width() - 16.0).max(1.0),
-        (viewport.height() - 16.0).max(1.0),
-    );
-    egui::Window::new("Settings")
-        .resizable(true)
-        .default_size(egui::vec2(560.0, 680.0))
-        .max_size(max_size)
-        .constrain_to(viewport)
-        .open(open)
-        .show(ctx, |ui| {
-            let footer = egui::Panel::bottom("settings-footer")
-                .frame(egui::Frame::NONE)
-                .show_separator_line(false)
-                .show(ui, |ui| {
-                    ui.add_space(4.0);
-                    ui.separator();
-                    let result = add_footer(ui);
-                    ui.add_space(2.0);
-                    result
-                })
-                .inner;
-            let body = egui::CentralPanel::default()
-                .frame(egui::Frame::NONE)
-                .show(ui, |ui| {
-                    egui::ScrollArea::vertical()
-                        .auto_shrink([false, false])
-                        .show(ui, add_body)
-                        .inner
-                })
-                .inner;
-            (body, footer)
-        })
+    super::viewport::fit_window(
+        egui::Window::new("Settings").resizable(true),
+        ctx,
+        [560.0, 680.0],
+        [16.0, 16.0],
+    )
+    .open(open)
+    .show(ctx, |ui| {
+        let footer = egui::Panel::bottom("settings-footer")
+            .frame(egui::Frame::NONE)
+            .show_separator_line(false)
+            .show(ui, |ui| {
+                ui.add_space(4.0);
+                ui.separator();
+                let result = add_footer(ui);
+                ui.add_space(2.0);
+                result
+            })
+            .inner;
+        let body = egui::CentralPanel::default()
+            .frame(egui::Frame::NONE)
+            .show(ui, |ui| {
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, add_body)
+                    .inner
+            })
+            .inner;
+        (body, footer)
+    })
 }
 
 impl App {

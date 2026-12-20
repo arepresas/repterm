@@ -35,20 +35,22 @@ pub(super) fn show(
         }
     });
     ui.weak("Actions always include this context and namespace explicitly.");
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         ui.label("Filter");
+        let width = ui.available_width().min(240.0);
         ui.add(
             egui::TextEdit::singleline(&mut state.pod_filter)
                 .hint_text("pod, phase or node")
-                .desired_width(240.0),
+                .desired_width(width),
         );
     });
     ui.horizontal_wrapped(|ui| {
         ui.label("Pod");
+        let width = ui.available_width().min(220.0);
         ui.add(
             egui::TextEdit::singleline(&mut state.pod_input)
                 .hint_text("pod name")
-                .desired_width(260.0),
+                .desired_width(width),
         );
         let pod_valid =
             containers::valid_kube_pod(&state.pod_input) && containers::valid_kube_target(&target);

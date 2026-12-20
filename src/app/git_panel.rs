@@ -195,70 +195,72 @@ impl App {
             return;
         }
         let mut chosen = None;
-        egui::Window::new("Switch branch")
-            .title_bar(false)
-            .collapsible(false)
-            .resizable(false)
-            .anchor(egui::Align2::CENTER_TOP, [0.0, 56.0])
-            .fixed_size([360.0, 320.0])
-            .show(ctx, |ui| {
-                let edit = ui.add(
-                    egui::TextEdit::singleline(&mut picker.query)
-                        .hint_text("Search branches…")
-                        .desired_width(f32::INFINITY),
-                );
-                if picker.focus {
-                    edit.request_focus();
-                    picker.focus = false;
+        super::viewport::fit_fixed_window(
+            egui::Window::new("Switch branch")
+                .title_bar(false)
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_TOP, [0.0, 56.0]),
+            ctx,
+            [360.0, 320.0],
+        )
+        .show(ctx, |ui| {
+            let edit = ui.add(
+                egui::TextEdit::singleline(&mut picker.query)
+                    .hint_text("Search branches…")
+                    .desired_width(f32::INFINITY),
+            );
+            if picker.focus {
+                edit.request_focus();
+                picker.focus = false;
+            }
+            if edit.changed() {
+                picker.selected = 0;
+            }
+            ui.separator();
+            let Some(list) = picker.branches.as_ref() else {
+                if let Some(err) = &picker.branches_error {
+                    ui.weak(format!("Could not load branches: {err}"));
+                } else {
+                    ui.weak("Loading branches…");
                 }
-                if edit.changed() {
-                    picker.selected = 0;
-                }
-                ui.separator();
-                let Some(list) = picker.branches.as_ref() else {
-                    if let Some(err) = &picker.branches_error {
-                        ui.weak(format!("Could not load branches: {err}"));
-                    } else {
-                        ui.weak("Loading branches…");
-                    }
-                    return;
-                };
-                let matches: Vec<usize> = (0..list.len())
-                    .filter(|&i| matches_query(&list[i].name, &picker.query))
-                    .collect();
-                if matches.is_empty() {
-                    ui.weak("No matching branches");
-                    return;
-                }
-                let moved = up || down;
-                if up {
-                    picker.selected = picker.selected.saturating_sub(1);
-                }
-                if down {
-                    picker.selected += 1;
-                }
-                picker.selected = picker.selected.min(matches.len() - 1);
-                if enter {
-                    chosen = Some(matches[picker.selected]);
-                }
-                egui::ScrollArea::vertical()
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        for (row, &i) in matches.iter().enumerate() {
-                            let b = &list[i];
-                            let resp = ui.selectable_label(
-                                row == picker.selected,
-                                branch_row(ui, b, &theme),
-                            );
-                            if moved && row == picker.selected {
-                                resp.scroll_to_me(None);
-                            }
-                            if resp.clicked() {
-                                chosen = Some(i);
-                            }
+                return;
+            };
+            let matches: Vec<usize> = (0..list.len())
+                .filter(|&i| matches_query(&list[i].name, &picker.query))
+                .collect();
+            if matches.is_empty() {
+                ui.weak("No matching branches");
+                return;
+            }
+            let moved = up || down;
+            if up {
+                picker.selected = picker.selected.saturating_sub(1);
+            }
+            if down {
+                picker.selected += 1;
+            }
+            picker.selected = picker.selected.min(matches.len() - 1);
+            if enter {
+                chosen = Some(matches[picker.selected]);
+            }
+            egui::ScrollArea::both()
+                .id_salt("branch-picker-list")
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    for (row, &i) in matches.iter().enumerate() {
+                        let b = &list[i];
+                        let resp =
+                            ui.selectable_label(row == picker.selected, branch_row(ui, b, &theme));
+                        if moved && row == picker.selected {
+                            resp.scroll_to_me(None);
                         }
-                    });
-            });
+                        if resp.clicked() {
+                            chosen = Some(i);
+                        }
+                    }
+                });
+        });
         if let Some(i) = chosen {
             let picker = self.picker.take();
             let Some(b) = picker.as_ref().and_then(|p| p.branches.as_ref()?.get(i)) else {

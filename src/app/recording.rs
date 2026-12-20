@@ -289,62 +289,66 @@ impl App {
             let event_count = review.recording.events().len();
             let title = review.pane_title.clone();
             let mut preview_changed = false;
+            let layout = super::viewport::ModalLayout::new(ctx, 640.0);
             let modal =
                 egui::Modal::new(egui::Id::unique("repterm-recording-review")).show(ctx, |ui| {
-                    ui.set_width(640.0);
-                    ui.strong(format!("Review terminal recording — {title}"));
-                    ui.weak(format!(
-                        "asciicast v2 · {event_count} events · {captured_bytes} bytes captured"
-                    ));
-                    if truncated {
-                        ui.colored_label(
-                            warn,
-                            "Recording reached the size limit and later output was dropped.",
+                    layout.begin(ui);
+                    layout.body(ui, "recording-review-body", |ui| {
+                        ui.strong(format!("Review terminal recording — {title}"));
+                        ui.weak(format!(
+                            "asciicast v2 · {event_count} events · {captured_bytes} bytes captured"
+                        ));
+                        if truncated {
+                            ui.colored_label(
+                                warn,
+                                "Recording reached the size limit and later output was dropped.",
+                            );
+                        }
+                        ui.add_space(4.0);
+                        ui.label("Save file");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut review.path)
+                                .hint_text("~/session.cast"),
                         );
-                    }
-                    ui.add_space(4.0);
-                    ui.label("Save file");
-                    ui.add(
-                        egui::TextEdit::singleline(&mut review.path).hint_text("~/session.cast"),
-                    );
-                    ui.weak(
-                        "Stored only at the path you choose when you click Save. \
+                        ui.weak(
+                            "Stored only at the path you choose when you click Save. \
                          Unix permissions are 0600. Nothing is uploaded.",
-                    );
-                    preview_changed |= ui
-                        .checkbox(
-                            &mut review.redact,
-                            "Redact credential-like output and custom terms before saving",
-                        )
-                        .changed();
-                    ui.horizontal(|ui| {
-                        ui.label("Additional terms to redact");
+                        );
                         preview_changed |= ui
-                            .add(
-                                egui::TextEdit::singleline(&mut review.extra_terms)
-                                    .hint_text("comma-separated, optional"),
+                            .checkbox(
+                                &mut review.redact,
+                                "Redact credential-like output and custom terms before saving",
                             )
                             .changed();
-                    });
-                    ui.add_space(4.0);
-                    ui.label("Preview (ANSI controls stripped; redaction shown as saved)");
-                    egui::ScrollArea::vertical()
-                        .max_height(280.0)
-                        .show(ui, |ui| {
-                            if preview.is_empty() {
-                                ui.weak("(no output captured)");
-                            } else {
-                                ui.add(
-                                    egui::Label::new(egui::RichText::new(preview).monospace())
-                                        .wrap(),
-                                );
-                            }
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label("Additional terms to redact");
+                            preview_changed |= ui
+                                .add(
+                                    egui::TextEdit::singleline(&mut review.extra_terms)
+                                        .hint_text("comma-separated, optional")
+                                        .desired_width(180.0),
+                                )
+                                .changed();
                         });
-                    if let Some(error) = &review.error {
-                        ui.colored_label(del, error);
-                    }
-                    ui.separator();
-                    ui.horizontal(|ui| {
+                        ui.add_space(4.0);
+                        ui.label("Preview (ANSI controls stripped; redaction shown as saved)");
+                        egui::ScrollArea::vertical()
+                            .max_height(280.0)
+                            .show(ui, |ui| {
+                                if preview.is_empty() {
+                                    ui.weak("(no output captured)");
+                                } else {
+                                    ui.add(
+                                        egui::Label::new(egui::RichText::new(preview).monospace())
+                                            .wrap(),
+                                    );
+                                }
+                            });
+                        if let Some(error) = &review.error {
+                            ui.colored_label(del, error);
+                        }
+                    });
+                    super::viewport::ModalLayout::footer(ui, |ui| {
                         if ui.button("Save recording").clicked() {
                             save = true;
                         }

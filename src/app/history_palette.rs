@@ -193,45 +193,58 @@ impl App {
             .selected
             .min(matches.len().saturating_sub(1));
         let mut clicked = None;
-        egui::Window::new("History")
-            .title_bar(false)
-            .collapsible(false)
-            .resizable(false)
-            .anchor(egui::Align2::CENTER_TOP, [0.0, 56.0])
-            .fixed_size([520.0, 340.0])
-            .show(ctx, |ui| {
-                let edit = ui.add(
-                    egui::TextEdit::singleline(&mut self.history.palette.query)
-                        .hint_text("Search shell history…")
-                        .desired_width(f32::INFINITY),
-                );
-                if self.history.palette.focus {
-                    edit.request_focus();
-                    self.history.palette.focus = false;
-                }
-                ui.separator();
-                if matches.is_empty() {
-                    ui.weak("No matching command");
-                }
-                egui::ScrollArea::vertical()
-                    .max_height(280.0)
-                    .show(ui, |ui| {
-                        for (index, command) in matches.iter().enumerate() {
-                            let response = ui.selectable_label(
-                                index == selected,
-                                egui::RichText::new(command).monospace(),
-                            );
-                            if index == selected {
-                                response.scroll_to_me(Some(egui::Align::Center));
+        super::viewport::fit_fixed_window(
+            egui::Window::new("History")
+                .title_bar(false)
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_TOP, [0.0, 56.0]),
+            ctx,
+            [520.0, 340.0],
+        )
+        .show(ctx, |ui| {
+            egui::Panel::bottom("history-footer")
+                .frame(egui::Frame::NONE)
+                .show_separator_line(false)
+                .show(ui, |ui| {
+                    ui.weak("Enter inserts · Shift+Enter runs · Esc closes");
+                });
+            egui::CentralPanel::default()
+                .frame(egui::Frame::NONE)
+                .show(ui, |ui| {
+                    let edit = ui.add(
+                        egui::TextEdit::singleline(&mut self.history.palette.query)
+                            .hint_text("Search shell history…")
+                            .desired_width(f32::INFINITY),
+                    );
+                    if self.history.palette.focus {
+                        edit.request_focus();
+                        self.history.palette.focus = false;
+                    }
+                    ui.separator();
+                    if matches.is_empty() {
+                        ui.weak("No matching command");
+                    }
+                    egui::ScrollArea::both()
+                        .id_salt("history-list")
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            for (index, command) in matches.iter().enumerate() {
+                                let response = ui.selectable_label(
+                                    index == selected,
+                                    egui::RichText::new(command).monospace(),
+                                );
+                                if index == selected {
+                                    response.scroll_to_me(Some(egui::Align::Center));
+                                }
+                                if response.clicked() {
+                                    selected = index;
+                                    clicked = Some(command.clone());
+                                }
                             }
-                            if response.clicked() {
-                                selected = index;
-                                clicked = Some(command.clone());
-                            }
-                        }
-                    });
-                ui.weak("Enter inserts · Shift+Enter runs · Esc closes");
-            });
+                        });
+                });
+        });
         self.history.palette.selected = selected;
 
         let typed = self.history.palette.query.trim();

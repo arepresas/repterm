@@ -30,15 +30,17 @@ impl App {
         let title = self.tabs.pane_title(id).unwrap_or("shell").to_owned();
         let mut confirm = false;
         let mut cancel = false;
+        let layout = super::viewport::ModalLayout::new(ctx, 380.0);
         let modal = egui::Modal::new(egui::Id::unique("repterm-close-pane")).show(ctx, |ui| {
-            ui.set_width(380.0);
-            ui.strong("Close pane with a running process?");
-            ui.add_space(6.0);
-            ui.label(format!(
-                "A process is still running in “{title}”. Closing the pane will end it."
-            ));
-            ui.separator();
-            ui.horizontal(|ui| {
+            layout.begin(ui);
+            layout.body(ui, "close-pane-body", |ui| {
+                ui.strong("Close pane with a running process?");
+                ui.add_space(6.0);
+                ui.label(format!(
+                    "A process is still running in “{title}”. Closing the pane will end it."
+                ));
+            });
+            super::viewport::ModalLayout::footer(ui, |ui| {
                 if ui.button("Close pane").clicked() {
                     confirm = true;
                 }

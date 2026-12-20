@@ -403,14 +403,17 @@ impl App {
 
         {
             let system = &mut self.system;
-            egui::Window::new("Linux processes and services")
-                .id(egui::Id::unique("repterm-system-panel"))
-                .open(&mut open)
-                .default_size([760.0, 540.0])
-                .min_width(560.0)
-                .resizable(true)
+            super::viewport::fit_window(
+                egui::Window::new("Linux processes and services")
+                    .id(egui::Id::unique("repterm-system-panel"))
+                    .open(&mut open)
+                    .resizable(true),
+                ctx,
+                [760.0, 540.0],
+                [560.0, 220.0],
+            )
                 .show(ctx, |ui| {
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         for tab in SystemTab::ALL {
                             if ui
                                 .selectable_label(system.tab == tab, tab.label())
@@ -422,35 +425,31 @@ impl App {
                                 }
                             }
                         }
-                        ui.with_layout(
-                            egui::Layout::right_to_left(egui::Align::Center),
-                            |ui| {
-                                if ui.button("Refresh").clicked() {
-                                    match system.tab {
-                                        SystemTab::Processes => refresh = true,
-                                        SystemTab::Services => load_units = true,
-                                        SystemTab::Journal => load_journal = true,
-                                    }
-                                }
-                            },
-                        );
+                        if ui.button("Refresh").clicked() {
+                            match system.tab {
+                                SystemTab::Processes => refresh = true,
+                                SystemTab::Services => load_units = true,
+                                SystemTab::Journal => load_journal = true,
+                            }
+                        }
                     });
                     ui.separator();
 
                     match system.tab {
                         SystemTab::Processes => {
-                            ui.horizontal(|ui| {
+                            ui.horizontal_wrapped(|ui| {
                                 ui.label("Filter");
+                                let width = ui.available_width().min(260.0);
                                 ui.add(
                                     egui::TextEdit::singleline(&mut system.process_filter)
                                         .hint_text("pid, user, name or command")
-                                        .desired_width(260.0),
+                                        .desired_width(width),
                                 );
                                 if window_active && system.process_loading {
                                     ui.spinner();
                                 }
                             });
-                            ui.horizontal(|ui| {
+                            ui.horizontal_wrapped(|ui| {
                                 if let Some(pid) = system.selected_pid {
                                     if let Some(process) =
                                         system.processes.iter().find(|p| p.pid == pid)
@@ -535,9 +534,18 @@ impl App {
                             } else {
                                 ui.horizontal(|ui| {
                                     ui.add_space(24.0);
-                                    ui.weak("PID      USER        CPU%  MEM%  STATE  NAME / depth");
+                                    ui.add(
+                                        egui::Label::new(
+                                            egui::RichText::new(
+                                                "PID      USER        CPU%  MEM%  STATE  NAME / depth",
+                                            )
+                                            .weak()
+                                            .small(),
+                                        )
+                                        .truncate(),
+                                    );
                                 });
-                                egui::ScrollArea::vertical()
+                                egui::ScrollArea::both()
                                     .id_salt("system-processes")
                                     .auto_shrink([false, false])
                                     .show(ui, |ui| {
@@ -579,23 +587,24 @@ impl App {
                                     "Service actions need a booted systemd init system (/run/systemd/system).",
                                 );
                             } else {
-                                ui.horizontal(|ui| {
+                                ui.horizontal_wrapped(|ui| {
                                     ui.label("Filter");
+                                    let width = ui.available_width().min(220.0);
                                     ui.add(
                                         egui::TextEdit::singleline(&mut system.unit_filter)
                                             .hint_text("unit or description")
-                                            .desired_width(220.0),
+                                            .desired_width(width),
                                     );
                                     if window_active && system.units_loading {
                                         ui.spinner();
                                     }
                                 });
-                                ui.horizontal(|ui| {
+                                ui.horizontal_wrapped(|ui| {
                                     ui.label("Unit");
                                     ui.add(
                                         egui::TextEdit::singleline(&mut system.unit_input)
                                             .hint_text("sshd.service")
-                                            .desired_width(220.0),
+                                            .desired_width(180.0),
                                     );
                                     let valid = procs::valid_unit(&system.unit_input);
                                     if ui
@@ -636,7 +645,7 @@ impl App {
                                         "No services match the filter."
                                     });
                                 } else {
-                                    egui::ScrollArea::vertical()
+                                    egui::ScrollArea::both()
                                         .id_salt("system-services")
                                         .max_height(180.0)
                                         .auto_shrink([false, false])
@@ -691,7 +700,7 @@ impl App {
                                     "Run repterm on a host booted with systemd to inspect unit logs.",
                                 );
                             } else {
-                                ui.horizontal(|ui| {
+                                ui.horizontal_wrapped(|ui| {
                                     ui.label("Unit");
                                     ui.add(
                                         egui::TextEdit::singleline(&mut system.unit_input)
@@ -761,7 +770,7 @@ impl App {
 
                     if let Some(message) = &system.message {
                         ui.separator();
-                        ui.horizontal(|ui| {
+                        ui.horizontal_wrapped(|ui| {
                             ui.strong("Last action");
                             if ui.small_button("Dismiss").clicked() {
                                 clear_message = true;
@@ -809,23 +818,22 @@ impl App {
         if let Some(pending) = self.system.pending.clone() {
             let mut confirm = false;
             let mut cancel = false;
+            let layout = super::viewport::ModalLayout::new(ctx, 480.0);
             let modal =
                 egui::Modal::new(egui::Id::unique("repterm-system-action")).show(ctx, |ui| {
-                    ui.set_width(480.0);
-                    ui.strong("Confirm system action");
-                    ui.add_space(6.0);
-                    for (label, value) in [
-                        ("Action", pending.label.clone()),
-                        ("Command", pending.spec.display()),
-                        ("Effect", pending.effect.clone()),
-                    ] {
-                        ui.horizontal(|ui| {
-                            ui.strong(label);
-                            ui.monospace(value);
-                        });
-                    }
-                    ui.separator();
-                    ui.horizontal(|ui| {
+                    layout.begin(ui);
+                    layout.body(ui, "system-action-body", |ui| {
+                        ui.strong("Confirm system action");
+                        ui.add_space(6.0);
+                        for (label, value) in [
+                            ("Action", pending.label.clone()),
+                            ("Command", pending.spec.display()),
+                            ("Effect", pending.effect.clone()),
+                        ] {
+                            super::viewport::field_row(ui, label, &value);
+                        }
+                    });
+                    super::viewport::ModalLayout::footer(ui, |ui| {
                         if ui.button("Run").clicked() {
                             confirm = true;
                         }

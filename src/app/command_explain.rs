@@ -136,92 +136,107 @@ impl App {
         let loading = self.command_explain.loading;
         let result = self.command_explain.result.clone();
 
-        egui::Window::new("Local command help")
-            .id(egui::Id::unique("repterm-command-explain-panel"))
-            .open(&mut open)
-            .default_size([720.0, 520.0])
-            .min_width(460.0)
-            .resizable(true)
+        super::viewport::fit_window(
+            egui::Window::new("Local command help")
+                .id(egui::Id::unique("repterm-command-explain-panel"))
+                .open(&mut open)
+                .resizable(true),
+            ctx,
+            [720.0, 520.0],
+            [460.0, 200.0],
+        )
             .show(ctx, |ui| {
-                ui.weak(
-                    "Looks up installed man pages and an optional offline tldr cache. It never runs the command or sends input over the network.",
-                );
-                ui.horizontal(|ui| {
-                    let edit = ui.add(
-                        egui::TextEdit::singleline(&mut input)
-                            .hint_text("Command to look up, e.g. grep -n")
-                            .desired_width(380.0),
-                    );
-                    if focus {
-                        edit.request_focus();
-                    }
-                    let enter = edit.lost_focus()
-                        && ui.input_mut(|i| {
-                            i.consume_key(egui::Modifiers::NONE, egui::Key::Enter)
-                        });
-                    if ui.button("Explain locally").clicked() || enter {
-                        submit = true;
-                    }
-                    if loading {
-                        ui.spinner();
-                        ui.weak("Reading local documentation…");
-                    }
-                });
-                ui.separator();
-                match result.as_ref() {
-                    Some(Ok(explanation)) => {
-                        ui.horizontal(|ui| {
-                            ui.strong(&explanation.command);
-                            ui.weak(source_label(explanation));
-                        });
-                        if let Some(title) = explanation.title.as_deref() {
-                            ui.label(title);
-                        }
+                egui::Panel::bottom("command-explain-footer")
+                    .frame(egui::Frame::NONE)
+                    .show_separator_line(false)
+                    .show(ui, |ui| {
+                        ui.add_space(4.0);
                         ui.separator();
-                        egui::ScrollArea::vertical()
-                            .id_salt("command-explain-output")
-                            .auto_shrink([false, false])
-                            .show(ui, |ui| {
-                                ui.add(
-                                    egui::Label::new(
-                                        egui::RichText::new(&explanation.body).monospace(),
+                        ui.horizontal_wrapped(|ui| {
+                            if ui.button("Close").clicked() {
+                                close = true;
+                            }
+                            if !input.trim().is_empty()
+                                && ui
+                                    .button("Ask AI…")
+                                    .on_hover_text(
+                                        "Opens the separate AI chat with this command prefilled; nothing is sent until you send the message",
                                     )
-                                    .wrap(),
+                                    .clicked()
+                            {
+                                ask_ai = true;
+                            }
+                        });
+                        ui.add_space(2.0);
+                    });
+                egui::CentralPanel::default()
+                    .frame(egui::Frame::NONE)
+                    .show(ui, |ui| {
+                        ui.weak(
+                            "Looks up installed man pages and an optional offline tldr cache. It never runs the command or sends input over the network.",
+                        );
+                        ui.horizontal_wrapped(|ui| {
+                            let input_width = (ui.available_width() - 110.0).clamp(120.0, 380.0);
+                            let edit = ui.add(
+                                egui::TextEdit::singleline(&mut input)
+                                    .hint_text("Command to look up, e.g. grep -n")
+                                    .desired_width(input_width),
+                            );
+                            if focus {
+                                edit.request_focus();
+                            }
+                            let enter = edit.lost_focus()
+                                && ui.input_mut(|i| {
+                                    i.consume_key(egui::Modifiers::NONE, egui::Key::Enter)
+                                });
+                            if ui.button("Explain locally").clicked() || enter {
+                                submit = true;
+                            }
+                            if loading {
+                                ui.spinner();
+                                ui.weak("Reading local documentation…");
+                            }
+                        });
+                        ui.separator();
+                        match result.as_ref() {
+                            Some(Ok(explanation)) => {
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.strong(&explanation.command);
+                                    ui.weak(source_label(explanation));
+                                });
+                                if let Some(title) = explanation.title.as_deref() {
+                                    ui.label(title);
+                                }
+                                ui.separator();
+                                egui::ScrollArea::vertical()
+                                    .id_salt("command-explain-output")
+                                    .auto_shrink([false, false])
+                                    .show(ui, |ui| {
+                                        ui.add(
+                                            egui::Label::new(
+                                                egui::RichText::new(&explanation.body).monospace(),
+                                            )
+                                            .wrap(),
+                                        );
+                                    });
+                            }
+                            Some(Err(error)) => {
+                                ui.colored_label(theme.del(), error.guidance());
+                                ui.add_space(6.0);
+                                ui.weak(
+                                    "Man pages and tldr caches are read locally. Use the separate Ask AI action if you want an online explanation.",
                                 );
-                            });
-                    }
-                    Some(Err(error)) => {
-                        ui.colored_label(theme.del(), error.guidance());
-                        ui.add_space(6.0);
-                        ui.weak(
-                            "Man pages and tldr caches are read locally. Use the separate Ask AI action if you want an online explanation.",
-                        );
-                    }
-                    None if loading => {
-                        ui.weak("Looking up the command locally…");
-                    }
-                    None => {
-                        ui.weak(
-                            "Select a command in the terminal and open this panel, or type a command above, then choose Explain locally.",
-                        );
-                    }
-                }
-                ui.separator();
-                ui.horizontal(|ui| {
-                    if ui.button("Close").clicked() {
-                        close = true;
-                    }
-                    if !input.trim().is_empty()
-                        && ui
-                            .button("Ask AI…")
-                            .on_hover_text(
-                                "Opens the separate AI chat with this command prefilled; nothing is sent until you send the message",
-                            )
-                            .clicked()
-                    {
-                        ask_ai = true;
-                    }
-                });
+                            }
+                            None if loading => {
+                                ui.weak("Looking up the command locally…");
+                            }
+                            None => {
+                                ui.weak(
+                                    "Select a command in the terminal and open this panel, or type a command above, then choose Explain locally.",
+                                );
+                            }
+                        }
+                    });
             });
 
         self.command_explain.input = input;

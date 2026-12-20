@@ -30,6 +30,7 @@ mod tab_bar;
 mod terminal_panel;
 mod titles;
 mod tools_turn;
+mod viewport;
 mod workflow_ui;
 
 pub use chat::ChatState;

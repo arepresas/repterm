@@ -16,7 +16,7 @@ pub(super) fn show(
         return;
     }
     let cli = state.selected_cli.unwrap_or(state.available_clis[0]);
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         ui.label("Runtime");
         egui::ComboBox::from_id_salt("container-runtime")
             .selected_text(cli.label())
@@ -34,12 +34,13 @@ pub(super) fn show(
             ui.spinner();
         }
     });
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         ui.label("Filter");
+        let width = ui.available_width().min(280.0);
         ui.add(
             egui::TextEdit::singleline(&mut state.container_filter)
                 .hint_text("id, name, image, state or port")
-                .desired_width(280.0),
+                .desired_width(width),
         );
     });
     let selected = state.selected_container.as_deref().and_then(|target| {

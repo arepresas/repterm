@@ -230,14 +230,17 @@ impl App {
 
         {
             let state = &mut self.ports;
-            egui::Window::new("Listening ports")
-                .id(egui::Id::unique("repterm-ports-panel"))
-                .open(&mut open)
-                .default_size([900.0, 560.0])
-                .min_width(620.0)
-                .resizable(true)
+            super::viewport::fit_window(
+                egui::Window::new("Listening ports")
+                    .id(egui::Id::unique("repterm-ports-panel"))
+                    .open(&mut open)
+                    .resizable(true),
+                ctx,
+                [900.0, 560.0],
+                [620.0, 220.0],
+            )
                 .show(ctx, |ui| {
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         if ui.button("Refresh").clicked() {
                             refresh = true;
                         }
@@ -253,12 +256,13 @@ impl App {
                             }
                         }
                     });
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         ui.label("Filter");
+                        let width = ui.available_width().min(300.0);
                         ui.add(
                             egui::TextEdit::singleline(&mut state.filter)
                                 .hint_text("port, address, protocol, process or directory")
-                                .desired_width(300.0),
+                                .desired_width(width),
                         );
                     });
                     ui.separator();
@@ -376,12 +380,17 @@ impl App {
                             "No listening sockets match the filter."
                         });
                     } else {
-                        ui.horizontal(|ui| {
-                            ui.weak(
-                                "PROTO ADDRESS                         PORT  PROCESS            PID      PANE / PROJECT",
-                            );
-                        });
-                        egui::ScrollArea::vertical()
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(
+                                    "PROTO ADDRESS                         PORT  PROCESS            PID      PANE / PROJECT",
+                                )
+                                .weak()
+                                .small(),
+                            )
+                            .truncate(),
+                        );
+                        egui::ScrollArea::both()
                             .id_salt("ports-list")
                             .auto_shrink([false, false])
                             .show(ui, |ui| {
@@ -461,28 +470,27 @@ impl App {
         if let Some(pending) = self.ports.pending.clone() {
             let mut confirm = false;
             let mut cancel = false;
+            let layout = super::viewport::ModalLayout::new(ctx, 480.0);
             let modal =
                 egui::Modal::new(egui::Id::unique("repterm-ports-terminate")).show(ctx, |ui| {
-                    ui.set_width(480.0);
-                    ui.strong("Confirm terminate process");
-                    ui.add_space(6.0);
-                    for (label, value) in [
-                        ("Target", pending.target.clone()),
-                        ("Socket", pending.socket.clone()),
-                        ("Command", pending.spec.display()),
-                        (
-                            "Effect",
-                            "Sends SIGTERM to the running process that owns this socket."
-                                .to_owned(),
-                        ),
-                    ] {
-                        ui.horizontal(|ui| {
-                            ui.strong(label);
-                            ui.monospace(value);
-                        });
-                    }
-                    ui.separator();
-                    ui.horizontal(|ui| {
+                    layout.begin(ui);
+                    layout.body(ui, "ports-terminate-body", |ui| {
+                        ui.strong("Confirm terminate process");
+                        ui.add_space(6.0);
+                        for (label, value) in [
+                            ("Target", pending.target.clone()),
+                            ("Socket", pending.socket.clone()),
+                            ("Command", pending.spec.display()),
+                            (
+                                "Effect",
+                                "Sends SIGTERM to the running process that owns this socket."
+                                    .to_owned(),
+                            ),
+                        ] {
+                            super::viewport::field_row(ui, label, &value);
+                        }
+                    });
+                    super::viewport::ModalLayout::footer(ui, |ui| {
                         if ui.button("Terminate").clicked() {
                             confirm = true;
                         }
