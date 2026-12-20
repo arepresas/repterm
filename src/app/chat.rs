@@ -1,8 +1,8 @@
 use super::exec_run::{ExecRun, PendingExec};
 use super::tools_turn::{
     apply_permission, audit_file_call, call_command, clear_tool_turn, is_exec_call, new_tool_turn,
-    next_tool_action_with_policy, push_tool_results, settle_tool_turn, Grant, PendingFs,
-    PendingFsRequest, PermissionDecision, ToolAction, ToolTurn,
+    next_tool_action_with_policy, permission_is_exec, push_tool_results, settle_tool_turn, Grant,
+    PendingFs, PendingFsRequest, PermissionDecision, ToolAction, ToolTurn,
 };
 use super::App;
 use crate::exec::{self, ExecDecision, ExecPolicy};
@@ -16,6 +16,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Receiver;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 pub struct ChatState {
     pub messages: Vec<ChatMessage>,
@@ -34,6 +35,10 @@ pub struct ChatState {
     pub pending_advance_since: Option<std::time::Instant>,
     /// Set while the assistant is filling workflow parameters from repo state.
     pub pending_workflow: Option<crate::workflows::Workflow>,
+    /// Start of the current busy turn and the last observable activity, used
+    /// for the live progress indicator and stall detection.
+    pub busy_started: Option<Instant>,
+    pub last_activity: Option<Instant>,
 }
 
 impl ChatState {
@@ -54,7 +59,158 @@ impl ChatState {
             pending_advance: false,
             pending_advance_since: None,
             pending_workflow: None,
+            busy_started: None,
+            last_activity: None,
         }
+    }
+
+    pub(super) fn is_busy(&self) -> bool {
+        self.rx.is_some()
+            || self.turn.is_some()
+            || self.running_exec.is_some()
+            || self.pending_exec.is_some()
+            || self.pending_fs.is_some()
+    }
+
+    pub(super) fn note_activity(&mut self, now: Instant) {
+        self.busy_started.get_or_insert(now);
+        self.last_activity = Some(now);
+    }
+
+    /// Keep the busy clock aligned with the observable turn state. Called once
+    /// per frame after polling so completed, failed, or cancelled turns drop
+    /// their elapsed timers without relying on every exit path to clear them.
+    pub(super) fn sync_busy_clock(&mut self, now: Instant) {
+        if self.is_busy() {
+            self.busy_started.get_or_insert(now);
+            if self.last_activity.is_none() {
+                self.last_activity = Some(now);
+            }
+        } else {
+            self.busy_started = None;
+            self.last_activity = None;
+        }
+    }
+
+    pub(super) fn clear_busy_clock(&mut self) {
+        self.busy_started = None;
+        self.last_activity = None;
+    }
+
+    /// Human-readable progress for every busy phase, including elapsed and
+    /// last-activity time. Returns `None` when idle so callers do not animate
+    /// or request repaints outside an active turn.
+    pub(super) fn agent_progress(&self, now: Instant, max_rounds: usize) -> Option<AgentProgress> {
+        if !self.is_busy() {
+            return None;
+        }
+        let started = self.busy_started.unwrap_or(now);
+        let last_activity = self.last_activity.unwrap_or(started);
+        let elapsed = now.saturating_duration_since(started);
+        let last_activity_ago = now.saturating_duration_since(last_activity);
+        let max_rounds = max_rounds.max(1);
+        let label = if self.pending_exec.is_some() {
+            "awaiting exec approval".to_owned()
+        } else if self.running_exec.is_some() {
+            if let Some(turn) = &self.turn {
+                format!("tool round {}/{}: running exec", turn.round, max_rounds)
+            } else {
+                "running exec".to_owned()
+            }
+        } else if let Some(turn) = &self.turn {
+            if let Some(request) = &turn.permission {
+                let kind = if permission_is_exec(request) {
+                    "exec approval"
+                } else {
+                    "tool approval"
+                };
+                format!("tool round {}/{}: awaiting {kind}", turn.round, max_rounds)
+            } else if let Some(pending) = &self.pending_fs {
+                let step = match pending.request {
+                    PendingFsRequest::Execute { .. } => "running tool",
+                    PendingFsRequest::Preview { .. } => "preparing approval",
+                };
+                format!("tool round {}/{}: {step}", turn.round, max_rounds)
+            } else if self.rx.is_some() {
+                let step = if self.partial.is_empty() {
+                    "thinking"
+                } else {
+                    "streaming"
+                };
+                format!("{step} (round {}/{})", turn.round, max_rounds)
+            } else if self.pending_advance {
+                format!(
+                    "tool round {}/{}: waiting for shell",
+                    turn.round, max_rounds
+                )
+            } else {
+                format!("tool round {}/{}", turn.round, max_rounds)
+            }
+        } else if self.rx.is_some() {
+            if self.partial.is_empty() {
+                "thinking".to_owned()
+            } else {
+                "streaming".to_owned()
+            }
+        } else if self.pending_fs.is_some() {
+            "running tool".to_owned()
+        } else {
+            "working".to_owned()
+        };
+        Some(AgentProgress {
+            label,
+            elapsed,
+            last_activity_ago,
+        })
+    }
+}
+
+/// Busy-state snapshot rendered in the chat header, composer, footer, and tab
+/// bar. Kept independent of egui so labels and timing are unit-testable.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct AgentProgress {
+    pub label: String,
+    pub elapsed: Duration,
+    pub last_activity_ago: Duration,
+}
+
+impl AgentProgress {
+    /// Compact form for the chat header, footer, and tab indicator.
+    pub(super) fn compact(&self) -> String {
+        format!(
+            "{} {} · {}",
+            spinner_frame(self.elapsed),
+            self.label,
+            format_progress_duration(self.elapsed)
+        )
+    }
+
+    /// Full form with both elapsed and last-activity time for stall detection.
+    pub(super) fn line(&self) -> String {
+        format!(
+            "{} {} · {} elapsed · last activity {} ago",
+            spinner_frame(self.elapsed),
+            self.label,
+            format_progress_duration(self.elapsed),
+            format_progress_duration(self.last_activity_ago)
+        )
+    }
+}
+
+pub(super) fn spinner_frame(elapsed: Duration) -> &'static str {
+    const FRAMES: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+    let frame = (elapsed.as_millis() / 100) as usize % FRAMES.len();
+    FRAMES[frame]
+}
+
+pub(super) fn format_progress_duration(duration: Duration) -> String {
+    let seconds = duration.as_secs();
+    if seconds >= 3600 {
+        format!("{}h {:02}m", seconds / 3600, (seconds % 3600) / 60)
+    } else if seconds >= 60 {
+        format!("{}m {:02}s", seconds / 60, seconds % 60)
+    } else {
+        format!("{seconds}s")
     }
 }
 
@@ -193,7 +349,9 @@ impl App {
         self.chat.cancelled = false;
         self.chat.pending_advance = false;
         self.chat.pending_advance_since = None;
+        self.chat.clear_busy_clock();
         self.chat.turn = Some(turn);
+        self.chat.note_activity(Instant::now());
         self.spawn_chat_request(ctx);
         if focus_composer {
             self.chat_focus = true;
@@ -216,6 +374,7 @@ impl App {
         };
         let (tx, rx) = std::sync::mpsc::channel();
         self.chat.rx = Some(rx);
+        self.chat.note_activity(Instant::now());
         let model = self.settings.model.clone();
         let mut tools = tool_definitions();
         if agent_exec {
@@ -262,14 +421,22 @@ impl App {
         let mut tool_calls: Option<Vec<ToolCall>> = None;
         loop {
             match rx.try_recv() {
-                Ok(StreamUpdate::Delta(delta)) => self.chat.partial.push_str(&delta),
-                Ok(StreamUpdate::ToolCalls(calls)) => tool_calls = Some(calls),
+                Ok(StreamUpdate::Delta(delta)) => {
+                    self.chat.partial.push_str(&delta);
+                    self.chat.note_activity(Instant::now());
+                }
+                Ok(StreamUpdate::ToolCalls(calls)) => {
+                    tool_calls = Some(calls);
+                    self.chat.note_activity(Instant::now());
+                }
                 Ok(StreamUpdate::Done) => {
+                    self.chat.note_activity(Instant::now());
                     finished = true;
                     break;
                 }
                 Ok(StreamUpdate::Error(err)) => {
                     self.chat.error = Some(err);
+                    self.chat.note_activity(Instant::now());
                     finished = true;
                     break;
                 }
@@ -337,7 +504,10 @@ impl App {
             return;
         };
         let received = match pending.rx.try_recv() {
-            Ok(reply) => Some(reply),
+            Ok(reply) => {
+                self.chat.note_activity(Instant::now());
+                Some(reply)
+            }
             Err(std::sync::mpsc::TryRecvError::Empty) => {
                 ctx.request_repaint_after(std::time::Duration::from_millis(10));
                 return;
@@ -430,6 +600,7 @@ impl App {
         let Some(mut turn) = self.chat.turn.take() else {
             return;
         };
+        self.chat.note_activity(Instant::now());
         let policy = ExecPolicy::from_config(&self.settings.exec_allowlist);
         loop {
             if turn.next >= turn.calls.len() {
@@ -602,6 +773,7 @@ impl App {
     }
 
     pub(super) fn resolve_permission(&mut self, decision: PermissionDecision, ctx: &egui::Context) {
+        self.chat.note_activity(Instant::now());
         // A card can stay open after a tab or directory change. The grant it
         // would create belongs to the old trust boundary, so treat the stale
         // approval as a denial instead of inserting it after the clear.
@@ -697,6 +869,7 @@ impl App {
         self.chat.pending_advance = false;
         self.chat.pending_advance_since = None;
         self.chat.pending_workflow = None;
+        self.chat.clear_busy_clock();
         self.audit_pending_approval();
         if let Some(pending) = self.chat.pending_fs.take() {
             pending.cancel();
@@ -933,6 +1106,7 @@ impl App {
                     cwd,
                     pane_id,
                 });
+                self.chat.note_activity(Instant::now());
                 ctx.request_repaint();
             }
             ExecDecision::Deny => {
@@ -1006,6 +1180,26 @@ impl App {
         self.close_chat(ctx);
         ctx.request_repaint();
     }
+    /// Tab that owns the current agent turn, if any, for the tab-bar busy
+    /// indicator. Falls back to the pane id for standalone code-block execs.
+    pub(super) fn agent_busy_tab(&self) -> Option<u64> {
+        if let Some(turn) = self.chat.turn.as_ref() {
+            return Some(turn.tab_id);
+        }
+        let pane_id = self
+            .chat
+            .running_exec
+            .as_ref()
+            .map(|run| run.pane_id)
+            .or_else(|| {
+                self.chat
+                    .pending_exec
+                    .as_ref()
+                    .map(|pending| pending.pane_id)
+            })?;
+        self.tabs.tab_for_pane(pane_id)
+    }
+
     pub(super) fn inline_agent_lines(&self) -> Vec<String> {
         if !self.inline_agent_open {
             return Vec::new();

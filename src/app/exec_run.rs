@@ -184,6 +184,7 @@ impl App {
         let policy = exec::ExecPolicy::from_config(&self.settings.exec_allowlist);
         exec::audit(&original, &run.cwd, decision, policy.risk(&original));
         self.chat.running_exec = Some(run);
+        self.chat.note_activity(std::time::Instant::now());
         ctx.request_repaint();
         Ok(())
     }
@@ -255,6 +256,7 @@ impl App {
 
     fn finish_exec(&mut self, run: ExecRun, content: String, ctx: &egui::Context) {
         self.chat.running_exec = None;
+        self.chat.note_activity(std::time::Instant::now());
         if run.from_tool_call {
             if let Some(turn) = self.chat.turn.as_mut() {
                 turn.outcomes.push(ToolOutcome {
