@@ -49,10 +49,11 @@ impl App {
         ctx: &egui::Context,
     ) {
         self.clear_inline_agent_output_for_tab(tab_id);
-        if self.tabs.active() == Some(tab_id) {
+        if let Some(preview) =
+            self.chats
+                .queue_workflow_preview(self.tabs.active(), tab_id, preview)
+        {
             self.install_workflow_preview(preview, ctx);
-        } else if let Some(chat) = self.chats.get_mut(tab_id) {
-            chat.pending_workflow_preview = Some(preview);
         }
     }
 
@@ -72,10 +73,7 @@ impl App {
     pub(super) fn show_workflow_preview(&mut self, ctx: &egui::Context) {
         if self.workflow_preview.is_none() {
             if let Some(tab_id) = self.tabs.active() {
-                let pending = self
-                    .chats
-                    .get_mut(tab_id)
-                    .and_then(|chat| chat.pending_workflow_preview.take());
+                let pending = self.chats.take_pending_workflow_preview(tab_id);
                 if let Some(preview) = pending {
                     self.clear_inline_agent_output_for_tab(tab_id);
                     self.install_workflow_preview(preview, ctx);
@@ -466,5 +464,51 @@ mod tests {
             steps: vec![step("echo {{branch}} {{issue}}", ".")],
         };
         assert_eq!(preview_param_names(&workflow), vec!["issue", "branch"]);
+    }
+
+    #[test]
+    fn background_workflow_preview_waits_for_owning_tab() {
+        use super::super::chat::ChatStore;
+
+        let workflow = Workflow {
+            name: "test".to_owned(),
+            description: String::new(),
+            params: Vec::new(),
+            steps: Vec::new(),
+        };
+        let preview = WorkflowPreview {
+            workflow: workflow.clone(),
+            values: BTreeMap::new(),
+            pane_id: Some(7),
+            error: None,
+        };
+        let mut chats = ChatStore::from_ids(&[1, 2]);
+
+        // Tab 1 completes a workflow fill while tab 2 is active.
+        assert!(chats.queue_workflow_preview(Some(2), 1, preview).is_none());
+        assert!(chats.get(1).unwrap().pending_workflow_preview.is_some());
+        assert!(chats.get(2).unwrap().pending_workflow_preview.is_none());
+
+        // Neither the active tab nor another tab can consume tab 1's preview.
+        assert!(chats.take_pending_workflow_preview(2).is_none());
+        assert!(chats.get(1).unwrap().pending_workflow_preview.is_some());
+
+        // Once tab 1 is active, its queued preview is consumed.
+        assert!(chats.take_pending_workflow_preview(1).is_some());
+        assert!(chats.get(1).unwrap().pending_workflow_preview.is_none());
+
+        // A fill completed in the active tab opens immediately.
+        let active = chats.queue_workflow_preview(
+            Some(1),
+            1,
+            WorkflowPreview {
+                workflow,
+                values: BTreeMap::new(),
+                pane_id: Some(7),
+                error: None,
+            },
+        );
+        assert!(active.is_some());
+        assert!(chats.get(1).unwrap().pending_workflow_preview.is_none());
     }
 }

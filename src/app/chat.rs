@@ -328,6 +328,33 @@ impl ChatStore {
         self.states.get_mut(&id)
     }
 
+    /// Install a workflow preview into its owning tab, or queue it there when
+    /// that tab is in the background. Returns the preview only for the active
+    /// tab so another tab's UI is never mutated by a background fill.
+    pub(super) fn queue_workflow_preview(
+        &mut self,
+        active_tab: Option<u64>,
+        tab_id: u64,
+        preview: super::workflow_ui::WorkflowPreview,
+    ) -> Option<super::workflow_ui::WorkflowPreview> {
+        if active_tab == Some(tab_id) {
+            return Some(preview);
+        }
+        if let Some(chat) = self.get_mut(tab_id) {
+            chat.pending_workflow_preview = Some(preview);
+        }
+        None
+    }
+
+    /// Consume a queued workflow preview only for the tab that owns it.
+    pub(super) fn take_pending_workflow_preview(
+        &mut self,
+        tab_id: u64,
+    ) -> Option<super::workflow_ui::WorkflowPreview> {
+        self.get_mut(tab_id)
+            .and_then(|chat| chat.pending_workflow_preview.take())
+    }
+
     pub(super) fn remove(&mut self, id: u64) -> Option<ChatState> {
         self.states.remove(&id)
     }
@@ -1101,6 +1128,7 @@ impl App {
             chat.pending_advance = false;
             chat.pending_advance_since = None;
             chat.pending_workflow = None;
+            chat.pending_workflow_preview = None;
             chat.clear_busy_clock();
         }
         self.audit_pending_approval_for_tab(tab_id);
