@@ -11,6 +11,7 @@ pub mod diagnostics;
 pub mod exec;
 pub mod gitinfo;
 pub mod jobs;
+pub mod live_session;
 pub mod llm;
 pub mod manpages;
 pub mod notifications;

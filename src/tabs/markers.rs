@@ -14,11 +14,15 @@ use std::time::{Duration, Instant, SystemTime};
 /// before typing the hook setup into the PTY as a fallback.
 const ZSH_WRAPPER_VERIFY_TIMEOUT: Duration = Duration::from_secs(2);
 
-pub(super) fn prepare_event_file(id: u64) -> Option<PathBuf> {
-    let base = std::env::var_os("XDG_RUNTIME_DIR")
+fn hook_runtime_base() -> PathBuf {
+    std::env::var_os("XDG_RUNTIME_DIR")
         .map(PathBuf::from)
         .filter(|path| !path.as_os_str().is_empty())
-        .unwrap_or_else(std::env::temp_dir);
+        .unwrap_or_else(std::env::temp_dir)
+}
+
+pub(super) fn prepare_event_file(id: u64) -> Option<PathBuf> {
+    let base = hook_runtime_base();
     for _ in 0..8 {
         let dir = base.join(format!(
             "repterm-{}-{:016x}",
@@ -104,10 +108,7 @@ fn bash_rcfile_dir(event_path: Option<&Path>) -> Option<(PathBuf, bool)> {
     }
     // No event file (prompt hooks off): the rcfile still needs a private
     // directory, which the pane owns and removes on close.
-    let base = std::env::var_os("XDG_RUNTIME_DIR")
-        .map(PathBuf::from)
-        .filter(|path| !path.as_os_str().is_empty())
-        .unwrap_or_else(std::env::temp_dir);
+    let base = hook_runtime_base();
     for _ in 0..8 {
         let dir = base.join(format!(
             "repterm-{}-{:016x}",
@@ -292,6 +293,75 @@ pub(super) fn cleanup_pane_files(event_path: Option<&Path>, setup_dir: Option<&P
     if let Some(dir) = setup_dir {
         remove_setup_dir(dir);
     }
+}
+
+fn is_generated_hook_dir_name(name: &str) -> bool {
+    let Some(rest) = name.strip_prefix("repterm-") else {
+        return false;
+    };
+    let Some((pid, suffix)) = rest.split_once('-') else {
+        return false;
+    };
+    !pid.is_empty()
+        && pid.len() <= 20
+        && pid.bytes().all(|byte| byte.is_ascii_digit())
+        && suffix.len() == 16
+        && suffix.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+/// Returns the generated runtime directory basename that owns a pane's hook
+/// files. Persisting the basename lets a restored attached pane clean up the
+/// previous process's hook directory without trusting an arbitrary path from
+/// the saved session file.
+pub(super) fn hook_dir_name(event_path: Option<&Path>, setup_dir: Option<&Path>) -> Option<String> {
+    let dir = event_path.and_then(Path::parent).or(setup_dir)?;
+    let name = dir.file_name()?.to_str()?;
+    is_generated_hook_dir_name(name).then(|| name.to_owned())
+}
+
+fn is_event_file_name(name: &str) -> bool {
+    let Some(rest) = name.strip_prefix("tab-") else {
+        return false;
+    };
+    let Some(id) = rest.strip_suffix(".osc") else {
+        return false;
+    };
+    !id.is_empty() && id.bytes().all(|byte| byte.is_ascii_digit())
+}
+
+/// Removes a persisted hook directory after validating that the name and
+/// directory still belong to the current user under repterm's runtime base.
+pub(super) fn cleanup_hook_dir_name(name: &str) {
+    if !is_generated_hook_dir_name(name) {
+        return;
+    }
+    let dir = hook_runtime_base().join(name);
+    let metadata = match std::fs::symlink_metadata(&dir) {
+        Ok(metadata) => metadata,
+        Err(_) => return,
+    };
+    if metadata.file_type().is_symlink() || !metadata.file_type().is_dir() {
+        return;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        // SAFETY: geteuid has no preconditions and never fails.
+        let uid = unsafe { libc::geteuid() };
+        if metadata.uid() != uid || metadata.permissions().mode() & 0o777 != 0o700 {
+            return;
+        }
+    }
+    remove_wrapper_files(&dir);
+    if let Ok(entries) = std::fs::read_dir(&dir) {
+        for entry in entries.flatten() {
+            let file_name = entry.file_name();
+            if file_name.to_str().is_some_and(is_event_file_name) {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+    }
+    let _ = std::fs::remove_dir(&dir);
 }
 
 pub(super) fn read_task_markers(pane: &mut Pane) -> Vec<CommandMarker> {

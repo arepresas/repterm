@@ -307,6 +307,45 @@ activation. They run non-interactively with `PAGER=cat`, `GIT_PAGER=cat`, and
 missing reader. The exec wrapper is enabled for bash and zsh only. Other shells,
 including fish, and Windows report that exec is unsupported.
 
+## Live sessions (opt-in)
+
+`live_sessions` (**Settings → Session → Live tmux sessions**) is off by default
+and uses a dedicated private tmux server on Unix for supported local panes.
+Repterm never uses the user's default tmux socket. The server socket lives in
+an owner-only `repterm-live-<uid>` runtime directory (mode `0700`, normally
+under `$XDG_RUNTIME_DIR`, otherwise the temporary directory) and tmux's
+`tmux-<uid>` socket directory inside it. Before probing, creating, attaching or
+killing a session, repterm verifies that these are real directories owned by
+the current uid, not symlinks, and not group/world accessible; an existing
+socket must be a Unix socket owned by the current uid with no world bits and is
+restricted to mode `0600`. Unsafe paths fail closed to layout-only restore.
+The tmux binary is resolved from absolute `PATH` entries only, and attach
+commands clear inherited `TMUX`/`TMUX_PANE` and set `TMUX_TMPDIR` explicitly.
+
+Saved workspaces separate layout from process ownership: `PaneSnapshot` stores
+an optional generated `live_session` name matching `repterm-<uid>-<16 hex>`
+(at most 64 ASCII identifier bytes) plus an optional generated hook-directory
+basename that is re-validated before cleanup. Restore validates
+that name against the current uid and never attaches to arbitrary user
+sessions. With `live_sessions` disabled, saved metadata is ignored and restore
+is layout-only, which is also how older Version 2 workspaces migrate. When
+enabled, a detached session is attached; a missing/dead session starts a fresh
+session with a notice; an already-attached session is a conflict that restores
+a local shell with a warning instead of sharing or taking over the client;
+invalid/foreign names, unsafe runtime state, missing tmux or unsupported
+platforms also fall back to layout-only restore with a warning. Live sessions
+require Remember session and are not created while persistence is disabled.
+Explicit pane or tab close kills the repterm-owned session, while normal app
+exit and workspace switches with persistence leave it running for reattach;
+exiting without Remember session or clearing/discarding saved workspaces closes
+them so they cannot become unreachable. The tmux server holds the
+shell process environment inside tmux just like the normal shell does; do not
+put credentials in world-readable files or expect the private socket directory
+to protect secrets from the same user's other processes. A reattached shell
+uses the prompt-hook environment it started with, so command markers may stop
+updating in that pane after a full repterm restart until a new live session is
+created.
+
 ## Known limitations
 
 - The command policy is a string filter and the filesystem policy is a path

@@ -124,6 +124,10 @@ pub struct PaneSnapshot {
     /// SSH host metadata so a remote pane is restored as remote, never as a
     /// local shell in the remote path. Startup commands are not persisted.
     pub remote: Option<crate::ssh::RemoteSession>,
+    /// Optional opt-in live tmux session identity. Layout snapshots remain
+    /// usable without it; restore only attaches when live sessions are enabled
+    /// and the name belongs to the current user.
+    pub live_session: Option<crate::live_session::LiveSession>,
     /// Command blocks are intentionally not persisted; only bookmarks are.
     pub bookmarks: Vec<crate::blocks::CommandBlock>,
 }
@@ -528,6 +532,20 @@ fn lock_workspace_in(dir: &Path, name: &str) -> std::io::Result<Option<File>> {
         Ok(()) => Ok(Some(file)),
         Err(std::fs::TryLockError::WouldBlock) => Ok(None),
         Err(std::fs::TryLockError::Error(err)) => Err(err),
+    }
+}
+
+/// Best-effort check that no live instance holds `name`'s workspace lock.
+/// The probe acquires and immediately releases the lock, so it can race with a
+/// new instance; callers use it only to avoid killing another instance's
+/// sessions.
+pub fn workspace_is_unlocked(name: &str) -> bool {
+    match lock_workspace(name) {
+        Ok(Some(lock)) => {
+            drop(lock);
+            true
+        }
+        Ok(None) | Err(_) => false,
     }
 }
 
@@ -954,6 +972,44 @@ mod tests {
             )
         );
         assert!(!path.with_file_name("v2.json.bak").exists());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn live_session_metadata_roundtrips_and_old_snapshots_default_none() {
+        let dir = temp_path("live-session");
+        write_fixture(
+            &dir,
+            "v2.json",
+            include_str!("../tests/fixtures/sessions/v2.json"),
+        );
+        let old = load_in(&dir).unwrap();
+        assert!(old.workspaces["current"]
+            .tabs
+            .iter()
+            .flat_map(|tab| tab.panes.iter())
+            .all(|pane| pane.live_session.is_none()));
+
+        let live = crate::live_session::LiveSession {
+            hook_dir: Some("repterm-1234-00000000000000ab".to_owned()),
+            ..crate::live_session::LiveSession::new("repterm-1000-0000000000000001")
+        };
+        let workspace = Workspace {
+            tabs: vec![TabSnapshot {
+                panes: vec![PaneSnapshot {
+                    live_session: Some(live.clone()),
+                    ..PaneSnapshot::default()
+                }],
+                ..TabSnapshot::default()
+            }],
+            active_tab: 0,
+        };
+        save_workspace_in(&dir, "live", &workspace, true).unwrap();
+        let loaded = load_in(&dir).unwrap();
+        assert_eq!(
+            loaded.workspaces["live"].tabs[0].panes[0].live_session,
+            Some(live)
+        );
         std::fs::remove_dir_all(&dir).ok();
     }
 

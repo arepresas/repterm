@@ -11,6 +11,7 @@ impl App {
         if let Err(err) = self.tabs.split(ctx, axis, cwd, self.prompt_hooks_enabled()) {
             log::error!("failed to split pane: {err}");
         }
+        self.append_live_session_notices();
     }
 
     pub(super) fn close_active_pane(&mut self, ctx: &egui::Context) {

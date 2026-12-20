@@ -174,6 +174,7 @@ impl App {
             Ok(id) => self.chats.ensure(id),
             Err(err) => log::error!("failed to add tab: {err}"),
         }
+        self.append_live_session_notices();
     }
     fn cwd_for_tab(&self, id: u64) -> Option<String> {
         // A remote path must never reach a local file, git or link operation.
@@ -278,6 +279,8 @@ impl eframe::App for App {
         let ctx = &ctx;
         self.apply_appearance(ctx);
         self.tabs.set_terminal_images(self.settings.terminal_images);
+        self.tabs
+            .set_live_sessions(self.settings.live_sessions && self.settings.remember_session);
         if ctx.input(|i| i.viewport().close_requested()) {
             if !self.exit_saved {
                 if self.crash_snapshot.is_none() {
@@ -289,6 +292,33 @@ impl eframe::App for App {
             // must never keep the process alive on exit.
             self.jobs.shutdown();
             self.git_jobs.shutdown();
+            if !self.settings.remember_session || !self.settings.live_sessions {
+                // No workspace will be saved or reattached with live sessions
+                // enabled, so do not leave unreachable tmux sessions behind.
+                self.tabs.close_all_live_sessions();
+                // Only sweep workspaces this instance owns; another live
+                // repterm instance may still be attached to the rest.
+                for (name, workspace) in &self.session.workspaces {
+                    if name == &self.workspace
+                        || (self.instance_lock.is_none()
+                            && crate::persistence::workspace_is_unlocked(name))
+                    {
+                        crate::tabs::kill_live_sessions_in_workspace(workspace);
+                    }
+                }
+                if let Some(snapshot) = self.crash_snapshot.as_ref() {
+                    for (name, workspace) in &snapshot.workspaces {
+                        if name == &self.workspace
+                            || crate::persistence::workspace_is_unlocked(name)
+                        {
+                            crate::tabs::kill_live_sessions_in_workspace(workspace);
+                        }
+                    }
+                }
+            } else if self.instance_lock.is_none() || self.crash_snapshot.is_some() {
+                // No saved layout will reattach the current tabs' sessions.
+                self.tabs.close_all_live_sessions();
+            }
             self.tabs.clear();
             self.chats.clear();
             return;

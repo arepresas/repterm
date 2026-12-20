@@ -57,6 +57,9 @@ pub struct Settings {
     pub history_suggestions: bool,
     /// Opt-in Kitty graphics protocol image rendering for terminal panes.
     pub terminal_images: bool,
+    /// Opt-in live tmux-backed local sessions that survive a repterm restart
+    /// and reattach to restored panes when still detached. Off by default.
+    pub live_sessions: bool,
     /// Opt-in confirmation preview before risky shell commands are submitted.
     pub command_preview: bool,
     /// Recent command-palette picks, newest first. Stable entry ids keep the
@@ -107,6 +110,7 @@ impl std::fmt::Debug for Settings {
             .field("ssh_marker_channel", &self.ssh_marker_channel)
             .field("history_suggestions", &self.history_suggestions)
             .field("terminal_images", &self.terminal_images)
+            .field("live_sessions", &self.live_sessions)
             .field("command_preview", &self.command_preview)
             .field("palette_history", &self.palette_history)
             .field("agent_exec", &self.agent_exec)
@@ -145,6 +149,7 @@ impl Default for Settings {
             ssh_marker_channel: false,
             history_suggestions: true,
             terminal_images: false,
+            live_sessions: false,
             command_preview: false,
             palette_history: Vec::new(),
             agent_exec: false,
@@ -265,6 +270,7 @@ mod tests {
         assert!(!s.ssh_marker_channel);
         assert!(s.history_suggestions);
         assert!(!s.terminal_images);
+        assert!(!s.live_sessions);
         assert!(!s.command_preview);
         assert!(s.palette_history.is_empty());
         assert!(!s.agent_exec);
@@ -334,6 +340,7 @@ mod tests {
             ssh_marker_channel: true,
             history_suggestions: false,
             terminal_images: true,
+            live_sessions: true,
             command_preview: true,
             palette_history: vec!["command.new-tab".into(), "git.branch.main".into()],
             agent_exec: true,
@@ -368,6 +375,7 @@ mod tests {
         assert!(load_from(&path).ssh_marker_channel);
         assert!(!load_from(&path).history_suggestions);
         assert!(load_from(&path).terminal_images);
+        assert!(load_from(&path).live_sessions);
         assert!(load_from(&path).command_preview);
         assert_eq!(
             load_from(&path).palette_history,
@@ -414,6 +422,7 @@ mod tests {
             Settings::default().history_suggestions
         );
         assert_eq!(loaded.terminal_images, Settings::default().terminal_images);
+        assert_eq!(loaded.live_sessions, Settings::default().live_sessions);
         assert_eq!(loaded.exec_allowlist, Settings::default().exec_allowlist);
         assert_eq!(loaded.command_preview, Settings::default().command_preview);
         assert_eq!(loaded.agent_sandbox, Settings::default().agent_sandbox);

@@ -30,6 +30,7 @@ targets and lets its tests run in a crate with no GUI dependencies.
 | `crates/repterm-core/src/exec.rs` | `repterm-core` | Opt-in agent command policy, risk levels, markers, audit log |
 | `crates/repterm-core/src/gitinfo.rs` | `repterm-core` | Git probes, branch/diff commands, repository types, URL/path helpers |
 | `crates/repterm-core/src/jobs.rs` | `repterm-core` | Bounded non-PTY background workers, cancellation, queue saturation, and shutdown |
+| `crates/repterm-core/src/live_session.rs` | `repterm-core` | Opt-in tmux-backed live session naming, private socket validation, lifecycle and restore decisions |
 | `crates/repterm-core/src/llm.rs` | `repterm-core` | LLM request building, streaming, and provider transport |
 | `crates/repterm-core/src/manpages.rs` | `repterm-core` | Offline command explanations from local man pages and cached tldr |
 | `crates/repterm-core/src/notifications.rs` | `repterm-core` | Desktop notification policy and delivery helpers |
@@ -120,6 +121,9 @@ Supporting modules outside `src/app/` keep their existing responsibilities:
 - `crates/repterm-core/src/gitinfo.rs` owns git probes, branch/diff commands, and repository types.
 - `crates/repterm-core/src/jobs.rs` owns the bounded background worker strategy, cancellation flags,
   queue limits, and shutdown behavior for non-PTY work.
+- `crates/repterm-core/src/live_session.rs` owns opt-in live tmux sessions: uid-bound session
+  naming, owner-only runtime/socket validation, detached/attached/missing probes, launch/kill
+  commands and explicit restore decisions; see `docs/decisions/0003-live-session-attach.md`.
 - `crates/repterm-core/src/safe_fs.rs` owns no-follow filesystem operations for agent tools.
 - `crates/repterm-core/src/sandbox.rs` owns Bubblewrap command construction and sandbox policy.
 - `crates/repterm-core/src/shell.rs` owns shell discovery and OSC setup commands.

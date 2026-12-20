@@ -1,4 +1,5 @@
 use crate::blocks::{now_millis, BlockStore, CommandBlock};
+use crate::live_session::{self, LiveSession, LiveSessionHost, RestoreDecision};
 use crate::notifications::{
     first_error_line, CommandMarker, MarkerBuffer, TaskBadge, TaskFinished,
 };
@@ -90,6 +91,11 @@ pub struct Pane {
     verified_cwd: Option<PathBuf>,
     /// Set for SSH panes. Their directory is remote text, never a local path.
     pub remote: Option<RemoteSession>,
+    /// Opt-in tmux-backed live session identity for supported local panes.
+    pub live_session: Option<LiveSession>,
+    /// Whether this pane created its live session (as opposed to attaching to
+    /// an existing one), so failed spawns only kill sessions they own.
+    live_session_created: bool,
     /// Public source/state metadata for an explicitly loaded project
     /// environment. Raw variable values are retained only in memory for the
     /// lifetime of the pane to spawn agent commands and are never persisted or
@@ -156,6 +162,31 @@ pub struct Tabs {
     last_task_poll: Option<Instant>,
     recent_commands: Vec<String>,
     terminal_images: bool,
+    live_sessions: bool,
+    live_notices: Vec<String>,
+}
+
+enum LiveTarget {
+    New,
+    Saved(LiveSession),
+}
+
+struct LiveBackend {
+    program: String,
+    args: Vec<String>,
+    env: HashMap<String, String>,
+    created: bool,
+}
+
+enum LivePlan {
+    Attach {
+        host: LiveSessionHost,
+        session: LiveSession,
+    },
+    Create {
+        host: LiveSessionHost,
+        session: LiveSession,
+    },
 }
 
 impl Default for Tabs {
@@ -176,6 +207,41 @@ impl Tabs {
             last_task_poll: None,
             recent_commands: Vec::new(),
             terminal_images: false,
+            live_sessions: false,
+            live_notices: Vec::new(),
+        }
+    }
+
+    /// Enables or disables opt-in tmux-backed live sessions for new and
+    /// restored panes. Existing panes keep their current backend.
+    pub fn set_live_sessions(&mut self, enabled: bool) {
+        self.live_sessions = enabled;
+    }
+
+    #[allow(dead_code)] // Exposed for integration tests and headless callers.
+    pub fn live_sessions_enabled(&self) -> bool {
+        self.live_sessions
+    }
+
+    /// Returns and clears warnings from live-session restore/spawn fallbacks.
+    pub fn take_live_session_notices(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.live_notices)
+    }
+
+    #[allow(dead_code)] // Used by integration tests and the live-session UI follow-up.
+    pub fn pane_live_session(&self, pane_id: u64) -> Option<&LiveSession> {
+        self.pane(pane_id)
+            .and_then(|pane| pane.live_session.as_ref())
+    }
+
+    fn push_live_notice(&mut self, message: String) {
+        if !self
+            .live_notices
+            .iter()
+            .any(|existing| existing == &message)
+        {
+            log::warn!("{message}");
+            self.live_notices.push(message);
         }
     }
 
@@ -215,6 +281,7 @@ impl Tabs {
         working_directory: Option<PathBuf>,
         prompt_hooks: bool,
         environment: Option<&LoadedEnvironment>,
+        live_target: Option<LiveTarget>,
     ) -> Result<Pane, Box<dyn std::error::Error + Send + Sync>> {
         let id = self.next_id;
         let shell = resolve_shell(std::env::var("SHELL").ok().as_deref());
@@ -222,7 +289,19 @@ impl Tabs {
             .clone()
             .filter(|path| path.is_dir())
             .or_else(|| std::env::current_dir().ok());
-        let mut backend_env = HashMap::new();
+        // Start from the current process environment so a long-lived private
+        // tmux server cannot supply stale baseline variables to new panes.
+        let mut backend_env: HashMap<String, String> = std::env::vars_os()
+            .filter_map(|(key, value)| {
+                Some((
+                    key.into_string().ok()?,
+                    value.to_string_lossy().into_owned(),
+                ))
+            })
+            .collect();
+        let unset_keys: Vec<String> = environment
+            .map(|environment| environment.unset.iter().cloned().collect())
+            .unwrap_or_default();
         #[cfg_attr(not(unix), allow(unused_mut))]
         let mut launch_shell = shell.clone();
         #[cfg_attr(not(unix), allow(unused_mut))]
@@ -259,36 +338,122 @@ impl Tabs {
                 }
             }
         }
-        let event_path = if prompt_hooks {
-            prepare_event_file(id)
+        let mut live_plan = live_target.and_then(|target| self.plan_live_target(&target));
+        let mut live_session = None;
+        let mut live_session_created = false;
+        let mut live_attached = false;
+        let mut pending_live_backend = None;
+        if let Some(LivePlan::Attach { host, session }) = live_plan.take() {
+            match Self::build_live_backend(&host, &session, false) {
+                Ok(live) => {
+                    live_session = Some(session);
+                    live_attached = true;
+                    pending_live_backend = Some(live);
+                }
+                Err(err) => {
+                    self.push_live_notice(format!(
+                        "Could not prepare attach for live session {}; restored the layout without attaching: {err}",
+                        session.name
+                    ));
+                }
+            }
+        }
+        let (event_path, spawn_setup) = if live_attached {
+            // Attached sessions keep their original shell hooks and must not
+            // receive wrapper setup or fallback input through their PTY.
+            (None, SpawnSetup::default())
         } else {
-            None
+            let event_path = if prompt_hooks {
+                prepare_event_file(id)
+            } else {
+                None
+            };
+            let zdotdir_unset =
+                environment.is_some_and(|env| env.unset.iter().any(|key| key == "ZDOTDIR"));
+            let home_unset =
+                environment.is_some_and(|env| env.unset.iter().any(|key| key == "HOME"));
+            let spawn_setup = prepare_spawn_setup(
+                &shell,
+                event_path.as_deref(),
+                &backend_env,
+                zdotdir_unset,
+                home_unset,
+            );
+            (event_path, spawn_setup)
         };
-        let zdotdir_unset =
-            environment.is_some_and(|env| env.unset.iter().any(|key| key == "ZDOTDIR"));
-        let home_unset = environment.is_some_and(|env| env.unset.iter().any(|key| key == "HOME"));
-        let spawn_setup = prepare_spawn_setup(
-            &shell,
-            event_path.as_deref(),
-            &backend_env,
-            zdotdir_unset,
-            home_unset,
-        );
-        backend_env.extend(spawn_setup.env.clone());
-        launch_args.extend(spawn_setup.args.iter().cloned());
+        let mut backend_shell = launch_shell;
+        let mut backend_args = launch_args;
+        let mut backend_spawn_env = backend_env;
+        if !live_attached {
+            backend_spawn_env.extend(spawn_setup.env.clone());
+            backend_args.extend(spawn_setup.args.iter().cloned());
+            if let Some(LivePlan::Create { host, mut session }) = live_plan.take() {
+                session.hook_dir =
+                    hook_dir_name(event_path.as_deref(), spawn_setup.setup_dir.as_deref());
+                match host.create_session(
+                    &session,
+                    cwd.as_deref(),
+                    &backend_shell,
+                    &backend_args,
+                    &backend_spawn_env,
+                    &unset_keys,
+                ) {
+                    Ok(()) => {
+                        live_session_created = true;
+                        match Self::build_live_backend(&host, &session, true) {
+                            Ok(live) => {
+                                live_session = Some(session);
+                                pending_live_backend = Some(live);
+                            }
+                            Err(err) => {
+                                kill_live_session(&session);
+                                live_session_created = false;
+                                self.push_live_notice(format!(
+                                    "Could not attach live session {}; restored the layout without attaching: {err}",
+                                    session.name
+                                ));
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        self.push_live_notice(format!(
+                            "Could not start live session {}; restored the layout without attaching: {err}",
+                            session.name
+                        ));
+                    }
+                }
+            }
+        }
+        if let Some(live) = pending_live_backend {
+            let LiveBackend {
+                program,
+                args,
+                env,
+                created,
+            } = live;
+            live_session_created = created;
+            backend_shell = program;
+            backend_args = args;
+            backend_spawn_env = env;
+        }
         let backend = TerminalBackend::new(
             id,
             ctx.clone(),
             self.sender.clone(),
             BackendSettings {
-                args: launch_args,
-                shell: launch_shell,
+                args: backend_args,
+                shell: backend_shell,
                 working_directory,
-                env: backend_env,
+                env: backend_spawn_env,
                 images_enabled: self.terminal_images,
             },
         )
         .map_err(|err| {
+            if live_session_created {
+                if let Some(session) = live_session.as_ref() {
+                    kill_live_session(session);
+                }
+            }
             cleanup_pane_files(event_path.as_deref(), spawn_setup.setup_dir.as_deref());
             Box::new(std::io::Error::new(
                 err.kind(),
@@ -304,6 +469,8 @@ impl Tabs {
             cwd,
             verified_cwd: None,
             remote: None,
+            live_session,
+            live_session_created,
             remote_cwd: None,
             environment: environment.map(LoadedEnvironment::active_environment),
             exec_environment: environment.cloned(),
@@ -319,7 +486,11 @@ impl Tabs {
             notification_hooks: false,
             event_path: event_path.clone(),
             setup_dir: spawn_setup.setup_dir.clone(),
-            pending_hooks: spawn_setup.pending_hooks.clone(),
+            pending_hooks: if live_attached {
+                None
+            } else {
+                spawn_setup.pending_hooks.clone()
+            },
             event_offset: 0,
             event_buffer: MarkerBuffer::default(),
             blocks: BlockStore::default(),
@@ -333,7 +504,10 @@ impl Tabs {
             block_jump_end: None,
             block_failures_open: None,
         };
-        if spawn_setup.setup_at_spawn {
+        if live_attached {
+            // Attached sessions keep their original shell hooks; never write
+            // setup commands or fallback input into their PTY.
+        } else if spawn_setup.setup_at_spawn {
             pane.notification_hooks = spawn_setup.hooks_at_spawn;
         } else {
             // Fallback only when spawn-time wrapper creation failed: typing
@@ -351,6 +525,105 @@ impl Tabs {
             }
         }
         Ok(pane)
+    }
+
+    fn plan_live_target(&mut self, target: &LiveTarget) -> Option<LivePlan> {
+        let host = match LiveSessionHost::detect() {
+            Ok(host) => host,
+            Err(err) => {
+                self.push_live_notice(format!(
+                    "Live sessions unavailable; restored the layout without attaching: {err}"
+                ));
+                return None;
+            }
+        };
+        if let Err(err) = host.ensure_runtime() {
+            self.push_live_notice(format!(
+                "Live sessions disabled for this pane; restored the layout without attaching: {err}"
+            ));
+            return None;
+        }
+        match target {
+            LiveTarget::New => {
+                let session = LiveSession::new(live_session::new_session_name(
+                    host.uid(),
+                    markers::event_dir_suffix(),
+                ));
+                Some(LivePlan::Create { host, session })
+            }
+            LiveTarget::Saved(saved) => {
+                if !saved.valid_for_uid(host.uid()) {
+                    self.push_live_notice(
+                        "Saved live session name is not valid for this user; restored the layout without attaching."
+                            .to_owned(),
+                    );
+                    return None;
+                }
+                let state = match host.inspect(saved) {
+                    Ok(state) => state,
+                    Err(err) => {
+                        self.push_live_notice(format!(
+                            "Could not inspect live session {}; restored the layout without attaching: {err}",
+                            saved.name
+                        ));
+                        return None;
+                    }
+                };
+                match live_session::restore_decision(Some(saved), host.uid(), Some(&state)) {
+                    RestoreDecision::Attach => Some(LivePlan::Attach {
+                        host,
+                        session: saved.clone(),
+                    }),
+                    RestoreDecision::Restart => {
+                        cleanup_live_hook_dir(Some(saved));
+                        let mut session = saved.clone();
+                        session.hook_dir = None;
+                        self.push_live_notice(format!(
+                            "Live session {} was no longer running; started a fresh session for the restored pane.",
+                            saved.name
+                        ));
+                        Some(LivePlan::Create { host, session })
+                    }
+                    RestoreDecision::Conflict { clients } => {
+                        self.push_live_notice(format!(
+                            "Live session {} already has {clients} attached client(s); restored the layout without attaching.",
+                            saved.name
+                        ));
+                        None
+                    }
+                    RestoreDecision::LayoutOnly => None,
+                }
+            }
+        }
+    }
+
+    fn build_live_backend(
+        host: &LiveSessionHost,
+        session: &LiveSession,
+        created: bool,
+    ) -> Result<LiveBackend, crate::live_session::LiveSessionError> {
+        let attach = host.attach_command(session)?;
+        // Run tmux through `env -u` so a repterm launched inside the user's
+        // normal tmux server still talks only to its dedicated private socket.
+        let mut args = vec![
+            "-u".to_owned(),
+            "TMUX".to_owned(),
+            "-u".to_owned(),
+            "TMUX_PANE".to_owned(),
+            "--".to_owned(),
+            attach.program.to_string_lossy().into_owned(),
+        ];
+        args.extend(attach.args);
+        #[cfg(unix)]
+        let program = Self::resolve_env_binary();
+        #[cfg(not(unix))]
+        let program = "env".to_owned();
+        Ok(LiveBackend {
+            program,
+            args,
+            env: attach.env.into_iter().collect(),
+            created,
+        })
     }
 
     /// Opens a tab backed by the system SSH client. Authentication, host keys
@@ -400,6 +673,8 @@ impl Tabs {
             cwd: None,
             verified_cwd: None,
             remote: Some(host.session(markers)),
+            live_session: None,
+            live_session_created: false,
             remote_cwd: None,
             environment: None,
             exec_environment: None,
@@ -496,7 +771,14 @@ impl Tabs {
         prompt_hooks: bool,
         environment: Option<&LoadedEnvironment>,
     ) -> Result<u64, Box<dyn std::error::Error + Send + Sync>> {
-        let pane = self.spawn_pane(ctx, working_directory, prompt_hooks, environment)?;
+        let live_target = self.live_sessions.then_some(LiveTarget::New);
+        let pane = self.spawn_pane(
+            ctx,
+            working_directory,
+            prompt_hooks,
+            environment,
+            live_target,
+        )?;
         let id = pane.backend.id;
         self.entries.insert(
             id,
@@ -526,12 +808,19 @@ impl Tabs {
             self,
             workspace,
             prompt_hooks,
-            |tabs, cwd, remote, notify| match remote {
+            |tabs, cwd, remote, live, notify| match remote {
                 Some(session) => {
                     let host = SshHost::from_session(&session);
                     tabs.spawn_remote_pane(ctx, &host, notify, session.marker_channel)
                 }
-                None => tabs.spawn_pane(ctx, cwd, notify, None),
+                None => {
+                    let live_target = if tabs.live_sessions {
+                        Some(live.map_or(LiveTarget::New, LiveTarget::Saved))
+                    } else {
+                        None
+                    };
+                    tabs.spawn_pane(ctx, cwd, notify, None, live_target)
+                }
             },
         )
     }
@@ -565,12 +854,13 @@ impl Tabs {
             .get(tab.active_pane)
             .and_then(|pane| pane.remote.clone());
 
+        let live_target = self.live_sessions.then_some(LiveTarget::New);
         let mut pane = match remote {
             Some(session) => {
                 let host = SshHost::from_session(&session);
                 self.spawn_remote_pane(ctx, &host, prompt_hooks, session.marker_channel)?
             }
-            None => self.spawn_pane(ctx, working_directory, prompt_hooks, None)?,
+            None => self.spawn_pane(ctx, working_directory, prompt_hooks, None, live_target)?,
         };
         pane.title = title;
         let Some(tab) = self.entries.get_mut(&tab_id) else {
@@ -589,6 +879,10 @@ impl Tabs {
         if let Some(tab) = self.entries.remove(&id) {
             for pane in &tab.panes {
                 cleanup_pane_files(pane.event_path.as_deref(), pane.setup_dir.as_deref());
+                cleanup_live_hook_dir(pane.live_session.as_ref());
+                if let Some(session) = pane.live_session.as_ref() {
+                    kill_live_session(session);
+                }
             }
         }
         self.active = select_active_after_removal(&self.ids(), id, self.active);
@@ -614,6 +908,10 @@ impl Tabs {
             } else {
                 let pane = tab.panes.remove(index);
                 cleanup_pane_files(pane.event_path.as_deref(), pane.setup_dir.as_deref());
+                cleanup_live_hook_dir(pane.live_session.as_ref());
+                if let Some(session) = pane.live_session.as_ref() {
+                    kill_live_session(session);
+                }
                 if !tab.layout.remove_pane(index) {
                     tab.layout = PaneTree::even_split(SplitAxis::Vertical, tab.panes.len());
                 }
@@ -627,6 +925,10 @@ impl Tabs {
             if let Some(tab) = self.entries.remove(&tab_id) {
                 for pane in &tab.panes {
                     cleanup_pane_files(pane.event_path.as_deref(), pane.setup_dir.as_deref());
+                    cleanup_live_hook_dir(pane.live_session.as_ref());
+                    if let Some(session) = pane.live_session.as_ref() {
+                        kill_live_session(session);
+                    }
                 }
             }
             self.active = select_active_after_removal(&self.ids(), tab_id, self.active);
@@ -639,11 +941,28 @@ impl Tabs {
     pub fn clear(&mut self) {
         for tab in self.entries.values() {
             for pane in &tab.panes {
-                cleanup_pane_files(pane.event_path.as_deref(), pane.setup_dir.as_deref());
+                if pane.live_session.is_none() {
+                    cleanup_pane_files(pane.event_path.as_deref(), pane.setup_dir.as_deref());
+                }
             }
         }
         self.entries.clear();
         self.active = None;
+    }
+
+    /// Terminates every live session owned by open panes and forgets their
+    /// identities. Used when no persisted workspace can reattach to them.
+    pub fn close_all_live_sessions(&mut self) {
+        for tab in self.entries.values_mut() {
+            for pane in &mut tab.panes {
+                if let Some(session) = pane.live_session.take() {
+                    pane.live_session_created = false;
+                    kill_live_session(&session);
+                    cleanup_live_hook_dir(Some(&session));
+                    cleanup_pane_files(pane.event_path.as_deref(), pane.setup_dir.as_deref());
+                }
+            }
+        }
     }
 
     pub fn ids(&self) -> Vec<u64> {
@@ -1801,6 +2120,7 @@ fn prompt_state(content: &RenderableContent) -> (bool, bool) {
 struct RestoredPane {
     cwd: Option<PathBuf>,
     remote: Option<RemoteSession>,
+    live_session: Option<LiveSession>,
     title: Option<String>,
     bookmarks: Vec<CommandBlock>,
 }
@@ -1829,6 +2149,11 @@ fn restore_plan(workspace: &Workspace) -> Vec<RestoredTab> {
                 None
             },
             remote: first.remote.clone(),
+            live_session: if first.remote.is_none() {
+                first.live_session.clone()
+            } else {
+                None
+            },
             title: first.title.clone().filter(|title| !title.is_empty()),
             bookmarks: first.bookmarks.clone(),
         }];
@@ -1840,6 +2165,11 @@ fn restore_plan(workspace: &Workspace) -> Vec<RestoredTab> {
                     None
                 },
                 remote: pane_snapshot.remote.clone(),
+                live_session: if pane_snapshot.remote.is_none() {
+                    pane_snapshot.live_session.clone()
+                } else {
+                    None
+                },
                 title: pane_snapshot
                     .title
                     .clone()
@@ -1861,6 +2191,56 @@ fn restore_plan(workspace: &Workspace) -> Vec<RestoredTab> {
     tabs
 }
 
+fn cleanup_live_hook_dir(session: Option<&LiveSession>) {
+    if let Some(hook_dir) = session.and_then(|session| session.hook_dir.as_deref()) {
+        cleanup_hook_dir_name(hook_dir);
+    }
+}
+
+/// Best-effort termination of a live session when its pane is explicitly
+/// closed. Normal app exit and workspace switches use `clear`, which leaves
+/// sessions running so they can be reattached from the restored layout.
+fn kill_live_session(session: &LiveSession) {
+    match LiveSessionHost::detect() {
+        Ok(host) => {
+            if let Err(err) = host.kill_session(session) {
+                log::warn!("failed to close live session {}: {err}", session.name);
+            }
+        }
+        Err(err) => log::warn!(
+            "could not resolve tmux to close live session {}: {err}",
+            session.name
+        ),
+    }
+}
+
+/// Terminates detached live sessions recorded in a saved workspace that is
+/// being discarded, so deleting the layout cannot leave unreachable tmux
+/// sessions. Sessions still attached by another repterm instance are left
+/// alone rather than terminating that instance's running processes.
+#[allow(dead_code)] // Called by the app binary, which is separate from the headless lib target.
+pub(crate) fn kill_live_sessions_in_workspace(workspace: &Workspace) {
+    let Ok(host) = LiveSessionHost::detect() else {
+        return;
+    };
+    for tab in &workspace.tabs {
+        for pane in &tab.panes {
+            if let Some(session) = pane.live_session.as_ref() {
+                match host.inspect(session) {
+                    Ok(crate::live_session::LiveSessionState::Detached) => {
+                        kill_live_session(session);
+                        cleanup_live_hook_dir(Some(session));
+                    }
+                    Ok(crate::live_session::LiveSessionState::Missing) => {
+                        cleanup_live_hook_dir(Some(session));
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+}
+
 /// Stages every spawn in `pending` and only swaps it into `tabs` once all of
 /// them succeed. A transient PTY failure therefore cannot destroy the current
 /// layout or leave a partially restored workspace behind.
@@ -1872,6 +2252,7 @@ fn restore_transactional(
         &mut Tabs,
         Option<PathBuf>,
         Option<RemoteSession>,
+        Option<LiveSession>,
         bool,
     ) -> Result<Pane, BoxError>,
 ) -> Result<(), BoxError> {
@@ -1879,14 +2260,27 @@ fn restore_transactional(
     // Every pane spawned during staging, including panes of a tab that is
     // still being built when a later spawn fails.
     let mut staged_files: Vec<(Option<PathBuf>, Option<PathBuf>)> = Vec::new();
+    // Newly created live sessions from staged panes, killed if staging fails.
+    let mut staged_live_sessions: Vec<LiveSession> = Vec::new();
     let mut stage = || -> Result<(), BoxError> {
         for restored in restore_plan(workspace) {
             let mut panes = restored.panes.into_iter();
             let Some(first) = panes.next() else {
                 continue;
             };
-            let mut pane = spawn(tabs, first.cwd, first.remote, prompt_hooks)?;
+            let mut pane = spawn(
+                tabs,
+                first.cwd,
+                first.remote,
+                first.live_session,
+                prompt_hooks,
+            )?;
             staged_files.push((pane.event_path.clone(), pane.setup_dir.clone()));
+            if pane.live_session_created {
+                if let Some(session) = pane.live_session.as_ref() {
+                    staged_live_sessions.push(session.clone());
+                }
+            }
             if let Some(title) = first.title.filter(|_| pane.remote.is_none()) {
                 pane.title = title;
             }
@@ -1899,8 +2293,19 @@ fn restore_transactional(
                 chat_open: false,
             };
             for restored_pane in panes {
-                let mut pane = spawn(tabs, restored_pane.cwd, restored_pane.remote, prompt_hooks)?;
+                let mut pane = spawn(
+                    tabs,
+                    restored_pane.cwd,
+                    restored_pane.remote,
+                    restored_pane.live_session,
+                    prompt_hooks,
+                )?;
                 staged_files.push((pane.event_path.clone(), pane.setup_dir.clone()));
+                if pane.live_session_created {
+                    if let Some(session) = pane.live_session.as_ref() {
+                        staged_live_sessions.push(session.clone());
+                    }
+                }
                 if let Some(title) = restored_pane.title.filter(|_| pane.remote.is_none()) {
                     pane.title = title;
                 }
@@ -1912,8 +2317,13 @@ fn restore_transactional(
             pending.push((id, tab));
         }
         if pending.is_empty() {
-            let pane = spawn(tabs, None, None, prompt_hooks)?;
+            let pane = spawn(tabs, None, None, None, prompt_hooks)?;
             staged_files.push((pane.event_path.clone(), pane.setup_dir.clone()));
+            if pane.live_session_created {
+                if let Some(session) = pane.live_session.as_ref() {
+                    staged_live_sessions.push(session.clone());
+                }
+            }
             let id = pane.backend.id;
             pending.push((
                 id,
@@ -1931,6 +2341,9 @@ fn restore_transactional(
     if let Err(err) = stage() {
         for (event_path, setup_dir) in &staged_files {
             cleanup_pane_files(event_path.as_deref(), setup_dir.as_deref());
+        }
+        for session in &staged_live_sessions {
+            kill_live_session(session);
         }
         return Err(err);
     }

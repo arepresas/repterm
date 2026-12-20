@@ -27,7 +27,7 @@ impl App {
         } else {
             persistence::SessionLoadReport::default()
         };
-        let session_warning = (!load_report.warnings.is_empty()).then(|| {
+        let mut session_warning = (!load_report.warnings.is_empty()).then(|| {
             load_report
                 .warnings
                 .iter()
@@ -69,6 +69,12 @@ impl App {
         } else {
             None
         };
+        // Only the workspace owner may attach or create live sessions; a
+        // second instance must stay layout-only instead of adopting and later
+        // closing another instance's tmux sessions.
+        let live_sessions =
+            settings.live_sessions && settings.remember_session && instance_lock.is_some();
+        tabs.set_live_sessions(live_sessions);
         let mut crash_snapshot = loaded
             .as_ref()
             .filter(|state| !another_instance && persistence::needs_recovery(state, &workspace))
@@ -76,6 +82,11 @@ impl App {
         let mut restore_failed = false;
         if crash_snapshot.is_none() {
             if let Some(snapshot) = session.workspaces.get(&workspace).cloned() {
+                // Disabled live sessions: we own this workspace, so close the
+                // detached tmux sessions before restore drops their metadata.
+                if !live_sessions && instance_lock.is_some() {
+                    crate::tabs::kill_live_sessions_in_workspace(&snapshot);
+                }
                 if let Err(err) = tabs.restore(&cc.egui_ctx, &snapshot, prompt_hooks) {
                     log::error!("failed to restore session: {err}");
                     restore_failed = true;
@@ -89,7 +100,23 @@ impl App {
             crash_snapshot = Some(session.clone());
         }
         if tabs.is_empty() {
+            // A crash-recovery fallback shell is temporary and is discarded if
+            // the user later restores the saved workspace, so it must not
+            // create an untracked live session.
+            tabs.set_live_sessions(live_sessions && crash_snapshot.is_none());
             tabs.add(&cc.egui_ctx, prompt_hooks)?;
+            tabs.set_live_sessions(live_sessions);
+        }
+        let live_notices = tabs.take_live_session_notices();
+        if !live_notices.is_empty() {
+            let warning = live_notices.join("\n");
+            match &mut session_warning {
+                Some(existing) => {
+                    existing.push('\n');
+                    existing.push_str(&warning);
+                }
+                None => session_warning = Some(warning),
+            }
         }
         let (probe_tx, probe_rx) = std::sync::mpsc::channel();
         let (branch_tx, branch_rx) = std::sync::mpsc::channel();
