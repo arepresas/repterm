@@ -465,6 +465,24 @@ impl App {
             self.chats.remove(id);
         }
         self.chats.ensure_tabs(&ids);
+        self.clear_orphaned_inline_agent();
+    }
+
+    /// The inline agent overlay is process-global. Clear it when its owning
+    /// pane/tab disappears so it cannot leave the palettes permanently blocked.
+    pub(super) fn clear_orphaned_inline_agent(&mut self) {
+        let owner_tab = self
+            .agent_pane
+            .and_then(|pane| self.tabs.tab_for_pane(pane));
+        if inline_agent_is_orphaned(self.agent_pane, owner_tab) {
+            clear_inline_agent_state(
+                &mut self.agent_output_committed,
+                &mut self.inline_agent_open,
+                &mut self.agent_conversation,
+                &mut self.agent_pane,
+                &mut self.agent_typed,
+            );
+        }
     }
 
     pub(super) fn chat(&self) -> Option<&ChatState> {
@@ -491,6 +509,7 @@ impl App {
             self.cancel_chat_for_tab(id, ctx);
             self.chats.remove(id);
         }
+        self.clear_orphaned_inline_agent();
         close_window
     }
 
@@ -1165,6 +1184,20 @@ impl App {
         if question.is_empty() {
             return;
         }
+        // The inline overlay is still global; do not let another tab overwrite it.
+        let owner_tab = self
+            .agent_pane
+            .and_then(|pane| self.tabs.tab_for_pane(pane));
+        if inline_agent_conflicts_with_tab(
+            self.inline_agent_open,
+            self.agent_output_committed,
+            owner_tab,
+            tab_id,
+        ) {
+            self.chat_for_tab_mut(tab_id).error =
+                Some("An inline agent response is already in progress in another tab".to_owned());
+            return;
+        }
         if let Some(name) = question.strip_prefix("workflow ").map(str::trim) {
             if self.chat_for_tab(tab_id).rx.is_some()
                 || self.chat_for_tab(tab_id).running_exec.is_some()
@@ -1493,6 +1526,33 @@ fn should_commit_agent_output(
     turn_pending: bool,
 ) -> bool {
     !committed && !streaming && !typed_empty && !turn_pending
+}
+
+fn inline_agent_conflicts_with_tab(
+    inline_agent_open: bool,
+    output_committed: bool,
+    owner_tab: Option<u64>,
+    active_tab: u64,
+) -> bool {
+    owner_tab.is_some() && owner_tab != Some(active_tab) && (inline_agent_open || !output_committed)
+}
+
+fn inline_agent_is_orphaned(agent_pane: Option<u64>, owner_tab: Option<u64>) -> bool {
+    agent_pane.is_some() && owner_tab.is_none()
+}
+
+fn clear_inline_agent_state(
+    agent_output_committed: &mut bool,
+    inline_agent_open: &mut bool,
+    agent_conversation: &mut bool,
+    agent_pane: &mut Option<u64>,
+    agent_typed: &mut String,
+) {
+    *agent_output_committed = true;
+    *inline_agent_open = false;
+    *agent_conversation = false;
+    *agent_pane = None;
+    agent_typed.clear();
 }
 
 #[cfg(test)]

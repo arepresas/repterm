@@ -1,6 +1,7 @@
 use super::{
-    bang_command, command_target, grants_expired, is_bare_bang, pending_context_is_stale,
-    permission_is_stale, should_commit_agent_output,
+    bang_command, clear_inline_agent_state, command_target, grants_expired,
+    inline_agent_conflicts_with_tab, inline_agent_is_orphaned, is_bare_bang,
+    pending_context_is_stale, permission_is_stale, should_commit_agent_output,
 };
 use crate::app::exec_run::{extract_exec_output, ExecCapture};
 use std::path::Path;
@@ -395,6 +396,43 @@ fn closing_a_tab_discards_only_its_conversation() {
     let fresh = chats.get(3).unwrap();
     assert!(fresh.messages.is_empty());
     assert!(fresh.input.is_empty());
+}
+
+#[test]
+fn inline_question_in_another_tab_is_rejected_while_first_is_open() {
+    assert!(inline_agent_conflicts_with_tab(true, false, Some(1), 2));
+    assert!(inline_agent_conflicts_with_tab(false, false, Some(1), 2));
+    assert!(!inline_agent_conflicts_with_tab(true, false, Some(1), 1));
+    assert!(!inline_agent_conflicts_with_tab(false, true, Some(1), 2));
+    assert!(!inline_agent_conflicts_with_tab(true, false, None, 2));
+}
+
+#[test]
+fn closing_inline_agent_tab_clears_global_inline_state() {
+    let mut output_committed = false;
+    let mut inline_open = true;
+    let mut conversation = true;
+    let mut pane = Some(7);
+    let mut typed = "!git status".to_owned();
+
+    let owner_tab = None;
+    assert!(inline_agent_is_orphaned(pane, owner_tab));
+    if inline_agent_is_orphaned(pane, owner_tab) {
+        clear_inline_agent_state(
+            &mut output_committed,
+            &mut inline_open,
+            &mut conversation,
+            &mut pane,
+            &mut typed,
+        );
+    }
+
+    assert!(output_committed);
+    assert!(!inline_open);
+    assert!(!conversation);
+    assert_eq!(pane, None);
+    assert!(typed.is_empty());
+    assert!(!inline_agent_is_orphaned(pane, owner_tab));
 }
 
 #[test]
