@@ -1,4 +1,4 @@
-use super::chat::chat_composer_id;
+use super::chat::{chat_composer_id, ChatState};
 use super::tools_turn::{permission_is_exec, permission_rows, PermissionDecision};
 use super::App;
 use crate::chat_view;
@@ -291,8 +291,12 @@ impl App {
                     ui.label(error);
                 });
             }
-            if ctx.memory(|m| m.has_focus(composer_id)) && consume_plain_enter(ctx) && !busy {
+            let composer_focused = ctx.memory(|m| m.has_focus(composer_id));
+            if composer_focused && consume_plain_enter(ctx) && !busy {
                 submit = true;
+            }
+            if composer_focused && !submit {
+                handle_composer_history_keys(ctx, &mut self.chat, composer_id);
             }
             let composer = ui.add(
                 egui::TextEdit::multiline(&mut self.chat.input)
@@ -322,7 +326,7 @@ impl App {
                     retry = true;
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.weak("Enter sends · Shift+Enter newline");
+                    ui.weak("Enter sends · Shift+Enter newline · ↑/↓ sent messages");
                 });
             });
             ui.add_space(4.0);
@@ -465,6 +469,92 @@ fn consume_plain_enter(ctx: &egui::Context) -> bool {
         }
     });
     consumed
+}
+
+fn consume_plain_key(ctx: &egui::Context, key: egui::Key) -> bool {
+    let mut consumed = false;
+    ctx.input_mut(|input| {
+        input.events.retain(|event| {
+            let matches = matches!(
+                event,
+                egui::Event::Key {
+                    key: pressed_key,
+                    pressed: true,
+                    modifiers,
+                    ..
+                } if *pressed_key == key && modifiers.is_none()
+            );
+            consumed |= matches;
+            !matches
+        });
+    });
+    consumed
+}
+
+fn handle_composer_history_keys(ctx: &egui::Context, chat: &mut ChatState, id: egui::Id) {
+    let cursor = egui::TextEdit::load_state(ctx, id)
+        .and_then(|state| state.cursor.char_range())
+        .map(|range| range.primary.index.0)
+        .unwrap_or_else(|| chat.input.chars().count());
+    let line = input_cursor_line(&chat.input, cursor);
+    let last_line = chat.input.chars().filter(|ch| *ch == '\n').count();
+    if line == 0
+        && chat
+            .messages
+            .iter()
+            .any(|message| message.role == Role::User)
+        && consume_plain_key(ctx, egui::Key::ArrowUp)
+    {
+        let sent = sent_messages(chat);
+        let ChatState {
+            input,
+            composer_history,
+            ..
+        } = chat;
+        if composer_history.previous(input, &sent) {
+            set_composer_cursor_end(ctx, id, input);
+        }
+        return;
+    }
+    if line == last_line
+        && chat.composer_history.is_navigating()
+        && consume_plain_key(ctx, egui::Key::ArrowDown)
+    {
+        let sent = sent_messages(chat);
+        let ChatState {
+            input,
+            composer_history,
+            ..
+        } = chat;
+        if composer_history.next(input, &sent) {
+            set_composer_cursor_end(ctx, id, input);
+        }
+    }
+}
+
+fn sent_messages(chat: &ChatState) -> Vec<String> {
+    chat.messages
+        .iter()
+        .filter(|message| message.role == Role::User)
+        .map(|message| message.content.clone())
+        .collect()
+}
+
+fn input_cursor_line(input: &str, char_index: usize) -> usize {
+    input
+        .chars()
+        .take(char_index)
+        .filter(|ch| *ch == '\n')
+        .count()
+}
+
+fn set_composer_cursor_end(ctx: &egui::Context, id: egui::Id, input: &str) {
+    let mut state = egui::TextEdit::load_state(ctx, id).unwrap_or_default();
+    let cursor = egui::text::CCursor::end_of_str(input);
+    state
+        .cursor
+        .set_char_range(Some(egui::text::CCursorRange::one(cursor)));
+    egui::TextEdit::store_state(ctx, id, state);
 }
 fn user_layout(
     text: &str,
