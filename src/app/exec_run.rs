@@ -281,8 +281,10 @@ impl App {
                     changed_path: None,
                 });
             }
-        }
-        if !run.from_tool_call {
+        } else {
+            // Show code-block and test-rerun results in chat; isolated PTY
+            // output is no longer visible in the terminal pane.
+            push_non_tool_exec_result(&mut self.chat.messages, content);
             ctx.request_repaint();
             return;
         }
@@ -290,6 +292,11 @@ impl App {
         // already independent and the next tool round can advance immediately.
         self.advance_tools(ctx);
     }
+}
+
+/// Posts a non-tool-call exec result as an assistant message in chat.
+fn push_non_tool_exec_result(messages: &mut Vec<crate::llm::ChatMessage>, content: String) {
+    messages.push(crate::llm::ChatMessage::assistant(content));
 }
 
 #[cfg(all(test, unix))]
@@ -778,6 +785,23 @@ mod tests {
             "__REPTERM_EXEC_END_n__:0".to_owned(),
             "$ ".to_owned(),
         ]
+    }
+
+    #[test]
+    fn non_tool_exec_results_are_posted_to_chat() {
+        let cases = [
+            "<exec-output>\nrunning 1 test\n</exec-output>\nexit code: 0",
+            "Command timed out and was interrupted.",
+            "The agent command worker exited unexpectedly.",
+        ];
+        let mut messages = Vec::new();
+        for content in cases {
+            push_non_tool_exec_result(&mut messages, content.to_owned());
+        }
+        assert_eq!(messages.len(), cases.len());
+        for (message, expected) in messages.iter().zip(cases) {
+            assert_eq!(message, &crate::llm::ChatMessage::assistant(expected));
+        }
     }
 
     #[test]
