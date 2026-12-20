@@ -348,9 +348,17 @@ impl LiveSessionHost {
                 LiveSessionError::CommandFailed(format!("could not run tmux: {error}"))
             })?;
         if !output.status.success() {
-            // tmux exits nonzero when the server is gone or the stale socket
-            // refuses connections; both mean the saved process is missing.
-            return Ok(LiveSessionState::Missing);
+            let stderr = String::from_utf8_lossy(&output.stderr).to_ascii_lowercase();
+            if stderr.contains("no server running")
+                || stderr.contains("no sessions")
+                || stderr.contains("no such file")
+            {
+                return Ok(LiveSessionState::Missing);
+            }
+            return Err(LiveSessionError::CommandFailed(format!(
+                "list-sessions failed: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            )));
         }
         let stdout = String::from_utf8_lossy(&output.stdout);
         parse_session_list(&stdout, &session.name)
@@ -481,6 +489,7 @@ impl LiveSessionHost {
                 session.name,
                 std::process::id()
             ));
+            #[cfg_attr(not(unix), allow(unused_mut))]
             let mut options = std::fs::OpenOptions::new();
             options.write(true).create_new(true);
             #[cfg(unix)]
@@ -935,6 +944,7 @@ mod tests {
         assert!(!is_reserved_env("PATH"));
     }
 
+    #[cfg(unix)]
     fn temp_base(name: &str) -> PathBuf {
         let path = std::env::temp_dir().join(format!(
             "repterm-live-session-{}-{}",

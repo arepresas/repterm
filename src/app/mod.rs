@@ -295,8 +295,12 @@ impl eframe::App for App {
                 // No workspace will be saved or reattached with live sessions
                 // enabled, so do not leave unreachable tmux sessions behind.
                 self.tabs.close_all_live_sessions();
-                for workspace in self.session.workspaces.values() {
-                    crate::tabs::kill_live_sessions_in_workspace(workspace);
+                // Only sweep workspaces this instance owns; another live
+                // repterm instance may still be attached to the rest.
+                for (name, workspace) in &self.session.workspaces {
+                    if name == &self.workspace || crate::persistence::workspace_is_unlocked(name) {
+                        crate::tabs::kill_live_sessions_in_workspace(workspace);
+                    }
                 }
                 if let Some(snapshot) = self.crash_snapshot.as_ref() {
                     for workspace in snapshot.workspaces.values() {

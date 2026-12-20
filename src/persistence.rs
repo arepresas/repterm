@@ -535,6 +535,20 @@ fn lock_workspace_in(dir: &Path, name: &str) -> std::io::Result<Option<File>> {
     }
 }
 
+/// Best-effort check that no live instance holds `name`'s workspace lock.
+/// The probe acquires and immediately releases the lock, so it can race with a
+/// new instance; callers use it only to avoid killing another instance's
+/// sessions.
+pub fn workspace_is_unlocked(name: &str) -> bool {
+    match lock_workspace(name) {
+        Ok(Some(lock)) => {
+            drop(lock);
+            true
+        }
+        Ok(None) | Err(_) => false,
+    }
+}
+
 /// Deletes every saved workspace and the active-workspace marker.
 pub fn clear() -> std::io::Result<()> {
     clear_in(&data_dir())
