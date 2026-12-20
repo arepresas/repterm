@@ -2190,13 +2190,24 @@ fn kill_live_session(session: &LiveSession) {
     }
 }
 
-/// Terminates any live sessions recorded in a saved workspace that is being
-/// discarded, so deleting the layout cannot leave unreachable tmux sessions.
+/// Terminates detached live sessions recorded in a saved workspace that is
+/// being discarded, so deleting the layout cannot leave unreachable tmux
+/// sessions. Sessions still attached by another repterm instance are left
+/// alone rather than terminating that instance's running processes.
 #[allow(dead_code)] // Called by the app binary, which is separate from the headless lib target.
 pub(crate) fn kill_live_sessions_in_workspace(workspace: &Workspace) {
+    let Ok(host) = LiveSessionHost::detect() else {
+        return;
+    };
     for tab in &workspace.tabs {
         for pane in &tab.panes {
             if let Some(session) = pane.live_session.as_ref() {
+                if !matches!(
+                    host.inspect(session),
+                    Ok(crate::live_session::LiveSessionState::Detached)
+                ) {
+                    continue;
+                }
                 kill_live_session(session);
             }
         }

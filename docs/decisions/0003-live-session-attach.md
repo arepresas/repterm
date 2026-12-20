@@ -62,8 +62,9 @@ maintain, while tmux already provides the required detach/attach lifecycle.
 so a persisted layout can reattach. When both are enabled, supported local
 panes (not SSH panes and not unsupported platforms) start a detached tmux
 session whose shell command keeps the normal repterm shell setup, working
-directory and explicit project environment passed per session (`new-session
--e`), never through the server-global environment. The pane records its optional
+directory and explicit project environment passed per session through an
+owner-only temporary shell script that self-deletes, never through the
+server-global environment. The pane records its optional
 `live_session` name in `PaneSnapshot`; older session files load with no live
 metadata because the field uses serde defaults and the workspace schema remains
 backward compatible. The layout itself never depends on the process.

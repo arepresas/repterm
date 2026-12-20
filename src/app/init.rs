@@ -50,7 +50,8 @@ impl App {
 
         let mut tabs = Tabs::new();
         tabs.set_terminal_images(settings.terminal_images);
-        tabs.set_live_sessions(settings.live_sessions && settings.remember_session);
+        let live_sessions = settings.live_sessions && settings.remember_session;
+        tabs.set_live_sessions(live_sessions);
         // Hold a lock for the whole process so a second instance can tell a
         // live workspace from a crashed one and so two `--workspace` instances
         // never mark each other's autosaves as crashes. A busy lock suppresses
@@ -90,7 +91,12 @@ impl App {
             crash_snapshot = Some(session.clone());
         }
         if tabs.is_empty() {
+            // A crash-recovery fallback shell is temporary and is discarded if
+            // the user later restores the saved workspace, so it must not
+            // create an untracked live session.
+            tabs.set_live_sessions(live_sessions && crash_snapshot.is_none());
             tabs.add(&cc.egui_ctx, prompt_hooks)?;
+            tabs.set_live_sessions(live_sessions);
         }
         let live_notices = tabs.take_live_session_notices();
         if !live_notices.is_empty() {
