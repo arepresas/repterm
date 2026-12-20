@@ -33,6 +33,7 @@ mod tools_turn;
 mod workflow_ui;
 
 pub use chat::ChatState;
+use chat::ChatStore;
 #[allow(unused_imports)]
 pub use tools_turn::{PermissionDecision, PermissionRequest, ToolTurn};
 
@@ -73,7 +74,7 @@ pub struct App {
     changes: HashMap<u64, ChangesState>,
     diff_tx: std::sync::mpsc::Sender<(u64, DiffKey, Vec<String>)>,
     diff_rx: std::sync::mpsc::Receiver<(u64, DiffKey, Vec<String>)>,
-    chat: ChatState,
+    chats: ChatStore,
     chat_focus: bool,
     settings: Settings,
     themes: Vec<Theme>,
@@ -168,12 +169,12 @@ impl FrameTrace {
 impl App {
     fn add_tab(&mut self, ctx: &egui::Context) {
         let prompt_hooks = self.prompt_hooks_enabled();
-        if let Err(err) = self.tabs.add(ctx, prompt_hooks) {
-            log::error!("failed to add tab: {err}");
+        match self.tabs.add(ctx, prompt_hooks) {
+            Ok(id) => self.chats.ensure(id),
+            Err(err) => log::error!("failed to add tab: {err}"),
         }
     }
-    fn active_cwd(&self) -> Option<String> {
-        let id = self.tabs.active()?;
+    fn cwd_for_tab(&self, id: u64) -> Option<String> {
         // A remote path must never reach a local file, git or link operation.
         if self.tabs.tab_remote(id).is_some() {
             return None;
@@ -181,6 +182,10 @@ impl App {
         let title = self.tabs.title(id)?;
         titles::pane_cwd_from_title(title, std::env::var("HOME").ok().as_deref())
             .map(|path| path.to_string_lossy().into_owned())
+    }
+    fn active_cwd(&self) -> Option<String> {
+        let id = self.tabs.active()?;
+        self.cwd_for_tab(id)
     }
 
     fn sandbox_config(&self) -> crate::sandbox::SandboxConfig {
@@ -284,6 +289,8 @@ impl eframe::App for App {
             self.jobs.shutdown();
             self.git_jobs.shutdown();
             self.tabs.clear();
+            self.chats.clear();
+            return;
         }
         self.show_crash_banner(ui);
         self.show_session_notice(ui);
@@ -303,23 +310,30 @@ impl eframe::App for App {
             }
         }
         self.expire_tool_grants();
+        self.sync_chats(ctx);
         self.poll_chat(ctx);
         self.commit_agent_output();
 
         // A code-block approval is bound to the pane it displayed. If the user
-        // changes tabs while the card is open, deny it instead of running the
-        // command in a different directory.
-        let pending_exec_orphaned = self.chat.pending_exec.as_ref().is_some_and(|pending| {
-            !self.tabs.has_pane(pending.pane_id)
-                || self.tabs.tab_for_pane(pending.pane_id) != self.tabs.active()
-                || self.tabs.active_pane_id() != Some(pending.pane_id)
-        });
+        // changes panes while the card is open, deny it instead of running the
+        // command in a different directory. Approvals in other tabs stay with
+        // those tabs and are never inspected from here.
+        let pending_exec_orphaned = self
+            .chat()
+            .and_then(|chat| chat.pending_exec.as_ref())
+            .is_some_and(|pending| {
+                !self.tabs.has_pane(pending.pane_id)
+                    || self.tabs.tab_for_pane(pending.pane_id) != self.tabs.active()
+                    || self.tabs.active_pane_id() != Some(pending.pane_id)
+            });
         if pending_exec_orphaned {
             self.deny_pending_exec(ctx);
         }
 
-        let pending_exec = self.chat.pending_exec.is_some();
-        let permission_pending = permission_pending(self.chat.turn.as_ref()) || pending_exec;
+        let pending_exec = self.chat().is_some_and(|chat| chat.pending_exec.is_some());
+        let permission_pending = self.chat().is_some_and(|chat| {
+            permission_pending(chat.turn.as_ref()) || chat.pending_exec.is_some()
+        });
         let command_preview_pending = self.pending_command_preview.is_some();
         let pending_close = self.pending_close_pane.is_some() || self.recording_review.is_some();
         let workflow_preview_open = self.workflow_preview.is_some();
@@ -414,8 +428,8 @@ impl eframe::App for App {
         self.poll_notifications(ctx);
         self.poll_exec(ctx);
         let now = std::time::Instant::now();
-        self.chat.sync_busy_clock(now);
-        if self.chat.is_busy() && window_active(ctx) {
+        self.chats.sync_busy_clocks(now);
+        if self.chats.any_busy() && window_active(ctx) {
             // Animate the busy indicator only while a turn is active; idle
             // frames stay event-driven.
             ctx.request_repaint_after(std::time::Duration::from_millis(100));

@@ -266,6 +266,7 @@ impl App {
         let cwd = self.active_cwd().map(std::path::PathBuf::from);
         match self.tabs.add_at(ctx, cwd, self.prompt_hooks_enabled()) {
             Ok(tab_id) => {
+                self.chats.ensure(tab_id);
                 self.tabs.set_pane_title(tab_id, title);
                 if let Some(pane) = self.tabs.pane_mut(tab_id) {
                     pane.backend.process_command(BackendCommand::Write(

@@ -161,14 +161,12 @@ impl App {
                 log::warn!("failed to save active workspace: {err}");
             }
         }
-        if self.chat.rx.is_some()
-            || self.chat.turn.is_some()
-            || self.chat.running_exec.is_some()
-            || self.chat.pending_exec.is_some()
-        {
-            self.cancel_chat(ctx);
+        let old_chats = self.chats.ids();
+        for id in old_chats {
+            self.cancel_chat_for_tab(id, ctx);
         }
-        self.chat.turn = None;
+        self.chats.clear();
+        self.ensure_chats();
         self.agent_pane = None;
         self.inline_agent_open = false;
         self.agent_conversation = false;

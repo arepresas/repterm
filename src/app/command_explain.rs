@@ -236,7 +236,9 @@ impl App {
                 "Explain this shell command and its flags: {}",
                 self.command_explain.input.trim()
             );
-            self.chat.input = prompt;
+            if let Some(chat) = self.chat_mut() {
+                chat.input = prompt;
+            }
             self.command_explain.open = false;
             self.open_chat(ctx);
         }
