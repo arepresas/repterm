@@ -976,7 +976,10 @@ mod tests {
             .flat_map(|tab| tab.panes.iter())
             .all(|pane| pane.live_session.is_none()));
 
-        let live = crate::live_session::LiveSession::new("repterm-1000-0000000000000001");
+        let live = crate::live_session::LiveSession {
+            hook_dir: Some("repterm-1234-00000000000000ab".to_owned()),
+            ..crate::live_session::LiveSession::new("repterm-1000-0000000000000001")
+        };
         let workspace = Workspace {
             tabs: vec![TabSnapshot {
                 panes: vec![PaneSnapshot {

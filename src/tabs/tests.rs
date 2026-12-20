@@ -699,6 +699,25 @@ fn removing_event_file_cleans_wrapper_files_and_directory() {
 }
 
 #[test]
+fn persisted_hook_dir_name_cleans_previous_process_files() {
+    let path = prepare_event_file(19).unwrap();
+    let dir = path.parent().unwrap().to_path_buf();
+    let name = hook_dir_name(Some(&path), None).expect("generated hook dir name");
+    std::fs::write(dir.join(".zshrc"), "wrapper").unwrap();
+    cleanup_hook_dir_name(&name);
+    assert!(!dir.exists());
+
+    let setup = prepare_spawn_setup("/bin/bash", None, &HashMap::new(), false, false);
+    let setup_dir = setup.setup_dir.expect("private wrapper dir");
+    let name = hook_dir_name(None, Some(&setup_dir)).expect("generated setup dir name");
+    cleanup_hook_dir_name(&name);
+    assert!(!setup_dir.exists());
+
+    // Untrusted names never escape the runtime base.
+    cleanup_hook_dir_name("../repterm-1-0000000000000000");
+}
+
+#[test]
 fn spawn_setup_tracks_private_bash_wrapper_dir_for_cleanup() {
     let setup = prepare_spawn_setup("/bin/bash", None, &HashMap::new(), false, false);
     assert!(setup.setup_at_spawn);

@@ -323,8 +323,9 @@ The tmux binary is resolved from absolute `PATH` entries only, and attach
 commands clear inherited `TMUX`/`TMUX_PANE` and set `TMUX_TMPDIR` explicitly.
 
 Saved workspaces separate layout from process ownership: `PaneSnapshot` stores
-only an optional generated `live_session` name matching
-`repterm-<uid>-<16 hex>` (at most 64 ASCII identifier bytes). Restore validates
+an optional generated `live_session` name matching `repterm-<uid>-<16 hex>`
+(at most 64 ASCII identifier bytes) plus an optional generated hook-directory
+basename that is re-validated before cleanup. Restore validates
 that name against the current uid and never attaches to arbitrary user
 sessions. With `live_sessions` disabled, saved metadata is ignored and restore
 is layout-only, which is also how older Version 2 workspaces migrate. When

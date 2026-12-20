@@ -188,6 +188,48 @@ fn live_session_environment_is_scoped_per_session() {
 
 #[cfg(unix)]
 #[test]
+fn live_session_preserves_tmux_pane_identity_and_terminal_variables() {
+    if find_tmux_in(std::env::var_os("PATH").as_deref()).is_none() {
+        return;
+    }
+    let Some(test) = TestHost::new() else {
+        return;
+    };
+    let uid = test.host.uid();
+    let capture_path = test.base.join("pane-env.txt");
+    let session = LiveSession::new(new_session_name(uid, unique_seed()));
+    let args = vec![
+        "-c".to_owned(),
+        "printf '%s|%s|%s' \"$TERM\" \"${TMUX:+set}\" \"${TMUX_PANE:+set}\" > \"$1\"; exec sleep 30"
+            .to_owned(),
+        "sh".to_owned(),
+        capture_path.to_string_lossy().into_owned(),
+    ];
+    // TERM from the repterm process must not overwrite tmux's pane TERM.
+    let mut env = HashMap::new();
+    env.insert("TERM".to_owned(), "repterm-stale-term".to_owned());
+    test.host
+        .create_session(&session, Some(&test.base), "/bin/sh", &args, &env, &[])
+        .unwrap();
+    let mut captured = String::new();
+    for _ in 0..100 {
+        captured = std::fs::read_to_string(&capture_path).unwrap_or_default();
+        if !captured.is_empty() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let fields: Vec<&str> = captured.split('|').collect();
+    assert_eq!(fields.len(), 3);
+    assert!(!fields[0].is_empty());
+    assert_ne!(fields[0], "repterm-stale-term");
+    assert_eq!(fields[1], "set");
+    assert_eq!(fields[2], "set");
+    test.host.kill_session(&session).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
 fn live_session_restart_refreshes_changed_and_removed_baseline_variables() {
     if find_tmux_in(std::env::var_os("PATH").as_deref()).is_none() {
         return;

@@ -710,6 +710,7 @@ impl App {
             match crate::persistence::clear() {
                 Ok(()) => {
                     self.tabs.close_all_live_sessions();
+                    self.tabs.clear();
                     for workspace in self.session.workspaces.values() {
                         crate::tabs::kill_live_sessions_in_workspace(workspace);
                     }

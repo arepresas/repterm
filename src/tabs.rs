@@ -387,7 +387,9 @@ impl Tabs {
         if !live_attached {
             backend_spawn_env.extend(spawn_setup.env.clone());
             backend_args.extend(spawn_setup.args.iter().cloned());
-            if let Some(LivePlan::Create { host, session }) = live_plan.take() {
+            if let Some(LivePlan::Create { host, mut session }) = live_plan.take() {
+                session.hook_dir =
+                    hook_dir_name(event_path.as_deref(), spawn_setup.setup_dir.as_deref());
                 match host.create_session(
                     &session,
                     cwd.as_deref(),
@@ -573,14 +575,14 @@ impl Tabs {
                         session: saved.clone(),
                     }),
                     RestoreDecision::Restart => {
+                        cleanup_live_hook_dir(Some(saved));
+                        let mut session = saved.clone();
+                        session.hook_dir = None;
                         self.push_live_notice(format!(
                             "Live session {} was no longer running; started a fresh session for the restored pane.",
                             saved.name
                         ));
-                        Some(LivePlan::Create {
-                            host,
-                            session: saved.clone(),
-                        })
+                        Some(LivePlan::Create { host, session })
                     }
                     RestoreDecision::Conflict { clients } => {
                         self.push_live_notice(format!(
@@ -877,6 +879,7 @@ impl Tabs {
         if let Some(tab) = self.entries.remove(&id) {
             for pane in &tab.panes {
                 cleanup_pane_files(pane.event_path.as_deref(), pane.setup_dir.as_deref());
+                cleanup_live_hook_dir(pane.live_session.as_ref());
                 if let Some(session) = pane.live_session.as_ref() {
                     kill_live_session(session);
                 }
@@ -905,6 +908,7 @@ impl Tabs {
             } else {
                 let pane = tab.panes.remove(index);
                 cleanup_pane_files(pane.event_path.as_deref(), pane.setup_dir.as_deref());
+                cleanup_live_hook_dir(pane.live_session.as_ref());
                 if let Some(session) = pane.live_session.as_ref() {
                     kill_live_session(session);
                 }
@@ -921,6 +925,7 @@ impl Tabs {
             if let Some(tab) = self.entries.remove(&tab_id) {
                 for pane in &tab.panes {
                     cleanup_pane_files(pane.event_path.as_deref(), pane.setup_dir.as_deref());
+                    cleanup_live_hook_dir(pane.live_session.as_ref());
                     if let Some(session) = pane.live_session.as_ref() {
                         kill_live_session(session);
                     }
@@ -953,6 +958,8 @@ impl Tabs {
                 if let Some(session) = pane.live_session.take() {
                     pane.live_session_created = false;
                     kill_live_session(&session);
+                    cleanup_live_hook_dir(Some(&session));
+                    cleanup_pane_files(pane.event_path.as_deref(), pane.setup_dir.as_deref());
                 }
             }
         }
@@ -2184,6 +2191,12 @@ fn restore_plan(workspace: &Workspace) -> Vec<RestoredTab> {
     tabs
 }
 
+fn cleanup_live_hook_dir(session: Option<&LiveSession>) {
+    if let Some(hook_dir) = session.and_then(|session| session.hook_dir.as_deref()) {
+        cleanup_hook_dir_name(hook_dir);
+    }
+}
+
 /// Best-effort termination of a live session when its pane is explicitly
 /// closed. Normal app exit and workspace switches use `clear`, which leaves
 /// sessions running so they can be reattached from the restored layout.
@@ -2213,13 +2226,16 @@ pub(crate) fn kill_live_sessions_in_workspace(workspace: &Workspace) {
     for tab in &workspace.tabs {
         for pane in &tab.panes {
             if let Some(session) = pane.live_session.as_ref() {
-                if !matches!(
-                    host.inspect(session),
-                    Ok(crate::live_session::LiveSessionState::Detached)
-                ) {
-                    continue;
+                match host.inspect(session) {
+                    Ok(crate::live_session::LiveSessionState::Detached) => {
+                        kill_live_session(session);
+                        cleanup_live_hook_dir(Some(session));
+                    }
+                    Ok(crate::live_session::LiveSessionState::Missing) => {
+                        cleanup_live_hook_dir(Some(session));
+                    }
+                    _ => {}
                 }
-                kill_live_session(session);
             }
         }
     }

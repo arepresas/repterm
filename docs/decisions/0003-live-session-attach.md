@@ -65,9 +65,9 @@ session whose shell command keeps the normal repterm shell setup, working
 directory and explicit project environment passed per session through an
 owner-only temporary shell script that self-deletes, never through the
 server-global environment. The pane records its optional
-`live_session` name in `PaneSnapshot`; older session files load with no live
-metadata because the field uses serde defaults and the workspace schema remains
-backward compatible. The layout itself never depends on the process.
+`live_session` name and generated hook-directory basename in `PaneSnapshot`;
+older session files load with no live metadata because the fields use serde
+defaults and the workspace schema remains backward compatible. The layout itself never depends on the process.
 
 Restore behavior is explicit:
 

@@ -35,11 +35,20 @@ pub const TMUX_TMPDIR_ENV: &str = "TMUX_TMPDIR";
 #[serde(default)]
 pub struct LiveSession {
     pub name: String,
+    /// Basename of the prompt-hook runtime directory used by this session's
+    /// shell. Retained so a restored attached pane can clean up the previous
+    /// process's hook files when the pane or live session is closed. Cleanup
+    /// validates the name and runtime directory ownership before deleting.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hook_dir: Option<String>,
 }
 
 impl LiveSession {
     pub fn new(name: impl Into<String>) -> Self {
-        Self { name: name.into() }
+        Self {
+            name: name.into(),
+            hook_dir: None,
+        }
     }
 
     /// A restorable session must be a repterm-generated name for the current
@@ -386,9 +395,12 @@ impl LiveSessionHost {
             // Read variables from the owner-only file so secrets never appear
             // in tmux argv or process listings, and start the shell with an
             // empty environment so stale server-global variables are dropped.
+            // Preserve the pane identity/terminal variables tmux injected.
             command
+                .arg(resolve_sh_binary())
+                .arg("-c")
+                .arg("exec \"$0\" -i TERM=\"$TERM\" TMUX=\"$TMUX\" TMUX_PANE=\"$TMUX_PANE\" \"$@\"")
                 .arg(resolve_env_binary())
-                .arg("-i")
                 .arg(resolve_sh_binary())
                 .arg(&env_script);
             command.arg(program).args(args);
@@ -587,7 +599,7 @@ impl LiveSessionHost {
 static ENV_SCRIPT_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 fn is_reserved_env(key: &str) -> bool {
-    matches!(key, "TMUX" | "TMUX_PANE" | TMUX_TMPDIR_ENV)
+    matches!(key, "TERM" | "TMUX" | "TMUX_PANE" | TMUX_TMPDIR_ENV)
 }
 
 fn is_shell_env_name(name: &str) -> bool {
@@ -916,6 +928,7 @@ mod tests {
 
     #[test]
     fn reserved_tmux_environment_cannot_be_overridden() {
+        assert!(is_reserved_env("TERM"));
         assert!(is_reserved_env("TMUX"));
         assert!(is_reserved_env("TMUX_PANE"));
         assert!(is_reserved_env("TMUX_TMPDIR"));
