@@ -227,6 +227,12 @@ fn clean_command(command: &str) -> Option<String> {
     if command.chars().next().is_some_and(char::is_whitespace) {
         return None;
     }
+    if crate::tabs::is_exec_wrapper_command(command)
+        || command.contains("REPTERM_EVENTS")
+        || command.contains("__repterm_")
+    {
+        return None;
+    }
     let command = command.trim();
     // Multi-line entries would execute immediately when inserted into the PTY.
     // Commands are still fully usable from the shell's own history.
@@ -558,6 +564,21 @@ mod tests {
         let mut history = History::default();
         history.record_at(" secret-token", 1);
         history.record_at("\tsecret-token", 2);
+        assert_eq!(history.len(), 0);
+        assert!(history.search("", 10).is_empty());
+    }
+
+    #[test]
+    fn exec_wrapper_fragments_are_never_recorded() {
+        let mut history = History::default();
+        for command in [
+            "builtin cd -- '/repo' && git log --oneline",
+            "__repterm_status=$?",
+            "(exit \"$__repterm_status\")",
+            "builtin printf '\\n__REPTERM_EXEC_END_1__:%s\\n' \"$__repterm_status\"",
+        ] {
+            history.record(command);
+        }
         assert_eq!(history.len(), 0);
         assert!(history.search("", 10).is_empty());
     }

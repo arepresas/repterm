@@ -155,7 +155,9 @@ impl App {
                         || pending_close
                         || search_open
                         || log_follow_open;
-                    if !modals_open {
+                    if !modals_open
+                        && block_ui::overlay_allowed(pane.backend.last_content().terminal_mode)
+                    {
                         if let Some(action) = block_ui::show(ui, pane, rect, &theme) {
                             block_action = Some((pane.backend.id, action));
                         }

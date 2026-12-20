@@ -1955,9 +1955,15 @@ fn history_input_allowed(in_task: bool, terminal_mode: alacritty_terminal::term:
 /// so the caller can honour `HIST_IGNORE_SPACE`.
 fn is_history_command(command: &str) -> bool {
     !command.trim().is_empty()
-        && !command.contains("__REPTERM_EXEC_BEGIN_")
+        && !is_exec_wrapper_line(command)
         && !command.contains("REPTERM_EVENTS")
         && !command.contains("__repterm_")
+}
+
+/// Returns whether a command is one of the internal lines injected by the
+/// approved-exec wrapper (`builtin cd ...`, markers, status capture, exit).
+pub fn is_exec_wrapper_command(command: &str) -> bool {
+    is_exec_wrapper_line(command)
 }
 
 /// Extracts the text before the cursor from terminal cells. Wide characters

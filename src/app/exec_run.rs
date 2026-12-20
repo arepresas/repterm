@@ -8,6 +8,7 @@ use alacritty_terminal::grid::Dimensions;
 use alacritty_terminal::index::{Column, Point};
 use egui_term::{BackendCommand, RenderableContent};
 use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 const MAX_EXEC_BYTES: usize = 65_536;
@@ -15,6 +16,11 @@ const EXEC_TIMEOUT: Duration = Duration::from_secs(60 * 60);
 /// Markers are matched across wrapped grid rows; a narrow pane can split one
 /// marker over several lines.
 const MARKER_WRAP_LINES: usize = 12;
+/// Alternate-screen sequences used to keep the exec wrapper scaffolding out of
+/// the user's scrollback. The leading CRLF moves the restored cursor to a
+/// fresh line so the shell's next prompt lands cleanly above nothing.
+const ALT_SCREEN_ENTER: &[u8] = b"\r\n\x1b[?1049h";
+const ALT_SCREEN_LEAVE: &[u8] = b"\x1b[?1049l";
 
 #[derive(Clone)]
 pub struct ExecRun {
@@ -39,6 +45,83 @@ pub struct PendingExec {
     pub command: String,
     pub cwd: std::path::PathBuf,
     pub pane_id: u64,
+}
+
+fn exec_output_path(tag: &str) -> PathBuf {
+    std::env::temp_dir().join(format!("repterm-exec-{tag}.out"))
+}
+
+fn exec_status_path(tag: &str) -> PathBuf {
+    std::env::temp_dir().join(format!("repterm-exec-{tag}.status"))
+}
+
+fn create_private_exec_file(path: &Path) -> Result<(), String> {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options
+        .open(path)
+        .map(|_| ())
+        .map_err(|err| format!("Could not prepare agent command output: {err}"))
+}
+
+fn cleanup_exec_files(tag: &str) {
+    let _ = std::fs::remove_file(exec_output_path(tag));
+    let _ = std::fs::remove_file(exec_status_path(tag));
+}
+
+fn shell_quote_text(text: &str) -> String {
+    format!("'{}'", text.replace('\'', "'\\''"))
+}
+
+fn exec_wrapper_script(
+    tag: &str,
+    cwd: &Path,
+    wrapped: &str,
+    output_path: &Path,
+    status_path: &Path,
+) -> String {
+    let begin = format!("__REPTERM_EXEC_BEGIN_{tag}__");
+    let end = format!("__REPTERM_EXEC_END_{tag}__");
+    // The whole wrapper is one shell input line so Ctrl+C aborts it as a unit
+    // instead of leaving queued wrapper lines to run on the restored screen.
+    // `eval` keeps the approved command as data while preserving compound
+    // commands and `cd` in the interactive shell. Output goes to a private
+    // temp file because the alternate screen (and its discarded scrollback) is
+    // where the visible scaffolding and command output live.
+    let command = shell_quote_text(wrapped);
+    let output = shell_quote_text(&output_path.to_string_lossy());
+    let status = shell_quote_text(&status_path.to_string_lossy());
+    let cwd = super::shell_quote(cwd);
+    format!(
+        " builtin printf '\\n{begin}\\n'; builtin cd -- {cwd} && eval {command} >| {output} 2>&1; __repterm_status=$?; builtin printf '\\n{end}:%s\\n' \"$__repterm_status\"; builtin printf '\\033[?1049l'; builtin printf '%s' \"$__repterm_status\" >| {status}; (exit \"$__repterm_status\")\n"
+    )
+}
+
+fn read_exec_status(tag: &str) -> Option<i32> {
+    let text = std::fs::read_to_string(exec_status_path(tag)).ok()?;
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    trimmed.parse::<i32>().ok()
+}
+
+fn read_exec_output(tag: &str) -> String {
+    let raw = std::fs::read(exec_output_path(tag))
+        .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+        .unwrap_or_default();
+    let sanitized = crate::manpages::sanitize_terminal_text(&raw);
+    let normalized = sanitized
+        .lines()
+        .map(str::trim_end)
+        .collect::<Vec<_>>()
+        .join("\n");
+    truncate_exec_output(normalized.trim_matches('\n').to_owned())
 }
 
 fn validate_exec_target(tabs: &mut Tabs, pane_id: u64) -> Result<String, String> {
@@ -104,26 +187,30 @@ impl App {
             .map_err(|err| format!("Sandbox error: {err}"))?;
         let prompt = self.tabs.pane_prompt(pane_id).unwrap_or_default();
         let tag = exec::unique_tag();
-        let begin = format!("__REPTERM_EXEC_BEGIN_{tag}__");
-        let end = format!("__REPTERM_EXEC_END_{tag}__");
-        // The markers are visible terminal lines so the UI can recover exactly
-        // the output of this command while it remains a real foreground PTY
-        // process, not a hidden subshell. Every injected line starts with a
-        // space so HIST_IGNORE_SPACE keeps it out of the shell history.
+        let output_path = exec_output_path(&tag);
+        let status_path = exec_status_path(&tag);
+        create_private_exec_file(&output_path)?;
+        if let Err(err) = create_private_exec_file(&status_path) {
+            let _ = std::fs::remove_file(&output_path);
+            return Err(err);
+        }
         // Force the approved directory in-band: even a stale or spoofed
-        // title cannot move the command elsewhere.
+        // title cannot move the command elsewhere. The wrapper runs on the
+        // alternate screen so its scaffolding never enters the user's
+        // scrollback; the output and exit status are captured in private temp
+        // files for chat recovery. Every injected line starts with a space so
+        // HIST_IGNORE_SPACE keeps it out of the shell history as a fallback.
         let cd_prefix = format!("builtin cd -- {} && ", super::shell_quote(cwd));
-        let script = format!(
-            " builtin printf '\\n{begin}\\n'\n {cd_prefix}{wrapped}\n __repterm_status=$?\n builtin printf '\\n{end}:%s\\n' \"$__repterm_status\"\n (exit \"$__repterm_status\")\n"
-        );
+        let script = exec_wrapper_script(&tag, cwd, &wrapped, &output_path, &status_path);
         // Clear the readline buffer before writing. The prompt check above
         // should already have refused a partial line, but this guarantees a
         // missed check cannot turn the user's pending keystrokes into a command.
         let script = format!("\u{1}\u{b} {script}");
-        let pane = self
-            .tabs
-            .pane_mut(pane_id)
-            .ok_or_else(|| "No active pane to run the command".to_owned())?;
+        let Some(pane) = self.tabs.pane_mut(pane_id) else {
+            cleanup_exec_files(&tag);
+            return Err("No active pane to run the command".to_owned());
+        };
+        pane.backend.inject_output(ALT_SCREEN_ENTER);
         pane.backend
             .process_command(BackendCommand::Write(script.into_bytes()));
         self.tabs.start_chat_task(pane_id, command.to_owned());
@@ -200,6 +287,32 @@ impl App {
                 ctx,
             );
         }
+        let elapsed = run.started.elapsed();
+        if exec_status_path(&run.tag).exists() {
+            if let Some(code) = read_exec_status(&run.tag) {
+                let output = read_exec_output(&run.tag);
+                self.finish_exec(
+                    run,
+                    format!("<exec-output>\n{output}\n</exec-output>\nexit code: {code}"),
+                    ctx,
+                );
+                return;
+            }
+            if elapsed >= EXEC_TIMEOUT {
+                self.abort_exec_run(&run);
+                self.finish_exec(
+                    run,
+                    "Command timed out and was interrupted.".to_owned(),
+                    ctx,
+                );
+                return;
+            }
+            schedule_exec_repaint(ctx, elapsed);
+            return;
+        }
+        // Fallback for a status file that disappeared: recover the markers
+        // from the grid as the previous implementation did. The normal path
+        // above avoids racing the alternate-screen teardown.
         let lines = self.tabs.pane_mut(run.pane_id).map(|pane| {
             let content = pane.backend.sync();
             collect_terminal_lines(content)
@@ -212,13 +325,7 @@ impl App {
             );
             return;
         };
-        match poll_state(
-            &lines,
-            &run.tag,
-            &run.prompt,
-            &run.echo_command,
-            run.started.elapsed(),
-        ) {
+        match poll_state(&lines, &run.tag, &run.prompt, &run.echo_command, elapsed) {
             ExecPoll::Finished { output, code } => {
                 let code = code
                     .map(|code| code.to_string())
@@ -230,31 +337,34 @@ impl App {
                 );
             }
             ExecPoll::Timeout => {
-                if let Some(pane) = self.tabs.pane_mut(run.pane_id) {
-                    pane.backend.process_command(BackendCommand::Write(vec![3]));
-                }
+                self.abort_exec_run(&run);
                 self.finish_exec(
                     run,
                     "Command timed out and was interrupted.".to_owned(),
                     ctx,
                 );
             }
-            ExecPoll::Pending => {
-                let elapsed = run.started.elapsed();
-                let wait = if elapsed < Duration::from_secs(2) {
-                    Duration::from_millis(100)
-                } else if elapsed < Duration::from_secs(30) {
-                    Duration::from_millis(250)
-                } else {
-                    Duration::from_secs(1)
-                };
-                ctx.request_repaint_after(wait);
-            }
+            ExecPoll::Pending => schedule_exec_repaint(ctx, elapsed),
         }
+    }
+
+    /// Interrupts a running agent command, restores the user's screen even if
+    /// the shell never reached the wrapper's cleanup line, and removes the
+    /// private recovery files.
+    pub(super) fn abort_exec_run(&mut self, run: &ExecRun) {
+        if let Some(pane) = self.tabs.pane_mut(run.pane_id) {
+            pane.backend.process_command(BackendCommand::Write(vec![3]));
+            pane.backend.inject_output(ALT_SCREEN_LEAVE);
+        }
+        cleanup_exec_files(&run.tag);
     }
 
     fn finish_exec(&mut self, run: ExecRun, content: String, ctx: &egui::Context) {
         self.chat.running_exec = None;
+        if let Some(pane) = self.tabs.pane_mut(run.pane_id) {
+            pane.backend.inject_output(ALT_SCREEN_LEAVE);
+        }
+        cleanup_exec_files(&run.tag);
         if run.from_tool_call {
             if let Some(turn) = self.chat.turn.as_mut() {
                 turn.outcomes.push(ToolOutcome {
@@ -336,6 +446,17 @@ impl App {
             ctx.request_repaint_after(Duration::from_millis(100));
         }
     }
+}
+
+fn schedule_exec_repaint(ctx: &egui::Context, elapsed: Duration) {
+    let wait = if elapsed < Duration::from_secs(2) {
+        Duration::from_millis(100)
+    } else if elapsed < Duration::from_secs(30) {
+        Duration::from_millis(250)
+    } else {
+        Duration::from_secs(1)
+    };
+    ctx.request_repaint_after(wait);
 }
 
 enum ExecPoll {
@@ -558,6 +679,41 @@ mod tests {
             "__REPTERM_EXEC_END_n__:0".to_owned(),
             "$ ".to_owned(),
         ]
+    }
+
+    #[test]
+    fn wrapper_script_is_one_shell_line_and_sanitizes_quoting() {
+        let script = exec_wrapper_script(
+            "n",
+            Path::new("/repo"),
+            "printf 'hi'",
+            Path::new("/tmp/out"),
+            Path::new("/tmp/status"),
+        );
+        assert_eq!(script.lines().count(), 1);
+        assert!(script.contains("eval 'printf '\\''hi'\\'''"));
+        assert!(script.contains("builtin cd -- '/repo'"));
+        assert!(script.contains("\\033[?1049l"));
+        assert!(script.contains("__REPTERM_EXEC_END_n__"));
+        assert_eq!(shell_quote_text("a'b"), "'a'\\''b'");
+        assert_eq!(shell_quote_text("plain"), "'plain'");
+    }
+
+    #[test]
+    fn status_and_output_files_are_read_and_sanitized() {
+        let tag = format!("test-{}", exec::unique_tag());
+        create_private_exec_file(&exec_output_path(&tag)).unwrap();
+        create_private_exec_file(&exec_status_path(&tag)).unwrap();
+        std::fs::write(
+            exec_output_path(&tag),
+            b"\x1b[31mred\x1b[0m\r\nline two  \n\n",
+        )
+        .unwrap();
+        std::fs::write(exec_status_path(&tag), b"7\n").unwrap();
+        assert_eq!(read_exec_status(&tag), Some(7));
+        assert_eq!(read_exec_output(&tag), "red\nline two");
+        cleanup_exec_files(&tag);
+        assert!(!exec_status_path(&tag).exists());
     }
 
     #[test]

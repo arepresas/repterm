@@ -51,6 +51,12 @@ fn history_command_filter_skips_setup_and_empty_markers() {
     assert!(!is_history_command("REPTERM_EVENTS=/tmp/events"));
     assert!(!is_history_command("__repterm_preexec"));
     assert!(!is_history_command("printf __REPTERM_EXEC_BEGIN_"));
+    assert!(!is_history_command(
+        " builtin printf '\\n__REPTERM_EXEC_END_1__:%s\\n' \"$__repterm_status\""
+    ));
+    assert!(!is_history_command(" builtin cd -- '/tmp/repo' && git log"));
+    assert!(!is_history_command(" __repterm_status=$?"));
+    assert!(!is_history_command(" (exit \"$__repterm_status\")"));
 }
 
 #[test]

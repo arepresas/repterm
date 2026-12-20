@@ -711,11 +711,10 @@ impl App {
             );
         }
         if let Some(run) = self.chat.running_exec.take() {
-            if let Some(pane) = self.tabs.pane_mut(run.pane_id) {
-                // Ctrl+C interrupts the foreground PTY child so cancelling the
-                // turn cannot leave the approved command running in the tab.
-                pane.backend.process_command(BackendCommand::Write(vec![3]));
-            }
+            // Ctrl+C interrupts the foreground PTY child so cancelling the
+            // turn cannot leave the approved command running in the tab; this
+            // also restores the normal screen and removes exec temp files.
+            self.abort_exec_run(&run);
             let command = run.original_command.as_deref().unwrap_or(&run.command);
             exec::audit(
                 command,
