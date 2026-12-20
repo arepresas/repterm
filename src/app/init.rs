@@ -1,4 +1,4 @@
-use super::chat::ChatState;
+use super::chat::ChatStore;
 use super::history_palette::HistoryState;
 use super::palette::PaletteState;
 use super::project_env::ProjectEnvState;
@@ -97,6 +97,7 @@ impl App {
         let (notification_focus_tx, notification_focus_rx) = std::sync::mpsc::channel();
         let themes = theme::load_all();
         let theme = theme::find(&themes, &settings.theme);
+        let chats = ChatStore::from_ids(&tabs.ids());
         let mut app = Self {
             tabs,
             repo: None,
@@ -111,7 +112,7 @@ impl App {
             changes: HashMap::new(),
             diff_tx,
             diff_rx,
-            chat: ChatState::new(),
+            chats,
             chat_focus: false,
             settings: settings.clone(),
             themes,

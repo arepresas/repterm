@@ -112,8 +112,9 @@ pub(super) struct Ghost {
 impl App {
     pub(super) fn open_history_palette(&mut self, ctx: &egui::Context) {
         if self.crash_snapshot.is_some()
-            || self.chat.rx.is_some()
-            || self.chat.turn.is_some()
+            || self
+                .chat()
+                .is_some_and(|chat| chat.rx.is_some() || chat.turn.is_some())
             || self.inline_agent_open
             || self.agent_conversation
             || !self.settings.history_suggestions
@@ -145,7 +146,7 @@ impl App {
             || self.tabs.chat_open()
             || self.settings_open
             || self.picker.is_some()
-            || self.chat.pending_exec.is_some()
+            || self.chat().is_some_and(|chat| chat.pending_exec.is_some())
             || self.pending_close_pane.is_some()
         {
             self.history.palette.open = false;

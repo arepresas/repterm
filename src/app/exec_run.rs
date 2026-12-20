@@ -88,7 +88,6 @@ pub struct ExecRun {
     pub cwd: std::path::PathBuf,
     pub from_tool_call: bool,
     /// Tab that owned the pane when the command started, for busy UI.
-    pub tab_id: Option<u64>,
     handle: ExecHandle,
 }
 
@@ -126,16 +125,22 @@ fn validate_exec_target(tabs: &Tabs, pane_id: u64) -> Result<String, String> {
 impl App {
     pub(super) fn start_exec(
         &mut self,
+        tab_id: u64,
         call: &ToolCall,
         command: &str,
         pane_id: u64,
         cwd: &std::path::Path,
     ) -> Result<ExecRun, String> {
         let shell = validate_exec_target(&self.tabs, pane_id)?;
-        if self.tabs.tab_for_pane(pane_id) != self.tabs.active() {
-            return Err("The active tab changed; request the command again".to_owned());
+        if self.tabs.tab_for_pane(pane_id) != Some(tab_id) {
+            return Err("The selected tab changed; request the command again".to_owned());
         }
-        if self.tabs.active_pane_id() != Some(pane_id) {
+        let tab_active_pane = self
+            .tabs
+            .tab(tab_id)
+            .and_then(|tab| tab.panes.get(tab.active_pane))
+            .map(|pane| pane.backend.id);
+        if tab_active_pane != Some(pane_id) {
             return Err("The active pane changed; request the command again".to_owned());
         }
         // The OSC title is advisory and can lag behind `cd` or be spoofed.
@@ -177,7 +182,6 @@ impl App {
             original_command: None,
             cwd: cwd.to_path_buf(),
             from_tool_call: true,
-            tab_id: self.tabs.tab_for_pane(pane_id),
             handle,
         })
     }
@@ -191,6 +195,9 @@ impl App {
         decision: exec::ExecDecision,
         ctx: &egui::Context,
     ) -> Result<(), String> {
+        let Some(tab_id) = self.tabs.active() else {
+            return Err("The active tab changed; request the command again".to_owned());
+        };
         let original = pending.command.clone();
         let command = if decision == exec::ExecDecision::Allow {
             format!("command {}", pending.command)
@@ -201,13 +208,18 @@ impl App {
         if !self.settings.agent_exec {
             return Err("Agent execute mode is disabled".to_owned());
         }
-        if self.chat.running_exec.is_some() {
+        if self.chat_for_tab(tab_id).running_exec.is_some() {
             return Err("An agent command is already running".to_owned());
         }
-        if self.tabs.tab_for_pane(pending.pane_id) != self.tabs.active() {
-            return Err("The active tab changed; request the command again".to_owned());
+        if self.tabs.tab_for_pane(pending.pane_id) != Some(tab_id) {
+            return Err("The selected tab changed; request the command again".to_owned());
         }
-        if self.tabs.active_pane_id() != Some(pending.pane_id) {
+        let tab_active_pane = self
+            .tabs
+            .tab(tab_id)
+            .and_then(|tab| tab.panes.get(tab.active_pane))
+            .map(|pane| pane.backend.id);
+        if tab_active_pane != Some(pending.pane_id) {
             return Err("The active pane changed; request the command again".to_owned());
         }
         let call = ToolCall {
@@ -219,30 +231,51 @@ impl App {
             })
             .to_string(),
         };
-        let mut run = self.start_exec(&call, &pending.command, pending.pane_id, &pending.cwd)?;
+        let mut run = self.start_exec(
+            tab_id,
+            &call,
+            &pending.command,
+            pending.pane_id,
+            &pending.cwd,
+        )?;
         run.from_tool_call = false;
         run.original_command = Some(original.clone());
         let policy = exec::ExecPolicy::from_config(&self.settings.exec_allowlist);
         exec::audit(&original, &run.cwd, decision, policy.risk(&original));
-        self.chat.running_exec = Some(run);
-        self.chat.note_activity(std::time::Instant::now());
+        self.chat_for_tab_mut(tab_id).running_exec = Some(run);
+        self.chat_for_tab_mut(tab_id)
+            .note_activity(std::time::Instant::now());
         ctx.request_repaint();
         Ok(())
     }
 
     pub(super) fn poll_exec(&mut self, ctx: &egui::Context) {
-        let Some(run) = self.chat.running_exec.as_ref() else {
-            return;
+        for tab_id in self.tabs.ids() {
+            self.poll_exec_for_tab(tab_id, ctx);
+        }
+    }
+
+    fn poll_exec_for_tab(&mut self, tab_id: u64, ctx: &egui::Context) {
+        let received = {
+            let Some(run) = self.chat_for_tab(tab_id).running_exec.as_ref() else {
+                return;
+            };
+            run.handle.rx.try_recv()
         };
-        let outcome = match run.handle.rx.try_recv() {
+        let outcome = match received {
             Ok(outcome) => outcome,
             Err(TryRecvError::Empty) => {
                 ctx.request_repaint_after(Duration::from_millis(50));
                 return;
             }
             Err(TryRecvError::Disconnected) => {
-                let run = self.chat.running_exec.take().expect("running exec checked");
+                let run = self
+                    .chat_for_tab_mut(tab_id)
+                    .running_exec
+                    .take()
+                    .expect("running exec checked");
                 self.finish_exec(
+                    tab_id,
                     run,
                     "The agent command worker exited unexpectedly.".to_owned(),
                     ctx,
@@ -250,7 +283,11 @@ impl App {
                 return;
             }
         };
-        let run = self.chat.running_exec.take().expect("running exec checked");
+        let run = self
+            .chat_for_tab_mut(tab_id)
+            .running_exec
+            .take()
+            .expect("running exec checked");
         let content = if outcome.timed_out {
             if outcome.escalated {
                 "Command timed out, ignored Ctrl+C, and was terminated (SIGTERM/SIGKILL)."
@@ -268,14 +305,15 @@ impl App {
                 outcome.output
             )
         };
-        self.finish_exec(run, content, ctx);
+        self.finish_exec(tab_id, run, content, ctx);
     }
 
-    fn finish_exec(&mut self, run: ExecRun, content: String, ctx: &egui::Context) {
-        self.chat.running_exec = None;
-        self.chat.note_activity(std::time::Instant::now());
+    fn finish_exec(&mut self, tab_id: u64, run: ExecRun, content: String, ctx: &egui::Context) {
+        self.chat_for_tab_mut(tab_id).running_exec = None;
+        self.chat_for_tab_mut(tab_id)
+            .note_activity(std::time::Instant::now());
         if run.from_tool_call {
-            if let Some(turn) = self.chat.turn.as_mut() {
+            if let Some(turn) = self.chat_for_tab_mut(tab_id).turn.as_mut() {
                 turn.outcomes.push(ToolOutcome {
                     call_id: run.call_id,
                     content,
@@ -283,15 +321,11 @@ impl App {
                 });
             }
         } else {
-            // Show code-block and test-rerun results in chat; isolated PTY
-            // output is no longer visible in the terminal pane.
-            push_non_tool_exec_result(&mut self.chat.messages, content);
+            push_non_tool_exec_result(&mut self.chat_for_tab_mut(tab_id).messages, content);
             ctx.request_repaint();
             return;
         }
-        // The command ran in its own ephemeral PTY, so the user's shell is
-        // already independent and the next tool round can advance immediately.
-        self.advance_tools(ctx);
+        self.advance_tools_for_tab(tab_id, ctx);
     }
 }
 
@@ -318,7 +352,6 @@ pub(super) fn test_running_exec(command: &str, cwd: &Path, from_tool_call: bool)
         original_command: None,
         cwd: cwd.to_path_buf(),
         from_tool_call,
-        tab_id: None,
         handle,
     }
 }

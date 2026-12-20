@@ -1,5 +1,4 @@
 use super::block_ui::BlockAction;
-use super::keymap::close_tab;
 use super::titles::clip_title;
 use super::App;
 use crate::gitinfo::{branches, open_url, BranchInfo};
@@ -467,7 +466,9 @@ impl App {
         if let Some(id) = block_id {
             self.apply_block_action(pane_id, BlockAction::Explain(id), ctx);
         } else {
-            self.chat.error = Some("No failed command to explain".to_owned());
+            if let Some(chat) = self.chat_mut() {
+                chat.error = Some("No failed command to explain".to_owned());
+            }
             self.open_chat(ctx);
         }
     }
@@ -480,7 +481,7 @@ impl App {
             PaletteAction::ConnectSsh => self.open_ssh_picker(ctx),
             PaletteAction::CloseTab => {
                 if let Some(id) = self.tabs.active() {
-                    close_tab(ctx, &mut self.tabs, id);
+                    self.close_tab_and_chat(ctx, id);
                 }
             }
             PaletteAction::SplitVertical => self.split_pane(ctx, SplitAxis::Vertical),
@@ -513,9 +514,11 @@ impl App {
             PaletteAction::ExplainLastError => self.explain_last_error(ctx),
             PaletteAction::GenerateCommitMessage => {
                 self.open_chat(ctx);
-                if self.chat.input.trim().is_empty() {
-                    self.chat.input = COMMIT_MESSAGE_PROMPT.to_owned();
-                    self.send_chat(ctx, true);
+                if let Some(tab_id) = self.tabs.active() {
+                    if self.chat_for_tab(tab_id).input.trim().is_empty() {
+                        self.chat_for_tab_mut(tab_id).input = COMMIT_MESSAGE_PROMPT.to_owned();
+                        self.send_chat(ctx, true);
+                    }
                 }
             }
             PaletteAction::OpenSettings => self.open_settings(ctx),

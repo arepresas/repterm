@@ -6,8 +6,8 @@ const MAX_TERMINAL_CONTEXT_CHARS: usize = 8000;
 const MAX_CONTEXT_LINES: usize = 120;
 
 impl App {
-    fn terminal_lines(&mut self) -> Vec<String> {
-        let Some(tab) = self.tabs.active_tab_mut() else {
+    fn terminal_lines_for_tab(&mut self, tab_id: u64) -> Vec<String> {
+        let Some(tab) = self.tabs.tab_mut(tab_id) else {
             return Vec::new();
         };
         let mut lines: std::collections::BTreeMap<i32, String> = std::collections::BTreeMap::new();
@@ -24,15 +24,15 @@ impl App {
         tail_lines(lines)
     }
 
-    pub(super) fn chat_context(&mut self) -> String {
-        let cwd = self.active_cwd();
+    pub(super) fn chat_context_for_tab(&mut self, tab_id: u64) -> String {
+        let cwd = self.cwd_for_tab(tab_id);
         let selection = self
             .tabs
-            .active_tab_mut()
+            .tab_mut(tab_id)
             .map(|tab| tab.backend_mut().selectable_content())
             .unwrap_or_default();
         let selection = selection.trim();
-        let lines = self.terminal_lines();
+        let lines = self.terminal_lines_for_tab(tab_id);
         build_context(
             self.repo.as_ref(),
             cwd.as_deref(),

@@ -249,7 +249,8 @@ impl App {
                 .tabs
                 .add_ssh(ctx, &host, self.prompt_hooks_enabled(), marker_channel)
             {
-                Ok(_) => {
+                Ok(id) => {
+                    self.chats.ensure(id);
                     ctx.request_repaint();
                     return;
                 }
