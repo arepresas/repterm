@@ -92,6 +92,7 @@ labels instead of placeholder values.
 | Run a proposed command from AI chat | `!command`, then `Enter` |
 | Send a chat message | `Enter` |
 | Newline in the chat | `Shift+Enter` |
+| Recall sent chat messages | `↑` / `↓` in the composer |
 | Cancel a streaming answer | "Cancel" button in the chat |
 | Copy selected text | Drag to select, then release the mouse (`Shift`+drag when "Selection requires Shift" is on), or `Ctrl+Shift+C` |
 | Open file, URL, PR or issue link | `Ctrl+Click` (`Cmd+Click` on macOS) |
