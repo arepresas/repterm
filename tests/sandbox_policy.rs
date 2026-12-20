@@ -79,13 +79,13 @@ fn sandbox_restricts_writes_network_home_environment_and_pids() {
         wrapped.contains("'--bind' '/workspace/repo' '/workspace/repo'"),
         "{wrapped}"
     );
-    // The command cannot see host processes, reach the network, or inject
-    // keystrokes into the parent terminal by default.
+    // The command cannot see host processes or reach the network, and it
+    // cannot attach to or inject keystrokes into the user's terminal.
     assert!(wrapped.contains("'--unshare-all'"), "{wrapped}");
     assert!(wrapped.contains("'--unshare-user'"), "{wrapped}");
     assert!(wrapped.contains("'--disable-userns'"), "{wrapped}");
     assert!(!wrapped.contains("'--share-net'"), "{wrapped}");
-    assert!(wrapped.contains("'--new-session'"), "{wrapped}");
+    assert!(!wrapped.contains("'--new-session'"), "{wrapped}");
     assert!(wrapped.contains("'--proc' '/proc'"), "{wrapped}");
     assert!(wrapped.contains("'--cap-drop' 'ALL'"), "{wrapped}");
     // Host runtime sockets under /run are hidden with a bounded tmpfs.
@@ -354,4 +354,83 @@ fn approval_label_distinguishes_sandboxed_and_unsandboxed() {
     assert!(SandboxStatus::Unavailable("missing".to_owned())
         .label(false)
         .contains("will not run"));
+}
+
+#[cfg(unix)]
+#[test]
+fn sandboxed_process_group_receives_cancellation_signal() {
+    use std::os::unix::process::CommandExt;
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+
+    let SandboxStatus::Ready(bwrap) = required().status() else {
+        return;
+    };
+    let base = std::path::PathBuf::from("/var/tmp")
+        .join(format!("repterm-sandbox-cancel-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let workspace = base.join("workspace");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let ready = workspace.join("ready");
+    let signal = workspace.join("signal");
+    let inner = format!(
+        "trap \"builtin printf signal > {}; exit 42\" INT TERM; builtin printf ready > {}; while :; do sleep 1; done",
+        signal.display(),
+        ready.display()
+    );
+    let command = format!(
+        "exec /usr/bin/env --default-signal=INT --default-signal=TERM /bin/sh -c '{inner}'"
+    );
+    let wrapped = required()
+        .wrap_with(&bwrap, &command, &workspace, "/bin/sh")
+        .expect("wrap sandbox");
+    assert!(!wrapped.contains("--new-session"), "{wrapped}");
+    let mut child = std::process::Command::new("/bin/sh")
+        .arg("-c")
+        .arg(format!("trap '' INT TERM; {wrapped}"))
+        .process_group(0)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !ready.exists() && Instant::now() < deadline {
+        if child.try_wait().unwrap().is_some() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    if !ready.exists() {
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = std::fs::remove_dir_all(&base);
+        return;
+    }
+
+    let pid = child.id() as i32;
+    assert_eq!(unsafe { libc::kill(-pid, libc::SIGINT) }, 0);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = std::fs::remove_dir_all(&base);
+            panic!("sandboxed command did not exit after process-group SIGINT");
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    let signal_deadline = Instant::now() + Duration::from_secs(2);
+    while !signal.exists() && Instant::now() < signal_deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let signal_seen = signal.exists();
+    let _ = std::fs::remove_dir_all(&base);
+    assert!(
+        signal_seen,
+        "SIGINT did not reach the sandboxed command (status: {status:?})"
+    );
 }

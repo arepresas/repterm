@@ -87,8 +87,6 @@ pub struct ChatState {
     pub fs_worker: ToolWorker,
     pub running_exec: Option<ExecRun>,
     pub pending_exec: Option<PendingExec>,
-    pub pending_advance: bool,
-    pub pending_advance_since: Option<std::time::Instant>,
     /// Set while the assistant is filling workflow parameters from repo state.
     pub pending_workflow: Option<crate::workflows::Workflow>,
     /// Start of the current busy turn and the last observable activity, used
@@ -113,8 +111,6 @@ impl ChatState {
             fs_worker: ToolWorker::new(),
             running_exec: None,
             pending_exec: None,
-            pending_advance: false,
-            pending_advance_since: None,
             pending_workflow: None,
             busy_started: None,
             last_activity: None,
@@ -195,11 +191,6 @@ impl ChatState {
                     "streaming"
                 };
                 format!("{step} (round {}/{})", turn.round, max_rounds)
-            } else if self.pending_advance {
-                format!(
-                    "tool round {}/{}: waiting for shell",
-                    turn.round, max_rounds
-                )
             } else {
                 format!("tool round {}/{}", turn.round, max_rounds)
             }
@@ -375,7 +366,7 @@ impl App {
         self.expire_tool_grants();
         // A permission dialog can leave a turn pending with no receiver. Settle
         // it before starting another question so no tool call is left unanswered.
-        self.audit_pending_approval();
+        audit_pending_approval(&self.chat, &self.settings.exec_allowlist);
         settle_tool_turn(
             &mut self.chat,
             "The user started another question, so it was not run.",
@@ -405,8 +396,6 @@ impl App {
         self.chat.partial.clear();
         self.chat.error = None;
         self.chat.cancelled = false;
-        self.chat.pending_advance = false;
-        self.chat.pending_advance_since = None;
         self.chat.clear_busy_clock();
         self.chat.turn = Some(turn);
         self.chat.note_activity(Instant::now());
@@ -883,86 +872,16 @@ impl App {
         self.advance_tools(ctx);
     }
 
-    /// A pending approval card dropped without a decision (chat closed,
-    /// new question, disconnect) is an implicit Deny and must be audited.
-    fn audit_pending_approval(&mut self) {
-        if let Some(turn) = self.chat.turn.as_ref() {
-            if let Some(request) = turn.permission.as_ref() {
-                if is_exec_call(&request.call) {
-                    if let Some(command) = call_command(&request.call) {
-                        let policy = ExecPolicy::from_config(&self.settings.exec_allowlist);
-                        exec::audit(
-                            &command,
-                            &turn.cwd,
-                            ExecDecision::Deny,
-                            policy.risk(&command),
-                        );
-                    }
-                } else {
-                    audit_file_call(
-                        &request.call,
-                        &turn.cwd,
-                        ExecDecision::Deny,
-                        Some(&request.key.path),
-                    );
-                }
-            }
-            if let Some(PendingFsRequest::Preview { request }) = self
-                .chat
-                .pending_fs
-                .as_ref()
-                .map(|pending| &pending.request)
-            {
-                audit_file_call(
-                    &request.call,
-                    &turn.cwd,
-                    ExecDecision::Deny,
-                    Some(&request.key.path),
-                );
-            }
-        }
-    }
-
     pub(super) fn cancel_chat(&mut self, ctx: &egui::Context) {
-        self.chat.pending_advance = false;
-        self.chat.pending_advance_since = None;
         self.chat.pending_workflow = None;
         self.chat.clear_busy_clock();
-        self.audit_pending_approval();
+        let allowlist = self.settings.exec_allowlist.clone();
+        audit_pending_approval(&self.chat, &allowlist);
         if let Some(pending) = self.chat.pending_fs.take() {
             pending.cancel();
         }
-        if let Some(pending) = self.chat.pending_exec.take() {
-            let policy = ExecPolicy::from_config(&self.settings.exec_allowlist);
-            exec::audit(
-                &pending.command,
-                &pending.cwd,
-                ExecDecision::Deny,
-                policy.risk(&pending.command),
-            );
-        }
-        if let Some(run) = self.chat.running_exec.take() {
-            // Ctrl+C interrupts the foreground PTY child so cancelling the
-            // turn cannot leave the approved command running in the tab; this
-            // also restores the normal screen and removes exec temp files.
-            self.abort_exec_run(&run);
-            let command = run.original_command.as_deref().unwrap_or(&run.command);
-            exec::audit(
-                command,
-                &run.cwd,
-                ExecDecision::Cancel,
-                ExecPolicy::from_config(&self.settings.exec_allowlist).risk(command),
-            );
-            if run.from_tool_call {
-                if let Some(turn) = self.chat.turn.as_mut() {
-                    turn.outcomes.push(ToolOutcome {
-                        call_id: run.call_id,
-                        content: "Cancelled by the user; the command was interrupted.".to_owned(),
-                        changed_path: None,
-                    });
-                }
-            }
-        }
+        cancel_pending_exec(&mut self.chat, &allowlist);
+        cancel_running_exec(&mut self.chat, &allowlist);
         settle_tool_turn(
             &mut self.chat,
             "The user cancelled this tool, so it was not run.",
@@ -1245,17 +1164,14 @@ impl App {
         if let Some(turn) = self.chat.turn.as_ref() {
             return Some(turn.tab_id);
         }
+        if let Some(tab_id) = self.chat.running_exec.as_ref().and_then(|run| run.tab_id) {
+            return Some(tab_id);
+        }
         let pane_id = self
             .chat
-            .running_exec
+            .pending_exec
             .as_ref()
-            .map(|run| run.pane_id)
-            .or_else(|| {
-                self.chat
-                    .pending_exec
-                    .as_ref()
-                    .map(|pending| pending.pane_id)
-            })?;
+            .map(|pending| pending.pane_id)?;
         self.tabs.tab_for_pane(pane_id)
     }
 
@@ -1279,6 +1195,81 @@ impl App {
             .find(|message| message.role == Role::Assistant)
             .map(|message| message.content.lines().map(str::to_owned).collect())
             .unwrap_or_default()
+    }
+}
+
+/// A pending approval card dropped without a decision (chat closed, new
+/// question, disconnect, or cancel) is an implicit Deny and must be audited.
+fn audit_pending_approval(chat: &ChatState, allowlist: &[String]) {
+    if let Some(turn) = chat.turn.as_ref() {
+        if let Some(request) = turn.permission.as_ref() {
+            if is_exec_call(&request.call) {
+                if let Some(command) = call_command(&request.call) {
+                    let policy = ExecPolicy::from_config(allowlist);
+                    exec::audit(
+                        &command,
+                        &turn.cwd,
+                        ExecDecision::Deny,
+                        policy.risk(&command),
+                    );
+                }
+            } else {
+                audit_file_call(
+                    &request.call,
+                    &turn.cwd,
+                    ExecDecision::Deny,
+                    Some(&request.key.path),
+                );
+            }
+        }
+        if let Some(PendingFsRequest::Preview { request }) =
+            chat.pending_fs.as_ref().map(|pending| &pending.request)
+        {
+            audit_file_call(
+                &request.call,
+                &turn.cwd,
+                ExecDecision::Deny,
+                Some(&request.key.path),
+            );
+        }
+    }
+}
+
+/// Audits and drops a code-block execution card. No terminal input is sent:
+/// the card does not own any pane state.
+fn cancel_pending_exec(chat: &mut ChatState, allowlist: &[String]) {
+    if let Some(pending) = chat.pending_exec.take() {
+        let policy = ExecPolicy::from_config(allowlist);
+        exec::audit(
+            &pending.command,
+            &pending.cwd,
+            ExecDecision::Deny,
+            policy.risk(&pending.command),
+        );
+    }
+}
+
+/// Cancels the running agent command in its ephemeral PTY. The user's pane is
+/// intentionally untouched so cancel never injects bytes into their shell.
+fn cancel_running_exec(chat: &mut ChatState, allowlist: &[String]) {
+    if let Some(run) = chat.running_exec.take() {
+        run.cancel();
+        let command = run.original_command.as_deref().unwrap_or(&run.command);
+        exec::audit(
+            command,
+            &run.cwd,
+            ExecDecision::Cancel,
+            ExecPolicy::from_config(allowlist).risk(command),
+        );
+        if run.from_tool_call {
+            if let Some(turn) = chat.turn.as_mut() {
+                turn.outcomes.push(ToolOutcome {
+                    call_id: run.call_id,
+                    content: "Cancelled by the user; the command was interrupted.".to_owned(),
+                    changed_path: None,
+                });
+            }
+        }
     }
 }
 

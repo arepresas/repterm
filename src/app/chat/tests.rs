@@ -1,10 +1,15 @@
 use super::{
-    bang_command, command_target, grants_expired, is_bare_bang, pending_context_is_stale,
-    permission_is_stale, should_commit_agent_output,
+    audit_pending_approval, bang_command, cancel_pending_exec, cancel_running_exec, command_target,
+    grants_expired, is_bare_bang, pending_context_is_stale, permission_is_stale,
+    should_commit_agent_output, ChatState,
 };
-use crate::app::exec_run::{extract_exec_output, ExecCapture};
+#[cfg(unix)]
+use crate::app::exec_run::test_running_exec;
+use crate::app::exec_run::{extract_exec_output, PendingExec};
+use crate::app::tools_turn::{settle_tool_turn, PermissionRequest, ToolTurn};
+use crate::tools::{PermissionKey, ToolCall, ToolName};
+use std::collections::HashSet;
 use std::path::Path;
-use std::sync::{Arc, Mutex};
 #[test]
 fn pending_tool_turn_blocks_inline_commit() {
     assert!(should_commit_agent_output(false, false, false, false));
@@ -187,6 +192,114 @@ fn pending_fs_results_are_stale_after_tab_or_directory_changes() {
     ));
 }
 
+#[cfg(unix)]
+#[test]
+fn cancelling_a_running_exec_clears_state_without_touching_terminal() {
+    let root = std::env::temp_dir().join(format!("repterm-cancel-run-{}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    let cwd = std::fs::canonicalize(&root).unwrap();
+    let call = ToolCall {
+        id: "exec-1".into(),
+        name: "exec".into(),
+        arguments: r#"{"cmd":"sleep 30","reason":"test"}"#.into(),
+    };
+    let mut chat = ChatState::new();
+    chat.turn = Some(ToolTurn {
+        tab_id: 1,
+        pane_id: 1,
+        cwd: cwd.clone(),
+        round: 1,
+        calls: vec![call],
+        outcomes: Vec::new(),
+        next: 1,
+        permission: None,
+        once_allowed: HashSet::new(),
+        stopped: false,
+    });
+    chat.running_exec = Some(test_running_exec("sleep 30", &cwd, true));
+    let allowlist = vec!["ls".to_owned()];
+
+    cancel_running_exec(&mut chat, &allowlist);
+    assert!(chat.running_exec.is_none());
+    let turn = chat.turn.as_ref().expect("turn remains until settled");
+    assert_eq!(turn.outcomes.len(), 1);
+    assert!(turn.outcomes[0].content.contains("Cancelled"));
+    settle_tool_turn(&mut chat, "cancelled");
+    assert!(chat.turn.is_none());
+    std::fs::remove_dir_all(&root).ok();
+}
+
+#[test]
+fn cancelling_with_pending_approval_clears_turn_and_exec_card() {
+    struct StateHomeGuard(Option<std::ffi::OsString>);
+    impl StateHomeGuard {
+        fn redirect(root: &Path) -> Self {
+            let previous = std::env::var_os("XDG_STATE_HOME");
+            std::env::set_var("XDG_STATE_HOME", root);
+            Self(previous)
+        }
+    }
+    impl Drop for StateHomeGuard {
+        fn drop(&mut self) {
+            match self.0.take() {
+                Some(value) => std::env::set_var("XDG_STATE_HOME", value),
+                None => std::env::remove_var("XDG_STATE_HOME"),
+            }
+        }
+    }
+
+    let root = std::env::temp_dir().join(format!("repterm-cancel-approval-{}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    let state_home = StateHomeGuard::redirect(&root);
+    let cwd = std::fs::canonicalize(&root).unwrap();
+    let call = ToolCall {
+        id: "exec-1".into(),
+        name: "exec".into(),
+        arguments: r#"{"cmd":"make test","reason":"test"}"#.into(),
+    };
+    let mut chat = ChatState::new();
+    chat.turn = Some(ToolTurn {
+        tab_id: 1,
+        pane_id: 1,
+        cwd: cwd.clone(),
+        round: 1,
+        calls: vec![call.clone()],
+        outcomes: Vec::new(),
+        next: 0,
+        permission: Some(PermissionRequest {
+            call,
+            key: PermissionKey {
+                tool: ToolName::Exec,
+                path: cwd.join(".repterm-exec/key"),
+            },
+            reason: "test".into(),
+            index: 1,
+            total: 1,
+            preview: None,
+        }),
+        once_allowed: HashSet::new(),
+        stopped: false,
+    });
+    chat.pending_exec = Some(PendingExec {
+        command: "ls".into(),
+        cwd: cwd.clone(),
+        pane_id: 1,
+    });
+    let allowlist = vec!["ls".to_owned()];
+
+    audit_pending_approval(&chat, &allowlist);
+    cancel_pending_exec(&mut chat, &allowlist);
+    settle_tool_turn(&mut chat, "cancelled");
+    assert!(chat.turn.is_none());
+    assert!(chat.pending_exec.is_none());
+    assert!(chat.running_exec.is_none());
+    let audit = std::fs::read_to_string(root.join("repterm/audit.jsonl")).unwrap();
+    assert!(audit.contains("\"command\":\"make test\""), "{audit}");
+    assert!(audit.contains("\"command\":\"ls\""), "{audit}");
+    drop(state_home);
+    std::fs::remove_dir_all(&root).ok();
+}
+
 #[test]
 fn exec_output_skips_the_echoed_wrapper_and_returns_the_exit_code() {
     let lines = vec![
@@ -206,10 +319,11 @@ fn exec_output_skips_the_echoed_wrapper_and_returns_the_exit_code() {
     assert!(!output.contains("__REPTERM_EXEC_BEGIN_n__"));
 }
 
+#[cfg(unix)]
 #[test]
 fn agent_progress_covers_busy_phases_with_elapsed_and_activity() {
     use super::ChatState;
-    use crate::app::exec_run::{ExecRun, PendingExec};
+    use crate::app::exec_run::PendingExec;
     use crate::app::tools_turn::{new_tool_turn, PermissionRequest};
     use crate::tools::{PermissionKey, ToolCall, ToolName};
     use std::path::PathBuf;
@@ -273,20 +387,7 @@ fn agent_progress_covers_busy_phases_with_elapsed_and_activity() {
     );
 
     chat.turn.as_mut().unwrap().permission = None;
-    chat.running_exec = Some(ExecRun {
-        call_id: "call-1".to_owned(),
-        pane_id: 70,
-        command: "ls".to_owned(),
-        echo_command: "ls".to_owned(),
-        original_command: None,
-        cwd: PathBuf::from("/"),
-        tag: "tag".to_owned(),
-        prompt: "$ ".to_owned(),
-        started: now,
-        from_tool_call: true,
-        capture: Arc::new(Mutex::new(ExecCapture::new("tag"))),
-        output_subscription: None,
-    });
+    chat.running_exec = Some(test_running_exec("ls", std::path::Path::new("/"), true));
     assert_eq!(
         chat.agent_progress(now, 4).unwrap().label,
         "tool round 2/4: running exec"

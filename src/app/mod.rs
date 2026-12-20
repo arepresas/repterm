@@ -291,11 +291,12 @@ impl eframe::App for App {
 
         let pre_key = self.capture_pre_key_prompt(ctx);
 
-        // Invalidate the idle-prompt snapshot before the tool loop runs: a key
-        // pressed in the same frame must mark the active pane busy before
-        // start_exec can inject the wrapper. Over-marking (e.g. keys typed
-        // into the chat box) only pauses exec until the prompt screen matches
-        // again, while under-marking would corrupt a foreground process.
+        // Invalidate the idle-prompt snapshot before the shell shortcuts and
+        // tool loop read it: a key pressed in the same frame must mark the
+        // active pane busy before previews or history actions inspect it.
+        // Over-marking (e.g. keys typed into the chat box) only pauses
+        // automatic actions until the prompt screen matches again, while
+        // under-marking would treat a half-typed command as idle.
         if user_input_event(ctx) {
             if let Some(pane_id) = self.tabs.active_pane_id() {
                 self.tabs.note_user_input(pane_id);

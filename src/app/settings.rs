@@ -407,7 +407,7 @@ impl App {
                     .on_hover_text(
                         "Let the assistant propose one shell command at a time. Every command still needs approval unless it is in the allowlist.",
                     );
-                ui.weak("Off by default. Commands run in the visible tab PTY; the denylist is always enforced.");
+                ui.weak("Off by default. Commands run in an isolated ephemeral PTY; the denylist is always enforced.");
                 ui.label("Command allowlist (one per line)");
                 ui.add(
                     egui::TextEdit::multiline(&mut form.exec_allowlist)
