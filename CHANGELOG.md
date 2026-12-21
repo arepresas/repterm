@@ -2,6 +2,20 @@
 
 All notable changes to this project are documented here.
 
+## [0.11.0](https://github.com/arepresas/repterm/compare/v0.10.0...v0.11.0) (2026-12-21)
+
+
+### Features
+
+* **tabs:** place the command block hover toolbar next to the hovered block instead of pinned ([#235](https://github.com/arepresas/repterm/issues/235)) ([#237](https://github.com/arepresas/repterm/issues/237)) ([f76a6f5](https://github.com/arepresas/repterm/commit/f76a6f5fb0a1edd04c59d03791a7d5d1634dcee4))
+* **tabs:** show home instead of a bare for tabs whose cwd is home ([#238](https://github.com/arepresas/repterm/issues/238)) ([#239](https://github.com/arepresas/repterm/issues/239)) ([600bc7c](https://github.com/arepresas/repterm/commit/600bc7ce3afc86305d95b10d0fdf1670abc2b485))
+
+
+### Bug Fixes
+
+* **app:** copying from nano alternate screen no mouse mode in a herdr launched repterm does ([#236](https://github.com/arepresas/repterm/issues/236)) ([#242](https://github.com/arepresas/repterm/issues/242)) ([4403832](https://github.com/arepresas/repterm/commit/440383281fb4cac53e88e9a4e08f809e9f5e0010))
+* **tabs:** tab accepts the ghost suggestion instead of passing shell completion through right ([#234](https://github.com/arepresas/repterm/issues/234)) ([#241](https://github.com/arepresas/repterm/issues/241)) ([ac015c4](https://github.com/arepresas/repterm/commit/ac015c49248275d7574158d807df08865a2b8f24))
+
 ## [0.10.0](https://github.com/arepresas/repterm/compare/v0.9.0...v0.10.0) (2026-12-21)
 
 
