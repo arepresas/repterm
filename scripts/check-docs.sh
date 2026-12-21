@@ -357,17 +357,19 @@ fi
 # 5. Pane layout and session docs: keep resize controls and persisted split
 # tree migration documented after the mixed-layout change.
 if [ -f "$readme" ]; then
-  if ! sed -n '/^### Split panes/,/^## /p' "$readme" |
-    grep -Eiq 'divider.*resiz|resiz.*divider'; then
+  # Read each section fully instead of piping into `grep -q`: with
+  # `set -o pipefail`, grep's early exit can SIGPIPE the writer and fail the
+  # check even when the text is present.
+  split_panes_docs="$(sed -n '/^### Split panes/,/^## /p' "$readme")"
+  if ! printf '%s\n' "$split_panes_docs" | grep -Ei 'divider.*resiz|resiz.*divider' >/dev/null; then
     fail "README.md Split panes section must document divider resizing"
   fi
-  if ! sed -n '/^## Sessions and workspaces/,/^## /p' "$readme" |
-    grep -Eiq 'split tree'; then
+  session_docs="$(sed -n '/^## Sessions and workspaces/,/^## /p' "$readme")"
+  if ! printf '%s\n' "$session_docs" | grep -Ei 'split tree' >/dev/null; then
     fail "README.md Sessions and workspaces section must document persisted split trees"
   fi
-  session_docs="$(sed -n '/^## Sessions and workspaces/,/^## /p' "$readme")"
   for needle in 'schema version' 'Version 1' 'unsupported newer version' 'recovery copy' 'refuses to overwrite'; do
-    if ! printf '%s\n' "$session_docs" | grep -Fq -- "$needle"; then
+    if ! printf '%s\n' "$session_docs" | grep -F -- "$needle" >/dev/null; then
       fail "README.md Sessions and workspaces section is missing: $needle"
     fi
   done
