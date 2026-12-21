@@ -84,7 +84,7 @@ labels instead of placeholder values.
 | Next / previous search match | `Enter` / `Shift+Enter`, `F3` / `Shift+F3` |
 | Close search and return to terminal | `Esc` |
 | Fuzzy history search | `Ctrl+R` |
-| Accept ghost suggestion | `Tab` or `→` |
+| Accept ghost suggestion | `→` |
 | Dismiss ghost suggestion | `Esc` |
 | Delete word | `Ctrl+Backspace` |
 | Toggle AI chat / terminal | `Ctrl+Shift+Enter` |
@@ -265,7 +265,7 @@ the analyzed command, but they are not a sandbox or a guarantee of completeness.
 
 ## Ghost suggestions and history search
 
-repterm reads the active shell's local history file (`~/.zsh_history` for zsh or `~/.bash_history` for bash, with `$HISTFILE` taking precedence; fish uses `~/.local/share/fish/fish_history` or `$XDG_DATA_HOME/fish/fish_history`). When the text before the cursor matches the beginning of a previous command, the rest of that command appears as faint ghost text. `Tab` or `→` accepts it and `Esc` dismisses it. Ghost text and `Ctrl+R` need repterm's prompt hooks (enabled with desktop notifications or agent execute mode) to know when the shell is idle; without them the feature stays off so it never writes into a running command. Suggestions stay hidden while a command or full-screen app is running. Commands observed through the existing prompt hooks (zsh, bash and fish) are also kept in memory for the current session, so commands run after startup are searchable before the shell writes them to disk.
+repterm reads the active shell's local history file (`~/.zsh_history` for zsh or `~/.bash_history` for bash, with `$HISTFILE` taking precedence; fish uses `~/.local/share/fish/fish_history` or `$XDG_DATA_HOME/fish/fish_history`). When the text before the cursor matches the beginning of a previous command, the rest of that command appears as faint ghost text. `→` accepts it and `Esc` dismisses it; `Tab` is passed through to the shell for normal completion. Ghost text and `Ctrl+R` need repterm's prompt hooks (enabled with desktop notifications or agent execute mode) to know when the shell is idle; without them the feature stays off so it never writes into a running command. Suggestions stay hidden while a command or full-screen app is running. Commands observed through the existing prompt hooks (zsh, bash and fish) are also kept in memory for the current session, so commands run after startup are searchable before the shell writes them to disk.
 
 Press `Ctrl+R` for a fuzzy history palette. Type any subsequence of a command to filter it, use `↑`/`↓` to move, and `Enter` to replace the current input line with the selection. `Shift+Enter` inserts and runs it. The palette also falls back to the typed query when no history entry matches.
 
