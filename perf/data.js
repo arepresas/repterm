@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797761188265,
+  "lastUpdate": 1797853560694,
   "repoUrl": "https://github.com/arepresas/repterm",
   "entries": {
     "Benchmark": [
@@ -93,6 +93,53 @@ window.BENCHMARK_DATA = {
           {
             "name": "vendor_bytes",
             "value": 294333,
+            "unit": "bytes"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "name": "A Represas",
+            "username": "arepresas",
+            "email": "abraham.represas@gmail.com"
+          },
+          "committer": {
+            "name": "GitHub",
+            "username": "web-flow",
+            "email": "noreply@github.com"
+          },
+          "id": "185a7c305fc573ae05928f07d548fe11dd2d5352",
+          "message": "fix(docs): avoid grep early-exit races in the docs check (#233)\n\nCapture each README section before matching and redirect grep output,\nso grep exiting early can no longer SIGPIPE the writer and fail the\ncheck under pipefail even when the docs are present.",
+          "timestamp": "2026-12-21T09:33:04Z",
+          "url": "https://github.com/arepresas/repterm/commit/185a7c305fc573ae05928f07d548fe11dd2d5352"
+        },
+        "date": 1797853559940,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "binary_bytes",
+            "value": 48373432,
+            "unit": "bytes"
+          },
+          {
+            "name": "build_seconds",
+            "value": 31.3,
+            "unit": "seconds"
+          },
+          {
+            "name": "startup_ms",
+            "value": 24,
+            "unit": "milliseconds"
+          },
+          {
+            "name": "loc",
+            "value": 58420,
+            "unit": "lines"
+          },
+          {
+            "name": "vendor_bytes",
+            "value": 297227,
             "unit": "bytes"
           }
         ]
