@@ -99,7 +99,7 @@ pub(super) fn show(
     let pointer = ctx.pointer_hover_pos();
     let over_toolbar = pointer
         .zip(pane.block_toolbar)
-        .is_some_and(|(pointer, toolbar)| toolbar.contains(pointer));
+        .is_some_and(|(pointer, toolbar)| toolbar_retention_rect(toolbar).contains(pointer));
     let in_pane = pointer.is_some_and(|pointer| rect.contains(pointer));
     if !over_toolbar {
         let hovered = pointer.filter(|_| in_pane).and_then(|pointer| {
@@ -385,6 +385,12 @@ const TOOLBAR_GAP: f32 = 4.0;
 /// Cap the single-row toolbar width so it does not stretch edge-to-edge in
 /// wide panes; narrower panes wrap the actions instead.
 const TOOLBAR_MAX_WIDTH: f32 = 560.0;
+
+/// The toolbar stays hovered across the gap separating it from the block row,
+/// so moving toward it does not pass through a non-block row and clear hover.
+fn toolbar_retention_rect(toolbar: egui::Rect) -> egui::Rect {
+    toolbar.expand(TOOLBAR_GAP)
+}
 
 /// Places the hover toolbar next to the hovered block's first visible row.
 /// Prefers just below the row, flips above it when there is no room below,
@@ -840,6 +846,42 @@ mod tests {
         assert_eq!(pos.y, row_top - TOOLBAR_GAP - size.y);
         assert!(pos.y >= pane.top() + TOOLBAR_MARGIN);
         assert!(pos.y + size.y <= pane.bottom() - TOOLBAR_MARGIN);
+    }
+
+    #[test]
+    fn toolbar_retains_hover_across_gap() {
+        let pane = egui::Rect::from_min_size(egui::pos2(0.0, 40.0), egui::vec2(800.0, 600.0));
+        let size = egui::vec2(400.0, 30.0);
+        let row_height = 18.0;
+
+        // Both placements: below a top block and flipped above a bottom block.
+        for row_top in [pane.top() + 10.0, pane.bottom() - row_height] {
+            let toolbar =
+                egui::Rect::from_min_size(toolbar_pos(pane, row_top, row_height, size), size);
+            let row = egui::Rect::from_min_size(
+                egui::pos2(pane.left(), row_top),
+                egui::vec2(pane.width(), row_height),
+            );
+            let retention = toolbar_retention_rect(toolbar);
+            let (from, to) = if toolbar.top() >= row.bottom() {
+                (row.bottom() - 0.5, toolbar.top() + 0.5)
+            } else {
+                (row.top() + 0.5, toolbar.bottom() - 0.5)
+            };
+            let x = toolbar.center().x;
+            let step = (to - from).signum() * 0.25;
+            let mut y = from;
+            while (y - to).abs() > 0.01 {
+                let pointer = egui::pos2(x, y);
+                assert!(
+                    row.contains(pointer) || retention.contains(pointer),
+                    "hover lost at y={y}"
+                );
+                y += step;
+            }
+            let pointer = egui::pos2(x, to);
+            assert!(row.contains(pointer) || retention.contains(pointer));
+        }
     }
 
     #[test]
