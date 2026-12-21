@@ -38,9 +38,53 @@ pub(super) fn clip_title(title: &str, max_chars: usize) -> String {
     format!("…{tail}")
 }
 
+/// Display-only label for the tab bar. A bare `~` is hard to spot, so it gets
+/// the `home` suffix; every other title (including `~/...` paths) is unchanged.
+pub(super) fn tab_display_title(title: &str) -> &str {
+    if title == "~" {
+        "~ home"
+    } else {
+        title
+    }
+}
+
+/// Full title/path for the tab hover tooltip, expanding `~` with `$HOME`
+/// when available. Non-path titles are returned unchanged.
+pub(super) fn tab_tooltip_title(title: &str, home: Option<&str>) -> String {
+    expand_home(title, home).unwrap_or_else(|| title.to_owned())
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{clip_title, pane_cwd_from_title, safe_title, tab_label};
+    use super::{
+        clip_title, pane_cwd_from_title, safe_title, tab_display_title, tab_label,
+        tab_tooltip_title,
+    };
+
+    #[test]
+    fn tab_display_title_labels_bare_home() {
+        assert_eq!(tab_display_title("~"), "~ home");
+    }
+
+    #[test]
+    fn tab_display_title_keeps_other_titles() {
+        assert_eq!(
+            tab_display_title("~/Dev/Perso/repterm"),
+            "~/Dev/Perso/repterm"
+        );
+        assert_eq!(tab_display_title("/tmp"), "/tmp");
+        assert_eq!(tab_display_title("shell"), "shell");
+    }
+
+    #[test]
+    fn tab_tooltip_expands_home_paths() {
+        assert_eq!(tab_tooltip_title("~", Some("/home/user")), "/home/user");
+        assert_eq!(
+            tab_tooltip_title("~/Dev/repterm", Some("/home/user")),
+            "/home/user/Dev/repterm"
+        );
+        assert_eq!(tab_tooltip_title("shell", Some("/home/user")), "shell");
+    }
 
     #[test]
     fn clip_title_keeps_short_text() {
