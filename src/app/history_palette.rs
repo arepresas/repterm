@@ -16,6 +16,12 @@ fn plain_modifiers(modifiers: egui::Modifiers) -> bool {
     !modifiers.shift && !modifiers.alt
 }
 
+/// `→` accepts a ghost suggestion; `Tab` stays untouched so the shell can
+/// handle completion.
+fn consume_ghost_accept(ctx: &egui::Context, plain: bool) -> bool {
+    plain && ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowRight))
+}
+
 /// Text written to the PTY after clearing the readline buffer.
 fn history_command_text(command: &str, run: bool) -> String {
     let mut text = command.to_owned();
@@ -348,8 +354,8 @@ impl App {
         }
 
         // The input line is read from the previous frame. Skip ghost handling
-        // on frames that edit the line so `Tab` / `→` can never accept a
-        // suffix computed before this frame's text landed.
+        // on frames that edit the line so `→` can never accept a suffix
+        // computed before this frame's text landed.
         let line_changing = ctx.input(|input| {
             input.events.iter().any(|event| match event {
                 egui::Event::Text(_) | egui::Event::Paste(_) | egui::Event::Ime(_) => true,
@@ -380,7 +386,7 @@ impl App {
                     modifiers,
                     ..
                 } => modifiers.command || modifiers.ctrl,
-                // Enter submits the line, so a following Tab must never accept
+                // Enter submits the line, so a following `→` must never accept
                 // a suffix computed from the previous frame.
                 egui::Event::Key {
                     key: egui::Key::Enter,
@@ -429,11 +435,7 @@ impl App {
             self.history.dismissed = Some((pane_id, input));
             return None;
         }
-        let accept = plain
-            && ctx.input_mut(|input| {
-                input.consume_key(egui::Modifiers::NONE, egui::Key::Tab)
-                    || input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowRight)
-            });
+        let accept = consume_ghost_accept(ctx, plain);
         if accept {
             if let Some(pane) = self.tabs.pane_mut(pane_id) {
                 pane.backend
@@ -532,6 +534,38 @@ mod tests {
         assert_eq!(move_selection(2, 3, true, false), 1);
         assert_eq!(move_selection(9, 3, true, false), 1);
         assert_eq!(move_selection(0, 0, false, true), 0);
+    }
+
+    #[test]
+    fn ghost_accept_uses_arrow_right_and_leaves_tab_for_the_shell() {
+        fn key_event(key: egui::Key) -> egui::Event {
+            egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }
+        }
+
+        for (key, expected_accept, expected_remaining) in
+            [(egui::Key::Tab, false, 1), (egui::Key::ArrowRight, true, 0)]
+        {
+            let ctx = egui::Context::default();
+            let input = egui::RawInput {
+                events: vec![key_event(key)],
+                ..Default::default()
+            };
+            let mut accepted = false;
+            let mut remaining = 0;
+            let output = ctx.run_pass(input, |ctx| {
+                accepted = consume_ghost_accept(ctx, true);
+                remaining = ctx.input(|input| input.events.len());
+            });
+            output.drop_without_applying_deltas();
+            assert_eq!(accepted, expected_accept, "key {key:?}");
+            assert_eq!(remaining, expected_remaining, "key {key:?}");
+        }
     }
 
     #[test]
