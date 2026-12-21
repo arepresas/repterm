@@ -1,4 +1,4 @@
-use super::titles::clip_title;
+use super::titles::{clip_title, tab_display_title, tab_tooltip_title};
 use super::App;
 use crate::notifications::TaskBadge;
 use crate::theme::Theme;
@@ -12,24 +12,34 @@ impl App {
         egui::Panel::top("tabs").show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 4.0;
+                let home = std::env::var("HOME").ok();
                 for id in self.tabs.ids() {
-                    let title = clip_title(self.tabs.title(id).unwrap_or("shell"), TAB_TITLE_CHARS);
+                    let raw_title = self.tabs.title(id).unwrap_or("shell");
+                    let title = clip_title(raw_title, TAB_TITLE_CHARS);
+                    let title = tab_display_title(&title);
+                    let tooltip = if self.tabs.tab_remote(id).is_some() {
+                        raw_title.to_owned()
+                    } else {
+                        tab_tooltip_title(raw_title, home.as_deref())
+                    };
                     let agent_busy = self
                         .chats
                         .get(id)
                         .and_then(|chat| chat.agent_progress(now, max_rounds))
                         .map(|progress| super::chat::spinner_frame(progress.elapsed));
-                    let tab = ui.selectable_label(
-                        self.tabs.active() == Some(id),
-                        tab_row(
-                            ui,
-                            &title,
-                            self.tabs.badge(id),
-                            self.tabs.tab_remote(id),
-                            &self.theme,
-                            agent_busy,
-                        ),
-                    );
+                    let tab = ui
+                        .selectable_label(
+                            self.tabs.active() == Some(id),
+                            tab_row(
+                                ui,
+                                title,
+                                self.tabs.badge(id),
+                                self.tabs.tab_remote(id),
+                                &self.theme,
+                                agent_busy,
+                            ),
+                        )
+                        .on_hover_text(tooltip);
                     if tab.clicked() {
                         self.tabs.set_active(id);
                     }
