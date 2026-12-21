@@ -207,11 +207,6 @@ pub(super) fn show(
         pane.block_toolbar = None;
         return action;
     };
-    if !views.iter().any(|view| view.id == hovered) {
-        pane.block_toolbar = None;
-        return action;
-    }
-
     let Some(view) = views.iter().find(|view| view.id == hovered) else {
         pane.block_toolbar = None;
         return action;
@@ -249,9 +244,11 @@ pub(super) fn show(
         egui::Frame::popup(ui.style()).show(ui, |ui| {
             // Keep the popup off the pane edges and away from stretching
             // edge-to-edge: wrap the actions instead of clipping them. Leave
-            // room for the popup frame's own inner margin.
+            // room for the popup frame's own inner margin. Truncate text so
+            // wrapped widgets can still shrink inside narrow panes.
             let max_width = (rect.width() - 2.0 * TOOLBAR_MARGIN - 16.0).max(1.0);
             ui.set_max_width(max_width.min(TOOLBAR_MAX_WIDTH));
+            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
             ui.horizontal_wrapped(|ui| {
                 ui.label(format!(
                     "{} {}",
@@ -391,14 +388,17 @@ const TOOLBAR_MAX_WIDTH: f32 = 560.0;
 
 /// Places the hover toolbar next to the hovered block's first visible row.
 /// Prefers just below the row, flips above it when there is no room below,
-/// and clamps inside `pane` so it never covers the bars above the pane.
+/// and clamps inside `pane` so it never covers the bars above the pane. When
+/// the toolbar is too large for the margins, collapse them before egui's
+/// `Area::constrain_to` has to shift the area, keeping the settled position
+/// stable across frames.
 fn toolbar_pos(pane: egui::Rect, row_top: f32, row_height: f32, size: egui::Vec2) -> egui::Pos2 {
     let margin = TOOLBAR_MARGIN
         .min(pane.width() / 2.0)
         .min(pane.height() / 2.0)
         .max(0.0);
     let min_x = pane.left() + margin;
-    let max_x = (pane.right() - margin - size.x).max(min_x);
+    let max_x = (pane.right() - margin - size.x).max(pane.left());
     let min_y = pane.top() + margin;
     let max_y = (pane.bottom() - margin - size.y).max(min_y);
 
@@ -411,9 +411,12 @@ fn toolbar_pos(pane: egui::Rect, row_top: f32, row_height: f32, size: egui::Vec2
     } else {
         below.clamp(min_y, max_y)
     };
-    // Blocks span the pane width, so the toolbar starts at the left margin;
-    // clamp keeps it fully inside narrow panes and right-edge panes.
-    egui::pos2(min_x.clamp(min_x, max_x), y.clamp(min_y, max_y))
+    // Prefer the left/top margin, but drop it toward the pane edge when the
+    // toolbar does not fit instead of letting `constrain_to` move it later.
+    let y = y
+        .clamp(min_y, max_y)
+        .min((pane.bottom() - margin - size.y).max(pane.top()));
+    egui::pos2(min_x.min(max_x), y)
 }
 
 /// Invoked after the pane loop so the action can borrow all of `App`.
@@ -853,5 +856,30 @@ mod tests {
         let pos = toolbar_pos(narrow, narrow.top() + 100.0, 18.0, narrow_size);
         assert!(pos.x >= narrow.left() + TOOLBAR_MARGIN);
         assert!(pos.x + narrow_size.x <= narrow.right() - TOOLBAR_MARGIN);
+    }
+
+    #[test]
+    fn toolbar_collapses_margins_when_too_large_for_pane() {
+        // MIN_PANE_WIDTH is 80px; a toolbar wider than the 64px available
+        // inside the margins must settle inside the pane without shifting.
+        let pane = egui::Rect::from_min_size(egui::pos2(0.0, 40.0), egui::vec2(80.0, 400.0));
+        let row_top = pane.top() + 100.0;
+
+        let wide = egui::vec2(72.0, 30.0);
+        let pos = toolbar_pos(pane, row_top, 18.0, wide);
+        assert_eq!(pos.x, pane.left());
+        assert!(pos.x + wide.x <= pane.right());
+        assert_eq!(pos, toolbar_pos(pane, row_top, 18.0, wide));
+
+        let tall = egui::vec2(60.0, 395.0);
+        let pos = toolbar_pos(pane, row_top, 18.0, tall);
+        assert_eq!(pos.y, pane.top());
+        assert!(pos.y + tall.y <= pane.bottom());
+        assert_eq!(pos, toolbar_pos(pane, row_top, 18.0, tall));
+
+        let oversized = egui::vec2(120.0, 500.0);
+        let pos = toolbar_pos(pane, row_top, 18.0, oversized);
+        assert_eq!(pos, pane.left_top());
+        assert_eq!(pos, toolbar_pos(pane, row_top, 18.0, oversized));
     }
 }
