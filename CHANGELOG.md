@@ -2,6 +2,31 @@
 
 All notable changes to this project are documented here.
 
+## [0.10.0](https://github.com/arepresas/repterm/compare/v0.9.0...v0.10.0) (2026-12-21)
+
+
+### Features
+
+* **app:** give each tab its own independent agent conversation ([#226](https://github.com/arepresas/repterm/issues/226)) ([#227](https://github.com/arepresas/repterm/issues/227)) ([cd9144c](https://github.com/arepresas/repterm/commit/cd9144ca654a3bb23b23af6e3a1e54badad8f03b))
+* **app:** low add asciicast terminal session recording ([#174](https://github.com/arepresas/repterm/issues/174)) ([#212](https://github.com/arepresas/repterm/issues/212)) ([d18bc3e](https://github.com/arepresas/repterm/commit/d18bc3ec0072fdfa661eb74b6b1983a7a33980ae))
+* **ci:** low define and implement platform support policy ([#163](https://github.com/arepresas/repterm/issues/163)) ([#214](https://github.com/arepresas/repterm/issues/214)) ([e7babf3](https://github.com/arepresas/repterm/commit/e7babf3cfdb85e34ff1a2e047651df9715e0d43d))
+* **llm:** make chat and terminal modes independent agent commands must not pollute or wedge ([#220](https://github.com/arepresas/repterm/issues/220)) ([#223](https://github.com/arepresas/repterm/issues/223)) ([9776c87](https://github.com/arepresas/repterm/commit/9776c879bd3c8808b4a42e33030e2a0f0ef12d76))
+* **llm:** navigate sent chat messages with up down in the composer ([#219](https://github.com/arepresas/repterm/issues/219)) ([#228](https://github.com/arepresas/repterm/issues/228)) ([37f095e](https://github.com/arepresas/repterm/commit/37f095e6ded5e79c11eebce3ff46677bd1a3096a))
+* **llm:** show agent progress while the model is thinking ([#218](https://github.com/arepresas/repterm/issues/218)) ([#224](https://github.com/arepresas/repterm/issues/224)) ([38e2ac0](https://github.com/arepresas/repterm/commit/38e2ac07911af9e559e547c4572865c3aebec115))
+* **tabs:** add opt in live session attachment and restore ([#173](https://github.com/arepresas/repterm/issues/173)) ([#229](https://github.com/arepresas/repterm/issues/229)) ([408adb9](https://github.com/arepresas/repterm/commit/408adb9f18c3cf516c58174755426d0bd7ba9b08))
+* **tabs:** keep terminal history clean no agent exec scaffolding in scrollback no colored ([#221](https://github.com/arepresas/repterm/issues/221)) ([#222](https://github.com/arepresas/repterm/issues/222)) ([ec44c96](https://github.com/arepresas/repterm/commit/ec44c9686dbfca97f846e9ad968fa526fa0ba95f))
+* **tabs:** low add opt in kitty or sixel image support ([#175](https://github.com/arepresas/repterm/issues/175)) ([#211](https://github.com/arepresas/repterm/issues/211)) ([baf50d6](https://github.com/arepresas/repterm/commit/baf50d6088005550a9a2fab24a3fa8809d5fe1bf))
+* **tabs:** low add session schema validation and migrations ([#161](https://github.com/arepresas/repterm/issues/161)) ([#215](https://github.com/arepresas/repterm/issues/215)) ([e3636f0](https://github.com/arepresas/repterm/commit/e3636f05e0aca45f85333199f810d10d3c796789))
+
+
+### Bug Fixes
+
+* **app:** guard live sessions by workspace ownership ([#231](https://github.com/arepresas/repterm/issues/231)) ([860a951](https://github.com/arepresas/repterm/commit/860a951b195e9140e94a0ced29adb775419cca78))
+* **ci:** park agent-todo issues as stuck after repeated failures ([#213](https://github.com/arepresas/repterm/issues/213)) ([e2c66f4](https://github.com/arepresas/repterm/commit/e2c66f46b86c9f930be8daed43c248d153ef04ba))
+* **docs:** avoid grep early-exit races in the docs check ([#233](https://github.com/arepresas/repterm/issues/233)) ([185a7c3](https://github.com/arepresas/repterm/commit/185a7c305fc573ae05928f07d548fe11dd2d5352))
+* **llm:** dialogs and chat panel do not adapt to the window size content clipped approval ([#225](https://github.com/arepresas/repterm/issues/225)) ([#230](https://github.com/arepresas/repterm/issues/230)) ([71bb348](https://github.com/arepresas/repterm/commit/71bb34856ddb9c98f7ef139c6856e1d333db4df8))
+* **shell:** load prompt hooks at spawn and drop restored-bookmark dots ([#217](https://github.com/arepresas/repterm/issues/217)) ([ada7904](https://github.com/arepresas/repterm/commit/ada7904f15ce93bd6031b75a0eb79c78167e00f8))
+
 ## [0.9.0](https://github.com/arepresas/repterm/compare/v0.8.0...v0.9.0) (2026-12-18)
 
 
