@@ -311,16 +311,12 @@ impl TerminalBackend {
     }
 
     pub fn selectable_content(&self) -> String {
-        let content = self.last_content();
-        let mut result = String::new();
-        if let Some(range) = content.selectable_range {
-            for indexed in content.grid.display_iter() {
-                if range.contains(indexed.point) {
-                    result.push(indexed.c);
-                }
-            }
-        }
-        result
+        // repterm: clipboard and context reads must use the live grid and
+        // selection. `last_content` is refreshed by the next render pass, so a
+        // release or copy handled before that pass would otherwise read a stale
+        // (often empty) selection, including on the alternate screen.
+        let terminal = self.term.lock();
+        selection_text(&terminal)
     }
 
     pub fn sync(&mut self) -> &RenderableContent {
@@ -1058,6 +1054,23 @@ impl OutputTap {
     }
 }
 
+fn selection_text<T: EventListener>(terminal: &Term<T>) -> String {
+    let Some(range) = terminal
+        .selection
+        .as_ref()
+        .and_then(|selection| selection.to_range(terminal))
+    else {
+        return String::new();
+    };
+    let mut result = String::new();
+    for indexed in terminal.grid().display_iter() {
+        if range.contains(indexed.point) {
+            result.push(indexed.c);
+        }
+    }
+    result
+}
+
 #[cfg(test)]
 mod output_tap_tests {
     use super::OutputTap;
@@ -1229,6 +1242,41 @@ pub struct EventProxy(mpsc::Sender<Event>);
 impl EventListener for EventProxy {
     fn send_event(&self, event: Event) {
         let _ = self.0.send(event.clone());
+    }
+}
+
+#[cfg(test)]
+mod selection_text_tests {
+    use super::selection_text;
+    use alacritty_terminal::event::VoidListener;
+    use alacritty_terminal::index::{Column, Line, Point, Side};
+    use alacritty_terminal::selection::{Selection, SelectionType};
+    use alacritty_terminal::term::{test::TermSize, Config, Term, TermMode};
+    use alacritty_terminal::vte::ansi::{Processor, StdSyncHandler};
+
+    fn terminal() -> Term<VoidListener> {
+        Term::new(Config::default(), &TermSize::new(20, 5), VoidListener)
+    }
+
+    fn write(term: &mut Term<VoidListener>, text: &str) {
+        Processor::<StdSyncHandler>::new().advance(term, text.as_bytes());
+    }
+
+    #[test]
+    fn copies_selection_from_alternate_screen_grid() {
+        let mut term = terminal();
+        write(&mut term, "\x1b[?1049h\x1b[Hnano file text\x1b[2;1Hsecond line");
+        assert!(term.mode().contains(TermMode::ALT_SCREEN));
+
+        let mut selection = Selection::new(
+            SelectionType::Simple,
+            Point::new(Line(0), Column(5)),
+            Side::Left,
+        );
+        selection.update(Point::new(Line(0), Column(8)), Side::Right);
+        term.selection = Some(selection);
+
+        assert_eq!(selection_text(&term), "file");
     }
 }
 
