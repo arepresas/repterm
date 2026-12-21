@@ -371,7 +371,9 @@ pub(super) fn show(
     }
     let toolbar_rect = area.response.rect;
     let settled = toolbar_pos(rect, row_top, cell_height, toolbar_rect.size());
-    if toolbar_rect.min.distance(settled) > 0.5 {
+    // `Area` positions snap to physical pixels; leave one-pixel slack so
+    // fractional pane coordinates do not repaint forever.
+    if toolbar_rect.min.distance(settled) > 1.0 / ctx.pixels_per_point() {
         ctx.request_repaint();
     }
     pane.block_toolbar = Some(toolbar_rect);
