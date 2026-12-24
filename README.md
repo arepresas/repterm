@@ -348,8 +348,8 @@ The path field is required and accepts an absolute path, a relative path, or a `
 
 Command blocks also parse local test-runner output into a compact summary with
 passed, failed, and ignored counts. When failures are present, **Failures (N)**
-expands the failed test names and files inside the block toolbar; hover the
-status dot to see the same summary in the tooltip. Parsing is local and
+expands the failed test names and files in a popup above the block toolbar;
+hover the status dot to see the same summary in the tooltip. Parsing is local and
 output-based, and unsupported or malformed output is ignored so the block keeps
 its normal copy, re-run, and collapse behavior.
 

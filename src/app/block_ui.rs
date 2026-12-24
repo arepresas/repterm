@@ -81,11 +81,13 @@ pub(super) fn show(
     if !overlay_allowed(pane.backend.last_content().terminal_mode) {
         pane.block_hover = None;
         pane.block_toolbar = None;
+        pane.block_toolbar_popup = None;
         return None;
     }
     if pane.blocks.is_empty() {
         pane.block_hover = None;
         pane.block_toolbar = None;
+        pane.block_toolbar_popup = None;
         pane.block_failures_open = None;
         return None;
     }
@@ -107,7 +109,6 @@ pub(super) fn show(
     let top_line = -display_offset;
     let bottom_line = top_line + screen_lines - 1;
 
-    let action = None;
     // Restored bookmarks have no grid coordinates. Pinning them to synthetic
     // viewport rows left their dots stuck at the top while the terminal
     // scrolled, so they get no gutter view; they stay in `pane.blocks`
@@ -120,6 +121,7 @@ pub(super) fn show(
     if views.is_empty() {
         pane.block_hover = None;
         pane.block_toolbar = None;
+        pane.block_toolbar_popup = None;
         pane.block_failures_open = None;
         return None;
     }
@@ -136,9 +138,7 @@ pub(super) fn show(
         // is painted so the retained hover catches up to the pointer.
         ctx.request_repaint();
     }
-    let over_toolbar = pointer
-        .zip(pane.block_toolbar)
-        .is_some_and(|(pointer, toolbar)| toolbar_retention_rect(toolbar).contains(pointer));
+    let over_toolbar = pointer_over_toolbar(pointer, pane.block_toolbar, pane.block_toolbar_popup);
     let in_pane = pointer.is_some_and(|pointer| rect.contains(pointer));
     if !over_toolbar {
         let hovered = pointer.filter(|_| in_pane).and_then(|pointer| {
@@ -236,15 +236,18 @@ pub(super) fn show(
 
     let Some(hovered) = pane.block_hover else {
         pane.block_toolbar = None;
-        return action;
+        pane.block_toolbar_popup = None;
+        return None;
     };
     let Some(block) = pane.blocks.block(hovered).cloned() else {
         pane.block_toolbar = None;
-        return action;
+        pane.block_toolbar_popup = None;
+        return None;
     };
     if !views.iter().any(|view| view.id == hovered) {
         pane.block_toolbar = None;
-        return action;
+        pane.block_toolbar_popup = None;
+        return None;
     }
     let pane_id = pane.backend.id;
     let failures_expanded = pane.block_failures_open == Some(hovered)
@@ -254,7 +257,7 @@ pub(super) fn show(
             .is_some_and(|summary| !summary.failures.is_empty());
     let mut toggle_failures = false;
     let mut clicked = None;
-    let mut toolbar_bounds = toolbar_rect;
+    let mut popup_bounds = None;
     if toolbar_rect.height() > 0.0 && toolbar_rect.width() > 0.0 {
         ui.scope_builder(egui::UiBuilder::new().max_rect(toolbar_rect), |ui| {
             ui.set_clip_rect(toolbar_rect);
@@ -403,7 +406,7 @@ pub(super) fn show(
                             });
                     });
                 });
-                toolbar_bounds = toolbar_rect.union(popup.response.rect);
+                popup_bounds = Some(popup.response.rect);
             }
         }
     }
@@ -414,8 +417,9 @@ pub(super) fn show(
             Some(hovered)
         };
     }
-    pane.block_toolbar = Some(toolbar_bounds);
-    clicked.or(action)
+    pane.block_toolbar = Some(toolbar_rect);
+    pane.block_toolbar_popup = popup_bounds;
+    clicked
 }
 
 /// Updates hovered block from pointer position, retaining the current block
@@ -445,6 +449,19 @@ const FAILURE_POPUP_MAX_WIDTH: f32 = 560.0;
 /// moving toward it does not pass through a non-block row and clear hover.
 fn toolbar_retention_rect(toolbar: egui::Rect) -> egui::Rect {
     toolbar.expand(TOOLBAR_GAP)
+}
+
+/// Retains hover over the reserved strip (plus its gap) or the expanded
+/// failures popup, without treating terminal rows beside the popup as toolbar.
+fn pointer_over_toolbar(
+    pointer: Option<egui::Pos2>,
+    toolbar: Option<egui::Rect>,
+    popup: Option<egui::Rect>,
+) -> bool {
+    pointer.is_some_and(|pointer| {
+        toolbar.is_some_and(|toolbar| toolbar_retention_rect(toolbar).contains(pointer))
+            || popup.is_some_and(|popup| popup.contains(pointer))
+    })
 }
 
 /// Invoked after the pane loop so the action can borrow all of `App`.
@@ -877,6 +894,26 @@ mod tests {
         assert_eq!(block_hover, Some(1));
         update_block_hover(&mut block_hover, Some(2), false, true);
         assert_eq!(block_hover, Some(2));
+    }
+
+    #[test]
+    fn failures_popup_does_not_retain_hover_beside_it() {
+        let pane = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(800.0, 600.0));
+        let (_, toolbar) = split_pane(pane);
+        let popup = egui::Rect::from_min_max(
+            egui::pos2(8.0, toolbar.top() - 4.0 - 180.0),
+            egui::pos2(400.0, toolbar.top() - 4.0),
+        );
+        assert!(pointer_over_toolbar(
+            Some(popup.center()),
+            Some(toolbar),
+            Some(popup)
+        ));
+        assert!(!pointer_over_toolbar(
+            Some(egui::pos2(600.0, popup.center().y)),
+            Some(toolbar),
+            Some(popup)
+        ));
     }
 
     #[test]
