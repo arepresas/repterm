@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798025243101,
+  "lastUpdate": 1798111635984,
   "repoUrl": "https://github.com/arepresas/repterm",
   "entries": {
     "Benchmark": [
@@ -224,6 +224,53 @@ window.BENCHMARK_DATA = {
           {
             "name": "startup_ms",
             "value": 10,
+            "unit": "milliseconds"
+          },
+          {
+            "name": "loc",
+            "value": 58674,
+            "unit": "lines"
+          },
+          {
+            "name": "vendor_bytes",
+            "value": 299068,
+            "unit": "bytes"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "name": "github-actions[bot]",
+            "username": "github-actions[bot]",
+            "email": "41898282+github-actions[bot]@users.noreply.github.com"
+          },
+          "committer": {
+            "name": "GitHub",
+            "username": "web-flow",
+            "email": "noreply@github.com"
+          },
+          "id": "dfb3e9f6bf826beecdabfcd7fbaa3633614e6720",
+          "message": "chore(release): release 0.11.0 (#240)\n\nCo-authored-by: github-actions[bot] <41898282+github-actions[bot]@users.noreply.github.com>",
+          "timestamp": "2026-12-21T18:42:47Z",
+          "url": "https://github.com/arepresas/repterm/commit/dfb3e9f6bf826beecdabfcd7fbaa3633614e6720"
+        },
+        "date": 1798111635432,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "binary_bytes",
+            "value": 48376312,
+            "unit": "bytes"
+          },
+          {
+            "name": "build_seconds",
+            "value": 36,
+            "unit": "seconds"
+          },
+          {
+            "name": "startup_ms",
+            "value": 9,
             "unit": "milliseconds"
           },
           {
