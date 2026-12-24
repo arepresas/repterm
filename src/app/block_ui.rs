@@ -35,26 +35,67 @@ pub(super) fn overlay_allowed(terminal_mode: TermMode) -> bool {
     !terminal_mode.contains(TermMode::ALT_SCREEN)
 }
 
+/// Height reserved below a terminal grid for command-block actions. Panes
+/// that can show block overlays reserve the strip so hovering a block never
+/// resizes the PTY or paints over terminal output rows.
+pub(super) const BLOCK_TOOLBAR_HEIGHT: f32 = 32.0;
+
+/// Minimum terminal grid height that makes reserving the toolbar strip
+/// worthwhile; smaller panes keep the full area for the terminal grid.
+const MIN_GRID_HEIGHT: f32 = 24.0;
+
+/// Splits a pane rectangle into the PTY grid (top) and a reserved block
+/// toolbar/status strip (bottom). The two rectangles never overlap. Panes too
+/// short to keep a usable terminal grid reserve nothing instead of clipping
+/// the terminal down to a few pixels.
+pub(super) fn split_pane(rect: egui::Rect) -> (egui::Rect, egui::Rect) {
+    if rect.height() < BLOCK_TOOLBAR_HEIGHT + MIN_GRID_HEIGHT {
+        return (rect, egui::Rect::NOTHING);
+    }
+    let grid_bottom = rect.bottom() - BLOCK_TOOLBAR_HEIGHT;
+    let grid = egui::Rect::from_min_max(rect.min, egui::pos2(rect.max.x, grid_bottom));
+    let toolbar = egui::Rect::from_min_max(egui::pos2(rect.min.x, grid_bottom), rect.max);
+    (grid, toolbar)
+}
+
+/// Reserves the toolbar strip only when the pane can display block overlays
+/// and actually has blocks. Full-screen applications and empty panes keep the
+/// full terminal area.
+pub(super) fn split_pane_for(
+    rect: egui::Rect,
+    terminal_mode: TermMode,
+    has_blocks: bool,
+) -> (egui::Rect, egui::Rect) {
+    if overlay_allowed(terminal_mode) && has_blocks {
+        split_pane(rect)
+    } else {
+        (rect, egui::Rect::NOTHING)
+    }
+}
+
 /// Draws the hover toolbar and collapsed-block overlay for the hovered block.
 /// The terminal grid stays the source of truth for scrollback; collapse only
 /// hides the captured tail in the block overlay so selection and search still
 /// work. No persistent gutter line or colored dots are painted: the hover
-/// toolbar and invisible jump targets remain available without leaving marks
-/// in the terminal.
+/// toolbar lives in the reserved strip below the grid and invisible jump
+/// targets remain available without leaving marks in the terminal.
 pub(super) fn show(
     ui: &mut egui::Ui,
     pane: &mut Pane,
     rect: egui::Rect,
+    toolbar_rect: egui::Rect,
     theme: &Theme,
 ) -> Option<BlockAction> {
     if !overlay_allowed(pane.backend.last_content().terminal_mode) {
         pane.block_hover = None;
         pane.block_toolbar = None;
+        pane.block_toolbar_popup = None;
         return None;
     }
     if pane.blocks.is_empty() {
         pane.block_hover = None;
         pane.block_toolbar = None;
+        pane.block_toolbar_popup = None;
         pane.block_failures_open = None;
         return None;
     }
@@ -76,7 +117,6 @@ pub(super) fn show(
     let top_line = -display_offset;
     let bottom_line = top_line + screen_lines - 1;
 
-    let mut action = None;
     // Restored bookmarks have no grid coordinates. Pinning them to synthetic
     // viewport rows left their dots stuck at the top while the terminal
     // scrolled, so they get no gutter view; they stay in `pane.blocks`
@@ -89,17 +129,24 @@ pub(super) fn show(
     if views.is_empty() {
         pane.block_hover = None;
         pane.block_toolbar = None;
+        pane.block_toolbar_popup = None;
         pane.block_failures_open = None;
         return None;
     }
 
     // Keep the toolbar reachable while the pointer is over it, otherwise pick
-    // the newest block whose row range contains the pointer.
+    // the newest block whose row range contains the pointer. While the pointer
+    // is moving across rows on its way to the reserved toolbar strip, keep the
+    // current block so crossing another block does not swap the actions out.
     let ctx = ui.ctx().clone();
     let pointer = ctx.pointer_hover_pos();
-    let over_toolbar = pointer
-        .zip(pane.block_toolbar)
-        .is_some_and(|(pointer, toolbar)| toolbar_retention_rect(toolbar).contains(pointer));
+    let pointer_moving = ctx.input(|input| input.pointer.delta().length_sq() > 0.25);
+    if pointer_moving {
+        // A stopped pointer produces a zero-delta frame; make sure that frame
+        // is painted so the retained hover catches up to the pointer.
+        ctx.request_repaint();
+    }
+    let over_toolbar = pointer_over_toolbar(pointer, pane.block_toolbar, pane.block_toolbar_popup);
     let in_pane = pointer.is_some_and(|pointer| rect.contains(pointer));
     if !over_toolbar {
         let hovered = pointer.filter(|_| in_pane).and_then(|pointer| {
@@ -110,11 +157,7 @@ pub(super) fn show(
                 .find(|view| view.contains_row(row))
                 .map(|view| view.id)
         });
-        if in_pane {
-            pane.block_hover = hovered;
-        } else {
-            pane.block_hover = None;
-        }
+        update_block_hover(&mut pane.block_hover, hovered, pointer_moving, in_pane);
     }
     if pane
         .block_hover
@@ -201,30 +244,20 @@ pub(super) fn show(
 
     let Some(hovered) = pane.block_hover else {
         pane.block_toolbar = None;
-        return action;
+        pane.block_toolbar_popup = None;
+        return None;
     };
     let Some(block) = pane.blocks.block(hovered).cloned() else {
         pane.block_toolbar = None;
-        return action;
+        pane.block_toolbar_popup = None;
+        return None;
     };
-    let Some(view) = views.iter().find(|view| view.id == hovered) else {
+    if !views.iter().any(|view| view.id == hovered) {
         pane.block_toolbar = None;
-        return action;
-    };
-    let row_top = rect.top() + view.dot_row as f32 * cell_height;
-    // The toolbar is sized by its content, so use the previous frame's size
-    // when available to place it; a one-frame repaint corrects any size change.
-    let size_estimate = pane
-        .block_toolbar
-        .map(|toolbar| toolbar.size())
-        .filter(|size| size.x > 0.0 && size.y > 0.0)
-        .unwrap_or_else(|| {
-            egui::vec2(
-                (rect.width() - 2.0 * TOOLBAR_MARGIN).min(TOOLBAR_MAX_WIDTH),
-                cell_height + 12.0,
-            )
-        });
-    let pos = toolbar_pos(rect, row_top, cell_height, size_estimate);
+        pane.block_toolbar_popup = None;
+        return None;
+    }
+    let pane_id = pane.backend.id;
     let failures_expanded = pane.block_failures_open == Some(hovered)
         && block
             .test_results
@@ -232,136 +265,157 @@ pub(super) fn show(
             .is_some_and(|summary| !summary.failures.is_empty());
     let mut toggle_failures = false;
     let mut clicked = None;
-    let area = egui::Area::new(egui::Id::unique((
-        "repterm-block-toolbar",
-        pane.backend.id,
-        hovered,
-    )))
-    .order(egui::Order::Foreground)
-    .fixed_pos(pos)
-    .constrain_to(rect)
-    .show(&ctx, |ui| {
-        egui::Frame::popup(ui.style()).show(ui, |ui| {
-            // Keep the popup off the pane edges and away from stretching
-            // edge-to-edge: wrap the actions instead of clipping them. Leave
-            // room for the popup frame's own inner margin. Truncate text so
-            // wrapped widgets can still shrink inside narrow panes.
-            let max_width = (rect.width() - 2.0 * TOOLBAR_MARGIN - 16.0).max(1.0);
-            ui.set_max_width(max_width.min(TOOLBAR_MAX_WIDTH));
-            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
-            ui.horizontal_wrapped(|ui| {
-                ui.label(format!(
-                    "{} {}",
-                    status_marker(block.status()),
-                    clip(&block.command, 34)
-                ));
-                ui.weak(block_summary(&block));
-                if let Some(summary) = &block.test_results {
-                    ui.separator();
-                    ui.label(
-                        egui::RichText::new(format!(
-                            "{} · {}",
-                            summary.runner.label(),
-                            summary.label()
-                        ))
-                        .small(),
-                    );
-                    if !summary.failures.is_empty() {
-                        let label = if failures_expanded {
-                            format!("Hide failures ({})", summary.failures.len())
-                        } else {
-                            format!("Failures ({})", summary.failures.len())
-                        };
-                        if ui.small_button(label).clicked() {
-                            toggle_failures = true;
-                        }
-                    }
-                }
-                if ui.small_button("Copy output").clicked() {
-                    clicked = Some(BlockAction::CopyOutput(hovered));
-                }
-                if ui.small_button("Copy command").clicked() {
-                    clicked = Some(BlockAction::CopyCommand(hovered));
-                }
-                if ui.small_button("Re-run").clicked() {
-                    clicked = Some(BlockAction::Rerun(hovered));
-                }
-                if block.failed() && ui.small_button("Explain error").clicked() {
-                    clicked = Some(BlockAction::Explain(hovered));
-                }
-                if ui
-                    .small_button(if block.bookmarked { "★" } else { "☆" })
-                    .on_hover_text("Bookmark")
-                    .clicked()
-                {
-                    clicked = Some(BlockAction::Bookmark(hovered));
-                }
-                if block.start_line.is_some()
-                    && block.collapse_span() > AUTO_COLLAPSE_LINES
-                    && ui
-                        .small_button(if block.collapsed {
-                            "Expand"
-                        } else {
-                            "Collapse"
-                        })
-                        .clicked()
-                {
-                    clicked = Some(BlockAction::ToggleCollapsed(hovered));
-                }
-            });
-            if let Some(summary) = &block.test_results {
-                if failures_expanded && !summary.failures.is_empty() {
-                    ui.separator();
-                    egui::ScrollArea::vertical()
-                        .max_height(180.0)
-                        .auto_shrink([false, true])
+    let mut popup_bounds = None;
+    if toolbar_rect.height() > 0.0 && toolbar_rect.width() > 0.0 {
+        ui.scope_builder(egui::UiBuilder::new().max_rect(toolbar_rect), |ui| {
+            ui.set_clip_rect(toolbar_rect);
+            ui.painter().line_segment(
+                [toolbar_rect.left_top(), toolbar_rect.right_top()],
+                egui::Stroke::new(1.0, ui.visuals().widgets.noninteractive.bg_stroke.color),
+            );
+            egui::Frame::new()
+                .inner_margin(egui::Margin::symmetric(8, 2))
+                .show(ui, |ui| {
+                    ui.set_max_width((toolbar_rect.width() - 16.0).max(1.0));
+                    ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
+                    egui::ScrollArea::horizontal()
+                        .id_salt(("repterm-block-toolbar", pane_id, hovered))
+                        .auto_shrink([false, false])
                         .show(ui, |ui| {
-                            for (index, failure) in summary.failures.iter().enumerate() {
-                                ui.horizontal(|ui| {
-                                    let label = ui.add(
-                                        egui::Label::new(
-                                            egui::RichText::new(clip(&failure.name, 56))
-                                                .monospace(),
-                                        )
-                                        .wrap_mode(egui::TextWrapMode::Truncate),
+                            ui.horizontal_centered(|ui| {
+                                ui.label(format!(
+                                    "{} {}",
+                                    status_marker(block.status()),
+                                    clip(&block.command, 34)
+                                ));
+                                ui.weak(block_summary(&block));
+                                if let Some(summary) = &block.test_results {
+                                    ui.separator();
+                                    ui.label(
+                                        egui::RichText::new(format!(
+                                            "{} · {}",
+                                            summary.runner.label(),
+                                            summary.label()
+                                        ))
+                                        .small(),
                                     );
-                                    label.on_hover_text(&failure.name);
-                                    if let Some(file) = &failure.file {
-                                        ui.weak(clip(file, 36)).on_hover_text(file);
-                                    }
-                                    if let Some(command) = summary.rerun_test_command(failure) {
-                                        if ui
-                                            .small_button("Rerun test")
-                                            .on_hover_text(format!("Run: {command}"))
-                                            .clicked()
-                                        {
-                                            clicked = Some(BlockAction::RerunTest {
-                                                id: hovered,
-                                                failure: index,
-                                                target: RerunTarget::Test,
-                                            });
+                                    if !summary.failures.is_empty() {
+                                        let label = if failures_expanded {
+                                            format!("Hide failures ({})", summary.failures.len())
+                                        } else {
+                                            format!("Failures ({})", summary.failures.len())
+                                        };
+                                        if ui.small_button(label).clicked() {
+                                            toggle_failures = true;
                                         }
                                     }
-                                    if let Some(command) = summary.rerun_file_command(failure) {
-                                        if ui
-                                            .small_button("Rerun file")
-                                            .on_hover_text(format!("Run: {command}"))
-                                            .clicked()
-                                        {
-                                            clicked = Some(BlockAction::RerunTest {
-                                                id: hovered,
-                                                failure: index,
-                                                target: RerunTarget::File,
-                                            });
-                                        }
-                                    }
-                                });
-                            }
+                                }
+                                if ui.small_button("Copy output").clicked() {
+                                    clicked = Some(BlockAction::CopyOutput(hovered));
+                                }
+                                if ui.small_button("Copy command").clicked() {
+                                    clicked = Some(BlockAction::CopyCommand(hovered));
+                                }
+                                if ui.small_button("Re-run").clicked() {
+                                    clicked = Some(BlockAction::Rerun(hovered));
+                                }
+                                if block.failed() && ui.small_button("Explain error").clicked() {
+                                    clicked = Some(BlockAction::Explain(hovered));
+                                }
+                                if ui
+                                    .small_button(if block.bookmarked { "★" } else { "☆" })
+                                    .on_hover_text("Bookmark")
+                                    .clicked()
+                                {
+                                    clicked = Some(BlockAction::Bookmark(hovered));
+                                }
+                                if block.start_line.is_some()
+                                    && block.collapse_span() > AUTO_COLLAPSE_LINES
+                                    && ui
+                                        .small_button(if block.collapsed {
+                                            "Expand"
+                                        } else {
+                                            "Collapse"
+                                        })
+                                        .clicked()
+                                {
+                                    clicked = Some(BlockAction::ToggleCollapsed(hovered));
+                                }
+                            });
                         });
-                }
-            }
+                });
         });
-    });
+        if failures_expanded {
+            if let Some(summary) = &block.test_results {
+                let max_width = (rect.width() - 16.0).clamp(1.0, FAILURE_POPUP_MAX_WIDTH);
+                let anchor =
+                    egui::pos2(toolbar_rect.left() + 8.0, toolbar_rect.top() - TOOLBAR_GAP);
+                let popup = egui::Area::new(egui::Id::unique((
+                    "repterm-block-failures",
+                    pane_id,
+                    hovered,
+                )))
+                .order(egui::Order::Foreground)
+                .pivot(egui::Align2::LEFT_BOTTOM)
+                .fixed_pos(anchor)
+                .constrain_to(rect)
+                .show(&ctx, |ui| {
+                    egui::Frame::popup(ui.style()).show(ui, |ui| {
+                        ui.set_max_width(max_width);
+                        ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
+                        egui::ScrollArea::vertical()
+                            .id_salt(("repterm-block-failures-list", pane_id, hovered))
+                            .max_height(180.0)
+                            .auto_shrink([false, true])
+                            .show(ui, |ui| {
+                                for (index, failure) in summary.failures.iter().enumerate() {
+                                    ui.horizontal(|ui| {
+                                        let label = ui.add(
+                                            egui::Label::new(
+                                                egui::RichText::new(clip(&failure.name, 56))
+                                                    .monospace(),
+                                            )
+                                            .wrap_mode(egui::TextWrapMode::Truncate),
+                                        );
+                                        label.on_hover_text(&failure.name);
+                                        if let Some(file) = &failure.file {
+                                            ui.weak(clip(file, 36)).on_hover_text(file);
+                                        }
+                                        if let Some(command) = summary.rerun_test_command(failure) {
+                                            if ui
+                                                .small_button("Rerun test")
+                                                .on_hover_text(format!("Run: {command}"))
+                                                .clicked()
+                                            {
+                                                clicked = Some(BlockAction::RerunTest {
+                                                    id: hovered,
+                                                    failure: index,
+                                                    target: RerunTarget::Test,
+                                                });
+                                            }
+                                        }
+                                        if let Some(command) = summary.rerun_file_command(failure) {
+                                            if ui
+                                                .small_button("Rerun file")
+                                                .on_hover_text(format!("Run: {command}"))
+                                                .clicked()
+                                            {
+                                                clicked = Some(BlockAction::RerunTest {
+                                                    id: hovered,
+                                                    failure: index,
+                                                    target: RerunTarget::File,
+                                                });
+                                            }
+                                        }
+                                    });
+                                }
+                            });
+                    });
+                });
+                popup_bounds = Some(popup.response.rect);
+            }
+        }
+    }
     if toggle_failures {
         pane.block_failures_open = if failures_expanded {
             None
@@ -369,62 +423,51 @@ pub(super) fn show(
             Some(hovered)
         };
     }
-    let toolbar_rect = area.response.rect;
-    let settled = toolbar_pos(rect, row_top, cell_height, toolbar_rect.size());
-    // `Area` positions snap to physical pixels; leave one-pixel slack so
-    // fractional pane coordinates do not repaint forever.
-    if toolbar_rect.min.distance(settled) > 1.0 / ctx.pixels_per_point() {
-        ctx.request_repaint();
-    }
     pane.block_toolbar = Some(toolbar_rect);
-    action = clicked.or(action);
-    action
+    pane.block_toolbar_popup = popup_bounds;
+    clicked
 }
 
-/// Horizontal/vertical gap between the toolbar and the pane edge or block row.
-const TOOLBAR_MARGIN: f32 = 8.0;
-const TOOLBAR_GAP: f32 = 4.0;
-/// Cap the single-row toolbar width so it does not stretch edge-to-edge in
-/// wide panes; narrower panes wrap the actions instead.
-const TOOLBAR_MAX_WIDTH: f32 = 560.0;
+/// Updates hovered block from pointer position, retaining the current block
+/// while the pointer is moving toward the toolbar. Once motion settles, the
+/// next frame applies the block under the pointer.
+fn update_block_hover(
+    block_hover: &mut Option<u64>,
+    hovered: Option<u64>,
+    pointer_moving: bool,
+    in_pane: bool,
+) {
+    if !in_pane {
+        *block_hover = None;
+    } else if !pointer_moving {
+        *block_hover = hovered;
+    }
+}
 
-/// The toolbar stays hovered across the gap separating it from the block row,
-/// so moving toward it does not pass through a non-block row and clear hover.
+/// Gap above the toolbar that still counts as hovering it, so moving from the
+/// block row into the reserved strip does not briefly clear the toolbar.
+const TOOLBAR_GAP: f32 = 4.0;
+/// Cap the expanded-failures popup width so long test names still wrap inside
+/// wide panes instead of stretching edge-to-edge.
+const FAILURE_POPUP_MAX_WIDTH: f32 = 560.0;
+
+/// The toolbar stays hovered across the gap separating it from the grid, so
+/// moving toward it does not pass through a non-block row and clear hover.
 fn toolbar_retention_rect(toolbar: egui::Rect) -> egui::Rect {
     toolbar.expand(TOOLBAR_GAP)
 }
 
-/// Places the hover toolbar next to the hovered block's first visible row.
-/// Prefers just below the row, flips above it when there is no room below,
-/// and clamps inside `pane` so it never covers the bars above the pane. When
-/// the toolbar is too large for the margins, collapse them before egui's
-/// `Area::constrain_to` has to shift the area, keeping the settled position
-/// stable across frames.
-fn toolbar_pos(pane: egui::Rect, row_top: f32, row_height: f32, size: egui::Vec2) -> egui::Pos2 {
-    let margin = TOOLBAR_MARGIN
-        .min(pane.width() / 2.0)
-        .min(pane.height() / 2.0)
-        .max(0.0);
-    let min_x = pane.left() + margin;
-    let max_x = (pane.right() - margin - size.x).max(pane.left());
-    let min_y = pane.top() + margin;
-    let max_y = (pane.bottom() - margin - size.y).max(min_y);
-
-    let below = row_top + row_height + TOOLBAR_GAP;
-    let above = row_top - TOOLBAR_GAP - size.y;
-    let y = if below <= max_y {
-        below.max(min_y)
-    } else if above >= min_y {
-        above
-    } else {
-        below.clamp(min_y, max_y)
-    };
-    // Prefer the left/top margin, but drop it toward the pane edge when the
-    // toolbar does not fit instead of letting `constrain_to` move it later.
-    let y = y
-        .clamp(min_y, max_y)
-        .min((pane.bottom() - margin - size.y).max(pane.top()));
-    egui::pos2(min_x.min(max_x), y)
+/// Retains hover over the reserved strip (plus its gap) or the expanded
+/// failures popup, without treating terminal rows beside the popup as toolbar.
+fn pointer_over_toolbar(
+    pointer: Option<egui::Pos2>,
+    toolbar: Option<egui::Rect>,
+    popup: Option<egui::Rect>,
+) -> bool {
+    pointer.is_some_and(|pointer| {
+        toolbar.is_some_and(|toolbar| toolbar_retention_rect(toolbar).contains(pointer))
+            || popup.is_some_and(|popup| popup.contains(pointer))
+    })
 }
 
 /// Invoked after the pane loop so the action can borrow all of `App`.
@@ -818,112 +861,128 @@ mod tests {
     }
 
     #[test]
-    fn toolbar_anchors_below_top_and_middle_blocks() {
+    fn pane_split_reserves_toolbar_below_terminal_grid() {
         let pane = egui::Rect::from_min_size(egui::pos2(0.0, 40.0), egui::vec2(800.0, 600.0));
-        let size = egui::vec2(400.0, 30.0);
-        let top_row = pane.top() + 10.0;
-        let top = toolbar_pos(pane, top_row, 18.0, size);
-        assert_eq!(
-            top,
-            egui::pos2(pane.left() + TOOLBAR_MARGIN, top_row + 18.0 + TOOLBAR_GAP)
-        );
+        let (grid, toolbar) = split_pane(pane);
 
-        let middle_row = pane.top() + 300.0;
-        let middle = toolbar_pos(pane, middle_row, 18.0, size);
-        assert_eq!(
-            middle,
-            egui::pos2(
-                pane.left() + TOOLBAR_MARGIN,
-                middle_row + 18.0 + TOOLBAR_GAP
-            )
-        );
+        assert_eq!(grid.min, pane.min);
+        assert_eq!(grid.max.x, pane.max.x);
+        assert_eq!(toolbar.min.x, pane.min.x);
+        assert_eq!(toolbar.max, pane.max);
+        assert_eq!(toolbar.height(), BLOCK_TOOLBAR_HEIGHT);
+        assert_eq!(grid.bottom(), toolbar.top());
+        assert!(grid.intersect(toolbar).height() <= 0.0);
     }
 
     #[test]
-    fn toolbar_flips_above_bottom_block() {
+    fn split_pane_reserves_strip_only_when_overlays_can_render() {
         let pane = egui::Rect::from_min_size(egui::pos2(0.0, 40.0), egui::vec2(800.0, 600.0));
-        let size = egui::vec2(400.0, 30.0);
-        let row_top = pane.bottom() - 18.0;
-        let pos = toolbar_pos(pane, row_top, 18.0, size);
-        assert_eq!(pos.y, row_top - TOOLBAR_GAP - size.y);
-        assert!(pos.y >= pane.top() + TOOLBAR_MARGIN);
-        assert!(pos.y + size.y <= pane.bottom() - TOOLBAR_MARGIN);
+
+        let (grid, toolbar) = split_pane_for(pane, TermMode::empty(), true);
+        assert_eq!(grid.bottom(), toolbar.top());
+        assert_eq!(toolbar.height(), BLOCK_TOOLBAR_HEIGHT);
+
+        let (grid, toolbar) = split_pane_for(pane, TermMode::ALT_SCREEN, true);
+        assert_eq!(grid, pane);
+        assert_eq!(toolbar, egui::Rect::NOTHING);
+
+        let (grid, toolbar) = split_pane_for(pane, TermMode::empty(), false);
+        assert_eq!(grid, pane);
+        assert_eq!(toolbar, egui::Rect::NOTHING);
     }
 
     #[test]
-    fn toolbar_retains_hover_across_gap() {
-        let pane = egui::Rect::from_min_size(egui::pos2(0.0, 40.0), egui::vec2(800.0, 600.0));
-        let size = egui::vec2(400.0, 30.0);
-        let row_height = 18.0;
+    fn block_hover_updates_once_pointer_motion_settles() {
+        let mut block_hover = Some(1);
+        // Retain the current block while the pointer moves across rows toward
+        // the toolbar, then apply the hovered block once motion settles.
+        update_block_hover(&mut block_hover, Some(2), true, true);
+        assert_eq!(block_hover, Some(1));
+        update_block_hover(&mut block_hover, Some(2), false, true);
+        assert_eq!(block_hover, Some(2));
+    }
 
-        // Both placements: below a top block and flipped above a bottom block.
-        for row_top in [pane.top() + 10.0, pane.bottom() - row_height] {
-            let toolbar =
-                egui::Rect::from_min_size(toolbar_pos(pane, row_top, row_height, size), size);
-            let row = egui::Rect::from_min_size(
-                egui::pos2(pane.left(), row_top),
-                egui::vec2(pane.width(), row_height),
+    #[test]
+    fn failures_popup_does_not_retain_hover_beside_it() {
+        let pane = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(800.0, 600.0));
+        let (_, toolbar) = split_pane(pane);
+        let popup = egui::Rect::from_min_max(
+            egui::pos2(8.0, toolbar.top() - 4.0 - 180.0),
+            egui::pos2(400.0, toolbar.top() - 4.0),
+        );
+        assert!(pointer_over_toolbar(
+            Some(popup.center()),
+            Some(toolbar),
+            Some(popup)
+        ));
+        assert!(!pointer_over_toolbar(
+            Some(egui::pos2(600.0, popup.center().y)),
+            Some(toolbar),
+            Some(popup)
+        ));
+    }
+
+    #[test]
+    fn toolbar_stays_below_every_visible_block_row() {
+        let pane = egui::Rect::from_min_size(egui::pos2(20.0, 60.0), egui::vec2(640.0, 420.0));
+        let (grid, toolbar) = split_pane(pane);
+        let cell_height = 18.0;
+        let rows = (grid.height() / cell_height).floor() as i32;
+        assert!(rows > 0);
+        for row in 0..rows {
+            let row_rect = egui::Rect::from_min_max(
+                egui::pos2(grid.left(), grid.top() + row as f32 * cell_height),
+                egui::pos2(grid.right(), grid.top() + (row as f32 + 1.0) * cell_height),
             );
-            let retention = toolbar_retention_rect(toolbar);
-            let (from, to) = if toolbar.top() >= row.bottom() {
-                (row.bottom() - 0.5, toolbar.top() + 0.5)
-            } else {
-                (row.top() + 0.5, toolbar.bottom() - 0.5)
-            };
-            let x = toolbar.center().x;
-            let step = (to - from).signum() * 0.25;
-            let mut y = from;
-            while (y - to).abs() > 0.01 {
-                let pointer = egui::pos2(x, y);
-                assert!(
-                    row.contains(pointer) || retention.contains(pointer),
-                    "hover lost at y={y}"
-                );
-                y += step;
-            }
-            let pointer = egui::pos2(x, to);
-            assert!(row.contains(pointer) || retention.contains(pointer));
+            assert!(
+                row_rect.intersect(toolbar).height() <= 0.0,
+                "toolbar overlaps terminal row {row}"
+            );
+            assert!(row_rect.bottom() <= toolbar.top());
         }
     }
 
     #[test]
-    fn toolbar_stays_inside_right_edge_and_narrow_panes() {
-        let size = egui::vec2(280.0, 30.0);
-        let right_pane =
-            egui::Rect::from_min_size(egui::pos2(600.0, 40.0), egui::vec2(300.0, 600.0));
-        let pos = toolbar_pos(right_pane, right_pane.top() + 100.0, 18.0, size);
-        assert!(pos.x >= right_pane.left() + TOOLBAR_MARGIN);
-        assert!(pos.x + size.x <= right_pane.right() - TOOLBAR_MARGIN);
+    fn pane_split_skips_toolbar_when_grid_would_be_unusable() {
+        for size in [
+            egui::vec2(80.0, 40.0),
+            egui::vec2(80.0, 12.0),
+            egui::vec2(0.0, 0.0),
+        ] {
+            let pane = egui::Rect::from_min_size(egui::pos2(10.0, 20.0), size);
+            let (grid, toolbar) = split_pane(pane);
+            assert_eq!(grid, pane);
+            assert_eq!(toolbar, egui::Rect::NOTHING);
+        }
 
-        let narrow = egui::Rect::from_min_size(egui::pos2(0.0, 40.0), egui::vec2(240.0, 400.0));
-        let narrow_size = egui::vec2(220.0, 30.0);
-        let pos = toolbar_pos(narrow, narrow.top() + 100.0, 18.0, narrow_size);
-        assert!(pos.x >= narrow.left() + TOOLBAR_MARGIN);
-        assert!(pos.x + narrow_size.x <= narrow.right() - TOOLBAR_MARGIN);
+        let small = egui::Rect::from_min_size(egui::pos2(10.0, 20.0), egui::vec2(80.0, 40.0));
+        let (grid, toolbar) = split_pane_for(small, TermMode::empty(), true);
+        assert_eq!(grid, small);
+        assert_eq!(toolbar, egui::Rect::NOTHING);
     }
 
     #[test]
-    fn toolbar_collapses_margins_when_too_large_for_pane() {
-        // MIN_PANE_WIDTH is 80px; a toolbar wider than the 64px available
-        // inside the margins must settle inside the pane without shifting.
-        let pane = egui::Rect::from_min_size(egui::pos2(0.0, 40.0), egui::vec2(80.0, 400.0));
-        let row_top = pane.top() + 100.0;
-
-        let wide = egui::vec2(72.0, 30.0);
-        let pos = toolbar_pos(pane, row_top, 18.0, wide);
-        assert_eq!(pos.x, pane.left());
-        assert!(pos.x + wide.x <= pane.right());
-        assert_eq!(pos, toolbar_pos(pane, row_top, 18.0, wide));
-
-        let tall = egui::vec2(60.0, 395.0);
-        let pos = toolbar_pos(pane, row_top, 18.0, tall);
-        assert_eq!(pos.y, pane.top());
-        assert!(pos.y + tall.y <= pane.bottom());
-        assert_eq!(pos, toolbar_pos(pane, row_top, 18.0, tall));
-
-        let oversized = egui::vec2(120.0, 500.0);
-        let pos = toolbar_pos(pane, row_top, 18.0, oversized);
-        assert_eq!(pos, pane.left_top());
-        assert_eq!(pos, toolbar_pos(pane, row_top, 18.0, oversized));
+    fn toolbar_retains_hover_across_grid_gap() {
+        let pane = egui::Rect::from_min_size(egui::pos2(0.0, 40.0), egui::vec2(800.0, 600.0));
+        let (grid, toolbar) = split_pane(pane);
+        let row = egui::Rect::from_min_size(
+            egui::pos2(grid.left(), grid.bottom() - 18.0),
+            egui::vec2(grid.width(), 18.0),
+        );
+        let retention = toolbar_retention_rect(toolbar);
+        let x = toolbar.center().x;
+        let from = row.bottom() - 0.5;
+        let to = toolbar.top() + 0.5;
+        let step = (to - from).signum() * 0.25;
+        let mut y = from;
+        while (y - to).abs() > 0.01 {
+            let pointer = egui::pos2(x, y);
+            assert!(
+                row.contains(pointer) || retention.contains(pointer),
+                "hover lost at y={y}"
+            );
+            y += step;
+        }
+        assert!(row.contains(egui::pos2(x, to)) || retention.contains(egui::pos2(x, to)));
     }
 }

@@ -139,6 +139,10 @@ pub struct Pane {
     block_rows: Vec<u64>,
     pub(crate) block_hover: Option<u64>,
     pub(crate) block_toolbar: Option<egui::Rect>,
+    /// Expanded test-failures popup drawn above the toolbar strip. Tracked
+    /// separately so retaining hover over it does not cover terminal rows
+    /// beside the popup.
+    pub(crate) block_toolbar_popup: Option<egui::Rect>,
     pub(crate) block_jump_end: Option<u64>,
     /// Command block whose structured test failures are expanded in the
     /// toolbar. UI state only; not persisted with the workspace.
@@ -501,6 +505,7 @@ impl Tabs {
             block_rows: Vec::new(),
             block_hover: None,
             block_toolbar: None,
+            block_toolbar_popup: None,
             block_jump_end: None,
             block_failures_open: None,
         };
@@ -701,6 +706,7 @@ impl Tabs {
             block_rows: Vec::new(),
             block_hover: None,
             block_toolbar: None,
+            block_toolbar_popup: None,
             block_jump_end: None,
             block_failures_open: None,
         };

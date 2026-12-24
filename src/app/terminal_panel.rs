@@ -107,6 +107,25 @@ impl App {
                 } else {
                     Vec::new()
                 };
+                let has_live_blocks = pane
+                    .blocks
+                    .iter()
+                    .any(|block| block.start_line.or(block.end_line).is_some());
+                let (terminal_rect, toolbar_rect) = block_ui::split_pane_for(
+                    rect,
+                    pane.backend.last_content().terminal_mode,
+                    has_live_blocks,
+                );
+                if toolbar_rect.height() > 0.0 && toolbar_rect.width() > 0.0 {
+                    // Paint the reserved strip every frame with the same
+                    // background and opacity as the terminal so it fades with
+                    // the pane instead of flashing opaque on hover.
+                    ui.painter().rect_filled(
+                        toolbar_rect,
+                        0.0,
+                        crate::theme::with_alpha(theme.background(), self.settings.opacity),
+                    );
+                }
                 ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
                     let mut terminal = TerminalView::new(ui, &mut pane.backend)
                         .set_focus(
@@ -124,7 +143,7 @@ impl App {
                                 && !search_open
                                 && !log_follow_open,
                         )
-                        .set_size(rect.size())
+                        .set_size(terminal_rect.size())
                         .set_theme(terminal_theme.clone())
                         .set_font(terminal_font.clone())
                         .set_opacity(self.settings.opacity)
@@ -156,7 +175,9 @@ impl App {
                         || search_open
                         || log_follow_open;
                     if !modals_open {
-                        if let Some(action) = block_ui::show(ui, pane, rect, &theme) {
+                        if let Some(action) =
+                            block_ui::show(ui, pane, terminal_rect, toolbar_rect, &theme)
+                        {
                             block_action = Some((pane.backend.id, action));
                         }
                     }
@@ -179,7 +200,7 @@ impl App {
                         if let Some(ghost) = ghost.as_ref() {
                             paint_ghost(
                                 ui.painter(),
-                                rect,
+                                terminal_rect,
                                 pane.backend.id,
                                 ghost,
                                 pane.backend.last_content(),
@@ -189,8 +210,13 @@ impl App {
                         }
                     }
                     if focused && search_open {
-                        let painter = ui.painter().with_clip_rect(rect);
-                        search::paint(&painter, rect, pane.backend.last_content(), &self.search);
+                        let painter = ui.painter().with_clip_rect(terminal_rect);
+                        search::paint(
+                            &painter,
+                            terminal_rect,
+                            pane.backend.last_content(),
+                            &self.search,
+                        );
                     }
                     let links_active = links_enabled
                         && pane.remote.is_none()
@@ -210,9 +236,12 @@ impl App {
                             .hover_pos()
                             .or_else(|| response.interact_pointer_pos());
                         if let Some(pointer) = pointer {
-                            if let Some((link, row, start, end)) =
-                                link_under_pointer(&pane.backend, rect, pointer, in_git_repo)
-                            {
+                            if let Some((link, row, start, end)) = link_under_pointer(
+                                &pane.backend,
+                                terminal_rect,
+                                pointer,
+                                in_git_repo,
+                            ) {
                                 let content = pane.backend.last_content();
                                 let mouse_captured = content
                                     .terminal_mode
@@ -220,16 +249,17 @@ impl App {
                                 if !mouse_captured {
                                     let cell_width = content.terminal_size.cell_width as f32;
                                     let cell_height = content.terminal_size.cell_height as f32;
-                                    let underline_y =
-                                        rect.min.y + (row as f32 + 1.0) * cell_height - 1.0;
+                                    let underline_y = terminal_rect.min.y
+                                        + (row as f32 + 1.0) * cell_height
+                                        - 1.0;
                                     ui.painter().line_segment(
                                         [
                                             egui::pos2(
-                                                rect.min.x + start as f32 * cell_width,
+                                                terminal_rect.min.x + start as f32 * cell_width,
                                                 underline_y,
                                             ),
                                             egui::pos2(
-                                                rect.min.x + end as f32 * cell_width,
+                                                terminal_rect.min.x + end as f32 * cell_width,
                                                 underline_y,
                                             ),
                                         ],
