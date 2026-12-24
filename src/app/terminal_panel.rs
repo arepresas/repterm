@@ -107,7 +107,11 @@ impl App {
                 } else {
                     Vec::new()
                 };
-                let (terminal_rect, toolbar_rect) = block_ui::split_pane(rect);
+                let (terminal_rect, toolbar_rect) = block_ui::split_pane_for(
+                    rect,
+                    pane.backend.last_content().terminal_mode,
+                    !pane.blocks.is_empty(),
+                );
                 ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
                     let mut terminal = TerminalView::new(ui, &mut pane.backend)
                         .set_focus(
