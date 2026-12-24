@@ -107,11 +107,25 @@ impl App {
                 } else {
                     Vec::new()
                 };
+                let has_live_blocks = pane
+                    .blocks
+                    .iter()
+                    .any(|block| block.start_line.or(block.end_line).is_some());
                 let (terminal_rect, toolbar_rect) = block_ui::split_pane_for(
                     rect,
                     pane.backend.last_content().terminal_mode,
-                    !pane.blocks.is_empty(),
+                    has_live_blocks,
                 );
+                if toolbar_rect.height() > 0.0 && toolbar_rect.width() > 0.0 {
+                    // Paint the reserved strip every frame with the same
+                    // background and opacity as the terminal so it fades with
+                    // the pane instead of flashing opaque on hover.
+                    ui.painter().rect_filled(
+                        toolbar_rect,
+                        0.0,
+                        crate::theme::with_alpha(theme.background(), self.settings.opacity),
+                    );
+                }
                 ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
                     let mut terminal = TerminalView::new(ui, &mut pane.backend)
                         .set_focus(

@@ -40,11 +40,19 @@ pub(super) fn overlay_allowed(terminal_mode: TermMode) -> bool {
 /// resizes the PTY or paints over terminal output rows.
 pub(super) const BLOCK_TOOLBAR_HEIGHT: f32 = 32.0;
 
+/// Minimum terminal grid height that makes reserving the toolbar strip
+/// worthwhile; smaller panes keep the full area for the terminal grid.
+const MIN_GRID_HEIGHT: f32 = 24.0;
+
 /// Splits a pane rectangle into the PTY grid (top) and a reserved block
-/// toolbar/status strip (bottom). The two rectangles never overlap.
+/// toolbar/status strip (bottom). The two rectangles never overlap. Panes too
+/// short to keep a usable terminal grid reserve nothing instead of clipping
+/// the terminal down to a few pixels.
 pub(super) fn split_pane(rect: egui::Rect) -> (egui::Rect, egui::Rect) {
-    let toolbar_height = BLOCK_TOOLBAR_HEIGHT.min(rect.height());
-    let grid_bottom = (rect.bottom() - toolbar_height).max(rect.top());
+    if rect.height() < BLOCK_TOOLBAR_HEIGHT + MIN_GRID_HEIGHT {
+        return (rect, egui::Rect::NOTHING);
+    }
+    let grid_bottom = rect.bottom() - BLOCK_TOOLBAR_HEIGHT;
     let grid = egui::Rect::from_min_max(rect.min, egui::pos2(rect.max.x, grid_bottom));
     let toolbar = egui::Rect::from_min_max(egui::pos2(rect.min.x, grid_bottom), rect.max);
     (grid, toolbar)
@@ -261,9 +269,7 @@ pub(super) fn show(
     if toolbar_rect.height() > 0.0 && toolbar_rect.width() > 0.0 {
         ui.scope_builder(egui::UiBuilder::new().max_rect(toolbar_rect), |ui| {
             ui.set_clip_rect(toolbar_rect);
-            let painter = ui.painter();
-            painter.rect_filled(toolbar_rect, 0.0, ui.visuals().panel_fill);
-            painter.line_segment(
+            ui.painter().line_segment(
                 [toolbar_rect.left_top(), toolbar_rect.right_top()],
                 egui::Stroke::new(1.0, ui.visuals().widgets.noninteractive.bg_stroke.color),
             );
@@ -937,7 +943,7 @@ mod tests {
     }
 
     #[test]
-    fn pane_split_keeps_toolbar_inside_small_panes() {
+    fn pane_split_skips_toolbar_when_grid_would_be_unusable() {
         for size in [
             egui::vec2(80.0, 40.0),
             egui::vec2(80.0, 12.0),
@@ -945,12 +951,14 @@ mod tests {
         ] {
             let pane = egui::Rect::from_min_size(egui::pos2(10.0, 20.0), size);
             let (grid, toolbar) = split_pane(pane);
-            assert!(grid.min.y >= pane.min.y);
-            assert!(grid.bottom() <= toolbar.top());
-            assert_eq!(grid.bottom(), toolbar.top());
-            assert_eq!(toolbar.max, pane.max);
-            assert!(grid.intersect(toolbar).height() <= 0.0);
+            assert_eq!(grid, pane);
+            assert_eq!(toolbar, egui::Rect::NOTHING);
         }
+
+        let small = egui::Rect::from_min_size(egui::pos2(10.0, 20.0), egui::vec2(80.0, 40.0));
+        let (grid, toolbar) = split_pane_for(small, TermMode::empty(), true);
+        assert_eq!(grid, small);
+        assert_eq!(toolbar, egui::Rect::NOTHING);
     }
 
     #[test]
