@@ -12,7 +12,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// Maximum number of in-memory blocks per pane.
 pub const MAX_BLOCKS: usize = 200;
-/// Output longer than this many lines starts collapsed.
+/// Output longer than this many lines can be manually collapsed.
+/// Blocks always start expanded; this threshold only enables the toolbar action.
 pub const AUTO_COLLAPSE_LINES: usize = 200;
 /// Shared terminal-context budget used when explaining a failure.
 pub const MAX_TERMINAL_CONTEXT_CHARS: usize = 8000;
@@ -66,7 +67,8 @@ pub struct CommandBlock {
     /// Absolute alacritty grid line recorded when the command finished.
     pub end_line: Option<i32>,
     pub bookmarked: bool,
-    /// Set when the block has more than [`AUTO_COLLAPSE_LINES`] output lines.
+    /// Set only by an explicit user collapse action; long output starts
+    /// expanded and the terminal grid is never modified.
     #[serde(skip)]
     pub collapsed: bool,
     /// Structured compiler, test, and linter problems parsed from the captured
@@ -194,7 +196,8 @@ impl BlockStore {
         block.test_results = crate::test_results::parse(&output);
         block.output = output;
         block.end_line = end_line;
-        block.collapsed = displayed_lines > AUTO_COLLAPSE_LINES;
+        // Never auto-collapse long output: only an explicit user action may
+        // set `collapsed`. Preserve any manual choice already made.
         true
     }
 
@@ -287,7 +290,8 @@ impl BlockStore {
                 block.id = self.next_id;
                 block.start_line = None;
                 block.end_line = None;
-                block.collapsed = block.collapse_span() > AUTO_COLLAPSE_LINES;
+                // Restored bookmarks start expanded; collapse is opt-in.
+                block.collapsed = false;
                 block
             })
             .collect();
@@ -634,21 +638,52 @@ test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; 
     }
 
     #[test]
-    fn long_output_starts_collapsed_and_can_expand() {
+    fn long_output_starts_expanded_and_can_be_manually_collapsed() {
         let mut store = BlockStore::default();
         let id = store.begin("seq 300", None, None, 0);
         let output = (0..AUTO_COLLAPSE_LINES + 5)
             .map(|line| format!("line {line}"))
             .collect::<Vec<_>>()
             .join("\n");
-        store.finish(id, Some(0), output, None, 1);
+        store.finish(id, Some(0), output.clone(), None, 1);
         let block = store.block_mut(id).unwrap();
         assert_eq!(block.output_lines, AUTO_COLLAPSE_LINES + 5);
+        assert_eq!(block.displayed_lines, AUTO_COLLAPSE_LINES + 5);
+        assert!(!block.collapsed);
+        assert_eq!(block.hidden_lines(), 0);
+        assert_eq!(block.output, output);
+
+        block.toggle_collapsed();
         assert!(block.collapsed);
         assert_eq!(block.hidden_lines(), 5);
+        // Collapse only changes the overlay state, not captured output.
+        assert_eq!(block.output, output);
+
         block.toggle_collapsed();
         assert!(!block.collapsed);
         assert_eq!(block.hidden_lines(), 0);
+        assert_eq!(block.output, output);
+    }
+
+    #[test]
+    fn restored_long_bookmark_starts_expanded() {
+        let mut original = BlockStore::default();
+        let id = original.begin("seq 300", None, None, 0);
+        let output = (0..AUTO_COLLAPSE_LINES + 10)
+            .map(|line| format!("line {line}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        original.finish(id, Some(0), output, None, 1);
+        original.block_mut(id).unwrap().collapsed = true;
+        original.toggle_bookmark(id);
+        let persisted: Vec<_> = original.bookmarks().cloned().collect();
+
+        let mut restored = BlockStore::default();
+        restored.restore_bookmarks(persisted);
+        let block = restored.bookmarks().next().unwrap();
+        assert!(!block.collapsed);
+        assert_eq!(block.hidden_lines(), 0);
+        assert_eq!(block.output_lines, AUTO_COLLAPSE_LINES + 10);
     }
 
     #[test]
@@ -767,14 +802,18 @@ test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; 
         let id = store.begin("cargo test", None, Some(10), 1_000);
         let long = "x".repeat(MAX_BLOCK_OUTPUT_BYTES + 8_000);
         assert!(store.finish(id, Some(1), long, Some(10 + 4_000), 2_000));
+        let displayed_lines = {
+            let block = store.block(id).unwrap();
+            assert!(block.output_lines < block.displayed_lines);
+            assert_eq!(block.displayed_lines, 4_000);
+            assert!(!block.collapsed);
+            assert_eq!(block.hidden_lines(), 0);
+            block.displayed_lines
+        };
+        store.block_mut(id).unwrap().toggle_collapsed();
         let block = store.block(id).unwrap();
-        assert!(block.output_lines < block.displayed_lines);
-        assert_eq!(block.displayed_lines, 4_000);
         assert!(block.collapsed);
-        assert_eq!(
-            block.hidden_lines(),
-            block.displayed_lines - AUTO_COLLAPSE_LINES
-        );
+        assert_eq!(block.hidden_lines(), displayed_lines - AUTO_COLLAPSE_LINES);
     }
 
     #[test]

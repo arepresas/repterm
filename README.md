@@ -278,9 +278,11 @@ History is local-only: suggestions and `Ctrl+R` never call the model or any netw
 Each command and its output form a block. A thin left gutter marks every block
 with a green success dot, a red failure dot, or a running spinner. Hover a block
 to see its command, exit code and duration, then copy its output or command,
-re-run it, ask the AI to explain the error, bookmark it, or collapse long output
-(more than 200 lines starts collapsed). Click a status dot to jump between the
-start and end of its block.
+re-run it, ask the AI to explain the error, bookmark it, or manually collapse
+long output (more than 200 lines). Long output starts expanded, so every line
+stays visible in the terminal scrollback without a click, and collapsing only
+overlays the pane without discarding or rewriting output. Click a status dot to
+jump between the start and end of its block.
 
 Blocks are kept in memory for the active pane (the newest 200 per pane). Only
 bookmarks are written to the workspace file. Captured output is cleared
