@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798198601659,
+  "lastUpdate": 1798282675241,
   "repoUrl": "https://github.com/arepresas/repterm",
   "entries": {
     "Benchmark": [
@@ -318,6 +318,53 @@ window.BENCHMARK_DATA = {
           {
             "name": "startup_ms",
             "value": 9,
+            "unit": "milliseconds"
+          },
+          {
+            "name": "loc",
+            "value": 58782,
+            "unit": "lines"
+          },
+          {
+            "name": "vendor_bytes",
+            "value": 299068,
+            "unit": "bytes"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "name": "A Represas",
+            "username": "arepresas",
+            "email": "abraham.represas@gmail.com"
+          },
+          "committer": {
+            "name": "GitHub",
+            "username": "web-flow",
+            "email": "noreply@github.com"
+          },
+          "id": "8f21b26353986b9405e864e9e61c5c4d2a7e44dd",
+          "message": "feat(tabs): keep long terminal output visible instead of auto collapsing it (#247) (#250)\n\nCo-authored-by: github-actions[bot] <github-actions[bot]@users.noreply.github.com>",
+          "timestamp": "2026-12-24T15:22:09Z",
+          "url": "https://github.com/arepresas/repterm/commit/8f21b26353986b9405e864e9e61c5c4d2a7e44dd"
+        },
+        "date": 1798282674499,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "binary_bytes",
+            "value": 48459480,
+            "unit": "bytes"
+          },
+          {
+            "name": "build_seconds",
+            "value": 29.4,
+            "unit": "seconds"
+          },
+          {
+            "name": "startup_ms",
+            "value": 7,
             "unit": "milliseconds"
           },
           {
