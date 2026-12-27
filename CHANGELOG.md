@@ -2,6 +2,15 @@
 
 All notable changes to this project are documented here.
 
+## [0.12.0](https://github.com/arepresas/repterm/compare/v0.11.0...v0.12.0) (2026-12-27)
+
+
+### Features
+
+* **ci:** drop macOS and Windows support and ship Linux .deb only ([#251](https://github.com/arepresas/repterm/issues/251)) ([#253](https://github.com/arepresas/repterm/issues/253)) ([ce141b2](https://github.com/arepresas/repterm/commit/ce141b20ed703e6f7bbc6cd6d582f4b0134132f4))
+* **tabs:** keep long terminal output visible instead of auto collapsing it ([#247](https://github.com/arepresas/repterm/issues/247)) ([#250](https://github.com/arepresas/repterm/issues/250)) ([8f21b26](https://github.com/arepresas/repterm/commit/8f21b26353986b9405e864e9e61c5c4d2a7e44dd))
+* **tabs:** keep the command block toolbar from covering terminal output ([#248](https://github.com/arepresas/repterm/issues/248)) ([#249](https://github.com/arepresas/repterm/issues/249)) ([e280c26](https://github.com/arepresas/repterm/commit/e280c2680923b4749fc526810f8fcb8f79100e64))
+
 ## [0.11.0](https://github.com/arepresas/repterm/compare/v0.10.0...v0.11.0) (2026-12-21)
 
 
