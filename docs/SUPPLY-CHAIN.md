@@ -44,9 +44,10 @@ markdownlint-cli2 "**/*.md"
 are MIT/Apache-2.0; the allow list also includes the permissive licenses already
 present in the transitive graph (Unicode tables, fonts, and small utility
 crates). Copyleft-only terms stay denied, and a new exception must name one
-crate instead of widening the list. The four ignored RUSTSEC entries mirror
-`.cargo/audit.toml`: they are unmaintained crates with no patched release, so
-remove an entry when its parent dependency upgrades.
+crate instead of widening the list. The five ignored RUSTSEC entries mirror
+`.cargo/audit.toml`: four are unmaintained crates with no patched release and
+one is a vulnerability whose affected zbus 5 line has no patched release; remove
+an entry when its parent dependency upgrades.
 
 | File | Purpose |
 | --- | --- |
