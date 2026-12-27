@@ -556,8 +556,8 @@ pub fn clear() -> std::io::Result<()> {
 
 fn clear_in(dir: &Path) -> std::io::Result<()> {
     // Keep lock files: they may belong to live instances in other workspaces.
-    // Removing a held lock on Windows fails, and on Unix it would let a new
-    // instance lock a different inode for the same workspace.
+    // Removing a held lock would let a new instance lock a different inode for
+    // the same workspace.
     match std::fs::read_dir(workspaces_dir_in(dir)) {
         Ok(entries) => {
             for entry in entries.flatten() {
@@ -699,41 +699,24 @@ fn write_json<T: Serialize>(path: &Path, value: &T) -> std::io::Result<()> {
     // sequence so concurrent instances never share the same temp file.
     let sequence = TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
     let tmp = path.with_extension(format!("json.tmp.{}.{}", std::process::id(), sequence));
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-        let file = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(&tmp)?;
-        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
-        let mut file = file;
-        serde_json::to_writer_pretty(&mut file, value).map_err(std::io::Error::other)?;
-        file.sync_all()?;
-    }
-    #[cfg(not(unix))]
-    {
-        let file = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(&tmp)?;
-        let mut file = file;
-        serde_json::to_writer_pretty(&mut file, value).map_err(std::io::Error::other)?;
-        file.sync_all()?;
-    }
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    let file = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(&tmp)?;
+    file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    let mut file = file;
+    serde_json::to_writer_pretty(&mut file, value).map_err(std::io::Error::other)?;
+    file.sync_all()?;
     std::fs::rename(tmp, path)
 }
 
 fn create_private_dir(dir: &Path) -> std::io::Result<()> {
     std::fs::create_dir_all(dir)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
-    }
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
     Ok(())
 }
 

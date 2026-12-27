@@ -317,15 +317,6 @@ pub fn open_url(url: &str) -> bool {
     if !is_http_url(url) {
         return false;
     }
-    #[cfg(target_os = "macos")]
-    let mut opener = Command::new("open");
-    #[cfg(target_os = "windows")]
-    let mut opener = {
-        let mut command = Command::new("rundll32");
-        command.arg("url.dll,FileProtocolHandler");
-        command
-    };
-    #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
     let mut opener = Command::new("xdg-open");
     opener
         .arg(url)

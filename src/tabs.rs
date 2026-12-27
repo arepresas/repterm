@@ -262,12 +262,10 @@ impl Tabs {
         }
     }
 
-    #[cfg(unix)]
     pub(crate) fn resolve_env_binary() -> String {
         Self::resolve_env_binary_in(std::env::var_os("PATH").as_deref())
     }
 
-    #[cfg(unix)]
     fn resolve_env_binary_in(path: Option<&std::ffi::OsStr>) -> String {
         path.and_then(|path| {
             std::env::split_paths(path)
@@ -306,9 +304,7 @@ impl Tabs {
         let unset_keys: Vec<String> = environment
             .map(|environment| environment.unset.iter().cloned().collect())
             .unwrap_or_default();
-        #[cfg_attr(not(unix), allow(unused_mut))]
         let mut launch_shell = shell.clone();
-        #[cfg_attr(not(unix), allow(unused_mut))]
         let mut launch_args = shell_args(&shell);
         if let Some(environment) = environment {
             backend_env.extend(
@@ -321,25 +317,15 @@ impl Tabs {
                 // alacritty_terminal only accepts extra variables. Prefixing
                 // the real shell with `env -u` removes variables that the tool
                 // asked to unset without putting any secret values in argv.
-                #[cfg(unix)]
-                {
-                    let mut wrapped = Vec::new();
-                    for key in &environment.unset {
-                        wrapped.push("-u".to_owned());
-                        wrapped.push(key.clone());
-                    }
-                    wrapped.push(shell.clone());
-                    wrapped.extend(launch_args);
-                    launch_shell = Self::resolve_env_binary();
-                    launch_args = wrapped;
+                let mut wrapped = Vec::new();
+                for key in &environment.unset {
+                    wrapped.push("-u".to_owned());
+                    wrapped.push(key.clone());
                 }
-                #[cfg(not(unix))]
-                {
-                    return Err(Box::new(std::io::Error::new(
-                        std::io::ErrorKind::Unsupported,
-                        "unsetting environment variables when opening a new tab is not supported on this platform",
-                    )) as Box<dyn std::error::Error + Send + Sync>);
-                }
+                wrapped.push(shell.clone());
+                wrapped.extend(launch_args);
+                launch_shell = Self::resolve_env_binary();
+                launch_args = wrapped;
             }
         }
         let mut live_plan = live_target.and_then(|target| self.plan_live_target(&target));
@@ -619,10 +605,7 @@ impl Tabs {
             attach.program.to_string_lossy().into_owned(),
         ];
         args.extend(attach.args);
-        #[cfg(unix)]
         let program = Self::resolve_env_binary();
-        #[cfg(not(unix))]
-        let program = "env".to_owned();
         Ok(LiveBackend {
             program,
             args,

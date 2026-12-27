@@ -7,25 +7,20 @@ A fast, simple terminal emulator built with Rust, egui, and egui_term.
 
 ## Platform support
 
-Linux is the fully supported platform. macOS and Windows are **build-only
-release targets**: CI compiles them and releases publish archives, but the test
-suite runs on Linux, so the cross-platform terminal/UI and basic workflows are
-available without end-to-end platform testing or native integration promises.
+Linux is the only supported platform. CI builds and tests on Linux, and releases
+publish a Debian `.deb` package for `amd64`.
 
-| Feature | Linux | macOS | Windows |
-| --- | --- | --- | --- |
-| Terminal, tabs, panes, workspaces, SSH, workflows, Git and AI chat | Supported | Build-only | Build-only |
-| Desktop notifications on long tasks | Supported via XDG/zbus (`notify-rust`); a missing notification service logs a warning and tab badges still update | Unsupported; tab badges still update | Unsupported; tab badges still update |
-| Session footer CPU/RAM sampling | Supported from `/proc/self` | Unsupported; footer shows `CPU n/a (Linux only)` and `RAM n/a (Linux only)` | Unsupported; footer shows `CPU n/a (Linux only)` and `RAM n/a (Linux only)` |
-| Session footer clock | Supported (Unix local time) | Supported (Unix local time) | Unsupported; footer shows `clock n/a (Unix only)` |
-| Process/services/journal, listening-ports and container/Kubernetes panels | Supported (with their tool requirements) | Unavailable; panel reports Linux-only | Unavailable; panel reports Linux-only |
-| Agent kernel sandbox (`agent_sandbox`) | Supported with Bubblewrap; a required sandbox fails closed when unavailable | Unsupported; required sandbox fails closed | Unsupported; required sandbox fails closed |
-| Agent filesystem TOCTOU protection | Supported (`openat2`, with `openat` fallback) | Supported (`openat` fallback) | Unsupported; filesystem tools fail closed |
-| Agent execute mode | Supported for local bash and zsh panes | Supported for local bash and zsh panes | Unsupported; exec reports that agent execute mode requires bash or zsh |
-
-The Settings window states when desktop notifications are unavailable on the
-current platform, and unsupported footer measurements use explicit `n/a`
-labels instead of placeholder values.
+- Desktop notifications use the XDG/zbus backend (`notify-rust`); a missing
+  notification service logs a warning and tab badges still update.
+- Session CPU/RAM sampling reads `/proc/self`; the clock uses local Linux time.
+- Process/services/journal, listening-ports and container/Kubernetes panels are
+  built in with their tool requirements; missing tools show explicit unavailable
+  states.
+- The agent kernel sandbox uses Bubblewrap and fails closed when it is required
+  but unavailable.
+- Agent filesystem TOCTOU protection uses Linux `openat2` with an `openat`
+  fallback for older kernels.
+- Agent execute mode supports local bash and zsh panes.
 
 ## Features
 
@@ -37,9 +32,9 @@ labels instead of placeholder values.
 - Built-in Dark, Light, Solarized, Dracula, Catppuccin and Warp themes, plus custom JSON themes
 - Font family/size, line height, ligatures, cursor style and terminal opacity controls with live preview
 - Opt-in Kitty graphics protocol images with bounded decoding, memory limits and explicit compatibility limitations
-- A compact bottom footer with the active directory, shell, tab/pane, model, clock and shortcut hints, plus CPU/RAM sampling on Linux
+- A compact bottom footer with the active directory, shell, tab/pane, model, clock and shortcut hints, plus CPU/RAM sampling
 - Git and GitHub status in a bar below the tabs
-- Optional Ctrl/Cmd+Click links for `file:line`, URLs, GitHub PRs and `#issue` references in scrollback
+- Optional Ctrl+Click links for `file:line`, URLs, GitHub PRs and `#issue` references in scrollback
 - Clickable branch chip with a searchable local/remote branch picker
 - Clickable changes chip with a staged/unstaged file list and unified diffs
 - AI chat mode backed by a LiteLLM proxy, with streaming answers and repository context
@@ -49,7 +44,7 @@ labels instead of placeholder values.
 - Opt-in, advisory confirmation previews for risky `rm`, `find -delete`, and Git checkout/restore commands
 - `Ctrl+K` (empty prompt) or `Ctrl+Shift+P` command palette for actions, tabs, branches, AI prompts and settings
 - Reusable YAML/JSON workflows with preview, parameters, per-step Run and import/export
-- Desktop notifications (Linux-only) and red/green tab badges for long-running background commands
+- Desktop notifications and red/green tab badges for long-running background commands
 - Command blocks with grouped output, copy, re-run, test-result summaries and targeted reruns, failure explanations, and bookmarks
 - View-only log follow mode with severity/regex filters, pause/resume, relative timestamps, and line bookmarks
 - Explicit opt-in asciicast v2 terminal session recording with review, redaction and local-only saving
@@ -95,7 +90,7 @@ labels instead of placeholder values.
 | Recall sent chat messages | `↑` / `↓` in the composer |
 | Cancel a streaming answer | "Cancel" button in the chat |
 | Copy selected text | Drag to select, then release the mouse (`Shift`+drag when "Selection requires Shift" is on), or `Ctrl+Shift+C` |
-| Open file, URL, PR or issue link | `Ctrl+Click` (`Cmd+Click` on macOS) |
+| Open file, URL, PR or issue link | `Ctrl+Click` |
 | Paste into terminal or chat | `Ctrl+Shift+V` |
 | Cut in chat | `Ctrl+Shift+X` |
 
@@ -206,7 +201,7 @@ Named workspaces keep separate tab sets. Press `Ctrl+Shift+P` to open the palett
 
 ### Live sessions (opt-in)
 
-**Settings → Session → Live tmux sessions** (`live_sessions`, off by default) requires **Remember session** and runs supported local panes in a private tmux server so long-lived processes survive a repterm restart and reattach to the restored tab. It is Unix-only and requires `tmux` on `PATH`; SSH panes and platforms without tmux stay layout-only. The saved workspace still stores only the layout plus an optional repterm-owned `live_session` identity (its name and a hook-directory basename for cleanup), so turning the option off or restoring an older Version 2 workspace always restores a fresh shell. Closing a pane or tab explicitly ends its live session; normal app exit and workspace switches with persistence leave sessions running for reattach, while exiting without Remember session or clearing/discarding saved sessions closes them so they cannot become unreachable.
+**Settings → Session → Live tmux sessions** (`live_sessions`, off by default) requires **Remember session** and runs supported local panes in a private tmux server so long-lived processes survive a repterm restart and reattach to the restored tab. It runs on Linux and requires `tmux` on `PATH`; SSH panes and systems without tmux stay layout-only. The saved workspace still stores only the layout plus an optional repterm-owned `live_session` identity (its name and a hook-directory basename for cleanup), so turning the option off or restoring an older Version 2 workspace always restores a fresh shell. Closing a pane or tab explicitly ends its live session; normal app exit and workspace switches with persistence leave sessions running for reattach, while exiting without Remember session or clearing/discarding saved sessions closes them so they cannot become unreachable.
 
 Reattachment is explicit and scoped to the current user. Repterm uses its own socket in an owner-only `0700` runtime directory (`$XDG_RUNTIME_DIR/repterm-live-<uid>` or the temporary directory), validates socket ownership and permissions before talking to it, clears any inherited `TMUX` variables, and only accepts generated `repterm-<uid>-<hex>` session names. A detached session is attached, a missing/dead session starts a fresh one with a notice, and a session that already has an attached client is treated as a conflict: the layout restores with a local shell and a warning instead of sharing or stealing the session. Invalid/foreign names, unsafe permissions, or missing tmux also fall back to layout-only restore with a warning. A reattached shell keeps the prompt-hook environment it started with, so command-block markers may not update in that pane until a new live session is created.
 
@@ -411,13 +406,13 @@ again.
 
 A thin footer at the bottom of the window shows the active tab's directory (`$HOME` abbreviated to `~`), shell name, tab index, active pane position and title, CPU and RAM usage, the AI model while chat is open, the local clock, and the `Ctrl+T` / `Ctrl+W` / `Ctrl+D` hints. It also shows a `BROADCAST` marker while broadcast input is enabled and a project environment label such as `env mise loaded` or `env direnv (.envrc) not loaded`. It is visible by default, never takes focus from the terminal, and hides automatically when the window is narrower than 700 px. Disable it with **Show session footer** in Settings; the choice is stored as `show_footer` in the settings file.
 
-CPU and resident memory are sampled once per second from `/proc/self` on Linux. macOS and Windows do not sample process resources; the footer explicitly shows `CPU n/a (Linux only)` and `RAM n/a (Linux only)` instead of a value. The clock uses local time on Unix and shows `clock n/a (Unix only)` on Windows.
+CPU and resident memory are sampled once per second from `/proc/self`. The clock uses local Linux time.
 
 ## Long-task notifications
 
 When a command takes longer than the configured threshold and finishes in a background tab, repterm sends a desktop notification and marks the tab with a red (failure) or green (success) dot until you focus it. A focused tab only notifies for failures. Choose 10, 30 or 60 seconds, or **Never** to disable notifications and badges, under **Notify on long tasks** in Settings; the value is stored as `notify_threshold_secs` (`null` means never). **Focus terminal on notification click** is stored as `focus_on_notification_click`.
 
-Prompt and command markers come from lightweight bash, zsh and fish prompt hooks stored as OSC 133 sequences in a per-tab runtime file; the user's shell and prompt are not replaced. SSH tabs publish the same markers as title sequences over the encrypted SSH PTY when `ssh_marker_channel` is enabled or the picker enables them for that connection. Desktop notifications are Linux-only: Linux uses `notify-rust` over the XDG/zbus notification backend and logs a warning if the service is unavailable, while macOS and Windows skip desktop notifications (the tab badge still updates) and Settings states that notifications are Linux-only. See [Platform support](#platform-support) for the full policy.
+Prompt and command markers come from lightweight bash, zsh and fish prompt hooks stored as OSC 133 sequences in a per-tab runtime file; the user's shell and prompt are not replaced. SSH tabs publish the same markers as title sequences over the encrypted SSH PTY when `ssh_marker_channel` is enabled or the picker enables them for that connection. Desktop notifications use `notify-rust` over the XDG/zbus notification backend and log a warning if the service is unavailable. See [Platform support](#platform-support) for the supported platform details.
 
 ## Linux process and service panel
 
@@ -631,12 +626,12 @@ cases, and limitations.
 
 Clickable links are opt-in. When enabled in Settings, repterm recognizes these targets in terminal scrollback:
 
-- `path:line` and `path:line:col` locations from Rust, Python and Node stack traces, including Python's `File "path", line N` form and absolute paths that contain spaces or Windows separators
+- `path:line` and `path:line:col` locations from Rust, Python and Node stack traces, including Python's `File "path", line N` form and absolute paths that contain spaces
 - `http://` and `https://` URLs, including GitHub pull request and issue URLs
 - `file://` URLs
 - `#123` issue/PR references when the active directory is inside a Git repository
 
-Hover a link to see its target and underline it, then `Ctrl+Click` (`Cmd+Click` on macOS) to open it. Files are opened at the requested line in your editor; URLs open in the default browser; `#123` opens with `gh browse`. Link opening is always explicit, never triggered by hover. Only these targets are linkified; other schemes (for example `mailto:`, `ssh:` or `git:`) are not opened by the link layer, and mouse-capturing TUIs keep receiving their own clicks. With clickable links disabled (the default), the terminal's built-in hyperlink handling stays active.
+Hover a link to see its target and underline it, then `Ctrl+Click` to open it. Files are opened at the requested line in your editor; URLs open in the default browser; `#123` opens with `gh browse`. Link opening is always explicit, never triggered by hover. Only these targets are linkified; other schemes (for example `mailto:`, `ssh:` or `git:`) are not opened by the link layer, and mouse-capturing TUIs keep receiving their own clicks. With clickable links disabled (the default), the terminal's built-in hyperlink handling stays active.
 
 Enable clickable links and configure the editor under **Settings → Clickable links**. An empty editor command uses `$VISUAL`, then `$EDITOR`, then `code --goto <file>:<line>:<col>`, then the desktop opener. Terminal editors such as `vim` or `nano` are opened in a new terminal window; if no terminal emulator can be started, repterm does not treat that spawn as success and continues to `code` and the desktop opener. Set a command with `{file}`, `{line}` and `{col}` placeholders, for example `code --goto {file}:{line}:{col}`; paths with spaces are passed as a single argument. Relative file links resolve from the pane title when that title is an absolute path or a `user@host:path` prompt. The settings are stored as `links_enabled` and `editor_command` in `settings.json`.
 
@@ -672,7 +667,7 @@ Download the `.deb` for `amd64` from the [latest release](https://github.com/are
 sudo apt install ./repterm_*_amd64.deb
 ```
 
-The package installs `/usr/bin/repterm`, a desktop entry, and an application icon, so repterm appears in the Ubuntu application grid. It depends on `zsh` and always starts new tabs in zsh. If zsh is missing it exits with an explanation instead of starting. The `.tar.gz` archives are still published alongside it for other distributions and architectures.
+The package installs `/usr/bin/repterm`, a desktop entry, and an application icon, so repterm appears in the Ubuntu application grid. It depends on `zsh` and always starts new tabs in zsh. If zsh is missing it exits with an explanation instead of starting. The `.deb` package is the only published release artifact.
 
 ## Build and run
 

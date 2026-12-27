@@ -5,15 +5,14 @@ approving an agent filesystem operation and mutating the filesystem.
 
 ## Supported platforms and syscalls
 
-The implementation lives in `crates/repterm-core/src/safe_fs.rs` and uses only the Rust standard
-library plus the existing `libc` dependency (`cfg(unix)`). No new crates are
-added.
+The implementation lives in `crates/repterm-core/src/safe_fs.rs` and uses only
+the Rust standard library plus the existing `libc` dependency. No new crates
+are added.
 
 | Platform | Mechanism | Behavior |
 | --- | --- | --- |
 | Linux 5.6+ | `openat2` with `RESOLVE_BENEATH \| RESOLVE_NO_SYMLINKS \| RESOLVE_NO_MAGICLINKS` | Preferred for opening directories beneath the anchor. |
-| Older Linux kernels, macOS, and other Unix | Component-by-component `openat` with `O_NOFOLLOW \| O_DIRECTORY \| O_CLOEXEC` from an anchored directory descriptor | Safe fallback used when `openat2` returns `ENOSYS`, `EINVAL`, `EOPNOTSUPP`, or `EPERM`. |
-| Windows and other non-Unix platforms | None | Fails closed: filesystem tools return an explicit unsupported error instead of using path-based I/O. |
+| Older Linux kernels | Component-by-component `openat` with `O_NOFOLLOW \| O_DIRECTORY \| O_CLOEXEC` from an anchored directory descriptor | Safe fallback used when `openat2` returns `ENOSYS`, `EINVAL`, `EOPNOTSUPP`, or `EPERM`. |
 
 The `openat2` fallback is deliberately limited to descriptor-relative no-follow
 operations. It never falls back to `std::fs` path lookups or symlink-following
@@ -34,7 +33,7 @@ that parent descriptor with `O_NOFOLLOW`.
    The target is then traversed and opened relative to that descriptor with
    no-follow semantics.
 5. Immediately before reading or mutating a file, the opened descriptor is
-   checked to be a regular file with a link count of one on Unix. Directory
+   checked to be a regular file with a link count of one. Directory
    listings open the target directory with the same no-follow traversal and
    inspect entries with `fstatat(..., AT_SYMLINK_NOFOLLOW)`. Sensitive path
    checks are re-run on both the raw and resolved paths. Writes create and
@@ -56,9 +55,6 @@ lexically in-tab path resolves outside the tab through a symlink.
 - The `openat` walk rejects symlink components on every step because each
   component is opened with `O_NOFOLLOW` and `O_DIRECTORY`. A symlink swapped in
   after approval therefore returns an error instead of retargeting the write.
-- Non-Unix builds compile the same tool API and return
-  `ErrorKind::Unsupported` with an explanation that descriptor-anchored
-  no-follow operations are unavailable.
 
 ## Residual risks
 

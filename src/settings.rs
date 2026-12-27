@@ -207,13 +207,12 @@ pub fn load() -> Settings {
 
 impl Settings {
     /// Writes the settings as pretty JSON, creating the parent directory.
-    /// On Unix the file is created with mode 0600 because it holds an API key.
+    /// The file is created with mode 0600 because it holds an API key.
     pub fn save_to(&self, path: &Path) -> std::io::Result<()> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
 
-        #[cfg(unix)]
         let file = {
             use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
             let file = OpenOptions::new()
@@ -225,12 +224,6 @@ impl Settings {
             file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
             file
         };
-        #[cfg(not(unix))]
-        let file = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(path)?;
 
         serde_json::to_writer_pretty(file, self).map_err(std::io::Error::other)
     }
@@ -455,7 +448,6 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
-    #[cfg(unix)]
     #[test]
     fn save_repairs_permissions_on_existing_file() {
         use std::os::unix::fs::PermissionsExt;

@@ -7,7 +7,7 @@
 # See docs/SUPPLY-CHAIN.md for the wiring and the cosign alternative.
 #
 # Usage:
-#   scripts/release/sign.sh sign --key "$GPG_KEY_ID" dist/*.tar.gz dist/*.deb
+#   scripts/release/sign.sh sign --key "$GPG_KEY_ID" dist/*.deb
 #   scripts/release/sign.sh sign --key "$GPG_KEY_ID" --dir dist
 #   scripts/release/sign.sh verify --keyring release.gpg dist/*.asc
 set -euo pipefail

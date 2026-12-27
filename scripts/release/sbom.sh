@@ -9,8 +9,8 @@
 #
 # Usage:
 #   scripts/release/sbom.sh generate --artifact dist/repterm_0.8.0_amd64.deb
-#   scripts/release/sbom.sh generate --artifact dist/repterm-0.8.0.tar.gz \
-#     --output dist/repterm-0.8.0.tar.gz.sbom.json
+#   scripts/release/sbom.sh generate --artifact dist/repterm_0.8.0_amd64.deb \
+#     --output dist/repterm_0.8.0_amd64.deb.sbom.json
 #   scripts/release/sbom.sh generate --output dist/repterm.sbom.json
 set -euo pipefail
 export LC_ALL=C

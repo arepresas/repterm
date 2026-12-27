@@ -26,7 +26,6 @@ fn masked(wrapped: &str, home: &Path) -> bool {
     }
 }
 
-#[cfg(unix)]
 fn passwd_home() -> Option<PathBuf> {
     use std::ffi::CStr;
     use std::os::unix::ffi::OsStrExt;
@@ -58,11 +57,6 @@ fn passwd_home() -> Option<PathBuf> {
         let dir = unsafe { CStr::from_ptr(pwd.pw_dir) };
         return Some(PathBuf::from(std::ffi::OsStr::from_bytes(dir.to_bytes())));
     }
-}
-
-#[cfg(not(unix))]
-fn passwd_home() -> Option<PathBuf> {
-    None
 }
 
 #[test]

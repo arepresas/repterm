@@ -427,18 +427,6 @@ fn spawn_exec_process(
     Ok(ExecHandle { control, rx })
 }
 
-#[cfg(not(unix))]
-fn spawn_exec_process(
-    _shell: &str,
-    _cwd: &Path,
-    _wrapped: &str,
-    _tag: &str,
-    _environment: Option<&LoadedEnvironment>,
-    _timeout: Duration,
-) -> Result<ExecHandle, String> {
-    Err("Agent execute mode is not supported on this platform".to_owned())
-}
-
 #[cfg(unix)]
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum RawCapturePhase {

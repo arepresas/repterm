@@ -70,8 +70,6 @@ body:
       label: Operating system
       options:
         - Linux
-        - macOS
-        - Windows
         - Other
     validations:
       required: true
@@ -81,7 +79,7 @@ body:
     attributes:
       label: Host terminal emulator
       description: The terminal you launched repterm from, and its version.
-      placeholder: Ghostty 1.2.0 / Kitty 0.40 / iTerm2 3.5
+      placeholder: Ghostty 1.2.0 / Kitty 0.40
     validations:
       required: true
 

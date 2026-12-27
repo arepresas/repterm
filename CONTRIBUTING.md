@@ -273,4 +273,4 @@ Run the release readiness checks and follow the five-step runbook in [docs/RELEA
 
 While the version is below `1.0.0`, `feat` bumps minor, `fix` bumps patch, and a breaking change bumps minor. Only stable `vX.Y.Z` releases are published.
 
-Merging the Release PR makes the same workflow build Linux, macOS and Windows binaries and upload them, with `README`, `LICENSE` and `SHA256SUMS`, to the GitHub Release. It does not publish to crates.io.
+Merging the Release PR makes the same workflow build the Linux `amd64` Debian package and upload it, with its SBOM, signatures and `SHA256SUMS`, to the GitHub Release. It does not publish to crates.io.

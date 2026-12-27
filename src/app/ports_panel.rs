@@ -62,14 +62,6 @@ impl PortsState {
 
 impl App {
     pub(super) fn open_ports_panel(&mut self, ctx: &egui::Context) {
-        #[cfg(not(target_os = "linux"))]
-        {
-            self.ports.open = true;
-            self.ports.error =
-                Some("The listening ports panel is available only on Linux.".to_owned());
-            ctx.request_repaint();
-            return;
-        }
         self.palette.open = false;
         self.picker = None;
         self.history.palette.open = false;
@@ -101,10 +93,6 @@ impl App {
     }
 
     fn refresh_ports(&mut self, ctx: &egui::Context) {
-        if !cfg!(target_os = "linux") {
-            let _ = ctx;
-            return;
-        }
         if self.ports.loading {
             return;
         }
@@ -169,7 +157,7 @@ impl App {
             }
         }
 
-        if cfg!(target_os = "linux") && self.ports.open && super::window_active(ctx) {
+        if self.ports.open && super::window_active(ctx) {
             let due = self
                 .ports
                 .last_refresh

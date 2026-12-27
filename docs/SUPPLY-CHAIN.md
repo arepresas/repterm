@@ -70,10 +70,9 @@ existing checks after this PR is green:
 - `typos`
 - `markdownlint`
 
-Keep `fmt` and `clippy` Linux-only for speed. Run `build` on Linux, macOS, and
-Windows. `test` stays on Linux unless a platform-specific failure is found.
-Pin every new action by commit SHA before merging a snippet; the tags above are
-shown only for readability.
+Keep `fmt`, `clippy`, `build`, and `test` on Linux runners; Linux is the only
+supported platform. Pin every new action by commit SHA before merging a snippet;
+the tags above are shown only for readability.
 
 ### deny
 
@@ -192,16 +191,12 @@ for its setup time. Use this build matrix:
 
 ```yaml
   build:
-    name: build (${{ matrix.os }})
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
-    runs-on: ${{ matrix.os }}
+    name: build
+    runs-on: ubuntu-latest
 ```
 
-The target is p95 below 8 minutes with `fmt`/`clippy` on Linux only and
-`build` green on all three platforms.
+The target is p95 below 8 minutes with every job running on Linux and `build`
+green.
 
 ## SBOMs and signed assets
 
@@ -218,7 +213,7 @@ for artifact in dist/*; do
 done
 ```
 
-The result is `dist/<asset>.sbom.json` next to the archive or `.deb`. Sign every
+The result is `dist/<asset>.sbom.json` next to the `.deb`. Sign every
 asset and SBOM with a detached GPG `.asc` signature. Keep the private key in a
 repository secret, decode/import it only in the signing step, and never print
 it:
@@ -357,6 +352,6 @@ in the repository settings.
 - [ ] Release assets include `*.sbom.json` and `.asc` signatures.
 - [ ] The upload job verifies signatures and publishes a checksum that covers
       the SBOM files.
-- [ ] `build` runs on Linux, macOS, and Windows; CI p95 is below 8 minutes.
+- [ ] `build` runs on Linux only; CI p95 is below 8 minutes.
 - [ ] Audit issues contain the RUSTSEC ID, crate, CVSS, and fix command.
 - [ ] Dependabot patch updates auto-merge only after the required checks pass.

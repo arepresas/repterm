@@ -316,18 +316,12 @@ pub fn requires_fresh_approval(path: &Path) -> bool {
 /// A regular file with more than one hard link can alias a denied path (for
 /// example `~/.ssh/id_rsa`) under a harmless name inside the tab directory.
 /// The name-based denylist cannot see the alias, so reject multi-linked files.
-#[cfg(unix)]
 fn hardlinked_reason(path: &Path) -> Option<&'static str> {
     use std::os::unix::fs::MetadataExt;
     std::fs::metadata(path)
         .ok()
         .filter(|metadata| metadata.is_file() && metadata.nlink() > 1)
         .map(|_| "hard-linked files can alias protected paths and are always denied")
-}
-
-#[cfg(not(unix))]
-fn hardlinked_reason(_path: &Path) -> Option<&'static str> {
-    None
 }
 
 /// Applies the filesystem policy. Writes always prompt so the UI can show a
@@ -462,12 +456,9 @@ fn checked_metadata(file: &std::fs::File, error_prefix: &str) -> Result<std::fs:
     if !metadata.is_file() {
         return Err(format!("{error_prefix}: not a regular file"));
     }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        if metadata.nlink() > 1 {
-            return Err("hard-linked files can alias protected paths and are always denied".into());
-        }
+    use std::os::unix::fs::MetadataExt;
+    if metadata.nlink() > 1 {
+        return Err("hard-linked files can alias protected paths and are always denied".into());
     }
     Ok(metadata)
 }

@@ -1021,7 +1021,6 @@ fn read_bounded(mut reader: impl Read, limit: usize) -> Vec<u8> {
     output
 }
 
-#[cfg(unix)]
 fn kill_process_group(pid: u32) {
     // The child leads its own process group, so killing the group also stops
     // any helper shell or tool process that is keeping the output pipes open.
@@ -1029,9 +1028,6 @@ fn kill_process_group(pid: u32) {
         libc::kill(-(pid as i32), libc::SIGKILL);
     }
 }
-
-#[cfg(not(unix))]
-fn kill_process_group(_pid: u32) {}
 
 fn kill_process(child: &mut Child) {
     kill_process_group(child.id());

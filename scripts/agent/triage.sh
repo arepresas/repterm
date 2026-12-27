@@ -117,7 +117,7 @@ lock_issue() {
     fi
     age="$(gh_api "repos/${REPO}/git/commits/${existing}" --jq '.committer.date' 2>/dev/null || true)"
     # Fail closed when the host date cannot parse the ISO timestamp (for
-    # example macOS date without GNU coreutils) so triage never steals a lock.
+    # example a non-GNU date implementation without GNU coreutils) so triage never steals a lock.
     if [ -z "$age" ] || ! age_epoch="$(date -u -d "$age" +%s 2>/dev/null)"; then
       return 1
     fi

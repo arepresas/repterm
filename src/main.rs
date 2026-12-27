@@ -85,7 +85,6 @@ fn main() -> eframe::Result {
     options.viewport = options.viewport.with_icon(icon);
     // Release builds pick Vulkan first. On AMD Vega that corrupts text and
     // drops repaints. GL matches `WGPU_BACKEND=gl`, which renders correctly.
-    #[cfg(target_os = "linux")]
     prefer_gl_unless_overridden(&mut options);
 
     eframe::run_native(
@@ -109,8 +108,7 @@ fn print_usage() {
     );
 }
 
-/// Use GL on Linux unless `WGPU_BACKEND` already selects a backend.
-#[cfg(target_os = "linux")]
+/// Use GL unless `WGPU_BACKEND` already selects a backend.
 fn prefer_gl_unless_overridden(options: &mut eframe::NativeOptions) {
     if let eframe::egui_wgpu::WgpuSetup::CreateNew(setup) = &mut options.wgpu_options.wgpu_setup {
         setup.instance_descriptor.backends =

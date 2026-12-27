@@ -144,17 +144,11 @@ pub fn find_in_path(program: &str, path: Option<&OsStr>) -> Option<PathBuf> {
     None
 }
 
-#[cfg(unix)]
 fn is_executable(path: &Path) -> bool {
     use std::os::unix::fs::PermissionsExt;
     std::fs::metadata(path)
         .map(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
         .unwrap_or(false)
-}
-
-#[cfg(not(unix))]
-fn is_executable(path: &Path) -> bool {
-    path.is_file()
 }
 
 pub fn available_container_clis() -> Vec<ContainerCli> {

@@ -222,39 +222,21 @@ pub(super) fn event_dir_suffix() -> u64 {
 }
 
 pub(super) fn create_private_dir(dir: &Path) -> std::io::Result<()> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
-        let mut builder = std::fs::DirBuilder::new();
-        builder.mode(0o700);
-        builder.create(dir)?;
-        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
-    }
-    #[cfg(not(unix))]
-    {
-        std::fs::create_dir(dir)
-    }
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    let mut builder = std::fs::DirBuilder::new();
+    builder.mode(0o700);
+    builder.create(dir)?;
+    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
 }
 
 pub(super) fn create_private_event_file(path: &Path) -> std::io::Result<()> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-        let file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(path)?;
-        file.set_permissions(std::fs::Permissions::from_mode(0o600))
-    }
-    #[cfg(not(unix))]
-    {
-        std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(path)
-            .map(|_| ())
-    }
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)?;
+    file.set_permissions(std::fs::Permissions::from_mode(0o600))
 }
 
 const WRAPPER_FILES: [&str; 7] = [
@@ -343,14 +325,11 @@ pub(super) fn cleanup_hook_dir_name(name: &str) {
     if metadata.file_type().is_symlink() || !metadata.file_type().is_dir() {
         return;
     }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::{MetadataExt, PermissionsExt};
-        // SAFETY: geteuid has no preconditions and never fails.
-        let uid = unsafe { libc::geteuid() };
-        if metadata.uid() != uid || metadata.permissions().mode() & 0o777 != 0o700 {
-            return;
-        }
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    // SAFETY: geteuid has no preconditions and never fails.
+    let uid = unsafe { libc::geteuid() };
+    if metadata.uid() != uid || metadata.permissions().mode() & 0o777 != 0o700 {
+        return;
     }
     remove_wrapper_files(&dir);
     if let Ok(entries) = std::fs::read_dir(&dir) {

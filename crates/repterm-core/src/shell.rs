@@ -1,17 +1,9 @@
 use std::path::Path;
 
 pub fn resolve_shell(shell: Option<&str>) -> String {
-    #[cfg(windows)]
-    {
-        let _ = shell;
-        "cmd.exe".to_owned()
-    }
-    #[cfg(not(windows))]
-    {
-        match shell {
-            Some(value) if !value.trim().is_empty() => value.to_owned(),
-            _ => "/bin/sh".to_owned(),
-        }
+    match shell {
+        Some(value) if !value.trim().is_empty() => value.to_owned(),
+        _ => "/bin/sh".to_owned(),
     }
 }
 
@@ -24,15 +16,7 @@ pub fn shell_name(shell: &str) -> &str {
 /// shells stay disabled instead of injecting a script whose completion we
 /// cannot track. Prompt hooks still cover fish for command blocks.
 pub fn supports_exec_wrapper(shell: &str) -> bool {
-    #[cfg(windows)]
-    {
-        let _ = shell;
-        false
-    }
-    #[cfg(not(windows))]
-    {
-        matches!(shell_name(shell), "bash" | "zsh")
-    }
+    matches!(shell_name(shell), "bash" | "zsh")
 }
 
 /// zsh can enable this at spawn time, so no setup line is echoed into the terminal.
@@ -191,34 +175,24 @@ pub fn history_entry_text(text: &str) -> String {
 mod tests {
     use super::*;
 
-    #[cfg(not(windows))]
     #[test]
     fn uses_shell_when_present() {
         assert_eq!(resolve_shell(Some("/bin/bash")), "/bin/bash");
     }
 
-    #[cfg(not(windows))]
     #[test]
     fn empty_shell_falls_back() {
         assert_eq!(resolve_shell(Some("")), "/bin/sh");
     }
 
-    #[cfg(not(windows))]
     #[test]
     fn whitespace_shell_falls_back() {
         assert_eq!(resolve_shell(Some("   ")), "/bin/sh");
     }
 
-    #[cfg(not(windows))]
     #[test]
     fn missing_shell_falls_back() {
         assert_eq!(resolve_shell(None), "/bin/sh");
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn ignores_shell_on_windows() {
-        assert_eq!(resolve_shell(Some("/usr/bin/bash")), "cmd.exe");
     }
 
     #[test]
@@ -277,15 +251,11 @@ mod tests {
 
     #[test]
     fn exec_wrapper_shells_have_prompt_hooks() {
-        #[cfg(not(windows))]
         assert!(supports_exec_wrapper("/bin/bash"));
-        #[cfg(not(windows))]
         assert!(supports_exec_wrapper("/bin/zsh"));
         assert!(!supports_exec_wrapper("/bin/sh"));
         assert!(!supports_exec_wrapper("/bin/dash"));
         assert!(!supports_exec_wrapper("/usr/bin/fish"));
-        #[cfg(windows)]
-        assert!(!supports_exec_wrapper("cmd.exe"));
     }
 
     #[test]

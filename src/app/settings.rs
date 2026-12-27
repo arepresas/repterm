@@ -414,12 +414,12 @@ impl App {
                         .desired_width(f32::INFINITY)
                         .hint_text("ls\nmake test"),
                 );
-                ui.checkbox(&mut form.agent_sandbox, "Require kernel sandbox (Linux)")
+                ui.checkbox(&mut form.agent_sandbox, "Require kernel sandbox")
                     .on_hover_text(
                         "Run agent commands inside Bubblewrap. Writes are limited to the active tab directory; home is hidden, the environment is cleared, and network is blocked unless allowed below. If Bubblewrap is unavailable the command does not run.",
                     );
                 ui.weak(
-                    "Uses bwrap from PATH. Unsupported on non-Linux hosts; required commands then fail closed.",
+                    "Uses bwrap from PATH. Required commands fail closed when Bubblewrap is unavailable.",
                 );
                 ui.add_enabled_ui(form.agent_sandbox, |ui| {
                     ui.checkbox(
@@ -477,22 +477,11 @@ impl App {
                         });
                 });
 
-                ui.weak(notifications::settings_note_for_current_platform());
-                if notifications::DESKTOP_NOTIFICATIONS_SUPPORTED {
-                    ui.checkbox(
-                        &mut form.focus_on_notification_click,
-                        "Focus terminal on notification click",
-                    );
-                } else {
-                    ui.add_enabled(
-                        false,
-                        egui::Checkbox::new(
-                            &mut form.focus_on_notification_click,
-                            "Focus terminal on notification click",
-                        ),
-                    )
-                    .on_disabled_hover_text("Desktop notifications are Linux-only on this build.");
-                }
+                ui.weak(notifications::settings_note());
+                ui.checkbox(
+                    &mut form.focus_on_notification_click,
+                    "Focus terminal on notification click",
+                );
 
                 ui.checkbox(&mut form.history_suggestions, "Local history suggestions")
                     .on_hover_text(
@@ -559,7 +548,7 @@ impl App {
 
                 ui.separator();
                 ui.label("Clickable links");
-                ui.checkbox(&mut form.links_enabled, "Enable Ctrl/Cmd+Click links")
+                ui.checkbox(&mut form.links_enabled, "Enable Ctrl+Click links")
                     .on_hover_text(
                         "Linkifies file:line locations, URLs and #issue references in scrollback. Hover shows the target.",
                     );

@@ -237,25 +237,11 @@ fn find_osc_end(bytes: &[u8]) -> Option<(usize, usize)> {
     None
 }
 
-/// Desktop notifications are implemented only on Linux through XDG/zbus
-/// (`notify-rust`). Other targets still update tab badges but never pretend a
-/// desktop notification was delivered.
-pub const DESKTOP_NOTIFICATIONS_SUPPORTED: bool = cfg!(target_os = "linux");
-
-/// Settings text describing the desktop-notification contract for a platform.
-pub fn settings_note(supported: bool) -> &'static str {
-    if supported {
-        "Desktop notifications and tab badges for commands that finish in the background."
-    } else {
-        "Tab badges work on this platform; desktop notifications are Linux-only and are not sent here."
-    }
+/// Settings text describing the desktop-notification contract.
+pub fn settings_note() -> &'static str {
+    "Desktop notifications and tab badges for commands that finish in the background."
 }
 
-pub fn settings_note_for_current_platform() -> &'static str {
-    settings_note(DESKTOP_NOTIFICATIONS_SUPPORTED)
-}
-
-#[cfg(target_os = "linux")]
 pub fn show(
     task: TaskFinished,
     detail: Option<String>,
@@ -290,35 +276,13 @@ pub fn show(
     });
 }
 
-#[cfg(not(target_os = "linux"))]
-pub fn show(
-    task: TaskFinished,
-    detail: Option<String>,
-    _focus_on_click: bool,
-    _focus_tx: std::sync::mpsc::Sender<u64>,
-) {
-    // macOS and Windows degrade gracefully: the tab badge is still updated by
-    // the UI, but no desktop notification is sent or reported as delivered.
-    log::debug!(
-        "desktop notifications are unsupported on this platform; skipping {} ({})",
-        task.title(),
-        task.body(detail.as_deref())
-    );
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn settings_note_describes_supported_and_unsupported_platforms() {
-        assert!(settings_note(true).contains("Desktop notifications"));
-        assert!(settings_note(false).contains("Linux-only"));
-        assert!(settings_note(false).contains("Tab badges work"));
-        assert_eq!(
-            settings_note_for_current_platform(),
-            settings_note(cfg!(target_os = "linux"))
-        );
+    fn settings_note_describes_desktop_notifications() {
+        assert!(settings_note().contains("Desktop notifications"));
     }
 
     #[test]

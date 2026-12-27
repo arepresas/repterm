@@ -26,7 +26,7 @@ contains() {
   esac
 }
 
-# BSD/macOS sed needs a backup suffix for -i; edit through a temp file instead.
+# BSD sed needs a backup suffix for -i; edit through a temp file instead.
 sed_i() {
   local script="$1"
   local file="$2"

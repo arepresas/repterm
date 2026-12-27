@@ -1,8 +1,8 @@
 # Releasing repterm
 
 Repterm releases are driven by `release-please` from `main`. This runbook is the
-human gate between the Release PR and the published `.deb`, archives, and
-`SHA256SUMS`. The helper is
+human gate between the Release PR and the published `.deb`, SBOM, signatures,
+and `SHA256SUMS`. The helper is
 [`scripts/release/release-check.sh`](../scripts/release/release-check.sh); it
 never merges, tags, or publishes anything.
 
@@ -46,10 +46,10 @@ scripts/release/release-check.sh notes --base-ref v<previous> --version <X.Y.Z>
 ```
 
 The draft has `Highlights`, `Breaking`, `Platform support`, and `Upgrade steps`
-sections. The `Platform support` section repeats the Linux-first platform
-policy from [README.md](../README.md#platform-support) in every release note,
-including that macOS and Windows are build-only targets and which features are
-Linux-only. In CI the `publish` command posts the same draft as a PR comment. A
+sections. The `Platform support` section repeats the Linux-only platform policy
+from [README.md](../README.md#platform-support) in every release note,
+including the supported platform and Debian `.deb` artifact. In CI the `publish`
+command posts the same draft as a PR comment. A
 human reviews it and copies the approved text into the GitHub Release body;
 nothing is generated on the published release automatically.
 
@@ -100,15 +100,15 @@ generate the SBOM; once the job in
 
 A human merges the Release PR (for example the GitHub **Merge pull request**
 button). It is never auto-merged. Merging makes `release-please` create the tag
-and GitHub Release, and `release.yml` builds and uploads the Linux, macOS, and
-Windows artifacts plus `SHA256SUMS`.
+and GitHub Release, and `release.yml` builds and uploads the Linux `amd64`
+`.deb` artifact, its SBOM and signatures, plus `SHA256SUMS`.
 
 ### 5. Verify the published release
 
 Confirm the GitHub Release has the expected version, the human-approved notes,
-the `.deb` (with its SBOM and `.asc` signature), the platform archives, the
-SBOM/signature files for each asset, and the aggregate `SHA256SUMS`. Verify the signatures
-with the published key, then download the Linux `.deb` and run:
+the `.deb` (with its SBOM and `.asc` signature), and the aggregate
+`SHA256SUMS`. Verify the signatures with the published key, then download the
+Linux `.deb` and run:
 
 ```bash
 sudo apt install ./repterm_<X.Y.Z>_amd64.deb
@@ -203,7 +203,6 @@ exist until after the Release PR is merged. Add it to the Linux package job in
 
 ```yaml
       - name: Release smoke
-        if: matrix.os == 'ubuntu-22.04'
         shell: bash
         env:
           RELEASE_VERSION: ${{ needs.release-please.outputs.version }}
@@ -211,7 +210,7 @@ exist until after the Release PR is merged. Add it to the Linux package job in
           set -euo pipefail
           scripts/release/release-check.sh smoke \
             --version "$RELEASE_VERSION" \
-            --binary "target/${{ matrix.target }}/release/repterm" \
+            --binary "target/x86_64-unknown-linux-gnu/release/repterm" \
             --deb "dist/repterm_${RELEASE_VERSION}_amd64.deb" \
             --sums "dist/repterm_${RELEASE_VERSION}_amd64.deb.sha256" \
             --container
