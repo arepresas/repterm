@@ -76,12 +76,8 @@ jobs:
           overwrite: true
 
   build:
-    name: build (${{ matrix.os }})
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
-    runs-on: ${{ matrix.os }}
+    name: build
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -89,16 +85,21 @@ jobs:
       - uses: ./.github/actions/setup
       - run: cargo build
         shell: bash
-
-  build-required:
-    name: build
-    needs: [build]
-    if: always()
-    runs-on: ubuntu-latest
-    steps:
-      - name: Require all matrix builds
-        if: needs.build.result != 'success'
-        run: exit 1
+      - name: Build and inspect the Debian package
+        shell: bash
+        run: |
+          version=$(target/debug/repterm --version)
+          version=${version#repterm }
+          strip --strip-debug -o "$RUNNER_TEMP/repterm" target/debug/repterm
+          scripts/release/build-deb.sh "$version" "$RUNNER_TEMP/repterm" "$RUNNER_TEMP/deb"
+          deb="$RUNNER_TEMP/deb/repterm_${version}_amd64.deb"
+          test "$(dpkg-deb --field "$deb" Architecture)" = amd64
+          depends=$(dpkg-deb --field "$deb" Depends)
+          for dependency in libxkbcommon-x11-0 xdg-utils; do
+            grep -E "(^|, )$dependency(,|$)" <<< "$depends"
+          done
+          scripts/release/release-check.sh smoke --version "$version" \
+            --binary "$RUNNER_TEMP/repterm" --deb "$deb" --sums "$deb.sha256" --allow-missing-sbom
 
   actionlint:
     name: actionlint

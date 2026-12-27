@@ -18,30 +18,22 @@ impl App {
             self.search.close();
         }
         self.containers.open = true;
-        #[cfg(not(target_os = "linux"))]
+        self.containers.unavailable = None;
+        self.detect_tooling();
+        if self.containers.selected_cli.is_some()
+            && self.containers.containers.is_empty()
+            && !self.containers.containers_loading
         {
-            self.containers.unavailable =
-                Some("The container and Kubernetes panel is available only on Linux.".to_owned());
+            self.refresh_containers(ctx);
+        } else if self.containers.selected_cli.is_none() {
+            self.containers.containers_error =
+                containers::missing_container_tools_message(&self.containers.available_clis);
         }
-        #[cfg(target_os = "linux")]
+        if self.containers.tab == ContainerTab::Kubernetes
+            && !self.containers.kube_checked
+            && !self.containers.kube_loading
         {
-            self.containers.unavailable = None;
-            self.detect_tooling();
-            if self.containers.selected_cli.is_some()
-                && self.containers.containers.is_empty()
-                && !self.containers.containers_loading
-            {
-                self.refresh_containers(ctx);
-            } else if self.containers.selected_cli.is_none() {
-                self.containers.containers_error =
-                    containers::missing_container_tools_message(&self.containers.available_clis);
-            }
-            if self.containers.tab == ContainerTab::Kubernetes
-                && !self.containers.kube_checked
-                && !self.containers.kube_loading
-            {
-                self.refresh_kube(ctx);
-            }
+            self.refresh_kube(ctx);
         }
         ctx.request_repaint();
     }

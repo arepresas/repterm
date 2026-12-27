@@ -1,8 +1,8 @@
 # Releasing repterm
 
 Repterm releases are driven by `release-please` from `main`. This runbook is the
-human gate between the Release PR and the published `.deb`, archives, and
-`SHA256SUMS`. The helper is
+human gate between the Release PR and the published `.deb`, SBOM, signatures,
+and `SHA256SUMS`. The helper is
 [`scripts/release/release-check.sh`](../scripts/release/release-check.sh); it
 never merges, tags, or publishes anything.
 
@@ -46,10 +46,10 @@ scripts/release/release-check.sh notes --base-ref v<previous> --version <X.Y.Z>
 ```
 
 The draft has `Highlights`, `Breaking`, `Platform support`, and `Upgrade steps`
-sections. The `Platform support` section repeats the Linux-first platform
-policy from [README.md](../README.md#platform-support) in every release note,
-including that macOS and Windows are build-only targets and which features are
-Linux-only. In CI the `publish` command posts the same draft as a PR comment. A
+sections. The `Platform support` section repeats the Linux-only platform policy
+from [README.md](../README.md#platform-support) in every release note,
+including the supported platform and Debian `.deb` artifact. In CI the `publish`
+command posts the same draft as a PR comment. A
 human reviews it and copies the approved text into the GitHub Release body;
 nothing is generated on the published release automatically.
 
@@ -100,15 +100,15 @@ generate the SBOM; once the job in
 
 A human merges the Release PR (for example the GitHub **Merge pull request**
 button). It is never auto-merged. Merging makes `release-please` create the tag
-and GitHub Release, and `release.yml` builds and uploads the Linux, macOS, and
-Windows artifacts plus `SHA256SUMS`.
+and GitHub Release, and `release.yml` builds and uploads the Linux `amd64`
+`.deb` artifact, its SBOM and signatures, plus `SHA256SUMS`.
 
 ### 5. Verify the published release
 
 Confirm the GitHub Release has the expected version, the human-approved notes,
-the `.deb` (with its SBOM and `.asc` signature), the platform archives, the
-SBOM/signature files for each asset, and the aggregate `SHA256SUMS`. Verify the signatures
-with the published key, then download the Linux `.deb` and run:
+the `.deb` (with its SBOM and `.asc` signature), and the aggregate
+`SHA256SUMS`. Verify the signatures with the published key, then download the
+Linux `.deb` and run:
 
 ```bash
 sudo apt install ./repterm_<X.Y.Z>_amd64.deb
@@ -196,28 +196,11 @@ are excluded; the helper also validates the title itself. If release-please
 changes the title, the job skips, so run the step 1 check manually before
 merging.
 
-The `.deb` smoke belongs in the release workflow because the package does not
-exist until after the Release PR is merged. Add it to the Linux package job in
-`release.yml` after the SBOM and signing steps in
-[docs/SUPPLY-CHAIN.md](SUPPLY-CHAIN.md):
-
-```yaml
-      - name: Release smoke
-        if: matrix.os == 'ubuntu-22.04'
-        shell: bash
-        env:
-          RELEASE_VERSION: ${{ needs.release-please.outputs.version }}
-        run: |
-          set -euo pipefail
-          scripts/release/release-check.sh smoke \
-            --version "$RELEASE_VERSION" \
-            --binary "target/${{ matrix.target }}/release/repterm" \
-            --deb "dist/repterm_${RELEASE_VERSION}_amd64.deb" \
-            --sums "dist/repterm_${RELEASE_VERSION}_amd64.deb.sha256" \
-            --container
-```
-
-If the SBOM is produced by a separate job, pass `--sbom PATH` instead of relying
-on discovery. Keep the full `SHA256SUMS` verification in the `upload` job,
-because the aggregate file is built after all platform packages are downloaded.
+PR CI and the release workflow both build the package with
+`scripts/release/build-deb.sh`. PR CI checks the package metadata and payload.
+Before upload, the release workflow checks the actual release binary, the
+package's checksum and SBOM, and installs the package in an Ubuntu 22.04
+container to run `repterm --help`. This is a CLI smoke test, not a GUI test.
+The `upload` job generates `SHA256SUMS` after downloading the package and its
+sidecars.
 Keep `cargo audit` in the existing audit workflow and as a local gate in step 3.

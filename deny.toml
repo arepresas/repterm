@@ -13,14 +13,20 @@ db-urls = ["https://github.com/RustSec/advisory-db"]
 # dependency refresh fixes them without blocking an unrelated PR. Flip to
 # "deny" once `cargo update` resolves the yanked entries.
 yanked = "warn"
-# Keep the same exceptions as .cargo/audit.toml so `cargo audit` and
-# `cargo deny` do not disagree. Each entry is an unmaintained transitive crate
-# with no patched release; remove it when the parent dependency upgrades.
+# Keep the same advisory IDs as .cargo/audit.toml. Entries are for transitive
+# crates with no fix available for the versions our dependencies require.
+# Remove an entry when its parent dependency upgrades.
 ignore = [
   "RUSTSEC-2026-0370", # zvariant: unmaintained, no patched release
   "RUSTSEC-2026-0371", # zvariant_derive: unmaintained, no patched release
   "RUSTSEC-2026-0372", # zbus_names: unmaintained, no patched release
   "RUSTSEC-2026-0192", # ttf-parser: unmaintained, no patched release
+  # zbus 5 arrives through eframe -> egui-winit -> accesskit_winit ->
+  # accesskit_unix/atspi; the latest atspi and accesskit releases still require
+  # zbus 5 and there is no patched zbus 5 release (fixed in zbus 6.9.0).
+  # notify-rust's zbus 6 is updated to 6.9.0; remove this once the
+  # accessibility stack supports zbus 6.
+  { id = "RUSTSEC-2026-0724", allow = ["accesskit_unix", "atspi-common", "atspi-proxies"] },
 ]
 
 [bans]

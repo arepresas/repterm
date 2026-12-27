@@ -129,14 +129,6 @@ impl SystemState {
 
 impl App {
     pub(super) fn open_system_panel(&mut self, ctx: &egui::Context) {
-        #[cfg(not(target_os = "linux"))]
-        {
-            self.system.open = false;
-            self.system.tab = SystemTab::Processes;
-            self.system.process_error =
-                Some("The Linux process panel is available only on Linux.".to_owned());
-            return;
-        }
         self.palette.open = false;
         self.picker = None;
         self.history.palette.open = false;

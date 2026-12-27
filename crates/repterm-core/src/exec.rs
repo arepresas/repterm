@@ -786,14 +786,10 @@ fn append_audit(event: serde_json::Value) {
     if std::fs::create_dir_all(parent).is_err() {
         return;
     }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
-    }
+    use std::os::unix::fs::PermissionsExt;
+    let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
     let mut line = event.to_string();
     line.push('\n');
-    #[cfg(unix)]
     let file = {
         use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
         let file = std::fs::OpenOptions::new()
@@ -806,11 +802,6 @@ fn append_audit(event: serde_json::Value) {
         }
         file
     };
-    #[cfg(not(unix))]
-    let file = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&path);
     if let Ok(mut file) = file {
         use std::io::Write;
         let _ = file.write_all(line.as_bytes());

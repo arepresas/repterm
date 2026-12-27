@@ -2,7 +2,7 @@
 //!
 //! Scanning is deliberately conservative. Only HTTP(S), GitHub, `file://` and
 //! `path:line[:col]` targets are recognized, and the link is opened only after
-//! an explicit Ctrl/Cmd+Click. `file://` targets are handed to the editor, not
+//! an explicit Ctrl+Click. `file://` targets are handed to the editor, not
 //! to a URL handler, so repterm never launches an arbitrary non-HTTP scheme.
 
 use regex::Regex;
@@ -48,7 +48,7 @@ pub struct Link {
 impl Link {
     pub fn tooltip(&self) -> String {
         match &self.target {
-            Target::Url(url) => format!("Open {url}\nCtrl/Cmd+Click"),
+            Target::Url(url) => format!("Open {url}\nCtrl+Click"),
             Target::File { path, line, column } => {
                 let mut location = path.display().to_string();
                 if let Some(line) = line {
@@ -57,9 +57,9 @@ impl Link {
                         location.push_str(&format!(":{column}"));
                     }
                 }
-                format!("Open {location}\nCtrl/Cmd+Click")
+                format!("Open {location}\nCtrl+Click")
             }
-            Target::Issue(number) => format!("Open #{number} with gh\nCtrl/Cmd+Click"),
+            Target::Issue(number) => format!("Open #{number} with gh\nCtrl+Click"),
         }
     }
 }
@@ -126,13 +126,14 @@ pub fn find_links(line: &str, in_git_repo: bool) -> Vec<Link> {
         }
     }
 
-    for captures in spaced_file_regex().captures_iter(line) {
-        push_file_capture(&mut links, line, &captures);
+    // Skip entire drive-prefixed locations before looking for local paths.
+    // Otherwise a filename after a space in that location can match on its own.
+    let mut local_start = 0;
+    for drive_location in drive_location_regex().find_iter(line) {
+        push_local_file_links(&mut links, line, local_start..drive_location.start());
+        local_start = drive_location.end();
     }
-
-    for captures in file_regex().captures_iter(line) {
-        push_file_capture(&mut links, line, &captures);
-    }
+    push_local_file_links(&mut links, line, local_start..line.len());
 
     if in_git_repo {
         for found in issue_regex().find_iter(line) {
@@ -297,7 +298,7 @@ fn valid_file_path(path: &str, start: usize, line: &str) -> bool {
             return false;
         }
     }
-    if path.contains('/') || path.contains('\\') {
+    if path.contains('/') {
         return true;
     }
     let extension = path.rsplit_once('.').map(|(_, extension)| extension);
@@ -356,15 +357,6 @@ fn open_file(path: &Path, line: Option<u32>, column: Option<u32>, editor_command
         return true;
     }
 
-    #[cfg(target_os = "macos")]
-    let mut opener = Command::new("open");
-    #[cfg(target_os = "windows")]
-    let mut opener = {
-        let mut command = Command::new("rundll32");
-        command.arg("url.dll,FileProtocolHandler");
-        command
-    };
-    #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
     let mut opener = Command::new("xdg-open");
     opener.arg(path);
     spawn_detached(&mut opener)
@@ -388,7 +380,7 @@ fn run_editor(command: &str, path: &Path, line: Option<u32>, column: Option<u32>
 
 fn is_terminal_editor(program: &str, arguments: &[String]) -> bool {
     let name = program
-        .rsplit(['/', '\\'])
+        .rsplit('/')
         .next()
         .unwrap_or(program)
         .to_ascii_lowercase();
@@ -429,22 +421,15 @@ fn spawn_terminal_editor(program: &str, arguments: &[String]) -> bool {
 }
 
 fn terminal_editors() -> &'static [(&'static str, &'static [&'static str])] {
-    #[cfg(windows)]
-    {
-        &[("wt", &["-w", "0", "new-tab", "--"])]
-    }
-    #[cfg(not(windows))]
-    {
-        &[
-            ("alacritty", &["-e"]),
-            ("kitty", &["-e"]),
-            ("wezterm", &["start", "--"]),
-            ("gnome-terminal", &["--"]),
-            ("konsole", &["-e"]),
-            ("xfce4-terminal", &["-e"]),
-            ("xterm", &["-e"]),
-        ]
-    }
+    &[
+        ("alacritty", &["-e"]),
+        ("kitty", &["-e"]),
+        ("wezterm", &["start", "--"]),
+        ("gnome-terminal", &["--"]),
+        ("konsole", &["-e"]),
+        ("xfce4-terminal", &["-e"]),
+        ("xterm", &["-e"]),
+    ]
 }
 
 fn editor_arguments(
@@ -579,30 +564,52 @@ fn file_regex() -> &'static Regex {
     static REGEX: OnceLock<Regex> = OnceLock::new();
     REGEX.get_or_init(|| {
         Regex::new(
-            r#"(?P<path>(?:\.{1,2}[/\\]|[/\\]|[A-Za-z]:[/\\])?(?:[A-Za-z0-9_.@+\-]+[/\\])*[A-Za-z0-9_.@+\-]+\.[A-Za-z0-9_+\-]+):(?P<line>\d+)(?::(?P<col>\d+))?"#,
+            r#"(?P<path>(?:\.{1,2}/|/)?(?:[A-Za-z0-9_.@+\\\-]+/)*[A-Za-z0-9_.@+\\\-]+\.[A-Za-z0-9_+\-]+):(?P<line>\d+)(?::(?P<col>\d+))?"#,
         )
         .expect("valid file location regex")
     })
 }
 
-/// Absolute or explicit relative paths that may contain spaces or Windows
-/// separators. The short `file_regex` stays conservative so ordinary words are
-/// not swallowed into a path.
+/// Absolute or explicit relative paths that may contain spaces. The short
+/// `file_regex` stays conservative so ordinary words are not swallowed into a
+/// path.
 fn spaced_file_regex() -> &'static Regex {
     static REGEX: OnceLock<Regex> = OnceLock::new();
     REGEX.get_or_init(|| {
         Regex::new(
-            r#"(?P<path>(?:\.{1,2}[/\\]|[/\\]|[A-Za-z]:[/\\])(?:[^:\r\n"']*?[/\\])[^:\r\n"'/\\]+\.[A-Za-z0-9_+\-]+):(?P<line>\d+)(?::(?P<col>\d+))?"#,
+            r#"(?P<path>(?:\.{1,2}/|/)(?:[^:\r\n"']*?/)[^:\r\n"'/]+\.[A-Za-z0-9_+\-]+):(?P<line>\d+)(?::(?P<col>\d+))?"#,
         )
         .expect("valid spaced file location regex")
     })
 }
 
-fn push_file_capture(links: &mut Vec<Link>, line: &str, captures: &regex::Captures<'_>) {
+fn drive_location_regex() -> &'static Regex {
+    static REGEX: OnceLock<Regex> = OnceLock::new();
+    REGEX.get_or_init(|| {
+        Regex::new(r#"\b[A-Za-z]:[/\\][^:\r\n"']*?\.[A-Za-z0-9_+\-]+:\d+(?::\d+)?"#)
+            .expect("valid drive location regex")
+    })
+}
+
+fn push_local_file_links(links: &mut Vec<Link>, line: &str, range: std::ops::Range<usize>) {
+    for regex in [spaced_file_regex(), file_regex()] {
+        for captures in regex.captures_iter(&line[range.clone()]) {
+            push_file_capture(links, line, range.start, &captures);
+        }
+    }
+}
+
+fn push_file_capture(
+    links: &mut Vec<Link>,
+    line: &str,
+    offset: usize,
+    captures: &regex::Captures<'_>,
+) {
     let Some(path) = captures.name("path") else {
         return;
     };
-    if !valid_file_path(path.as_str(), path.start(), line) {
+    let start = offset + path.start();
+    if !valid_file_path(path.as_str(), start, line) {
         return;
     }
     let number = captures
@@ -614,8 +621,11 @@ fn push_file_capture(links: &mut Vec<Link>, line: &str, captures: &regex::Captur
     push_unique(
         links,
         Link {
-            start: char_index(line, path.start()),
-            end: char_index(line, captures.get(0).map_or(path.end(), |m| m.end())),
+            start: char_index(line, start),
+            end: char_index(
+                line,
+                offset + captures.get(0).map_or(path.end(), |m| m.end()),
+            ),
             target: Target::File {
                 path: PathBuf::from(path.as_str()),
                 line: number,
@@ -657,7 +667,7 @@ mod tests {
     }
 
     #[test]
-    fn finds_paths_with_spaces_and_windows_separators() {
+    fn finds_paths_with_spaces() {
         let line = "panicked at /tmp/My Project/src/main.rs:12:3";
         let links = find_links(line, false);
         assert_eq!(links.len(), 1);
@@ -669,13 +679,40 @@ mod tests {
             &line[links[0].start..links[0].end],
             "/tmp/My Project/src/main.rs:12:3"
         );
+    }
 
-        let windows = find_links(r"error at C:\src\My Project\main.rs:8", false);
-        assert_eq!(windows.len(), 1);
-        assert_eq!(
-            windows[0].target,
-            file_link(r"C:\src\My Project\main.rs", Some(8), None)
-        );
+    #[test]
+    fn preserves_literal_backslashes_in_linux_paths() {
+        for path in [r"src/my\main.rs", r"/tmp/My Project/my\main.rs"] {
+            let location = format!("{path}:12");
+            let line = format!("error at {location}");
+            let links = find_links(&line, false);
+            assert_eq!(links.len(), 1, "{line}");
+            assert_eq!(&line[links[0].start..links[0].end], location);
+            assert_eq!(links[0].target, file_link(path, Some(12), None));
+        }
+    }
+
+    #[test]
+    fn does_not_link_drive_paths_or_their_suffixes() {
+        for path in [
+            r"C:\src\main.rs",
+            r"C:\My Project\main.rs",
+            "C:/My Project/main.rs",
+            "C:/main.rs",
+        ] {
+            let line = format!("error at {path}:12");
+            assert!(find_links(&line, false).is_empty(), "{line}");
+        }
+    }
+
+    #[test]
+    fn still_links_linux_paths_around_a_drive_location() {
+        let line = r"src/first.rs:1 C:\My Project\main.rs:12 src/last.rs:2";
+        let links = find_links(line, false);
+        assert_eq!(links.len(), 2);
+        assert_eq!(&line[links[0].start..links[0].end], "src/first.rs:1");
+        assert_eq!(&line[links[1].start..links[1].end], "src/last.rs:2");
     }
 
     #[test]

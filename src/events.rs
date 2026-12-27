@@ -36,7 +36,6 @@ pub fn classify(event: &PtyEvent) -> Action {
 mod tests {
     use super::*;
 
-    #[cfg(unix)]
     fn exit_status(code: i32) -> std::process::ExitStatus {
         std::os::unix::process::ExitStatusExt::from_raw(code)
     }
@@ -109,7 +108,6 @@ mod tests {
         assert!(matches!(classify(&event), Action::RespondSize(_)));
     }
 
-    #[cfg(unix)]
     #[test]
     fn child_exit_is_forwarded() {
         assert!(matches!(

@@ -127,7 +127,7 @@ impl std::fmt::Display for LiveSessionError {
         match self {
             Self::Unsupported => write!(
                 f,
-                "live sessions are supported on Unix hosts with tmux installed"
+                "live sessions are supported on Linux with tmux installed"
             ),
             Self::TmuxNotFound => write!(
                 f,
@@ -203,33 +203,26 @@ impl LiveSessionHost {
     /// Detects tmux from an absolute PATH entry and uses `XDG_RUNTIME_DIR` (or
     /// the temporary directory) as the base for the private runtime directory.
     pub fn detect() -> Result<Self, LiveSessionError> {
-        #[cfg(not(unix))]
-        {
-            return Err(LiveSessionError::Unsupported);
-        }
-        #[cfg(unix)]
-        {
-            let uid = current_uid()?;
-            let tmux = find_tmux_in(std::env::var_os("PATH").as_deref())
-                .ok_or(LiveSessionError::TmuxNotFound)?;
-            let base = std::env::var_os("XDG_RUNTIME_DIR")
-                .map(PathBuf::from)
-                .filter(|path| path.is_absolute() && !path.as_os_str().is_empty())
-                .unwrap_or_else(|| {
-                    let temp = std::env::temp_dir();
-                    if temp.is_absolute() {
-                        temp
-                    } else {
-                        PathBuf::from("/tmp")
-                    }
-                });
-            Ok(Self {
-                tmux,
-                runtime_base: base,
-                uid,
-                socket: socket_name(uid),
-            })
-        }
+        let uid = current_uid()?;
+        let tmux = find_tmux_in(std::env::var_os("PATH").as_deref())
+            .ok_or(LiveSessionError::TmuxNotFound)?;
+        let base = std::env::var_os("XDG_RUNTIME_DIR")
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute() && !path.as_os_str().is_empty())
+            .unwrap_or_else(|| {
+                let temp = std::env::temp_dir();
+                if temp.is_absolute() {
+                    temp
+                } else {
+                    PathBuf::from("/tmp")
+                }
+            });
+        Ok(Self {
+            tmux,
+            runtime_base: base,
+            uid,
+            socket: socket_name(uid),
+        })
     }
 
     /// Builds a host with an explicit tmux binary, runtime base and uid. Used
@@ -290,39 +283,31 @@ impl LiveSessionHost {
     }
 
     fn harden_existing_socket(&self) -> Result<bool, LiveSessionError> {
-        #[cfg(not(unix))]
-        {
-            let _ = &self.tmux;
-            return Err(LiveSessionError::Unsupported);
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let path = self.socket_path();
-            let metadata = match std::fs::symlink_metadata(&path) {
-                Ok(metadata) => metadata,
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-                Err(error) => {
-                    return Err(LiveSessionError::UnsafeRuntime(format!(
-                        "cannot inspect socket {}: {error}",
-                        path.display()
-                    )))
-                }
-            };
-            validate_socket_metadata(&path, &metadata, self.uid)?;
-            let mode = std::os::unix::fs::PermissionsExt::mode(&metadata.permissions()) & 0o777;
-            if mode != 0o600 {
-                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).map_err(
-                    |error| {
-                        LiveSessionError::UnsafeRuntime(format!(
-                            "cannot restrict socket {}: {error}",
-                            path.display()
-                        ))
-                    },
-                )?;
+        use std::os::unix::fs::PermissionsExt;
+        let path = self.socket_path();
+        let metadata = match std::fs::symlink_metadata(&path) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(error) => {
+                return Err(LiveSessionError::UnsafeRuntime(format!(
+                    "cannot inspect socket {}: {error}",
+                    path.display()
+                )))
             }
-            Ok(true)
+        };
+        validate_socket_metadata(&path, &metadata, self.uid)?;
+        let mode = std::os::unix::fs::PermissionsExt::mode(&metadata.permissions()) & 0o777;
+        if mode != 0o600 {
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).map_err(
+                |error| {
+                    LiveSessionError::UnsafeRuntime(format!(
+                        "cannot restrict socket {}: {error}",
+                        path.display()
+                    ))
+                },
+            )?;
         }
+        Ok(true)
     }
 
     /// Probes an existing saved session. A missing socket or a dead server is
@@ -484,14 +469,10 @@ impl LiveSessionHost {
                 session.name,
                 std::process::id()
             ));
-            #[cfg_attr(not(unix), allow(unused_mut))]
             let mut options = std::fs::OpenOptions::new();
             options.write(true).create_new(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                options.mode(0o600);
-            }
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
             let mut file = match options.open(&path) {
                 Ok(file) => file,
                 Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
@@ -501,16 +482,13 @@ impl LiveSessionHost {
                     )))
                 }
             };
-            #[cfg(unix)]
-            {
-                use std::fs::Permissions;
-                use std::os::unix::fs::PermissionsExt;
-                if let Err(error) = file.set_permissions(Permissions::from_mode(0o600)) {
-                    let _ = std::fs::remove_file(&path);
-                    return Err(LiveSessionError::CommandFailed(format!(
-                        "could not restrict live session environment file: {error}"
-                    )));
-                }
+            use std::fs::Permissions;
+            use std::os::unix::fs::PermissionsExt;
+            if let Err(error) = file.set_permissions(Permissions::from_mode(0o600)) {
+                let _ = std::fs::remove_file(&path);
+                return Err(LiveSessionError::CommandFailed(format!(
+                    "could not restrict live session environment file: {error}"
+                )));
             }
             use std::io::Write;
             if let Err(error) = file.write_all(script.as_bytes()) {
@@ -638,24 +616,16 @@ fn resolve_env_binary() -> PathBuf {
 }
 
 fn resolve_binary(name: &str, fallback: &str) -> PathBuf {
-    #[cfg(unix)]
-    {
-        if let Some(path) = std::env::var_os("PATH") {
-            if let Some(candidate) = std::env::split_paths(&path)
-                .filter(|dir| dir.is_absolute())
-                .map(|dir| dir.join(name))
-                .find(|candidate| candidate.is_file())
-            {
-                return candidate;
-            }
+    if let Some(path) = std::env::var_os("PATH") {
+        if let Some(candidate) = std::env::split_paths(&path)
+            .filter(|dir| dir.is_absolute())
+            .map(|dir| dir.join(name))
+            .find(|candidate| candidate.is_file())
+        {
+            return candidate;
         }
-        PathBuf::from(fallback)
     }
-    #[cfg(not(unix))]
-    {
-        let _ = fallback;
-        PathBuf::from(name)
-    }
+    PathBuf::from(fallback)
 }
 
 /// tmux reports these when the server or the requested session is gone.
@@ -718,29 +688,18 @@ fn validate_tmux_binary(path: &Path) -> Result<(), LiveSessionError> {
     if !metadata.is_file() {
         return Err(LiveSessionError::TmuxNotFound);
     }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        if metadata.permissions().mode() & 0o111 == 0 {
-            return Err(LiveSessionError::TmuxNotFound);
-        }
+    use std::os::unix::fs::PermissionsExt;
+    if metadata.permissions().mode() & 0o111 == 0 {
+        return Err(LiveSessionError::TmuxNotFound);
     }
-    let _ = metadata;
     Ok(())
 }
 
-#[cfg(unix)]
 fn current_uid() -> Result<u32, LiveSessionError> {
     // SAFETY: geteuid has no preconditions and never fails.
     Ok(unsafe { libc::geteuid() })
 }
 
-#[cfg(not(unix))]
-fn current_uid() -> Result<u32, LiveSessionError> {
-    Err(LiveSessionError::Unsupported)
-}
-
-#[cfg(unix)]
 fn ensure_private_runtime_dir(path: &Path, uid: u32) -> Result<(), LiveSessionError> {
     use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 
@@ -789,12 +748,6 @@ fn ensure_private_runtime_dir(path: &Path, uid: u32) -> Result<(), LiveSessionEr
     }
 }
 
-#[cfg(not(unix))]
-fn ensure_private_runtime_dir(_path: &Path, _uid: u32) -> Result<(), LiveSessionError> {
-    Err(LiveSessionError::Unsupported)
-}
-
-#[cfg(unix)]
 fn validate_private_dir(path: &Path, uid: u32) -> Result<(), LiveSessionError> {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
 
@@ -824,12 +777,6 @@ fn validate_private_dir(path: &Path, uid: u32) -> Result<(), LiveSessionError> {
     Ok(())
 }
 
-#[cfg(not(unix))]
-fn validate_private_dir(_path: &Path, _uid: u32) -> Result<(), LiveSessionError> {
-    Err(LiveSessionError::Unsupported)
-}
-
-#[cfg(unix)]
 fn validate_socket_metadata(
     path: &Path,
     metadata: &std::fs::Metadata,
@@ -858,15 +805,6 @@ fn validate_socket_metadata(
         )));
     }
     Ok(())
-}
-
-#[cfg(not(unix))]
-fn validate_socket_metadata(
-    _path: &Path,
-    _metadata: &std::fs::Metadata,
-    _uid: u32,
-) -> Result<(), LiveSessionError> {
-    Err(LiveSessionError::Unsupported)
 }
 
 #[cfg(test)]

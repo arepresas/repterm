@@ -217,20 +217,12 @@ fn enrich_cwds(ports: &mut [ListeningPort]) {
     }
 }
 
-/// Reads the process working directory from `/proc` on Linux. Permission
-/// errors simply leave the association unknown.
+/// Reads the process working directory from `/proc`. Permission errors simply
+/// leave the association unknown.
 pub fn process_cwd(pid: u32) -> Option<String> {
-    #[cfg(target_os = "linux")]
-    {
-        std::fs::read_link(format!("/proc/{pid}/cwd"))
-            .ok()
-            .map(|path| path.to_string_lossy().into_owned())
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = pid;
-        None
-    }
+    std::fs::read_link(format!("/proc/{pid}/cwd"))
+        .ok()
+        .map(|path| path.to_string_lossy().into_owned())
 }
 
 /// Parses `ss -l -t -u -n -p` output. Header lines and non-TCP/UDP rows are

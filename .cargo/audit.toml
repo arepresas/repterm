@@ -20,4 +20,10 @@ ignore = [
   # wired into sctk-adwaita 0.11+/winit 0.31, which eframe does not use
   # yet. Revisit once eframe moves to a winit release that drops ab_glyph.
   "RUSTSEC-2026-0192",
+  # RUSTSEC-2026-0724 is fixed in zbus 6.9.0. notify-rust uses zbus 6 and is
+  # updated to 6.9.0, but the accessibility stack
+  # (eframe -> egui-winit -> accesskit_winit -> accesskit_unix/atspi) still
+  # requires zbus 5, and no patched zbus 5 release exists. Revisit once those
+  # crates support zbus 6.
+  "RUSTSEC-2026-0724",
 ]

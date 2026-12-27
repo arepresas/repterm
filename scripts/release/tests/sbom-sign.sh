@@ -22,10 +22,10 @@ run() {
   set -e
 }
 
-printf 'artifact\n' > "$TMP/artifact.tar.gz"
+printf 'artifact\n' > "$TMP/artifact.deb"
 run env SBOM_GENERATOR=metadata "$SBOM" generate \
-  --repo-root "$ROOT" --artifact "$TMP/artifact.tar.gz"
-SBOM_FILE="$TMP/artifact.tar.gz.sbom.json"
+  --repo-root "$ROOT" --artifact "$TMP/artifact.deb"
+SBOM_FILE="$TMP/artifact.deb.sbom.json"
 if [ "$RC" -eq 0 ] && [ -s "$SBOM_FILE" ] \
   && jq -e '.bomFormat == "CycloneDX" and .metadata.component.name == "repterm"
     and (.components | length > 0)' "$SBOM_FILE" >/dev/null 2>&1; then
@@ -41,7 +41,7 @@ else
 fi
 
 run env SBOM_GENERATOR=metadata "$SBOM" generate \
-  --repo-root "$ROOT" --artifact "$TMP/artifact.tar.gz" \
+  --repo-root "$ROOT" --artifact "$TMP/artifact.deb" \
   --output "$TMP/explicit.sbom.json" --format spdx-json
 if [ "$RC" -eq 0 ] && jq -e '
     .spdxVersion == "SPDX-2.3"
@@ -55,7 +55,7 @@ else
   fail "explicit SPDX output includes dependency packages and required fields (rc=$RC): $OUT"
 fi
 
-run "$SBOM" generate --artifact "$TMP/missing.tar.gz"
+run "$SBOM" generate --artifact "$TMP/missing.deb"
 if [ "$RC" -ne 0 ]; then
   pass "missing artifact is rejected"
 else
@@ -69,22 +69,22 @@ if command -v gpg >/dev/null 2>&1; then
   gpg --batch --passphrase '' --quick-generate-key \
     'Repterm Test <test@example.invalid>' rsa2048 sign 0 >/dev/null 2>&1
 
-  run "$SIGN" sign "$TMP/artifact.tar.gz"
-  if [ "$RC" -eq 0 ] && [ -s "$TMP/artifact.tar.gz.asc" ]; then
+  run "$SIGN" sign "$TMP/artifact.deb"
+  if [ "$RC" -eq 0 ] && [ -s "$TMP/artifact.deb.asc" ]; then
     pass "sign writes a detached .asc signature"
   else
     fail "sign writes a detached .asc signature (rc=$RC): $OUT"
   fi
 
-  run "$SIGN" verify "$TMP/artifact.tar.gz.asc"
+  run "$SIGN" verify "$TMP/artifact.deb.asc"
   if [ "$RC" -eq 0 ]; then
     pass "verify accepts a valid signature"
   else
     fail "verify accepts a valid signature (rc=$RC): $OUT"
   fi
 
-  printf 'changed\n' >> "$TMP/artifact.tar.gz"
-  run "$SIGN" verify "$TMP/artifact.tar.gz.asc"
+  printf 'changed\n' >> "$TMP/artifact.deb"
+  run "$SIGN" verify "$TMP/artifact.deb.asc"
   if [ "$RC" -ne 0 ]; then
     pass "verify rejects a modified artifact"
   else

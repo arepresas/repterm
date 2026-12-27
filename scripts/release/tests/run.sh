@@ -202,8 +202,8 @@ if [ "$RC" -eq 0 ] && contains "$NOTES" "### Highlights" \
   && contains "$NOTES" "handle startup" \
   && contains "$NOTES" "### Breaking" \
   && contains "$NOTES" "### Platform support" \
-  && contains "$NOTES" "build-only release targets" \
-  && contains "$NOTES" "Linux-only" \
+  && contains "$NOTES" "Debian .deb package" \
+  && contains "$NOTES" "Linux" \
   && contains "$NOTES" "### Upgrade steps"; then
   pass "notes drafts Highlights, Breaking, Platform support and Upgrade steps"
 else

@@ -662,15 +662,9 @@ fn metadata_snapshot(path: &Path, relative: &Path) -> String {
     }
 }
 
-#[cfg(unix)]
 fn target_inode(metadata: &std::fs::Metadata) -> String {
     use std::os::unix::fs::MetadataExt;
     format!("{}:{}", metadata.dev(), metadata.ino())
-}
-
-#[cfg(not(unix))]
-fn target_inode(_metadata: &std::fs::Metadata) -> String {
-    String::new()
 }
 
 fn scan_scope(root: &Path) -> ScopeEstimate {

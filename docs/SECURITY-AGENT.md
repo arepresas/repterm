@@ -24,10 +24,9 @@ shell.
 - **Approved writes are atomic.** `write_file` and `edit_file` write to a
   temporary file in the target directory, sync it, preserve an existing file's
   read-only flag and Unix mode bits, and rename it over the target. Because the
-  rename replaces the inode, Unix ownership, ACLs, and extended attributes are
-  not preserved. On Unix `rename(2)` replaces the directory entry atomically;
-  on Windows `std::fs::rename` uses replace semantics and fails if another
-  process holds the target open. If writing or renaming fails, the temporary
+  rename replaces the inode, ownership, ACLs, and extended attributes are not
+  preserved. `rename(2)` replaces the directory entry atomically. If writing or
+  renaming fails, the temporary
   file is removed and the original file is left unchanged. A crash before the
   rename can leave a hidden temporary file beside the target, but never a
   truncated target.
@@ -228,7 +227,7 @@ the single mechanism so the guarantees above are consistent and testable.
 
 ### Unsupported cases and fallback
 
-- Non-Linux hosts, or Linux without Bubblewrap on `PATH`: a required command
+- Linux without Bubblewrap on `PATH`: a required command
   returns an error before it is written to the PTY. There is no automatic
   unsandboxed fallback. `PATH` is searched only for a root-owned `bwrap` that is
   not group/world-writable, because a user-writable launcher could be replaced
@@ -305,12 +304,12 @@ shell's exports, `PATH` changes, aliases, functions, or virtualenv/conda
 activation. They run non-interactively with `PAGER=cat`, `GIT_PAGER=cat`, and
 `GIT_TERMINAL_PROMPT=0` so pagers and credential prompts cannot block on the
 missing reader. The exec wrapper is enabled for bash and zsh only. Other shells,
-including fish, and Windows report that exec is unsupported.
+including fish, report that exec is unsupported.
 
 ## Live sessions (opt-in)
 
 `live_sessions` (**Settings → Session → Live tmux sessions**) is off by default
-and uses a dedicated private tmux server on Unix for supported local panes.
+and uses a dedicated private tmux server on Linux for supported local panes.
 Repterm never uses the user's default tmux socket. The server socket lives in
 an owner-only `repterm-live-<uid>` runtime directory (mode `0700`, normally
 under `$XDG_RUNTIME_DIR`, otherwise the temporary directory) and tmux's
@@ -332,8 +331,8 @@ is layout-only, which is also how older Version 2 workspaces migrate. When
 enabled, a detached session is attached; a missing/dead session starts a fresh
 session with a notice; an already-attached session is a conflict that restores
 a local shell with a warning instead of sharing or taking over the client;
-invalid/foreign names, unsafe runtime state, missing tmux or unsupported
-platforms also fall back to layout-only restore with a warning. Live sessions
+invalid/foreign names, unsafe runtime state, or missing tmux also fall back to
+layout-only restore with a warning. Live sessions
 require Remember session and are not created while persistence is disabled.
 Explicit pane or tab close kills the repterm-owned session, while normal app
 exit and workspace switches with persistence leave it running for reattach;
@@ -358,16 +357,15 @@ created.
   including `--disable-userns`. A required command fails closed when it cannot
   establish the sandbox, so a missing or too-old `bwrap` blocks agent execute
   mode rather than silently running unsandboxed.
-- The symlink approval TOCTOU gap is closed on Unix: approved operations are
+- The symlink approval TOCTOU gap is closed on Linux: approved operations are
   bound to the resolved path and executed with descriptor-relative no-follow
   primitives (`openat2` with `RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS` on Linux
-  5.6+, with an `openat` + `O_NOFOLLOW` component-walk fallback on older Linux
-  and other Unix). Measured on Linux 7.0.0-1018-aws, the deterministic race
+  5.6+, with an `openat` + `O_NOFOLLOW` component-walk fallback on older Linux).
+  Measured on Linux 7.0.0-1018-aws, the deterministic race
   harness in `tests/agent_policy.rs` swaps a checked parent, target, or read
   path for a symlink after approval and observes a fail-closed error with the
-  outside target untouched; the fallback walk is unit-tested directly.
-  Non-Unix platforms fail closed with an explicit unsupported error for
-  filesystem tools. Residual risk: a same-user process can still replace a
+  outside target untouched; the fallback walk is unit-tested directly. Residual
+  risk: a same-user process can still replace a
   directory with another real directory at the same path, and writes are not
   crash-atomic (tracked separately). See
   [SECURITY-FS-TOCTOU.md](SECURITY-FS-TOCTOU.md). Keep automatic commands

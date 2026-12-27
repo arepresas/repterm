@@ -596,9 +596,8 @@ run_notes() {
   echo
   echo "### Platform support"
   echo
-  echo "- Linux is the fully supported platform; macOS and Windows are build-only release targets."
-  echo "- Desktop notifications, session CPU/RAM sampling, and the Linux process/services/journal, listening-ports, and container/Kubernetes panels are Linux-only; unsupported footer values and panels show explicit n/a or unavailable states."
-  echo "- Tab badges and cross-platform terminal, workspace, Git and AI features remain available on macOS and Windows."
+  echo "- Linux is the only supported platform; releases publish a Debian .deb package for amd64."
+  echo "- Desktop notifications, session CPU/RAM sampling, and the process/services/journal, listening-ports, and container/Kubernetes panels ship on Linux only and show explicit unavailable states when optional tools are missing."
   echo
   echo "### Upgrade steps"
   echo

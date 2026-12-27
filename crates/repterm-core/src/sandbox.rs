@@ -140,18 +140,11 @@ impl SandboxConfig {
         if !self.required {
             return SandboxStatus::Disabled;
         }
-        #[cfg(target_os = "linux")]
-        {
-            match find_bwrap() {
-                Some(path) => SandboxStatus::Ready(path),
-                None => SandboxStatus::Unavailable(
-                    "bubblewrap (bwrap) was not found on PATH".to_owned(),
-                ),
+        match find_bwrap() {
+            Some(path) => SandboxStatus::Ready(path),
+            None => {
+                SandboxStatus::Unavailable("bubblewrap (bwrap) was not found on PATH".to_owned())
             }
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            SandboxStatus::Unavailable("kernel sandboxing is only supported on Linux".to_owned())
         }
     }
 
@@ -405,7 +398,6 @@ fn normalize_home(path: PathBuf) -> Option<PathBuf> {
     (path != Path::new("/")).then_some(path)
 }
 
-#[cfg(unix)]
 fn passwd_home() -> Option<PathBuf> {
     use std::ffi::CStr;
     use std::os::unix::ffi::OsStrExt;
@@ -438,11 +430,6 @@ fn passwd_home() -> Option<PathBuf> {
         let path = PathBuf::from(OsStr::from_bytes(dir.to_bytes()));
         return (!path.as_os_str().is_empty()).then_some(path);
     }
-}
-
-#[cfg(not(unix))]
-fn passwd_home() -> Option<PathBuf> {
-    None
 }
 
 /// Finds `bwrap` on the process `PATH`.
@@ -496,7 +483,6 @@ fn resolve_program(name: &str) -> String {
         .to_string()
 }
 
-#[cfg(unix)]
 fn is_executable(path: &Path) -> bool {
     use std::os::unix::fs::PermissionsExt;
     std::fs::metadata(path)
@@ -504,12 +490,6 @@ fn is_executable(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
-#[cfg(not(unix))]
-fn is_executable(_path: &Path) -> bool {
-    false
-}
-
-#[cfg(unix)]
 fn is_trusted_executable(path: &Path) -> bool {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
     std::fs::metadata(path)
@@ -518,11 +498,6 @@ fn is_trusted_executable(path: &Path) -> bool {
             metadata.is_file() && mode & 0o111 != 0 && metadata.uid() == 0 && mode & 0o022 == 0
         })
         .unwrap_or(false)
-}
-
-#[cfg(not(unix))]
-fn is_trusted_executable(_path: &Path) -> bool {
-    false
 }
 
 /// Whether a configured environment variable may be passed into the sandbox.

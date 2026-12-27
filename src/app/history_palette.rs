@@ -505,7 +505,7 @@ mod tests {
         assert!(!plain_modifiers(
             egui::Modifiers::SHIFT | egui::Modifiers::ALT
         ));
-        // Ctrl/Cmd are matched exactly by consume_key, so they are not gated.
+        // Ctrl is matched exactly by consume_key, so it is not gated.
         assert!(plain_modifiers(egui::Modifiers::CTRL));
     }
 

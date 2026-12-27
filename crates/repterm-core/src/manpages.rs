@@ -786,15 +786,6 @@ fn find_executable(name: &str, path: &OsStr) -> Option<PathBuf> {
         if is_executable_file(&candidate) {
             return Some(candidate);
         }
-        #[cfg(windows)]
-        {
-            for extension in ["exe", "cmd", "bat"] {
-                let candidate = directory.join(format!("{name}.{extension}"));
-                if is_executable_file(&candidate) {
-                    return Some(candidate);
-                }
-            }
-        }
     }
     None
 }
@@ -806,15 +797,8 @@ fn is_executable_file(path: &Path) -> bool {
     if !metadata.is_file() {
         return false;
     }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        metadata.permissions().mode() & 0o111 != 0
-    }
-    #[cfg(not(unix))]
-    {
-        true
-    }
+    use std::os::unix::fs::PermissionsExt;
+    metadata.permissions().mode() & 0o111 != 0
 }
 
 #[cfg(test)]
@@ -978,7 +962,6 @@ mod tests {
         assert!(matches!(error, ExplainError::UnsafeInput(_)));
     }
 
-    #[cfg(unix)]
     #[test]
     fn missing_page_falls_back_with_actionable_guidance() {
         let tools = ToolPaths {
@@ -998,7 +981,6 @@ mod tests {
         assert!(guidance.contains("never use the network"));
     }
 
-    #[cfg(unix)]
     fn write_fake_tool(dir: &std::path::Path, name: &str, body: &str) -> PathBuf {
         use std::os::unix::fs::PermissionsExt;
 
@@ -1011,7 +993,6 @@ mod tests {
         path
     }
 
-    #[cfg(unix)]
     #[test]
     fn successful_man_lookup_includes_source_version_and_summary() {
         let dir =
@@ -1037,7 +1018,6 @@ printf 'NAME\n       demo - demonstrate the demo\n\nSYNOPSIS\n       demo [OPTIO
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    #[cfg(unix)]
     #[test]
     fn missing_man_page_falls_back_to_offline_tldr_cache() {
         let dir =
@@ -1064,7 +1044,6 @@ printf '# demo\n\n> Demo command.\n\n- Run it:\n\n`demo`\n'
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    #[cfg(unix)]
     #[test]
     fn supports_tlrc_offline_flag_and_skips_unsupported_clients() {
         let dir =
@@ -1101,7 +1080,6 @@ exit 2
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    #[cfg(unix)]
     #[test]
     fn discovered_tool_paths_only_include_executables() {
         use std::os::unix::fs::PermissionsExt;

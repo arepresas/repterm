@@ -13,7 +13,7 @@ posts the comment from a trusted `workflow_run`.
 
 | Metric | Budget | Why |
 | --- | --- | --- |
-| Release binary size | **< 25 MB** | Keeps the `.deb`/archive download small and catches dependency bloat. |
+| Release binary size | **< 25 MB** | Keeps the `.deb` download small and catches dependency bloat. |
 | Startup on Linux | **< 800 ms** | Process smoke (`repterm --help`); first-frame probes are not wired yet. |
 | Frame time with 10k lines | **<= 16.7 ms** | 60 fps while scrolling a 10,000-line scrollback. |
 | Build time | advisory budget; > 20% growth fails | Catches a large new crate or generated code, but CI hardware varies. |
@@ -304,5 +304,4 @@ comment without an agent.
 - `memory_kb` and `frame_ms` are optional because sampling `/proc/self` and
   driving a 10k-line scrollback need a GUI harness. Missing values do not fail
   a comparison.
-- Budgets are Linux targets. Other platforms can still record `perf.json` and
-  compare deltas without enforcing the Linux absolute numbers.
+- Budgets are Linux targets; Linux is the only supported platform.

@@ -2,10 +2,9 @@
 //!
 //! Every path is resolved relative to an already-open directory descriptor and
 //! every component is opened without following symlinks. On Linux this uses
-//! `openat2` with `RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS`; older kernels and
-//! other Unix platforms fall back to a component-by-component `openat` walk
-//! with `O_NOFOLLOW | O_DIRECTORY`. Platforms without descriptor-relative
-//! no-follow operations fail closed instead of falling back to path-based I/O.
+//! `openat2` with `RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS`; older kernels fall
+//! back to a component-by-component `openat` walk with `O_NOFOLLOW |
+//! O_DIRECTORY`.
 
 /// One entry returned by the secure directory listing.
 pub struct ListEntry {
@@ -14,7 +13,6 @@ pub struct ListEntry {
     pub len: u64,
 }
 
-#[cfg(unix)]
 mod unix {
     use super::ListEntry;
     use std::ffi::{CStr, CString, OsStr};
@@ -30,53 +28,8 @@ mod unix {
         io::Error::last_os_error()
     }
 
-    #[cfg(any(
-        target_os = "linux",
-        target_os = "l4re",
-        target_os = "emscripten",
-        target_os = "dragonfly",
-        target_os = "hurd",
-        target_os = "redox"
-    ))]
     unsafe fn clear_errno() {
         *libc::__errno_location() = 0;
-    }
-
-    #[cfg(any(target_vendor = "apple", target_os = "freebsd"))]
-    unsafe fn clear_errno() {
-        *libc::__error() = 0;
-    }
-
-    #[cfg(any(
-        target_os = "android",
-        target_os = "netbsd",
-        target_os = "openbsd",
-        target_os = "cygwin",
-        target_os = "nuttx",
-        target_env = "newlib"
-    ))]
-    unsafe fn clear_errno() {
-        *libc::__errno() = 0;
-    }
-
-    #[cfg(any(target_os = "solaris", target_os = "illumos"))]
-    unsafe fn clear_errno() {
-        *libc::___errno() = 0;
-    }
-
-    #[cfg(any(target_os = "nto", target_os = "qnx"))]
-    unsafe fn clear_errno() {
-        *libc::__get_errno_ptr() = 0;
-    }
-
-    #[cfg(target_os = "aix")]
-    unsafe fn clear_errno() {
-        *libc::_Errno() = 0;
-    }
-
-    #[cfg(target_os = "haiku")]
-    unsafe fn clear_errno() {
-        *libc::_errnop() = 0;
     }
 
     fn open_dir_at(dir: &OwnedFd, name: &CStr, flags: i32) -> io::Result<OwnedFd> {
@@ -185,7 +138,7 @@ mod unix {
         match error.raw_os_error() {
             // Older kernels (< 5.6) and seccomp filters may not expose
             // openat2. The component walk below provides the same no-follow
-            // guarantee with openat + O_NOFOLLOW on every supported Unix.
+            // guarantee with openat + O_NOFOLLOW on Linux.
             Some(libc::ENOSYS)
             | Some(libc::EINVAL)
             | Some(libc::EOPNOTSUPP)
@@ -409,15 +362,12 @@ mod unix {
                         "target is not a regular file",
                     ));
                 }
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::MetadataExt;
-                    if meta.nlink() > 1 {
-                        return Err(io::Error::new(
-                            io::ErrorKind::InvalidInput,
-                            "hard-linked targets are refused",
-                        ));
-                    }
+                use std::os::unix::fs::MetadataExt;
+                if meta.nlink() > 1 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "hard-linked targets are refused",
+                    ));
                 }
                 permissions = Some(meta.permissions());
                 // Respect the target's write permission/ACL before replacing
@@ -591,47 +541,10 @@ mod unix {
     }
 }
 
-#[cfg(unix)]
 #[allow(unused_imports)]
 pub use unix::{list_dir, open_edit, open_read, open_write, write_atomic};
 
-#[cfg(not(unix))]
-use std::path::Path;
-
-#[cfg(not(unix))]
-fn unsupported<T>() -> std::io::Result<T> {
-    Err(std::io::Error::new(
-        std::io::ErrorKind::Unsupported,
-        "descriptor-anchored filesystem operations (openat2/openat with O_NOFOLLOW) are unavailable on this platform; failing closed",
-    ))
-}
-
-#[cfg(not(unix))]
-pub fn open_read(_target: &Path, _cwd: &Path) -> std::io::Result<std::fs::File> {
-    unsupported()
-}
-
-#[cfg(not(unix))]
-pub fn open_write(_target: &Path, _cwd: &Path) -> std::io::Result<std::fs::File> {
-    unsupported()
-}
-
-#[cfg(not(unix))]
-pub fn open_edit(_target: &Path, _cwd: &Path) -> std::io::Result<std::fs::File> {
-    unsupported()
-}
-
-#[cfg(not(unix))]
-pub fn list_dir(_target: &Path, _cwd: &Path) -> std::io::Result<Vec<ListEntry>> {
-    unsupported()
-}
-
-#[cfg(not(unix))]
-pub fn write_atomic(_target: &Path, _cwd: &Path, _bytes: &[u8]) -> std::io::Result<()> {
-    unsupported()
-}
-
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
     use super::*;
 
