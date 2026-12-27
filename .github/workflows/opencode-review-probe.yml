@@ -1,0 +1,70 @@
+name: OpenCode review probe
+
+on:
+  push:
+    branches: [ci/opencode-review-probe]
+
+permissions: {}
+
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    defaults:
+      run:
+        shell: bash
+    env:
+      HOME: /tmp
+      XDG_CONFIG_HOME: /tmp/opencode-config
+      OPENCODE_DISABLE_PROJECT_CONFIG: '1'
+      OPENCODE_DISABLE_EXTERNAL_SKILLS: '1'
+      OPENCODE_DISABLE_CLAUDE_CODE_SKILLS: '1'
+    steps:
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: 22
+      - name: Install pinned CLI
+        run: |
+          npm install --global @opencode/cli@2.4.2
+          opencode --version
+      - name: Send synthetic attachment
+        env:
+          OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
+          MODEL_SELECTOR: ${{ vars.OPENCODE_MODEL_SELECTOR }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$OPENCODE_API_KEY" || -z "$MODEL_SELECTOR" ]]; then
+            echo '::error::Probe requires the existing OpenCode secret and model variable'
+            exit 1
+          fi
+          probe=$(mktemp -d "$RUNNER_TEMP/review-probe.XXXXXX")
+          trap 'rm -rf -- "$probe"' EXIT
+          cd "$probe"
+          printf '%s\n' 'This is a synthetic attachment. The response marker is REVIEW_SMOKE_OK.' > probe.txt
+          result=0
+          for format in default json; do
+            sid="ses_agent_review_probe_${GITHUB_RUN_ID}_${format}"
+            OPENCODE_CONFIG_CONTENT=$(jq -nc --arg sid "$sid" --arg path "$PWD/probe.txt" '{
+              providers: {"opencode-go": {headers: {"x-opencode-session": $sid}}},
+              permissions: [
+                {action: "*", resource: "*", effect: "deny"},
+                {action: "read", resource: $path, effect: "allow"}
+              ]
+            }')
+            export OPENCODE_CONFIG_CONTENT
+            status=0
+            timeout 75s opencode --standalone run --model "$MODEL_SELECTOR" --auto \
+              --session "$sid" --archived --format "$format" -f probe.txt \
+              'Read the attached fixture and reply with only its response marker.' > stdout 2> stderr || status=$?
+            printf 'format=%s exit=%s stdout_bytes=%s stderr_bytes=%s\n' \
+              "$format" "$status" "$(wc -c < stdout)" "$(wc -c < stderr)"
+            if [[ "$format" == json ]]; then
+              # Allowlist metadata values; never print raw model or error payloads.
+              jq -Rr 'try (fromjson | .type | if IN("text", "reasoning", "tool_use", "step_start", "step_finish", "retry", "background_wait", "error") then . else "other" end) catch "invalid_json"' stdout | sort | uniq -c
+              jq -eRs 'split("\n") | any(.[]; (try fromjson catch {}) | .type == "text" and (.part.text // "" | contains("REVIEW_SMOKE_OK")))' stdout > /dev/null || result=1
+            else
+              grep -Fq REVIEW_SMOKE_OK stdout || result=1
+            fi
+            if [[ "$status" != 0 ]]; then result=1; fi
+          done
+          exit "$result"
