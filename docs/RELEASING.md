@@ -196,27 +196,11 @@ are excluded; the helper also validates the title itself. If release-please
 changes the title, the job skips, so run the step 1 check manually before
 merging.
 
-The `.deb` smoke belongs in the release workflow because the package does not
-exist until after the Release PR is merged. Add it to the Linux package job in
-`release.yml` after the SBOM and signing steps in
-[docs/SUPPLY-CHAIN.md](SUPPLY-CHAIN.md):
-
-```yaml
-      - name: Release smoke
-        shell: bash
-        env:
-          RELEASE_VERSION: ${{ needs.release-please.outputs.version }}
-        run: |
-          set -euo pipefail
-          scripts/release/release-check.sh smoke \
-            --version "$RELEASE_VERSION" \
-            --binary "target/x86_64-unknown-linux-gnu/release/repterm" \
-            --deb "dist/repterm_${RELEASE_VERSION}_amd64.deb" \
-            --sums "dist/repterm_${RELEASE_VERSION}_amd64.deb.sha256" \
-            --container
-```
-
-If the SBOM is produced by a separate job, pass `--sbom PATH` instead of relying
-on discovery. Keep the full `SHA256SUMS` verification in the `upload` job,
-because the aggregate file is built after all platform packages are downloaded.
+PR CI and the release workflow both build the package with
+`scripts/release/build-deb.sh`. PR CI checks the package metadata and payload.
+Before upload, the release workflow checks the actual release binary, the
+package's checksum and SBOM, and installs the package in an Ubuntu 22.04
+container to run `repterm --help`. This is a CLI smoke test, not a GUI test.
+The `upload` job generates `SHA256SUMS` after downloading the package and its
+sidecars.
 Keep `cargo audit` in the existing audit workflow and as a local gate in step 3.

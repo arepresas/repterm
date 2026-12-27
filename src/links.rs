@@ -126,13 +126,14 @@ pub fn find_links(line: &str, in_git_repo: bool) -> Vec<Link> {
         }
     }
 
-    for captures in spaced_file_regex().captures_iter(line) {
-        push_file_capture(&mut links, line, &captures);
+    // Skip entire drive-prefixed locations before looking for local paths.
+    // Otherwise a filename after a space in that location can match on its own.
+    let mut local_start = 0;
+    for drive_location in drive_location_regex().find_iter(line) {
+        push_local_file_links(&mut links, line, local_start..drive_location.start());
+        local_start = drive_location.end();
     }
-
-    for captures in file_regex().captures_iter(line) {
-        push_file_capture(&mut links, line, &captures);
-    }
+    push_local_file_links(&mut links, line, local_start..line.len());
 
     if in_git_repo {
         for found in issue_regex().find_iter(line) {
@@ -293,7 +294,7 @@ fn hex_value(byte: u8) -> Option<u8> {
 fn valid_file_path(path: &str, start: usize, line: &str) -> bool {
     if start > 0 {
         let previous = line[..start].chars().next_back().unwrap_or(' ');
-        if previous.is_alphanumeric() || matches!(previous, '_' | '.' | '-' | '/') {
+        if previous.is_alphanumeric() || matches!(previous, '_' | '.' | '-' | '/' | '\\') {
             return false;
         }
     }
@@ -563,7 +564,7 @@ fn file_regex() -> &'static Regex {
     static REGEX: OnceLock<Regex> = OnceLock::new();
     REGEX.get_or_init(|| {
         Regex::new(
-            r#"(?P<path>(?:\.{1,2}/|/)?(?:[A-Za-z0-9_.@+\-]+/)*[A-Za-z0-9_.@+\-]+\.[A-Za-z0-9_+\-]+):(?P<line>\d+)(?::(?P<col>\d+))?"#,
+            r#"(?P<path>(?:\.{1,2}/|/)?(?:[A-Za-z0-9_.@+\\\-]+/)*[A-Za-z0-9_.@+\\\-]+\.[A-Za-z0-9_+\-]+):(?P<line>\d+)(?::(?P<col>\d+))?"#,
         )
         .expect("valid file location regex")
     })
@@ -582,11 +583,33 @@ fn spaced_file_regex() -> &'static Regex {
     })
 }
 
-fn push_file_capture(links: &mut Vec<Link>, line: &str, captures: &regex::Captures<'_>) {
+fn drive_location_regex() -> &'static Regex {
+    static REGEX: OnceLock<Regex> = OnceLock::new();
+    REGEX.get_or_init(|| {
+        Regex::new(r#"\b[A-Za-z]:[/\\][^:\r\n"']*?\.[A-Za-z0-9_+\-]+:\d+(?::\d+)?"#)
+            .expect("valid drive location regex")
+    })
+}
+
+fn push_local_file_links(links: &mut Vec<Link>, line: &str, range: std::ops::Range<usize>) {
+    for regex in [spaced_file_regex(), file_regex()] {
+        for captures in regex.captures_iter(&line[range.clone()]) {
+            push_file_capture(links, line, range.start, &captures);
+        }
+    }
+}
+
+fn push_file_capture(
+    links: &mut Vec<Link>,
+    line: &str,
+    offset: usize,
+    captures: &regex::Captures<'_>,
+) {
     let Some(path) = captures.name("path") else {
         return;
     };
-    if !valid_file_path(path.as_str(), path.start(), line) {
+    let start = offset + path.start();
+    if !valid_file_path(path.as_str(), start, line) {
         return;
     }
     let number = captures
@@ -598,8 +621,11 @@ fn push_file_capture(links: &mut Vec<Link>, line: &str, captures: &regex::Captur
     push_unique(
         links,
         Link {
-            start: char_index(line, path.start()),
-            end: char_index(line, captures.get(0).map_or(path.end(), |m| m.end())),
+            start: char_index(line, start),
+            end: char_index(
+                line,
+                offset + captures.get(0).map_or(path.end(), |m| m.end()),
+            ),
             target: Target::File {
                 path: PathBuf::from(path.as_str()),
                 line: number,
@@ -653,6 +679,40 @@ mod tests {
             &line[links[0].start..links[0].end],
             "/tmp/My Project/src/main.rs:12:3"
         );
+    }
+
+    #[test]
+    fn preserves_literal_backslashes_in_linux_paths() {
+        for path in [r"src/my\main.rs", r"/tmp/My Project/my\main.rs"] {
+            let location = format!("{path}:12");
+            let line = format!("error at {location}");
+            let links = find_links(&line, false);
+            assert_eq!(links.len(), 1, "{line}");
+            assert_eq!(&line[links[0].start..links[0].end], location);
+            assert_eq!(links[0].target, file_link(path, Some(12), None));
+        }
+    }
+
+    #[test]
+    fn does_not_link_drive_paths_or_their_suffixes() {
+        for path in [
+            r"C:\src\main.rs",
+            r"C:\My Project\main.rs",
+            "C:/My Project/main.rs",
+            "C:/main.rs",
+        ] {
+            let line = format!("error at {path}:12");
+            assert!(find_links(&line, false).is_empty(), "{line}");
+        }
+    }
+
+    #[test]
+    fn still_links_linux_paths_around_a_drive_location() {
+        let line = r"src/first.rs:1 C:\My Project\main.rs:12 src/last.rs:2";
+        let links = find_links(line, false);
+        assert_eq!(links.len(), 2);
+        assert_eq!(&line[links[0].start..links[0].end], "src/first.rs:1");
+        assert_eq!(&line[links[1].start..links[1].end], "src/last.rs:2");
     }
 
     #[test]

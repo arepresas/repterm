@@ -47,7 +47,9 @@ crates). Copyleft-only terms stay denied, and a new exception must name one
 crate instead of widening the list. The five ignored RUSTSEC entries mirror
 `.cargo/audit.toml`: four are unmaintained crates with no patched release and
 one is a vulnerability whose affected zbus 5 line has no patched release; remove
-an entry when its parent dependency upgrades.
+an entry when its parent dependency upgrades. In `cargo deny`, the zbus
+exception is limited to the current accessibility dependents; `cargo audit`
+can only ignore the advisory by ID.
 
 | File | Purpose |
 | --- | --- |
@@ -188,7 +190,7 @@ Add `actions/checkout` before the local action in each job, then use
 `steps: [{ uses: ./.github/actions/setup }]`. Switch the
 test job to `cargo nextest run` (keep `cargo test` as a fallback for doctests
 and the shell-helper tests), and add `sccache` only if the cache hit rate pays
-for its setup time. Use this build matrix:
+for its setup time. Use a single Linux build job:
 
 ```yaml
   build:
