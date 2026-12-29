@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1798462902147,
+  "lastUpdate": 1798547295826,
   "repoUrl": "https://github.com/arepresas/repterm",
   "entries": {
     "Benchmark": [
@@ -459,6 +459,53 @@ window.BENCHMARK_DATA = {
           {
             "name": "startup_ms",
             "value": 8,
+            "unit": "milliseconds"
+          },
+          {
+            "name": "loc",
+            "value": 58351,
+            "unit": "lines"
+          },
+          {
+            "name": "vendor_bytes",
+            "value": 299068,
+            "unit": "bytes"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "name": "A Represas",
+            "username": "arepresas",
+            "email": "abraham.represas@gmail.com"
+          },
+          "committer": {
+            "name": "GitHub",
+            "username": "web-flow",
+            "email": "noreply@github.com"
+          },
+          "id": "ce141b20ed703e6f7bbc6cd6d582f4b0134132f4",
+          "message": "feat(ci): drop macOS and Windows support and ship Linux .deb only (#251) (#253)",
+          "timestamp": "2026-12-27T16:14:14Z",
+          "url": "https://github.com/arepresas/repterm/commit/ce141b20ed703e6f7bbc6cd6d582f4b0134132f4"
+        },
+        "date": 1798547295119,
+        "tool": "customSmallerIsBetter",
+        "benches": [
+          {
+            "name": "binary_bytes",
+            "value": 48485504,
+            "unit": "bytes"
+          },
+          {
+            "name": "build_seconds",
+            "value": 42.8,
+            "unit": "seconds"
+          },
+          {
+            "name": "startup_ms",
+            "value": 11,
             "unit": "milliseconds"
           },
           {
